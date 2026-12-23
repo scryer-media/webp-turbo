@@ -17,7 +17,7 @@ include = ["/src", "LICENSE-APACHE", "LICENSE-MIT", "LICENSE-BSD-3-Clause", "PAT
 # `fuzz` is a cargo-fuzz crate with a workspace and a nightly toolchain of its
 # own.
 [workspace]
-members = ["xtask"]
+members = ["tools/libwebp-oracle", "xtask"]
 exclude = ["fuzz"]
 resolver = "3"
 
@@ -30,8 +30,9 @@ paste = "1.0.14"
 png = "0.17.12"
 rand = "0.8.5"
 # libwebp itself, built from C: the reference the tests compare against. It is
-# never a dependency of the published crate.
-webp = "0.3.0"
+# never a dependency of the published crate, and has no version so that
+# `cargo publish` drops it.
+libwebp-oracle = { path = "tools/libwebp-oracle" }
 
 [features]
 # Nightly-only `#[bench]` functions; never enabled by default.

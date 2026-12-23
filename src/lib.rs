@@ -1,6 +1,7 @@
 //! Decoding and Encoding of WebP Images
 
-#![forbid(unsafe_code)]
+// `unsafe` is allowed in `dsp` alone, which opts back in.
+#![deny(unsafe_code)]
 #![deny(missing_docs)]
 // Increase recursion limit for the `quick_error!` macro.
 #![recursion_limit = "256"]
@@ -15,10 +16,14 @@ pub use lossless::EncoderParams;
 
 mod alpha_blending;
 mod decoder;
+mod dsp;
+mod enc;
 mod encoder;
 mod extended;
 mod lossless;
 mod lossy;
+mod mux;
+mod sharpyuv;
 
 /// An implementation of the VP8 Video Codec
 ///

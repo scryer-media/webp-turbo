@@ -1,0 +1,12 @@
+[package]
+name = "libwebp-oracle"
+description = "libwebp, built from C, behind safe calls: the reference webp-turbo's tests compare against"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.97.1"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+# Vendors libwebp 1.6.0, the version the port is taken from (docs/libwebp.md).
+libwebp-sys = "=0.14.5"

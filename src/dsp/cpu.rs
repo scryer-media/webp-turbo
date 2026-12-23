@@ -1,0 +1,123 @@
+//! Which vector instruction sets the running CPU has.
+//!
+//! Detected once. `WEBP_TURBO_CPU` caps the answer for testing: `portable`
+//! turns every vector path off, and `sse2`, `sse41` and `avx2` allow nothing
+//! newer than the one named. It is read once, with the first detection.
+
+use std::sync::OnceLock;
+
+/// The instruction sets a kernel may use. A field is true only when the CPU
+/// has the instructions and the cap allows them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CpuFeatures {
+    /// x86 SSE2.
+    pub(crate) sse2: bool,
+    /// x86 SSE4.1. Implies `sse2`.
+    pub(crate) sse41: bool,
+    /// x86 AVX2. Implies `sse41`.
+    pub(crate) avx2: bool,
+    /// AArch64 NEON.
+    pub(crate) neon: bool,
+}
+
+/// The newest instruction set `WEBP_TURBO_CPU` allows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Cap {
+    Portable,
+    Sse2,
+    Sse41,
+    Avx2,
+    Native,
+}
+
+impl Cap {
+    fn parse(value: &str) -> Cap {
+        match value {
+            "portable" => Cap::Portable,
+            "sse2" => Cap::Sse2,
+            "sse41" => Cap::Sse41,
+            "avx2" => Cap::Avx2,
+            _ => Cap::Native,
+        }
+    }
+}
+
+impl CpuFeatures {
+    /// What the CPU has, with no cap applied.
+    fn detect() -> CpuFeatures {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        {
+            let sse2 = std::arch::is_x86_feature_detected!("sse2");
+            let sse41 = sse2 && std::arch::is_x86_feature_detected!("sse4.1");
+            let avx2 = sse41 && std::arch::is_x86_feature_detected!("avx2");
+            CpuFeatures {
+                sse2,
+                sse41,
+                avx2,
+                neon: false,
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            CpuFeatures {
+                neon: std::arch::is_aarch64_feature_detected!("neon"),
+                ..CpuFeatures::default()
+            }
+        }
+        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
+        {
+            CpuFeatures::default()
+        }
+    }
+
+    fn capped(self, cap: Cap) -> CpuFeatures {
+        CpuFeatures {
+            sse2: self.sse2 && cap >= Cap::Sse2,
+            sse41: self.sse41 && cap >= Cap::Sse41,
+            avx2: self.avx2 && cap >= Cap::Avx2,
+            neon: self.neon && cap == Cap::Native,
+        }
+    }
+}
+
+/// The instruction sets kernels may use in this process.
+pub(crate) fn features() -> CpuFeatures {
+    static FEATURES: OnceLock<CpuFeatures> = OnceLock::new();
+    *FEATURES.get_or_init(|| {
+        let cap = std::env::var("WEBP_TURBO_CPU").map_or(Cap::Native, |value| Cap::parse(&value));
+        CpuFeatures::detect().capped(cap)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ALL: CpuFeatures = CpuFeatures {
+        sse2: true,
+        sse41: true,
+        avx2: true,
+        neon: true,
+    };
+
+    #[test]
+    fn a_cap_allows_nothing_newer_than_it_names() {
+        assert_eq!(ALL.capped(Cap::Portable), CpuFeatures::default());
+        assert_eq!(
+            ALL.capped(Cap::Sse41),
+            CpuFeatures {
+                sse2: true,
+                sse41: true,
+                avx2: false,
+                neon: false
+            }
+        );
+        assert_eq!(ALL.capped(Cap::Native), ALL);
+    }
+
+    #[test]
+    fn an_unknown_cap_changes_nothing() {
+        assert_eq!(Cap::parse("fastest"), Cap::Native);
+        assert_eq!(Cap::parse("sse2"), Cap::Sse2);
+    }
+}

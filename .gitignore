@@ -5,6 +5,9 @@
 ._*
 .idea
 
+# Local worktrees.
+/.worktrees/
+
 # Images the tests write while comparing against their references.
 tests/out/
 

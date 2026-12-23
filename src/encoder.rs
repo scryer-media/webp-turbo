@@ -348,8 +348,13 @@ mod tests {
         encoder
             .encode(&img[..256 * 256 * 3], 256, 256, crate::ColorType::Rgb8)
             .unwrap();
-        let decoded = webp::Decoder::new(&output).decode().unwrap();
-        assert_eq!(img[..256 * 256 * 3], *decoded);
+        let decoded = libwebp_oracle::decode_rgba(&output).unwrap().data;
+        let rgb: Vec<u8> = decoded
+            .chunks_exact(4)
+            .flat_map(|px| &px[..3])
+            .copied()
+            .collect();
+        assert_eq!(img[..256 * 256 * 3], *rgb);
 
         let mut output = Vec::new();
         let mut encoder = WebPEncoder::new(&mut output);
@@ -357,8 +362,8 @@ mod tests {
         encoder
             .encode(&img, 256, 256, crate::ColorType::Rgba8)
             .unwrap();
-        let decoded = webp::Decoder::new(&output).decode().unwrap();
-        assert_eq!(img, *decoded);
+        let decoded = libwebp_oracle::decode_rgba(&output).unwrap().data;
+        assert_eq!(img, decoded);
 
         let mut output = Vec::new();
         let mut encoder = WebPEncoder::new(&mut output);
@@ -367,8 +372,8 @@ mod tests {
         encoder
             .encode(&img, 256, 256, crate::ColorType::Rgba8)
             .unwrap();
-        let decoded = webp::Decoder::new(&output).decode().unwrap();
-        assert_eq!(img, *decoded);
+        let decoded = libwebp_oracle::decode_rgba(&output).unwrap().data;
+        assert_eq!(img, decoded);
 
         let mut output = Vec::new();
         let mut encoder = WebPEncoder::new(&mut output);
@@ -377,8 +382,8 @@ mod tests {
         encoder
             .encode(&img, 256, 256, crate::ColorType::Rgba8)
             .unwrap();
-        let decoded = webp::Decoder::new(&output).decode().unwrap();
-        assert_eq!(img, *decoded);
+        let decoded = libwebp_oracle::decode_rgba(&output).unwrap().data;
+        assert_eq!(img, decoded);
 
         let mut output = Vec::new();
         let mut encoder = WebPEncoder::new(&mut output);
@@ -389,7 +394,7 @@ mod tests {
         encoder
             .encode(&img, 256, 256, crate::ColorType::Rgba8)
             .unwrap();
-        let decoded = webp::Decoder::new(&output).decode().unwrap();
-        assert_eq!(img, *decoded);
+        let decoded = libwebp_oracle::decode_rgba(&output).unwrap().data;
+        assert_eq!(img, decoded);
     }
 }

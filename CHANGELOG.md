@@ -10,6 +10,10 @@ at the commit it was taken from, `9a82a7f` (just after v0.2.5).
   libwebp's `LICENSE-BSD-3-Clause` and `PATENTS` beside the MIT and Apache
   texts, for the code based on libwebp.
 - The minimum Rust version is 1.97.1, up from 1.80.1, and the edition is 2024.
+- `unsafe` is no longer forbidden across the crate. It is denied everywhere
+  except the `dsp` module, which holds the pixel kernels.
+- The tests compare against libwebp 1.6.0 through `libwebp-sys`, in place of
+  the `webp` crate and its libwebp 1.3.1.
 
 ## 0.3.0 (unreleased)
 
