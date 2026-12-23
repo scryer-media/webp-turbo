@@ -55,6 +55,47 @@ pub(super) fn get_residual_cost(ctx0: usize, res: &Vp8Residual) -> i32 {
     cost
 }
 
+/// The second half of the vector versions of [`get_residual_cost`], from the
+/// contexts (0, 1, 2), the clamped and the full levels.
+#[allow(dead_code)]
+#[inline(always)]
+pub(super) fn residual_cost_from_levels(
+    ctx0: usize,
+    res: &Vp8Residual,
+    ctxs: &[u8; 16],
+    levels: &[u8; 16],
+    abs_levels: &[i16; 16],
+) -> i32 {
+    let mut n = res.first;
+    // should be prob[ENC_BANDS[n]], but it's equivalent for n=0 or 1
+    let p0 = res.prob[n][ctx0][0];
+    if res.last < 0 {
+        return bit_cost(false, p0);
+    }
+    let last = res.last as usize;
+    let cost_of = |t: &[u16; MAX_VARIABLE_LEVEL + 1], n: usize| {
+        // simplified level_cost()
+        i32::from(LEVEL_FIXED_COSTS[abs_levels[n] as usize]) + i32::from(t[usize::from(levels[n])])
+    };
+    let mut t = &res.costs[usize::from(ENC_BANDS[n])][ctx0];
+    // bit_cost(1, p0) is already incorporated in t[] tables, but only if ctx != 0
+    // (as required by the syntax). For ctx0 == 0, we need to add it here or it'll
+    // be missing during the loop.
+    let mut cost = if ctx0 == 0 { bit_cost(true, p0) } else { 0 };
+    while n < last {
+        cost += cost_of(t, n);
+        t = &res.costs[usize::from(ENC_BANDS[n + 1])][usize::from(ctxs[n])];
+        n += 1;
+    }
+    // Last coefficient is always non-zero
+    cost += cost_of(t, n);
+    if n < 15 {
+        let b = usize::from(ENC_BANDS[n + 1]);
+        cost += bit_cost(false, res.prob[b][usize::from(ctxs[n])][0]);
+    }
+    cost
+}
+
 pub(super) fn last_non_zero(coeffs: &[i16; 16]) -> i32 {
     coeffs
         .iter()

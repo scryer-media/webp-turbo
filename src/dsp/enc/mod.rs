@@ -15,9 +15,28 @@
 
 use std::sync::OnceLock;
 
+use crate::dsp::cpu::features;
+
+/// A kernel that needs instructions beyond the baseline, as a plain function.
+#[allow(unused_macros)]
+macro_rules! kernel {
+    ($name:ident($($arg:ident: $ty:ty),*) $(-> $ret:ty)?) => {{
+        fn entry($($arg: $ty),*) $(-> $ret)? {
+            // SAFETY: `entry` is only reachable through the table of an
+            // instruction set, and `dsp` hands that table out only after it
+            // has found that the CPU has those instructions. All that a kernel
+            // asks of its arguments is checked by the kernel.
+            unsafe { $name($($arg),*) }
+        }
+        entry
+    }};
+}
+
 pub(crate) mod cost;
 mod cost_tables;
 pub(crate) mod filter;
+#[cfg(target_arch = "aarch64")]
+mod neon;
 mod portable;
 pub(crate) mod ssim;
 #[cfg(test)]
@@ -218,7 +237,15 @@ pub(crate) const PORTABLE: EncDsp = EncDsp {
 /// The kernels to use on this CPU.
 pub(crate) fn dsp() -> &'static EncDsp {
     static TABLE: OnceLock<EncDsp> = OnceLock::new();
-    TABLE.get_or_init(|| PORTABLE)
+    TABLE.get_or_init(|| {
+        #[allow(unused_variables)]
+        let features = features();
+        #[cfg(target_arch = "aarch64")]
+        if features.neon {
+            return neon::TABLE;
+        }
+        PORTABLE
+    })
 }
 
 /// Summarises the distribution of the coefficients.
