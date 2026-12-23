@@ -217,3 +217,110 @@ pub fn color_index_inverse_transform_alpha(
     }
     out
 }
+
+/// `VP8LBitReader`.
+#[repr(C)]
+struct RawBitReader {
+    val: u64,
+    buf: *const u8,
+    len: usize,
+    pos: usize,
+    bit_pos: c_int,
+    eos: c_int,
+}
+
+/// `HuffmanCode`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RawHuffmanCode {
+    bits: u8,
+    value: u16,
+}
+
+/// `HuffmanTablesSegment`.
+#[repr(C)]
+struct RawTablesSegment {
+    start: *mut RawHuffmanCode,
+    curr_table: *mut RawHuffmanCode,
+    next: *mut RawTablesSegment,
+    size: c_int,
+}
+
+/// `HuffmanTables`.
+#[repr(C)]
+struct RawHuffmanTables {
+    root: RawTablesSegment,
+    curr_segment: *mut RawTablesSegment,
+}
+
+unsafe extern "C" {
+    fn VP8LInitBitReader(br: *mut RawBitReader, start: *const u8, length: usize);
+    fn VP8LReadBits(br: *mut RawBitReader, n_bits: c_int) -> u32;
+    fn VP8LHuffmanTablesAllocate(size: c_int, tables: *mut RawHuffmanTables) -> c_int;
+    fn VP8LHuffmanTablesDeallocate(tables: *mut RawHuffmanTables);
+    fn VP8LBuildHuffmanTable(
+        root_table: *mut RawHuffmanTables,
+        root_bits: c_int,
+        code_lengths: *const c_int,
+        code_lengths_size: c_int,
+    ) -> c_int;
+}
+
+/// Reads fields of the given sizes with `VP8LReadBits`. Each comes with
+/// whether the reader was past the end after it.
+pub fn read_bits(data: &[u8], sizes: &[u32]) -> Vec<(u32, bool)> {
+    let mut br = RawBitReader {
+        val: 0,
+        buf: data.as_ptr(),
+        len: 0,
+        pos: 0,
+        bit_pos: 0,
+        eos: 0,
+    };
+    // SAFETY: `br` keeps a pointer to `data`, which outlives it, and its
+    // length.
+    unsafe {
+        VP8LInitBitReader(&mut br, data.as_ptr(), data.len());
+        sizes
+            .iter()
+            .map(|&n| (VP8LReadBits(&mut br, n as c_int), br.eos != 0))
+            .collect()
+    }
+}
+
+/// `VP8LBuildHuffmanTable`: the table's (bits, value) entries, or nothing if
+/// libwebp refuses the lengths.
+pub fn build_huffman_table(root_bits: u32, code_lengths: &[u8]) -> Option<Vec<(u8, u16)>> {
+    assert!((1..=8).contains(&root_bits));
+    assert!((1..=2328).contains(&code_lengths.len()));
+    let lengths: Vec<c_int> = code_lengths.iter().map(|&len| c_int::from(len)).collect();
+    let mut tables = RawHuffmanTables {
+        root: RawTablesSegment {
+            start: std::ptr::null_mut(),
+            curr_table: std::ptr::null_mut(),
+            next: std::ptr::null_mut(),
+            size: 0,
+        },
+        curr_segment: std::ptr::null_mut(),
+    };
+    // SAFETY: `tables` stays in place while `curr_segment` points into it. A
+    // size other than 0 is the number of entries written to the current
+    // segment, which are copied before the segments are freed.
+    unsafe {
+        assert!(VP8LHuffmanTablesAllocate(4096, &mut tables) != 0);
+        let size = VP8LBuildHuffmanTable(
+            &mut tables,
+            root_bits as c_int,
+            lengths.as_ptr(),
+            int(lengths.len()),
+        );
+        let table = (size > 0).then(|| {
+            let start = (*tables.curr_segment).curr_table;
+            (0..size as usize)
+                .map(|i| ((*start.add(i)).bits, (*start.add(i)).value))
+                .collect()
+        });
+        VP8LHuffmanTablesDeallocate(&mut tables);
+        table
+    }
+}
