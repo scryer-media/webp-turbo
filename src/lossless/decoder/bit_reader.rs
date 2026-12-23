@@ -1,0 +1,194 @@
+// Ported from libwebp 1.6.0 (4fa2191): the VP8LBitReader part of
+// src/utils/bit_reader_utils.c and src/utils/bit_reader_utils.h.
+//
+// Copyright 2010 Google Inc. All Rights Reserved.
+// SPDX-License-Identifier: BSD-3-Clause
+// The licence is in LICENSE-BSD-3-Clause and the patent grant in PATENTS, at
+// the root of this crate.
+//
+// Changes from the original: translated to Rust; the unread bytes are a slice
+// that shrinks instead of a buffer and a position.
+
+//! The bit reader for lossless images.
+
+/// The most bits one [`BitReader::read_bits`] can return.
+const MAX_NUM_BIT_READ: u32 = 24;
+/// Number of bits prefetched.
+const LBITS: u32 = 64;
+/// Number of bits ready after [`BitReader::fill_bit_window`].
+const WBITS: u32 = 32;
+
+/// Reads bits, least significant first, 64 at a time.
+///
+/// Reading past the end gives zeros and is only noted, so that the hot loops
+/// check once per pixel instead of once per read.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct BitReader<'a> {
+    /// Prefetched bits.
+    val: u64,
+    /// Bytes not yet in `val`.
+    rest: &'a [u8],
+    /// Position in `val` of the next bit to read.
+    bit_pos: u32,
+    /// Set once a bit past the end was read.
+    eos: bool,
+}
+
+impl<'a> BitReader<'a> {
+    /// `VP8LInitBitReader`.
+    pub(super) fn new(data: &'a [u8]) -> Self {
+        let (head, rest) = data.split_at(data.len().min(8));
+        let mut val = 0;
+        for (i, &byte) in head.iter().enumerate() {
+            val |= u64::from(byte) << (8 * i);
+        }
+        Self {
+            val,
+            rest,
+            bit_pos: 0,
+            eos: false,
+        }
+    }
+
+    /// The bits from the current position on. At least 32 are valid after
+    /// [`Self::fill_bit_window`].
+    #[inline(always)]
+    pub(super) fn prefetch_bits(&self) -> u32 {
+        (self.val >> (self.bit_pos & (LBITS - 1))) as u32
+    }
+
+    /// Steps over bits seen with [`Self::prefetch_bits`]. Does not notice the
+    /// end of the data; [`Self::is_end_of_stream`] does.
+    #[inline(always)]
+    pub(super) fn skip_bits(&mut self, n_bits: u32) {
+        self.bit_pos += n_bits;
+    }
+
+    /// Whether there was an attempt to read past the end.
+    #[inline(always)]
+    pub(super) fn is_end_of_stream(&self) -> bool {
+        self.eos || (self.rest.is_empty() && self.bit_pos > LBITS)
+    }
+
+    /// Whether a past read was noticed to go past the end. Unlike
+    /// [`Self::is_end_of_stream`], misses bits only skipped so far.
+    pub(super) fn eos(&self) -> bool {
+        self.eos
+    }
+
+    /// Makes at least 32 bits available to [`Self::prefetch_bits`].
+    #[inline(always)]
+    pub(super) fn fill_bit_window(&mut self) {
+        if self.bit_pos >= WBITS {
+            match self.rest.split_first_chunk::<4>() {
+                Some((bytes, rest)) if rest.len() > 4 => {
+                    self.val >>= WBITS;
+                    self.bit_pos -= WBITS;
+                    self.val |= u64::from(u32::from_le_bytes(*bytes)) << (LBITS - WBITS);
+                    self.rest = rest;
+                }
+                _ => *self = self.shift_bytes_near_end(),
+            }
+        }
+    }
+
+    /// [`Self::shift_bytes`] out of line, by value so that the reader can stay
+    /// in registers around the call.
+    #[cold]
+    #[inline(never)]
+    fn shift_bytes_near_end(mut self) -> Self {
+        self.shift_bytes();
+        self
+    }
+
+    /// Reloads byte by byte: `ShiftBytes`.
+    #[inline]
+    fn shift_bytes(&mut self) {
+        while self.bit_pos >= 8
+            && let Some((&byte, rest)) = self.rest.split_first()
+        {
+            self.val = (self.val >> 8) | (u64::from(byte) << (LBITS - 8));
+            self.rest = rest;
+            self.bit_pos -= 8;
+        }
+        if self.is_end_of_stream() {
+            self.set_end_of_stream();
+        }
+    }
+
+    fn set_end_of_stream(&mut self) {
+        self.eos = true;
+        self.bit_pos = 0;
+    }
+
+    /// Reads up to 24 bits: `VP8LReadBits`. Gives 0 once past the end.
+    #[inline]
+    pub(super) fn read_bits(&mut self, n_bits: u32) -> u32 {
+        debug_assert!(n_bits <= MAX_NUM_BIT_READ);
+        if self.eos {
+            self.set_end_of_stream();
+            return 0;
+        }
+        let val = self.prefetch_bits() & ((1 << n_bits) - 1);
+        self.bit_pos += n_bits;
+        self.shift_bytes();
+        val
+    }
+
+    /// Reads one bit as a flag.
+    #[inline]
+    pub(super) fn read_flag(&mut self) -> bool {
+        self.read_bits(1) != 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use libwebp_oracle::lossless_dec as oracle;
+
+    use super::*;
+
+    #[test]
+    fn reads_bits_least_significant_first() {
+        // 10011100 01000001 11100001
+        let mut br = BitReader::new(&[0x9c, 0x41, 0xe1]);
+        assert_eq!(br.read_bits(3), 0b100);
+        assert_eq!(br.read_bits(2), 0b11);
+        assert_eq!(br.read_bits(6), 0b001100);
+        assert_eq!(br.read_bits(10), 0b0000101000);
+        assert_eq!(br.read_bits(3), 0b111);
+        assert!(!br.is_end_of_stream());
+    }
+
+    #[test]
+    fn reads_like_libwebp_up_to_and_past_the_end() {
+        let data: Vec<u8> = (0..40u32).map(|i| (i * 151 + 17) as u8).collect();
+        for len in 0..data.len() {
+            for first in 0..=MAX_NUM_BIT_READ {
+                let sizes: Vec<u32> = (0..40).map(|i| (first + i * 7) % 25).collect();
+                let mut br = BitReader::new(&data[..len]);
+                let actual: Vec<(u32, bool)> = sizes
+                    .iter()
+                    .map(|&n| (br.read_bits(n), br.is_end_of_stream()))
+                    .collect();
+                assert_eq!(actual, oracle::read_bits(&data[..len], &sizes), "{len}");
+            }
+        }
+    }
+
+    #[test]
+    fn filling_the_window_loses_no_bits() {
+        let data: Vec<u8> = (0..60u32).map(|i| (i * 73 + 5) as u8).collect();
+        for step in 1..=15 {
+            let mut filled = BitReader::new(&data);
+            let mut read = BitReader::new(&data);
+            for _ in 0..(8 * data.len() as u32) / step {
+                filled.fill_bit_window();
+                let bits = filled.prefetch_bits() & ((1 << step) - 1);
+                filled.skip_bits(step);
+                assert_eq!(bits, read.read_bits(step));
+                assert!(!filled.is_end_of_stream());
+            }
+        }
+    }
+}

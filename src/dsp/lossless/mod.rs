@@ -1,3 +1,556 @@
+// Ported from libwebp 1.6.0 (4fa2191): src/dsp/lossless.c and
+// src/dsp/lossless_common.h.
+//
+// Copyright 2012 Google Inc. All Rights Reserved.
+// SPDX-License-Identifier: BSD-3-Clause
+// The licence is in LICENSE-BSD-3-Clause and the patent grant in PATENTS, at
+// the root of this crate.
+//
+// Changes from the original: translated to Rust; the function pointers are one
+// table chosen once per process; the row-range entry points check their
+// buffers' lengths and take an index into one buffer instead of pointers.
+
 //! Decoder kernels for lossless images: the inverse predictor, colour and
-//! colour-indexing transforms. Ported from libwebp's `src/dsp/lossless*.c`
-//! (the files without `_enc`).
+//! colour-indexing transforms, and the conversions out of packed pixels.
+//!
+//! A pixel is a `u32`, `0xAARRGGBB`.
+
+use std::sync::OnceLock;
+
+use super::cpu::{self, CpuFeatures};
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+mod avx2;
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+mod neon;
+mod portable;
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+mod sse2;
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+mod sse41;
+#[cfg(test)]
+mod tests;
+
+/// Adds a prediction to each residual in `input` to give `out`.
+///
+/// # Safety
+///
+/// `input[..num_pixels]`, `upper[-1..=num_pixels]` and `out[-1]` are readable
+/// and `out[..num_pixels]` is writable. `input` may be the same range as
+/// `out`; `upper` ends before `out[num_pixels]`. The CPU has the instructions
+/// the kernel was written for.
+pub(crate) type PredictorAdd =
+    unsafe fn(input: *const u32, upper: *const u32, num_pixels: usize, out: *mut u32);
+
+/// # Safety
+///
+/// `src[..num_pixels]` is readable and `dst[..num_pixels]` writable; they may
+/// be the same range. The CPU has the instructions the kernel was written for.
+type AddGreen = unsafe fn(src: *const u32, num_pixels: usize, dst: *mut u32);
+
+/// # Safety
+///
+/// As for [`AddGreen`].
+type TransformColorInverse =
+    unsafe fn(m: Multipliers, src: *const u32, num_pixels: usize, dst: *mut u32);
+
+/// # Safety
+///
+/// `src[..num_pixels]` is readable and `dst` writable for the bytes that many
+/// pixels take; they do not overlap. The CPU has the instructions the kernel
+/// was written for.
+type Convert = unsafe fn(src: *const u32, num_pixels: usize, dst: *mut u8);
+
+/// The kernels in use.
+#[derive(Clone, Copy)]
+pub(crate) struct Kernels {
+    /// By predictor mode. Modes 14 and 15 do not exist and act as mode 0.
+    predictors_add: [PredictorAdd; 16],
+    add_green_to_blue_and_red: AddGreen,
+    transform_color_inverse: TransformColorInverse,
+    convert_bgra_to_rgb: Convert,
+    convert_bgra_to_rgba: Convert,
+    extract_green: Convert,
+}
+
+impl Kernels {
+    const PORTABLE: Kernels = Kernels {
+        predictors_add: [
+            portable::predictor_add0,
+            portable::predictor_add1,
+            portable::predictor_add2,
+            portable::predictor_add3,
+            portable::predictor_add4,
+            portable::predictor_add5,
+            portable::predictor_add6,
+            portable::predictor_add7,
+            portable::predictor_add8,
+            portable::predictor_add9,
+            portable::predictor_add10,
+            portable::predictor_add11,
+            portable::predictor_add12,
+            portable::predictor_add13,
+            portable::predictor_add0,
+            portable::predictor_add0,
+        ],
+        add_green_to_blue_and_red: portable::add_green_to_blue_and_red,
+        transform_color_inverse: portable::transform_color_inverse,
+        convert_bgra_to_rgb: portable::convert_bgra_to_rgb,
+        convert_bgra_to_rgba: portable::convert_bgra_to_rgba,
+        extract_green: portable::extract_green,
+    };
+
+    /// The fastest kernels for a CPU: `VP8LDspInit`.
+    #[allow(unused_variables)]
+    fn select(features: CpuFeatures) -> Kernels {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        {
+            if features.avx2 {
+                return Kernels::AVX2;
+            }
+            if features.sse41 {
+                return Kernels::SSE41;
+            }
+            if features.sse2 {
+                return Kernels::SSE2;
+            }
+        }
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        if features.neon {
+            return Kernels::NEON;
+        }
+        Kernels::PORTABLE
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    const NEON: Kernels = Kernels {
+        predictors_add: [
+            neon::predictor_add0,
+            neon::predictor_add1,
+            neon::predictor_add2,
+            neon::predictor_add3,
+            neon::predictor_add4,
+            neon::predictor_add5,
+            neon::predictor_add6,
+            neon::predictor_add7,
+            neon::predictor_add8,
+            neon::predictor_add9,
+            neon::predictor_add10,
+            neon::predictor_add11,
+            neon::predictor_add12,
+            neon::predictor_add13,
+            neon::predictor_add0,
+            neon::predictor_add0,
+        ],
+        add_green_to_blue_and_red: neon::add_green_to_blue_and_red,
+        transform_color_inverse: neon::transform_color_inverse,
+        convert_bgra_to_rgb: neon::convert_bgra_to_rgb,
+        convert_bgra_to_rgba: neon::convert_bgra_to_rgba,
+        extract_green: neon::extract_green,
+    };
+
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    const SSE2: Kernels = Kernels {
+        predictors_add: [
+            sse2::predictor_add0,
+            sse2::predictor_add1,
+            sse2::predictor_add2,
+            sse2::predictor_add3,
+            sse2::predictor_add4,
+            sse2::predictor_add5,
+            sse2::predictor_add6,
+            sse2::predictor_add7,
+            sse2::predictor_add8,
+            sse2::predictor_add9,
+            sse2::predictor_add10,
+            sse2::predictor_add11,
+            sse2::predictor_add12,
+            sse2::predictor_add13,
+            sse2::predictor_add0,
+            sse2::predictor_add0,
+        ],
+        add_green_to_blue_and_red: sse2::add_green_to_blue_and_red,
+        transform_color_inverse: sse2::transform_color_inverse,
+        convert_bgra_to_rgb: sse2::convert_bgra_to_rgb,
+        convert_bgra_to_rgba: sse2::convert_bgra_to_rgba,
+        extract_green: sse2::extract_green,
+    };
+
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    const SSE41: Kernels = Kernels {
+        transform_color_inverse: sse41::transform_color_inverse,
+        convert_bgra_to_rgb: sse41::convert_bgra_to_rgb,
+        ..Kernels::SSE2
+    };
+
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    const AVX2: Kernels = Kernels {
+        predictors_add: [
+            avx2::predictor_add0,
+            avx2::predictor_add1,
+            avx2::predictor_add2,
+            avx2::predictor_add3,
+            avx2::predictor_add4,
+            sse2::predictor_add5,
+            sse2::predictor_add6,
+            sse2::predictor_add7,
+            avx2::predictor_add8,
+            avx2::predictor_add9,
+            avx2::predictor_add10,
+            avx2::predictor_add11,
+            avx2::predictor_add12,
+            sse2::predictor_add13,
+            avx2::predictor_add0,
+            avx2::predictor_add0,
+        ],
+        add_green_to_blue_and_red: avx2::add_green_to_blue_and_red,
+        transform_color_inverse: avx2::transform_color_inverse,
+        convert_bgra_to_rgb: sse41::convert_bgra_to_rgb,
+        convert_bgra_to_rgba: avx2::convert_bgra_to_rgba,
+        extract_green: sse2::extract_green,
+    };
+}
+
+/// The kernels for the running CPU.
+pub(crate) fn kernels() -> &'static Kernels {
+    static KERNELS: OnceLock<Kernels> = OnceLock::new();
+    KERNELS.get_or_init(|| Kernels::select(cpu::features()))
+}
+
+/// The number of tiles of `1 << sampling_bits` pixels that cover `size`.
+#[inline]
+pub(crate) fn sub_sample_size(size: usize, sampling_bits: u32) -> usize {
+    (size + (1 << sampling_bits) - 1) >> sampling_bits
+}
+
+/// The colour transform's coefficients for one tile.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Multipliers {
+    green_to_red: i8,
+    green_to_blue: i8,
+    red_to_blue: i8,
+}
+
+impl Multipliers {
+    #[inline]
+    fn from_color_code(color_code: u32) -> Multipliers {
+        Multipliers {
+            green_to_red: color_code as i8,
+            green_to_blue: (color_code >> 8) as i8,
+            red_to_blue: (color_code >> 16) as i8,
+        }
+    }
+}
+
+/// Which transform an image was encoded with. The values are the format's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TransformType {
+    Predictor = 0,
+    CrossColor = 1,
+    SubtractGreen = 2,
+    ColorIndexing = 3,
+}
+
+/// A transform to undo, with the size of the image it gives.
+#[derive(Clone, Debug)]
+pub(crate) struct Transform {
+    pub(crate) kind: TransformType,
+    /// Log2 of the tile size, or for colour indexing of the pixels per byte.
+    pub(crate) bits: u32,
+    pub(crate) xsize: usize,
+    pub(crate) ysize: usize,
+    /// One entry per tile, or the colour map. Empty for subtract-green.
+    pub(crate) data: Vec<u32>,
+}
+
+/// Where [`inverse_transform`] reads its pixels.
+#[derive(Clone, Copy)]
+pub(crate) enum Source<'a> {
+    /// A separate buffer that starts at the first row wanted.
+    Rows(&'a [u32]),
+    /// The range the output goes to.
+    InPlace,
+}
+
+/// `PredictorInverseTransform_C`.
+///
+/// # Safety
+///
+/// For `n = (y_end - y_start) * xsize`: `input[..n]` is readable,
+/// `out[..n]` is writable, `out[-xsize..0]` is readable, `input` is `out` or
+/// does not overlap `out[-xsize..n]`, and `xsize > 0`.
+unsafe fn predictor_inverse_transform(
+    kernels: &Kernels,
+    transform: &Transform,
+    y_start: usize,
+    y_end: usize,
+    mut input: *const u32,
+    mut out: *mut u32,
+) {
+    let width = transform.xsize;
+    let tile_width = 1usize << transform.bits;
+    let mask = tile_width - 1;
+    let tiles_per_row = sub_sample_size(width, transform.bits);
+    for y in y_start..y_end {
+        // SAFETY: `input` and `out` are at the start of a row inside the
+        // ranges the caller vouches for, and each kernel is given pixels
+        // `x..x_end` of that row, `x_end <= width`. The row above is the
+        // previous output row, or for the first the `width` pixels before
+        // `out`. A predictor other than L and T is only used from column 1 and
+        // row 1 on, so its `upper[-1]` is in the row above, `upper[n]` is at
+        // most the first pixel of this row, and `out[-1]` is in this row.
+        unsafe {
+            if y == 0 {
+                // The first row follows the L (mode 1) predictor.
+                portable::predictor_add0(input, out, 1, out);
+                (kernels.predictors_add[1])(input.add(1), out, width - 1, out.add(1));
+            } else {
+                // The first pixel follows the T (mode 2) predictor.
+                portable::predictor_add2(input, out.sub(width), 1, out);
+                let modes = &transform.data[(y >> transform.bits) * tiles_per_row..];
+                let mut x = 1;
+                for mode in &modes[..tiles_per_row] {
+                    let x_end = ((x & !mask) + tile_width).min(width);
+                    if x >= x_end {
+                        // Only with one-pixel-wide images or tiles.
+                        continue;
+                    }
+                    let add = kernels.predictors_add[(mode >> 8) as usize & 0xf];
+                    add(input.add(x), out.add(x).sub(width), x_end - x, out.add(x));
+                    x = x_end;
+                }
+            }
+            input = input.add(width);
+            out = out.add(width);
+        }
+    }
+}
+
+/// `ColorSpaceInverseTransform_C`.
+///
+/// # Safety
+///
+/// For `n = (y_end - y_start) * xsize`: `src[..n]` is readable, `dst[..n]`
+/// writable, and they are the same range or do not overlap.
+unsafe fn color_space_inverse_transform(
+    kernels: &Kernels,
+    transform: &Transform,
+    y_start: usize,
+    y_end: usize,
+    mut src: *const u32,
+    mut dst: *mut u32,
+) {
+    let width = transform.xsize;
+    let tile_width = 1usize << transform.bits;
+    let tiles_per_row = sub_sample_size(width, transform.bits);
+    for y in y_start..y_end {
+        let codes = &transform.data[(y >> transform.bits) * tiles_per_row..];
+        let mut left = width;
+        for &code in &codes[..tiles_per_row] {
+            let n = tile_width.min(left);
+            // SAFETY: the tiles of a row add up to `width` pixels, so `src`
+            // and `dst` stay inside the ranges the caller vouches for.
+            unsafe {
+                (kernels.transform_color_inverse)(Multipliers::from_color_code(code), src, n, dst);
+                src = src.add(n);
+                dst = dst.add(n);
+            }
+            left -= n;
+        }
+    }
+}
+
+/// `ColorIndexInverseTransform_C`.
+///
+/// # Safety
+///
+/// For `rows = y_end - y_start`: `src[..rows * sub_sample_size(xsize, bits)]`
+/// is readable and `dst[..rows * xsize]` writable. They do not overlap, or
+/// they end at the same pixel. `transform.data` has `1 << (8 >> bits)`
+/// entries or more.
+unsafe fn color_index_inverse_transform(
+    transform: &Transform,
+    y_start: usize,
+    y_end: usize,
+    mut src: *const u32,
+    mut dst: *mut u32,
+) {
+    let bits_per_pixel = 8 >> transform.bits;
+    let pixels_per_byte = 1usize << transform.bits;
+    let bit_mask = (1u32 << bits_per_pixel) - 1;
+    let color_map = &transform.data[..=bit_mask as usize];
+    for _ in y_start..y_end {
+        let mut left = transform.xsize;
+        while left > 0 {
+            let n = pixels_per_byte.min(left);
+            // SAFETY: a row reads one packed pixel per `pixels_per_byte`
+            // pixels written, which is what the caller vouches for. A packed
+            // pixel is read before any of its pixels is written, and with
+            // both ranges ending together the writes never pass the next one
+            // to read. An index is at most `bit_mask`.
+            unsafe {
+                let mut packed_pixels = (*src >> 8) & 0xff;
+                src = src.add(1);
+                for x in 0..n {
+                    *dst.add(x) = *color_map.get_unchecked((packed_pixels & bit_mask) as usize);
+                    packed_pixels >>= bits_per_pixel;
+                }
+                dst = dst.add(n);
+            }
+            left -= n;
+        }
+    }
+}
+
+/// Undoes `transform` for rows `row_start..row_end`: `VP8LInverseTransform`.
+///
+/// The output goes to `buffer[out_start..]`. The `xsize` pixels before
+/// `out_start` hold the last output row of the previous call; the predictor
+/// transform reads them, and leaves its own last row there for the next call.
+///
+/// # Panics
+///
+/// If the rows are not in the image or a buffer is too short for them.
+pub(crate) fn inverse_transform(
+    kernels: &Kernels,
+    transform: &Transform,
+    row_start: usize,
+    row_end: usize,
+    source: Source<'_>,
+    buffer: &mut [u32],
+    out_start: usize,
+) {
+    let width = transform.xsize;
+    let bits = transform.bits;
+    assert!(row_start < row_end && row_end <= transform.ysize);
+    assert!(width > 0 && width <= out_start);
+    let rows = row_end - row_start;
+    let num_out = rows * width;
+    assert!(buffer.len() >= out_start && buffer.len() - out_start >= num_out);
+    let num_in = match transform.kind {
+        TransformType::ColorIndexing => {
+            assert!(bits <= 3 && transform.data.len() >= 1 << (8 >> bits));
+            rows * sub_sample_size(width, bits)
+        }
+        TransformType::Predictor | TransformType::CrossColor => {
+            let tiles = sub_sample_size(width, bits) * sub_sample_size(row_end, bits);
+            assert!(transform.data.len() >= tiles);
+            num_out
+        }
+        TransformType::SubtractGreen => num_out,
+    };
+
+    // SAFETY: `out_start` is within the buffer.
+    let out = unsafe { buffer.as_mut_ptr().add(out_start) };
+    let (input, in_place) = match source {
+        Source::Rows(rows) => {
+            assert!(rows.len() >= num_in);
+            (rows.as_ptr(), false)
+        }
+        Source::InPlace => (out.cast_const(), true),
+    };
+
+    // SAFETY: the assertions above make `out[-width..num_out]` part of
+    // `buffer` and `input[..num_in]` readable. `input` is either a shared
+    // slice, which cannot overlap `buffer`, or `out` itself. `num_in` is at
+    // most `num_out`, so in place the packed pixels are moved to a range that
+    // ends where the output ends. The kernels were chosen for this CPU.
+    unsafe {
+        match transform.kind {
+            TransformType::SubtractGreen => {
+                (kernels.add_green_to_blue_and_red)(input, num_out, out);
+            }
+            TransformType::Predictor => {
+                predictor_inverse_transform(kernels, transform, row_start, row_end, input, out);
+                if row_end != transform.ysize {
+                    // The last row is the top row of the next call.
+                    out.sub(width)
+                        .copy_from_nonoverlapping(out.add(num_out - width), width);
+                }
+            }
+            TransformType::CrossColor => {
+                color_space_inverse_transform(kernels, transform, row_start, row_end, input, out);
+            }
+            TransformType::ColorIndexing => {
+                let input = if in_place && bits > 0 {
+                    // Move the packed pixels to the end of the unpacked region
+                    // so that unpacking can go forwards.
+                    let packed = out.add(num_out - num_in);
+                    packed.copy_from(out, num_in);
+                    packed.cast_const()
+                } else {
+                    input
+                };
+                color_index_inverse_transform(transform, row_start, row_end, input, out);
+            }
+        }
+    }
+}
+
+/// Undoes a colour-indexing transform on pixels held as one byte each,
+/// keeping the green byte of the colours:
+/// `VP8LColorIndexInverseTransformAlpha`.
+///
+/// `src` starts at the first of the rows wanted, and so does `dst`.
+///
+/// # Panics
+///
+/// If the transform is not colour indexing or a buffer is too short.
+pub(crate) fn color_index_inverse_transform_alpha(
+    transform: &Transform,
+    rows: usize,
+    src: &[u8],
+    dst: &mut [u8],
+) {
+    assert!(transform.kind == TransformType::ColorIndexing && transform.xsize > 0);
+    let width = transform.xsize;
+    let src_width = sub_sample_size(width, transform.bits);
+    let bits_per_pixel = 8 >> transform.bits;
+    let bit_mask = (1usize << bits_per_pixel) - 1;
+    let mut color_map = [0u8; 256];
+    for (alpha, &argb) in color_map.iter_mut().zip(&transform.data) {
+        *alpha = (argb >> 8) as u8;
+    }
+    let src = src[..rows * src_width].chunks_exact(src_width);
+    let dst = dst[..rows * width].chunks_exact_mut(width);
+    for (src, dst) in src.zip(dst) {
+        if transform.bits == 0 {
+            for (alpha, &index) in dst.iter_mut().zip(src) {
+                *alpha = color_map[usize::from(index)];
+            }
+        } else {
+            for (pixels, &packed) in dst.chunks_mut(1 << transform.bits).zip(src) {
+                let mut packed = usize::from(packed);
+                for alpha in pixels {
+                    *alpha = color_map[packed & bit_mask & 0xff];
+                    packed >>= bits_per_pixel;
+                }
+            }
+        }
+    }
+}
+
+/// `VP8LConvertBGRAToRGB`: three bytes per pixel, alpha dropped.
+pub(crate) fn convert_bgra_to_rgb(kernels: &Kernels, src: &[u32], dst: &mut [u8]) {
+    let dst = &mut dst[..3 * src.len()];
+    // SAFETY: `dst` has the three bytes per pixel, the slices cannot overlap,
+    // and the kernel was chosen for this CPU.
+    unsafe { (kernels.convert_bgra_to_rgb)(src.as_ptr(), src.len(), dst.as_mut_ptr()) }
+}
+
+/// `VP8LConvertBGRAToRGBA`.
+pub(crate) fn convert_bgra_to_rgba(kernels: &Kernels, src: &[u32], dst: &mut [u8]) {
+    let dst = &mut dst[..4 * src.len()];
+    // SAFETY: `dst` has the four bytes per pixel, the slices cannot overlap,
+    // and the kernel was chosen for this CPU.
+    unsafe { (kernels.convert_bgra_to_rgba)(src.as_ptr(), src.len(), dst.as_mut_ptr()) }
+}
+
+/// Keeps the green byte of each pixel, which is where alpha is stored:
+/// `WebPExtractGreen`.
+pub(crate) fn extract_green(kernels: &Kernels, argb: &[u32], alpha: &mut [u8]) {
+    let alpha = &mut alpha[..argb.len()];
+    // SAFETY: `alpha` has a byte per pixel, the slices cannot overlap, and the
+    // kernel was chosen for this CPU.
+    unsafe { (kernels.extract_green)(argb.as_ptr(), argb.len(), alpha.as_mut_ptr()) }
+}

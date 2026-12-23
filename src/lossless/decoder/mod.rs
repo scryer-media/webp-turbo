@@ -1,69 +1,108 @@
+// Ported from libwebp 1.6.0 (4fa2191): src/dec/vp8l_dec.c.
+//
+// Copyright 2012 Google Inc. All Rights Reserved.
+// SPDX-License-Identifier: BSD-3-Clause
+// The licence is in LICENSE-BSD-3-Clause and the patent grant in PATENTS, at
+// the root of this crate.
+//
+// Changes from the original: translated to Rust; incremental decoding,
+// cropping, scaling and YUV output are left out; failures are errors at the
+// point they are found instead of a status; storage for Huffman codes grows as
+// they are read; alpha comes out unfiltered.
+
 //! Decoding of lossless WebP images
 //!
 //! [Lossless spec](https://developers.google.com/speed/webp/docs/webp_lossless_bitstream_specification)
 
+mod bit_reader;
+mod color_cache;
 mod huffman;
-mod reverse_transform;
+#[cfg(test)]
+mod tests;
 
-use std::io::BufRead;
-use std::mem;
+use std::io::Read;
 
-use super::{CODE_LENGTH_CODE_ORDER, CODE_LENGTH_CODES, DISTANCE_MAP};
+use super::{CODE_LENGTH_CODE_ORDER, CODE_LENGTH_CODES};
 use crate::decoder::DecodingError;
-use huffman::HuffmanTree;
-use reverse_transform::{
-    TransformType, apply_color_indexing_transform, apply_color_transform,
-    apply_predictor_transform, apply_subtract_green_transform,
+use crate::dsp::lossless::{self as dsp, Kernels, Source, Transform, TransformType};
+use bit_reader::BitReader;
+use color_cache::{ColorCache, MAX_CACHE_BITS};
+use huffman::{
+    ALPHA, BLUE, DIST, GREEN, HTreeGroup, HUFFMAN_CODES_PER_META_CODE, HUFFMAN_PACKED_BITS,
+    HUFFMAN_TABLE_BITS, HuffmanTables, LENGTHS_TABLE_BITS, NUM_LITERAL_CODES, PackedSymbol, RED,
+    huffman_table_size,
 };
 
-const GREEN: usize = 0;
-const RED: usize = 1;
-const BLUE: usize = 2;
-const ALPHA: usize = 3;
-const DIST: usize = 4;
+/// Rows transformed and output at a time.
+const NUM_ARGB_CACHE_ROWS: usize = 16;
 
-const HUFFMAN_CODES_PER_META_CODE: usize = 5;
+const NUM_LENGTH_CODES: usize = 24;
+const NUM_DISTANCE_CODES: usize = 40;
+/// Green symbols from here on are entries of the colour cache.
+const LEN_CODE_LIMIT: usize = NUM_LITERAL_CODES + NUM_LENGTH_CODES;
 
-type HuffmanCodeGroup = [HuffmanTree; HUFFMAN_CODES_PER_META_CODE];
+const ALPHABET_SIZE: [usize; HUFFMAN_CODES_PER_META_CODE] = [
+    LEN_CODE_LIMIT,
+    NUM_LITERAL_CODES,
+    NUM_LITERAL_CODES,
+    NUM_LITERAL_CODES,
+    NUM_DISTANCE_CODES,
+];
 
-const ALPHABET_SIZE: [u16; HUFFMAN_CODES_PER_META_CODE] = [256 + 24, 256, 256, 256, 40];
+const CODE_LENGTH_LITERALS: u16 = 16;
+const CODE_LENGTH_REPEAT_CODE: u16 = 16;
+const DEFAULT_CODE_LENGTH: u8 = 8;
 
-#[inline]
-pub(crate) fn subsample_size(size: u16, bits: u8) -> u16 {
-    ((u32::from(size) + (1u32 << bits) - 1) >> bits)
-        .try_into()
-        .unwrap()
-}
+const MIN_HUFFMAN_BITS: u32 = 2;
+const NUM_HUFFMAN_BITS: u32 = 3;
+const MIN_TRANSFORM_BITS: u32 = 2;
+const NUM_TRANSFORM_BITS: u32 = 3;
 
-const NUM_TRANSFORM_TYPES: usize = 4;
+const MAGIC_BYTE: u32 = 0x2f;
+const FRAME_HEADER_SIZE: usize = 5;
+const IMAGE_SIZE_BITS: u32 = 14;
+const VERSION_BITS: u32 = 3;
+const MAX_DIMENSION: u32 = 1 << IMAGE_SIZE_BITS;
 
-//Decodes lossless WebP images
+/// Row (high four bits) and column (8 minus the low four) distance of the
+/// pixel each short distance code stands for.
+#[rustfmt::skip]
+const CODE_TO_PLANE: [u8; 120] = [
+    0x18, 0x07, 0x17, 0x19, 0x28, 0x06, 0x27, 0x29, 0x16, 0x1a,
+    0x26, 0x2a, 0x38, 0x05, 0x37, 0x39, 0x15, 0x1b, 0x36, 0x3a,
+    0x25, 0x2b, 0x48, 0x04, 0x47, 0x49, 0x14, 0x1c, 0x35, 0x3b,
+    0x46, 0x4a, 0x24, 0x2c, 0x58, 0x45, 0x4b, 0x34, 0x3c, 0x03,
+    0x57, 0x59, 0x13, 0x1d, 0x56, 0x5a, 0x23, 0x2d, 0x44, 0x4c,
+    0x55, 0x5b, 0x33, 0x3d, 0x68, 0x02, 0x67, 0x69, 0x12, 0x1e,
+    0x66, 0x6a, 0x22, 0x2e, 0x54, 0x5c, 0x43, 0x4d, 0x65, 0x6b,
+    0x32, 0x3e, 0x78, 0x01, 0x77, 0x79, 0x53, 0x5d, 0x11, 0x1f,
+    0x64, 0x6c, 0x42, 0x4e, 0x76, 0x7a, 0x21, 0x2f, 0x75, 0x7b,
+    0x31, 0x3f, 0x63, 0x6d, 0x52, 0x5e, 0x00, 0x74, 0x7c, 0x41,
+    0x4f, 0x10, 0x20, 0x62, 0x6e, 0x30, 0x73, 0x7d, 0x51, 0x5f,
+    0x40, 0x72, 0x7e, 0x61, 0x6f, 0x50, 0x71, 0x7f, 0x60, 0x70,
+];
+
+//------------------------------------------------------------------------------
+// Entry points
+
+/// Decodes lossless WebP images
 #[derive(Debug)]
 pub(crate) struct LosslessDecoder<R> {
-    bit_reader: BitReader<R>,
-    transforms: [Option<TransformType>; NUM_TRANSFORM_TYPES],
-    transform_order: Vec<u8>,
-    width: u16,
-    height: u16,
+    reader: R,
 }
 
-impl<R: BufRead> LosslessDecoder<R> {
-    /// Create a new decoder
+impl<R: Read> LosslessDecoder<R> {
+    /// Creates a decoder for the data `r` gives, all of which it reads.
     pub(crate) const fn new(r: R) -> Self {
-        Self {
-            bit_reader: BitReader::new(r),
-            transforms: [None, None, None, None],
-            transform_order: Vec::new(),
-            width: 0,
-            height: 0,
-        }
+        Self { reader: r }
     }
 
-    /// Decodes a frame.
+    /// Decodes a frame to RGBA.
     ///
     /// In an alpha chunk the width and height are not included in the header, so they should be
-    /// provided by setting the `implicit_dimensions` argument. Otherwise that argument should be
-    /// `None` and the frame dimensions will be determined by reading the VP8L header.
+    /// provided by setting the `implicit_dimensions` argument. Only the green byte of each pixel
+    /// is then meaningful. Otherwise that argument should be `false`, and the VP8L header has to
+    /// agree with the frame's dimensions.
     pub(crate) fn decode_frame(
         &mut self,
         width: u32,
@@ -72,732 +111,860 @@ impl<R: BufRead> LosslessDecoder<R> {
         buf: &mut [u8],
     ) -> Result<(), DecodingError> {
         if implicit_dimensions {
-            self.width = width as u16;
-            self.height = height as u16;
+            let num_pixels = num_pixels(width, height)?;
+            let buf = output_rows(buf, num_pixels, 4)?;
+            self.decode_alpha(width, height, &mut buf[..num_pixels])?;
+            // Spread the bytes out from the last, which never overtakes the
+            // ones still to move.
+            for i in (0..num_pixels).rev() {
+                let alpha = buf[i];
+                buf[4 * i..4 * i + 4].copy_from_slice(&[0, alpha, 0, 0xff]);
+            }
+            Ok(())
         } else {
-            let signature = self.bit_reader.read_bits::<u8>(8)?;
-            if signature != 0x2f {
-                return Err(DecodingError::LosslessSignatureInvalid(signature));
-            }
-
-            self.width = self.bit_reader.read_bits::<u16>(14)? + 1;
-            self.height = self.bit_reader.read_bits::<u16>(14)? + 1;
-            if u32::from(self.width) != width || u32::from(self.height) != height {
-                return Err(DecodingError::InconsistentImageSizes);
-            }
-
-            let _alpha_used = self.bit_reader.read_bits::<u8>(1)?;
-            let version_num = self.bit_reader.read_bits::<u8>(3)?;
-            if version_num != 0 {
-                return Err(DecodingError::VersionNumberInvalid(version_num));
-            }
+            self.decode_image(width, height, buf, 4, dsp::convert_bgra_to_rgba)
         }
-
-        let transformed_width = self.read_transforms()?;
-        let transformed_size = usize::from(transformed_width) * usize::from(self.height) * 4;
-        self.decode_image_stream(
-            transformed_width,
-            self.height,
-            true,
-            &mut buf[..transformed_size],
-        )?;
-
-        let mut image_size = transformed_size;
-        let mut width = transformed_width;
-        for &trans_index in self.transform_order.iter().rev() {
-            let transform = self.transforms[usize::from(trans_index)].as_ref().unwrap();
-            match transform {
-                TransformType::PredictorTransform {
-                    size_bits,
-                    predictor_data,
-                } => apply_predictor_transform(
-                    &mut buf[..image_size],
-                    width,
-                    self.height,
-                    *size_bits,
-                    predictor_data,
-                )?,
-                TransformType::ColorTransform {
-                    size_bits,
-                    transform_data,
-                } => {
-                    apply_color_transform(
-                        &mut buf[..image_size],
-                        width,
-                        *size_bits,
-                        transform_data,
-                    );
-                }
-                TransformType::SubtractGreen => {
-                    apply_subtract_green_transform(&mut buf[..image_size]);
-                }
-                TransformType::ColorIndexingTransform {
-                    table_size,
-                    table_data,
-                } => {
-                    width = self.width;
-                    image_size = usize::from(width) * usize::from(self.height) * 4;
-                    apply_color_indexing_transform(
-                        buf,
-                        width,
-                        self.height,
-                        *table_size,
-                        table_data,
-                    );
-                }
-            }
-        }
-
-        Ok(())
     }
 
-    /// Reads Image data from the bitstream
-    ///
-    /// Can be in any of the 5 roles described in the Specification. ARGB Image role has different
-    /// behaviour to the other 4. xsize and ysize describe the size of the blocks where each block
-    /// has its own entropy code
-    fn decode_image_stream(
+    /// Decodes a frame to RGB, dropping its alpha.
+    // Its caller still decodes to RGBA and drops the alpha itself.
+    #[allow(dead_code)]
+    pub(crate) fn decode_frame_rgb(
         &mut self,
-        xsize: u16,
-        ysize: u16,
-        is_argb_img: bool,
-        data: &mut [u8],
+        width: u32,
+        height: u32,
+        buf: &mut [u8],
     ) -> Result<(), DecodingError> {
-        let color_cache_bits = self.read_color_cache()?;
-        let color_cache = color_cache_bits.map(|bits| ColorCache {
-            color_cache_bits: bits,
-            color_cache: vec![[0; 4]; 1 << bits],
-        });
-
-        let huffman_info = self.read_huffman_codes(is_argb_img, xsize, ysize, color_cache)?;
-        self.decode_image_data(xsize, ysize, huffman_info, data)
+        self.decode_image(width, height, buf, 3, dsp::convert_bgra_to_rgb)
     }
 
-    /// Reads transforms and their data from the bitstream
-    fn read_transforms(&mut self) -> Result<u16, DecodingError> {
-        let mut xsize = self.width;
-
-        while self.bit_reader.read_bits::<u8>(1)? == 1 {
-            let transform_type_val = self.bit_reader.read_bits::<u8>(2)?;
-
-            if self.transforms[usize::from(transform_type_val)].is_some() {
-                //can only have one of each transform, error
-                return Err(DecodingError::TransformError);
-            }
-
-            self.transform_order.push(transform_type_val);
-
-            let transform_type = match transform_type_val {
-                0 => {
-                    //predictor
-
-                    let size_bits = self.bit_reader.read_bits::<u8>(3)? + 2;
-
-                    let block_xsize = subsample_size(xsize, size_bits);
-                    let block_ysize = subsample_size(self.height, size_bits);
-
-                    let mut predictor_data =
-                        vec![0; usize::from(block_xsize) * usize::from(block_ysize) * 4];
-                    self.decode_image_stream(block_xsize, block_ysize, false, &mut predictor_data)?;
-
-                    TransformType::PredictorTransform {
-                        size_bits,
-                        predictor_data,
-                    }
-                }
-                1 => {
-                    //color transform
-
-                    let size_bits = self.bit_reader.read_bits::<u8>(3)? + 2;
-
-                    let block_xsize = subsample_size(xsize, size_bits);
-                    let block_ysize = subsample_size(self.height, size_bits);
-
-                    let mut transform_data =
-                        vec![0; usize::from(block_xsize) * usize::from(block_ysize) * 4];
-                    self.decode_image_stream(block_xsize, block_ysize, false, &mut transform_data)?;
-
-                    TransformType::ColorTransform {
-                        size_bits,
-                        transform_data,
-                    }
-                }
-                2 => {
-                    //subtract green
-
-                    TransformType::SubtractGreen
-                }
-                3 => {
-                    let color_table_size = self.bit_reader.read_bits::<u16>(8)? + 1;
-
-                    let mut color_map = vec![0; usize::from(color_table_size) * 4];
-                    self.decode_image_stream(color_table_size, 1, false, &mut color_map)?;
-
-                    let bits = if color_table_size <= 2 {
-                        3
-                    } else if color_table_size <= 4 {
-                        2
-                    } else if color_table_size <= 16 {
-                        1
-                    } else {
-                        0
-                    };
-                    xsize = subsample_size(xsize, bits);
-
-                    Self::adjust_color_map(&mut color_map);
-
-                    TransformType::ColorIndexingTransform {
-                        table_size: color_table_size,
-                        table_data: color_map,
-                    }
-                }
-                _ => unreachable!(),
-            };
-
-            self.transforms[usize::from(transform_type_val)] = Some(transform_type);
-        }
-
-        Ok(xsize)
-    }
-
-    /// Adjusts the color map since it's subtraction coded
-    fn adjust_color_map(color_map: &mut [u8]) {
-        for i in 4..color_map.len() {
-            color_map[i] = color_map[i].wrapping_add(color_map[i - 4]);
-        }
-    }
-
-    /// Reads huffman codes associated with an image
-    #[inline(never)]
-    fn read_huffman_codes(
+    /// Decodes the data of an alpha chunk, one byte per pixel and with its
+    /// filter still applied: `VP8LDecodeAlphaHeader` and
+    /// `VP8LDecodeAlphaImageStream`.
+    pub(crate) fn decode_alpha(
         &mut self,
-        read_meta: bool,
-        xsize: u16,
-        ysize: u16,
-        color_cache: Option<ColorCache>,
-    ) -> Result<HuffmanInfo, DecodingError> {
-        let mut num_huff_groups = 1u32;
-
-        let mut huffman_bits = 0;
-        let mut huffman_xsize = 1;
-        let mut huffman_ysize = 1;
-        let mut entropy_image = Vec::new();
-
-        if read_meta && self.bit_reader.read_bits::<u8>(1)? == 1 {
-            //meta huffman codes
-            huffman_bits = self.bit_reader.read_bits::<u8>(3)? + 2;
-            huffman_xsize = subsample_size(xsize, huffman_bits);
-            huffman_ysize = subsample_size(ysize, huffman_bits);
-
-            let mut data = vec![0; usize::from(huffman_xsize) * usize::from(huffman_ysize) * 4];
-            self.decode_image_stream(huffman_xsize, huffman_ysize, false, &mut data)?;
-
-            entropy_image = data
-                .chunks_exact(4)
-                .map(|pixel| {
-                    let meta_huff_code = (u16::from(pixel[0]) << 8) | u16::from(pixel[1]);
-                    if u32::from(meta_huff_code) >= num_huff_groups {
-                        num_huff_groups = u32::from(meta_huff_code) + 1;
-                    }
-                    meta_huff_code
-                })
-                .collect::<Vec<u16>>();
-        }
-
-        let mut hufftree_groups = Vec::new();
-
-        for _i in 0..num_huff_groups {
-            let mut group: HuffmanCodeGroup = Default::default();
-            for j in 0..HUFFMAN_CODES_PER_META_CODE {
-                let mut alphabet_size = ALPHABET_SIZE[j];
-                if j == 0
-                    && let Some(color_cache) = color_cache.as_ref()
-                {
-                    alphabet_size += 1 << color_cache.color_cache_bits;
-                }
-
-                let tree = self.read_huffman_code(alphabet_size)?;
-                group[j] = tree;
-            }
-            hufftree_groups.push(group);
-        }
-
-        let huffman_mask = if huffman_bits == 0 {
-            !0
-        } else {
-            (1 << huffman_bits) - 1
-        };
-
-        let info = HuffmanInfo {
-            xsize: huffman_xsize,
-            _ysize: huffman_ysize,
-            color_cache,
-            image: entropy_image,
-            bits: huffman_bits,
-            mask: huffman_mask,
-            huffman_code_groups: hufftree_groups,
-        };
-
-        Ok(info)
-    }
-
-    /// Decodes and returns a single huffman tree
-    fn read_huffman_code(&mut self, alphabet_size: u16) -> Result<HuffmanTree, DecodingError> {
-        let simple = self.bit_reader.read_bits::<u8>(1)? == 1;
-
-        if simple {
-            let num_symbols = self.bit_reader.read_bits::<u8>(1)? + 1;
-
-            let is_first_8bits = self.bit_reader.read_bits::<u8>(1)?;
-            let zero_symbol = self.bit_reader.read_bits::<u16>(1 + 7 * is_first_8bits)?;
-
-            if zero_symbol >= alphabet_size {
-                return Err(DecodingError::BitStreamError);
-            }
-
-            if num_symbols == 1 {
-                Ok(HuffmanTree::build_single_node(zero_symbol))
-            } else {
-                let one_symbol = self.bit_reader.read_bits::<u16>(8)?;
-                if one_symbol >= alphabet_size {
-                    return Err(DecodingError::BitStreamError);
-                }
-                Ok(HuffmanTree::build_two_node(zero_symbol, one_symbol))
-            }
-        } else {
-            let mut code_length_code_lengths = vec![0; CODE_LENGTH_CODES];
-
-            let num_code_lengths = 4 + self.bit_reader.read_bits::<usize>(4)?;
-            for i in 0..num_code_lengths {
-                code_length_code_lengths[CODE_LENGTH_CODE_ORDER[i]] =
-                    self.bit_reader.read_bits(3)?;
-            }
-
-            let new_code_lengths =
-                self.read_huffman_code_lengths(code_length_code_lengths, alphabet_size)?;
-
-            HuffmanTree::build_implicit(new_code_lengths)
-        }
-    }
-
-    /// Reads huffman code lengths
-    fn read_huffman_code_lengths(
-        &mut self,
-        code_length_code_lengths: Vec<u16>,
-        num_symbols: u16,
-    ) -> Result<Vec<u16>, DecodingError> {
-        let table = HuffmanTree::build_implicit(code_length_code_lengths)?;
-
-        let mut max_symbol = if self.bit_reader.read_bits::<u8>(1)? == 1 {
-            let length_nbits = 2 + 2 * self.bit_reader.read_bits::<u8>(3)?;
-            let max_minus_two = self.bit_reader.read_bits::<u16>(length_nbits)?;
-            if max_minus_two > num_symbols - 2 {
-                return Err(DecodingError::BitStreamError);
-            }
-            2 + max_minus_two
-        } else {
-            num_symbols
-        };
-
-        let mut code_lengths = vec![0; usize::from(num_symbols)];
-        let mut prev_code_len = 8; //default code length
-
-        let mut symbol = 0;
-        while symbol < num_symbols {
-            if max_symbol == 0 {
-                break;
-            }
-            max_symbol -= 1;
-
-            self.bit_reader.fill()?;
-            let code_len = table.read_symbol(&mut self.bit_reader)?;
-
-            if code_len < 16 {
-                code_lengths[usize::from(symbol)] = code_len;
-                symbol += 1;
-                if code_len != 0 {
-                    prev_code_len = code_len;
-                }
-            } else {
-                let use_prev = code_len == 16;
-                let slot = code_len - 16;
-                let extra_bits = match slot {
-                    0 => 2,
-                    1 => 3,
-                    2 => 7,
-                    _ => return Err(DecodingError::BitStreamError),
-                };
-                let repeat_offset = match slot {
-                    0 | 1 => 3,
-                    2 => 11,
-                    _ => return Err(DecodingError::BitStreamError),
-                };
-
-                let mut repeat = self.bit_reader.read_bits::<u16>(extra_bits)? + repeat_offset;
-
-                if symbol + repeat > num_symbols {
-                    return Err(DecodingError::BitStreamError);
-                }
-
-                let length = if use_prev { prev_code_len } else { 0 };
-                while repeat > 0 {
-                    repeat -= 1;
-                    code_lengths[usize::from(symbol)] = length;
-                    symbol += 1;
-                }
-            }
-        }
-
-        Ok(code_lengths)
-    }
-
-    /// Decodes the image data using the huffman trees and either of the 3 methods of decoding
-    fn decode_image_data(
-        &mut self,
-        width: u16,
-        height: u16,
-        mut huffman_info: HuffmanInfo,
-        data: &mut [u8],
+        width: u32,
+        height: u32,
+        alpha: &mut [u8],
     ) -> Result<(), DecodingError> {
-        let num_values = usize::from(width) * usize::from(height);
+        let alpha = output_rows(alpha, num_pixels(width, height)?, 1)?;
+        let (width, height) = (width as usize, height as usize);
+        let mut data = Vec::new();
+        self.reader.read_to_end(&mut data)?;
 
-        let huff_index = huffman_info.get_huff_index(0, 0);
-        let mut tree = &huffman_info.huffman_code_groups[huff_index];
-        let mut index = 0;
-
-        let mut next_block_start = 0;
-        while index < num_values {
-            self.bit_reader.fill()?;
-
-            if index >= next_block_start {
-                let x = index % usize::from(width);
-                let y = index / usize::from(width);
-                next_block_start = (x | usize::from(huffman_info.mask)).min(usize::from(width - 1))
-                    + y * usize::from(width)
-                    + 1;
-
-                let huff_index = huffman_info.get_huff_index(x as u16, y as u16);
-                tree = &huffman_info.huffman_code_groups[huff_index];
-
-                // Fast path: If all the codes each contain only a single
-                // symbol, then the pixel data isn't written to the bitstream
-                // and we can just fill the output buffer with the symbol
-                // directly.
-                if tree[..4].iter().all(|t| t.is_single_node()) {
-                    let code = tree[GREEN].read_symbol(&mut self.bit_reader)?;
-                    if code < 256 {
-                        let n = if huffman_info.bits == 0 {
-                            num_values
-                        } else {
-                            next_block_start - index
-                        };
-
-                        let red = tree[RED].read_symbol(&mut self.bit_reader)?;
-                        let blue = tree[BLUE].read_symbol(&mut self.bit_reader)?;
-                        let alpha = tree[ALPHA].read_symbol(&mut self.bit_reader)?;
-                        let value = [red as u8, code as u8, blue as u8, alpha as u8];
-
-                        for i in 0..n {
-                            data[index * 4 + i * 4..][..4].copy_from_slice(&value);
-                        }
-
-                        if let Some(color_cache) = huffman_info.color_cache.as_mut() {
-                            color_cache.insert(value);
-                        }
-
-                        index += n;
-                        continue;
-                    }
-                }
-            }
-
-            let code = tree[GREEN].read_symbol(&mut self.bit_reader)?;
-
-            //check code
-            if code < 256 {
-                //literal, so just use huffman codes and read as argb
-                let green = code as u8;
-                let red = tree[RED].read_symbol(&mut self.bit_reader)? as u8;
-                let blue = tree[BLUE].read_symbol(&mut self.bit_reader)? as u8;
-                if self.bit_reader.nbits < 15 {
-                    self.bit_reader.fill()?;
-                }
-                let alpha = tree[ALPHA].read_symbol(&mut self.bit_reader)? as u8;
-
-                data[index * 4] = red;
-                data[index * 4 + 1] = green;
-                data[index * 4 + 2] = blue;
-                data[index * 4 + 3] = alpha;
-
-                if let Some(color_cache) = huffman_info.color_cache.as_mut() {
-                    color_cache.insert([red, green, blue, alpha]);
-                }
-                index += 1;
-            } else if code < 256 + 24 {
-                //backward reference, so go back and use that to add image data
-                let length_symbol = code - 256;
-                let length = Self::get_copy_distance(&mut self.bit_reader, length_symbol)?;
-
-                let dist_symbol = tree[DIST].read_symbol(&mut self.bit_reader)?;
-                let dist_code = Self::get_copy_distance(&mut self.bit_reader, dist_symbol)?;
-                let dist = Self::plane_code_to_distance(width, dist_code);
-
-                if index < dist || num_values - index < length {
-                    return Err(DecodingError::BitStreamError);
-                }
-
-                if dist == 1 {
-                    let value: [u8; 4] = data[(index - dist) * 4..][..4].try_into().unwrap();
-                    for i in 0..length {
-                        data[index * 4 + i * 4..][..4].copy_from_slice(&value);
-                    }
-                } else {
-                    if index + length + 3 <= num_values {
-                        let start = (index - dist) * 4;
-                        data.copy_within(start..start + 16, index * 4);
-
-                        if length > 4 || dist < 4 {
-                            for i in (0..length * 4).step_by((dist * 4).min(16)).skip(1) {
-                                data.copy_within(start + i..start + i + 16, index * 4 + i);
-                            }
-                        }
-                    } else {
-                        for i in 0..length * 4 {
-                            data[index * 4 + i] = data[index * 4 + i - dist * 4];
-                        }
-                    }
-
-                    if let Some(color_cache) = huffman_info.color_cache.as_mut() {
-                        for pixel in data[index * 4..][..length * 4].chunks_exact(4) {
-                            color_cache.insert(pixel.try_into().unwrap());
-                        }
-                    }
-                }
-                index += length;
-            } else {
-                //color cache, so use previously stored pixels to get this pixel
-                let color_cache = huffman_info
-                    .color_cache
-                    .as_mut()
-                    .ok_or(DecodingError::BitStreamError)?;
-                let color = color_cache.lookup((code - 280).into());
-                data[index * 4..][..4].copy_from_slice(&color);
-                index += 1;
-
-                if index < next_block_start
-                    && let Some((bits, code)) = tree[GREEN].peek_symbol(&self.bit_reader)
-                    && code >= 280
-                {
-                    self.bit_reader.consume(bits)?;
-                    data[index * 4..][..4]
-                        .copy_from_slice(&color_cache.lookup((code - 280).into()));
-                    index += 1;
-                }
-            }
-        }
-
-        Ok(())
-    }
-
-    /// Reads color cache data from the bitstream
-    fn read_color_cache(&mut self) -> Result<Option<u8>, DecodingError> {
-        if self.bit_reader.read_bits::<u8>(1)? == 1 {
-            let code_bits = self.bit_reader.read_bits::<u8>(4)?;
-
-            if !(1..=11).contains(&code_bits) {
-                return Err(DecodingError::InvalidColorCacheBits(code_bits));
-            }
-
-            Ok(Some(code_bits))
+        let mut dec = Decoder::new(&data);
+        dec.read_header(width, height)?;
+        // Paletted alpha with no colour cache, a frequent case, needs only the
+        // green symbols and one byte per pixel.
+        if let [transform] = &dec.transforms[..]
+            && transform.kind == TransformType::ColorIndexing
+            && dec.hdr.is_8b_optimizable()
+        {
+            decode_paletted_alpha(&mut dec.br, &dec.hdr, transform, dec.width, height, alpha)
         } else {
-            Ok(None)
+            let kernels = dsp::kernels();
+            dec.decode_rows(width, height, &mut |first_row, rows| {
+                let out = &mut alpha[first_row * width..];
+                dsp::extract_green(kernels, rows, out);
+            })
         }
     }
 
-    /// Gets the copy distance from the prefix code and bitstream
-    fn get_copy_distance(
-        bit_reader: &mut BitReader<R>,
-        prefix_code: u16,
-    ) -> Result<usize, DecodingError> {
-        if prefix_code < 4 {
-            return Ok(usize::from(prefix_code + 1));
-        }
-        let extra_bits: u8 = ((prefix_code - 2) >> 1).try_into().unwrap();
-        let offset = (2 + (usize::from(prefix_code) & 1)) << extra_bits;
+    /// `VP8LDecodeHeader` and `VP8LDecodeImage`.
+    fn decode_image(
+        &mut self,
+        width: u32,
+        height: u32,
+        buf: &mut [u8],
+        bytes_per_pixel: usize,
+        convert: fn(&Kernels, &[u32], &mut [u8]),
+    ) -> Result<(), DecodingError> {
+        let buf = output_rows(buf, num_pixels(width, height)?, bytes_per_pixel)?;
+        let mut data = Vec::new();
+        self.reader.read_to_end(&mut data)?;
 
-        let bits = bit_reader.peek(extra_bits) as usize;
-        bit_reader.consume(extra_bits)?;
-
-        Ok(offset + bits + 1)
-    }
-
-    /// Gets distance to pixel
-    fn plane_code_to_distance(xsize: u16, plane_code: usize) -> usize {
-        if plane_code > 120 {
-            plane_code - 120
-        } else {
-            let (xoffset, yoffset) = DISTANCE_MAP[plane_code - 1];
-
-            let dist = i32::from(xoffset) + i32::from(yoffset) * i32::from(xsize);
-            if dist < 1 {
-                return 1;
-            }
-            dist.try_into().unwrap()
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-struct HuffmanInfo {
-    xsize: u16,
-    _ysize: u16,
-    color_cache: Option<ColorCache>,
-    image: Vec<u16>,
-    bits: u8,
-    mask: u16,
-    huffman_code_groups: Vec<HuffmanCodeGroup>,
-}
-
-impl HuffmanInfo {
-    fn get_huff_index(&self, x: u16, y: u16) -> usize {
-        if self.bits == 0 {
-            return 0;
-        }
-        let position =
-            usize::from(y >> self.bits) * usize::from(self.xsize) + usize::from(x >> self.bits);
-        let meta_huff_code: usize = usize::from(self.image[position]);
-        meta_huff_code
-    }
-}
-
-#[derive(Debug, Clone)]
-struct ColorCache {
-    color_cache_bits: u8,
-    color_cache: Vec<[u8; 4]>,
-}
-
-impl ColorCache {
-    #[inline(always)]
-    fn insert(&mut self, color: [u8; 4]) {
-        let [r, g, b, a] = color;
-        let color_u32 =
-            (u32::from(r) << 16) | (u32::from(g) << 8) | (u32::from(b)) | (u32::from(a) << 24);
-        let index = (0x1e35a7bdu32.wrapping_mul(color_u32)) >> (32 - self.color_cache_bits);
-        self.color_cache[index as usize] = color;
-    }
-
-    #[inline(always)]
-    fn lookup(&self, index: usize) -> [u8; 4] {
-        self.color_cache[index]
-    }
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct BitReader<R> {
-    reader: R,
-    buffer: u64,
-    nbits: u8,
-}
-
-impl<R: BufRead> BitReader<R> {
-    const fn new(reader: R) -> Self {
-        Self {
-            reader,
-            buffer: 0,
-            nbits: 0,
-        }
-    }
-
-    /// Fills the buffer with bits from the input stream.
-    ///
-    /// After this function, the internal buffer will contain 64-bits or have reached the end of
-    /// the input stream.
-    pub(crate) fn fill(&mut self) -> Result<(), DecodingError> {
-        debug_assert!(self.nbits < 64);
-
-        let mut buf = self.reader.fill_buf()?;
-        if buf.len() >= 8 {
-            let lookahead = u64::from_le_bytes(buf[..8].try_into().unwrap());
-            self.reader.consume(usize::from((63 - self.nbits) / 8));
-            self.buffer |= lookahead << self.nbits;
-            self.nbits |= 56;
-        } else {
-            while !buf.is_empty() && self.nbits < 56 {
-                self.buffer |= u64::from(buf[0]) << self.nbits;
-                self.nbits += 8;
-                self.reader.consume(1);
-                buf = self.reader.fill_buf()?;
-            }
-        }
-
-        Ok(())
-    }
-
-    /// Peeks at the next `num` bits in the buffer.
-    pub(crate) const fn peek(&self, num: u8) -> u64 {
-        self.buffer & ((1 << num) - 1)
-    }
-
-    /// Peeks at the full buffer.
-    pub(crate) const fn peek_full(&self) -> u64 {
-        self.buffer
-    }
-
-    /// Consumes `num` bits from the buffer returning an error if there are not enough bits.
-    pub(crate) fn consume(&mut self, num: u8) -> Result<(), DecodingError> {
-        if self.nbits < num {
+        let mut dec = Decoder::new(&data);
+        if data.len() < FRAME_HEADER_SIZE {
             return Err(DecodingError::BitStreamError);
         }
-
-        self.buffer >>= num;
-        self.nbits -= num;
-        Ok(())
-    }
-
-    /// Convenience function to read a number of bits and convert them to a type.
-    pub(crate) fn read_bits<T: TryFrom<u32>>(&mut self, num: u8) -> Result<T, DecodingError> {
-        debug_assert!(num as usize <= 8 * mem::size_of::<T>());
-        debug_assert!(num <= 32);
-
-        if self.nbits < num {
-            self.fill()?;
-        }
-        let value = self.peek(num) as u32;
-        self.consume(num)?;
-
-        value.try_into().map_err(|_| {
-            debug_assert!(false, "Value too large to fit in type");
-            DecodingError::BitStreamError
+        dec.read_image_info(width, height)?;
+        let (width, height) = (width as usize, height as usize);
+        dec.read_header(width, height)?;
+        let kernels = dsp::kernels();
+        dec.decode_rows(width, height, &mut |first_row, rows| {
+            let out = &mut buf[first_row * width * bytes_per_pixel..];
+            convert(kernels, rows, out);
         })
     }
 }
 
-#[cfg(test)]
-mod test {
+/// The size of an image whose sides the format allows.
+fn num_pixels(width: u32, height: u32) -> Result<usize, DecodingError> {
+    if width == 0 || height == 0 {
+        return Err(DecodingError::InconsistentImageSizes);
+    }
+    if width > MAX_DIMENSION || height > MAX_DIMENSION {
+        return Err(DecodingError::ImageTooLarge);
+    }
+    Ok(width as usize * height as usize)
+}
 
-    use std::io::Cursor;
+/// The part of `buf` an image takes.
+fn output_rows(
+    buf: &mut [u8],
+    num_pixels: usize,
+    bytes_per_pixel: usize,
+) -> Result<&mut [u8], DecodingError> {
+    num_pixels
+        .checked_mul(bytes_per_pixel)
+        .and_then(|size| buf.get_mut(..size))
+        .ok_or(DecodingError::ImageTooLarge)
+}
 
-    use super::BitReader;
+//------------------------------------------------------------------------------
+// Headers
 
-    #[test]
-    fn bit_read_test() {
-        //10011100 01000001 11100001
-        let mut bit_reader = BitReader::new(Cursor::new(vec![0x9C, 0x41, 0xE1]));
+/// What is needed to decode one entropy-coded image: `VP8LMetadata`.
+#[derive(Debug)]
+struct Metadata {
+    color_cache: Option<ColorCache>,
+    /// A column with none of these bits is the first of a tile.
+    huffman_mask: usize,
+    huffman_subsample_bits: u32,
+    huffman_xsize: usize,
+    /// The index in `htree_groups` for each tile. Empty with one group.
+    huffman_image: Vec<u32>,
+    htree_groups: Vec<HTreeGroup>,
+    huffman_tables: HuffmanTables,
+}
 
-        assert_eq!(bit_reader.read_bits::<u8>(3).unwrap(), 4); //100
-        assert_eq!(bit_reader.read_bits::<u8>(2).unwrap(), 3); //11
-        assert_eq!(bit_reader.read_bits::<u8>(6).unwrap(), 12); //001100
-        assert_eq!(bit_reader.read_bits::<u16>(10).unwrap(), 40); //0000101000
-        assert_eq!(bit_reader.read_bits::<u8>(3).unwrap(), 7); //111
+impl Metadata {
+    const EMPTY: Metadata = Metadata {
+        color_cache: None,
+        huffman_mask: usize::MAX,
+        huffman_subsample_bits: 0,
+        huffman_xsize: 0,
+        huffman_image: Vec::new(),
+        htree_groups: Vec::new(),
+        huffman_tables: HuffmanTables::new(),
+    };
+
+    /// The codes for a pixel: `GetHtreeGroupForPos`. There always are some
+    /// for a pixel of the image.
+    #[inline(always)]
+    fn htree_group_for_pos(&self, x: usize, y: usize) -> Result<&HTreeGroup, DecodingError> {
+        let bits = self.huffman_subsample_bits;
+        let meta_index = if bits == 0 {
+            Some(0)
+        } else {
+            let tile = self.huffman_xsize * (y >> bits) + (x >> bits);
+            self.huffman_image.get(tile).map(|&group| group as usize)
+        };
+        meta_index
+            .and_then(|index| self.htree_groups.get(index))
+            .ok_or(DecodingError::HuffmanError)
     }
 
-    #[test]
-    fn bit_read_error_test() {
-        //01101010
-        let mut bit_reader = BitReader::new(Cursor::new(vec![0x6A]));
-
-        assert_eq!(bit_reader.read_bits::<u8>(3).unwrap(), 2); //010
-        assert_eq!(bit_reader.read_bits::<u8>(5).unwrap(), 13); //01101
-        assert!(bit_reader.read_bits::<u8>(4).is_err()); //error
+    /// Whether only the green symbols take any bits: `Is8bOptimizable`.
+    fn is_8b_optimizable(&self) -> bool {
+        self.color_cache.is_none() && self.htree_groups.iter().all(|g| g.is_trivial_literal)
     }
+}
+
+/// `VP8LDecoder`.
+struct Decoder<'a> {
+    br: BitReader<'a>,
+    /// In the order read, which is the opposite of the order to undo them in.
+    transforms: Vec<Transform>,
+    /// Width of the entropy-coded image, less than the final one when colour
+    /// indexing packs pixels together.
+    width: usize,
+    hdr: Metadata,
+}
+
+impl<'a> Decoder<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self {
+            br: BitReader::new(data),
+            transforms: Vec::new(),
+            width: 0,
+            hdr: Metadata::EMPTY,
+        }
+    }
+
+    /// `ReadImageInfo`, and that the image has the size expected.
+    fn read_image_info(&mut self, width: u32, height: u32) -> Result<(), DecodingError> {
+        let signature = self.br.read_bits(8);
+        if signature != MAGIC_BYTE {
+            return Err(DecodingError::LosslessSignatureInvalid(signature as u8));
+        }
+        let image_width = self.br.read_bits(IMAGE_SIZE_BITS) + 1;
+        let image_height = self.br.read_bits(IMAGE_SIZE_BITS) + 1;
+        if image_width != width || image_height != height {
+            return Err(DecodingError::InconsistentImageSizes);
+        }
+        let _has_alpha = self.br.read_flag();
+        let version = self.br.read_bits(VERSION_BITS);
+        if version != 0 {
+            return Err(DecodingError::VersionNumberInvalid(version as u8));
+        }
+        Ok(())
+    }
+
+    /// Reads everything before the pixels: `DecodeImageStream` at level 0.
+    fn read_header(&mut self, width: usize, height: usize) -> Result<(), DecodingError> {
+        self.width = width;
+        while self.br.read_flag() {
+            self.read_transform(height)?;
+        }
+        self.hdr = read_metadata(&mut self.br, self.width, height, true)?;
+        Ok(())
+    }
+
+    /// `ReadTransform`.
+    fn read_transform(&mut self, ysize: usize) -> Result<(), DecodingError> {
+        let br = &mut self.br;
+        let kind = match br.read_bits(2) {
+            0 => TransformType::Predictor,
+            1 => TransformType::CrossColor,
+            2 => TransformType::SubtractGreen,
+            _ => TransformType::ColorIndexing,
+        };
+        // Each transform can only be present once.
+        if self.transforms.iter().any(|t| t.kind == kind) {
+            return Err(DecodingError::TransformError);
+        }
+        let xsize = self.width;
+        let (bits, data) = match kind {
+            TransformType::Predictor | TransformType::CrossColor => {
+                let bits = MIN_TRANSFORM_BITS + br.read_bits(NUM_TRANSFORM_BITS);
+                let data = decode_sub_image(
+                    br,
+                    dsp::sub_sample_size(xsize, bits),
+                    dsp::sub_sample_size(ysize, bits),
+                )?;
+                (bits, data)
+            }
+            TransformType::ColorIndexing => {
+                let num_colors = br.read_bits(8) as usize + 1;
+                let bits = match num_colors {
+                    17.. => 0,
+                    5.. => 1,
+                    3.. => 2,
+                    _ => 3,
+                };
+                self.width = dsp::sub_sample_size(xsize, bits);
+                let colors = decode_sub_image(br, num_colors, 1)?;
+                (bits, expand_color_map(colors, bits))
+            }
+            TransformType::SubtractGreen => (0, Vec::new()),
+        };
+        self.transforms.push(Transform {
+            kind,
+            bits,
+            xsize,
+            ysize,
+            data,
+        });
+        Ok(())
+    }
+
+    /// Decodes the pixels, gives them back their transforms and passes them to
+    /// `emit` a few rows at a time, with the number of the first.
+    fn decode_rows(
+        &mut self,
+        final_width: usize,
+        height: usize,
+        emit: &mut dyn FnMut(usize, &[u32]),
+    ) -> Result<(), DecodingError> {
+        let width = self.width;
+        let mut pixels = vec![0u32; width * height];
+        // The rows being transformed, after one that holds the last of the
+        // batch before them for the predictor transform.
+        let mut argb_cache = if self.transforms.is_empty() {
+            Vec::new()
+        } else {
+            vec![0u32; final_width * (1 + NUM_ARGB_CACHE_ROWS)]
+        };
+        let kernels = dsp::kernels();
+        let transforms = &self.transforms;
+        let mut last_row = 0;
+        decode_image_data(
+            &mut self.br,
+            &mut self.hdr,
+            &mut pixels,
+            width,
+            &mut |pixels, row| {
+                if row <= last_row {
+                    return;
+                }
+                let mut source = Source::Rows(&pixels[width * last_row..width * row]);
+                for transform in transforms.iter().rev() {
+                    dsp::inverse_transform(
+                        kernels,
+                        transform,
+                        last_row,
+                        row,
+                        source,
+                        &mut argb_cache,
+                        final_width,
+                    );
+                    source = Source::InPlace;
+                }
+                match source {
+                    Source::Rows(rows) => emit(last_row, rows),
+                    Source::InPlace => {
+                        let rows = &argb_cache[final_width..][..final_width * (row - last_row)];
+                        emit(last_row, rows);
+                    }
+                }
+                last_row = row;
+            },
+        )
+    }
+}
+
+/// Undoes the difference coding of a colour map and extends it with
+/// transparent black to every value a packed index can have:
+/// `ExpandColorMap`.
+fn expand_color_map(mut colors: Vec<u32>, bits: u32) -> Vec<u32> {
+    let mut previous = [0u8; 4];
+    for color in &mut colors {
+        let delta = color.to_le_bytes();
+        for (sum, delta) in previous.iter_mut().zip(delta) {
+            *sum = sum.wrapping_add(delta);
+        }
+        *color = u32::from_le_bytes(previous);
+    }
+    colors.resize(1 << (8 >> bits), 0);
+    colors
+}
+
+/// Reads an image that has no transforms or groups of codes of its own:
+/// `DecodeImageStream` below level 0.
+fn decode_sub_image(
+    br: &mut BitReader<'_>,
+    xsize: usize,
+    ysize: usize,
+) -> Result<Vec<u32>, DecodingError> {
+    let mut hdr = read_metadata(br, xsize, ysize, false)?;
+    let mut data = vec![0; xsize * ysize];
+    decode_image_data(br, &mut hdr, &mut data, xsize, &mut |_, _| {})?;
+    Ok(data)
+}
+
+/// Reads the size of the colour cache and the Huffman codes. Only the main
+/// image can have more than one group of codes.
+fn read_metadata(
+    br: &mut BitReader<'_>,
+    xsize: usize,
+    ysize: usize,
+    is_level0: bool,
+) -> Result<Metadata, DecodingError> {
+    let mut color_cache = None;
+    if br.read_flag() {
+        let bits = br.read_bits(4);
+        if !(1..=MAX_CACHE_BITS).contains(&bits) {
+            return Err(DecodingError::InvalidColorCacheBits(bits as u8));
+        }
+        color_cache = Some(ColorCache::new(bits));
+    }
+    let mut hdr = Metadata {
+        color_cache,
+        ..Metadata::EMPTY
+    };
+    read_huffman_codes(br, &mut hdr, xsize, ysize, is_level0)?;
+    Ok(hdr)
+}
+
+/// Marks a group of codes that no tile uses.
+const UNMAPPED: u32 = u32::MAX;
+
+/// `ReadHuffmanCodes`.
+fn read_huffman_codes(
+    br: &mut BitReader<'_>,
+    hdr: &mut Metadata,
+    xsize: usize,
+    ysize: usize,
+    allow_recursion: bool,
+) -> Result<(), DecodingError> {
+    let mut num_htree_groups_max = 1;
+    // The place each group is stored at, when not its own number.
+    let mut mapping: Option<Vec<u32>> = None;
+
+    if allow_recursion && br.read_flag() {
+        let bits = MIN_HUFFMAN_BITS + br.read_bits(NUM_HUFFMAN_BITS);
+        hdr.huffman_subsample_bits = bits;
+        hdr.huffman_mask = (1 << bits) - 1;
+        hdr.huffman_xsize = dsp::sub_sample_size(xsize, bits);
+        let mut huffman_image =
+            decode_sub_image(br, hdr.huffman_xsize, dsp::sub_sample_size(ysize, bits))?;
+        for group in &mut huffman_image {
+            // The group is in the red and green bytes.
+            *group = (*group >> 8) & 0xffff;
+            num_htree_groups_max = num_htree_groups_max.max(*group as usize + 1);
+        }
+        // With more groups than seems right, store only those in use, so that
+        // a few high numbers do not take much memory.
+        if num_htree_groups_max > 1000 || num_htree_groups_max > xsize * ysize {
+            let mut places = vec![UNMAPPED; num_htree_groups_max];
+            let mut num_htree_groups = 0;
+            for group in &mut huffman_image {
+                let place = &mut places[*group as usize];
+                if *place == UNMAPPED {
+                    *place = num_htree_groups;
+                    num_htree_groups += 1;
+                }
+                *group = *place;
+            }
+            hdr.htree_groups = vec![HTreeGroup::EMPTY; num_htree_groups as usize];
+            mapping = Some(places);
+        }
+        hdr.huffman_image = huffman_image;
+    }
+
+    if br.eos() {
+        return Err(DecodingError::BitStreamError);
+    }
+
+    let color_cache_size = hdr.color_cache.as_ref().map_or(0, ColorCache::size);
+    let mut code_lengths = vec![0; ALPHABET_SIZE[GREEN] + color_cache_size];
+    for i in 0..num_htree_groups_max {
+        match &mapping {
+            None => {
+                let group = read_htree_group(br, &mut hdr.huffman_tables, &mut code_lengths)?;
+                hdr.htree_groups.push(group);
+            }
+            Some(places) if places[i] != UNMAPPED => {
+                let group = read_htree_group(br, &mut hdr.huffman_tables, &mut code_lengths)?;
+                hdr.htree_groups[places[i] as usize] = group;
+            }
+            Some(_) => {
+                // Not used. The codes still have to be valid.
+                for j in 0..HUFFMAN_CODES_PER_META_CODE {
+                    let alphabet_size = alphabet_size(j, code_lengths.len());
+                    read_huffman_code(br, alphabet_size, &mut code_lengths)?;
+                    huffman_table_size(HUFFMAN_TABLE_BITS, &code_lengths[..alphabet_size])
+                        .ok_or(DecodingError::HuffmanError)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The number of symbols of code `j`, given that of the green one, which
+/// depends on the colour cache.
+fn alphabet_size(j: usize, green: usize) -> usize {
+    if j == GREEN { green } else { ALPHABET_SIZE[j] }
+}
+
+/// Reads the five codes of a group and builds their tables. `code_lengths` has
+/// room for the green alphabet, which is the largest.
+fn read_htree_group(
+    br: &mut BitReader<'_>,
+    tables: &mut HuffmanTables,
+    code_lengths: &mut [u8],
+) -> Result<HTreeGroup, DecodingError> {
+    let mut group = HTreeGroup::EMPTY;
+    let mut max_bits = 0;
+    for (j, htree) in group.htrees.iter_mut().enumerate() {
+        let alphabet_size = alphabet_size(j, code_lengths.len());
+        read_huffman_code(br, alphabet_size, code_lengths)?;
+        let code_lengths = &code_lengths[..alphabet_size];
+        *htree = tables
+            .build(HUFFMAN_TABLE_BITS, code_lengths)
+            .ok_or(DecodingError::HuffmanError)?;
+        if j <= ALPHA {
+            max_bits += code_lengths.iter().copied().max().map_or(0, u32::from);
+        }
+    }
+
+    let first = |tree: usize| tables.get(group.htrees[tree] as usize);
+    let (green, red, blue, alpha) = (first(GREEN), first(RED), first(BLUE), first(ALPHA));
+    let distance = first(DIST);
+    group.is_trivial_literal = red.bits == 0 && blue.bits == 0 && alpha.bits == 0;
+    if group.is_trivial_literal {
+        group.literal_arb =
+            (u32::from(alpha.value) << 24) | (u32::from(red.value) << 16) | u32::from(blue.value);
+        if green.bits == 0 && distance.bits == 0 && usize::from(green.value) < NUM_LITERAL_CODES {
+            group.is_trivial_code = true;
+            group.literal_arb |= u32::from(green.value) << 8;
+        }
+    }
+    group.use_packed_table = !group.is_trivial_code && max_bits < HUFFMAN_PACKED_BITS;
+    if group.use_packed_table {
+        group.build_packed_table(tables);
+    }
+    Ok(group)
+}
+
+/// Reads the lengths of a code into `code_lengths[..alphabet_size]`:
+/// `ReadHuffmanCode`. `code_lengths` has 256 entries or more.
+fn read_huffman_code(
+    br: &mut BitReader<'_>,
+    alphabet_size: usize,
+    code_lengths: &mut [u8],
+) -> Result<(), DecodingError> {
+    let simple_code = br.read_flag();
+    code_lengths[..alphabet_size].fill(0);
+    if simple_code {
+        // One or two symbols, given directly. In the distance alphabet they
+        // can be ones it does not have, and those are ignored.
+        let num_symbols = br.read_bits(1) + 1;
+        let first_symbol_len_code = br.read_bits(1);
+        let first = br.read_bits(if first_symbol_len_code == 0 { 1 } else { 8 });
+        let second = (num_symbols == 2).then(|| br.read_bits(8));
+        for symbol in std::iter::once(first).chain(second) {
+            if let Some(length) = code_lengths[..alphabet_size].get_mut(symbol as usize) {
+                *length = 1;
+            }
+        }
+    } else {
+        // The lengths are themselves coded.
+        let mut code_length_code_lengths = [0; CODE_LENGTH_CODES];
+        let num_codes = br.read_bits(4) as usize + 4;
+        for &symbol in &CODE_LENGTH_CODE_ORDER[..num_codes] {
+            code_length_code_lengths[symbol] = br.read_bits(3) as u8;
+        }
+        read_huffman_code_lengths(
+            br,
+            &code_length_code_lengths,
+            &mut code_lengths[..alphabet_size],
+        )?;
+    }
+    if br.eos() {
+        return Err(DecodingError::BitStreamError);
+    }
+    Ok(())
+}
+
+/// `ReadHuffmanCodeLengths`. `code_lengths` starts out all zero.
+fn read_huffman_code_lengths(
+    br: &mut BitReader<'_>,
+    code_length_code_lengths: &[u8; CODE_LENGTH_CODES],
+    code_lengths: &mut [u8],
+) -> Result<(), DecodingError> {
+    let num_symbols = code_lengths.len();
+    let mut tables = HuffmanTables::new();
+    tables
+        .build(LENGTHS_TABLE_BITS, code_length_code_lengths)
+        .ok_or(DecodingError::HuffmanError)?;
+
+    let mut max_symbol = num_symbols;
+    if br.read_flag() {
+        let length_nbits = 2 + 2 * br.read_bits(3);
+        max_symbol = 2 + br.read_bits(length_nbits) as usize;
+        if max_symbol > num_symbols {
+            return Err(DecodingError::BitStreamError);
+        }
+    }
+
+    let mut prev_code_len = DEFAULT_CODE_LENGTH;
+    let mut symbol = 0;
+    // `max_symbol` counts the lengths and repeats read, not the symbols.
+    for _ in 0..max_symbol {
+        if symbol >= num_symbols {
+            break;
+        }
+        br.fill_bit_window();
+        let code = tables.get(br.prefetch_bits() as usize & ((1 << LENGTHS_TABLE_BITS) - 1));
+        br.skip_bits(u32::from(code.bits));
+        if code.value < CODE_LENGTH_LITERALS {
+            let code_len = code.value as u8;
+            code_lengths[symbol] = code_len;
+            symbol += 1;
+            if code_len != 0 {
+                prev_code_len = code_len;
+            }
+        } else {
+            let (extra_bits, repeat_offset) = match code.value {
+                16 => (2, 3),
+                17 => (3, 3),
+                _ => (7, 11),
+            };
+            let repeat = br.read_bits(extra_bits) as usize + repeat_offset;
+            let length = if code.value == CODE_LENGTH_REPEAT_CODE {
+                prev_code_len
+            } else {
+                0
+            };
+            code_lengths
+                .get_mut(symbol..symbol + repeat)
+                .ok_or(DecodingError::BitStreamError)?
+                .fill(length);
+            symbol += repeat;
+        }
+    }
+    Ok(())
+}
+
+//------------------------------------------------------------------------------
+// Pixels
+
+/// `GetCopyDistance`, which is also `GetCopyLength`: the two are coded the
+/// same way. `distance_symbol` is below [`NUM_DISTANCE_CODES`].
+#[inline(always)]
+fn get_copy_distance(distance_symbol: usize, br: &mut BitReader<'_>) -> usize {
+    if distance_symbol < 4 {
+        return distance_symbol + 1;
+    }
+    let extra_bits = ((distance_symbol - 2) >> 1) as u32;
+    let offset = (2 + (distance_symbol & 1)) << extra_bits;
+    offset + br.read_bits(extra_bits) as usize + 1
+}
+
+/// `PlaneCodeToDistance`. `plane_code` is 1 or more.
+#[inline(always)]
+fn plane_code_to_distance(xsize: usize, plane_code: usize) -> usize {
+    match CODE_TO_PLANE.get(plane_code - 1) {
+        None => plane_code - CODE_TO_PLANE.len(),
+        Some(&dist_code) => {
+            let yoffset = usize::from(dist_code >> 4);
+            let xoffset = usize::from(dist_code & 0xf);
+            // Below 1 only in very narrow images.
+            (yoffset * xsize + 8).saturating_sub(xoffset).max(1)
+        }
+    }
+}
+
+/// Copies `length` elements to `pos` from `dist` before it, repeating the
+/// pattern when the two overlap: `CopyBlock32b` and `CopyBlock8b`.
+///
+/// `1 <= dist <= pos` and `pos + length <= data.len()`.
+#[inline(always)]
+fn copy_block<T: Copy>(data: &mut [T], pos: usize, dist: usize, length: usize) {
+    let src = pos - dist;
+    if dist >= length {
+        data.copy_within(src..src + length, pos);
+    } else if dist == 1 {
+        let value = data[src];
+        data[pos..pos + length].fill(value);
+    } else {
+        // Each copy doubles the length of the pattern before `pos`.
+        let mut copied = 0;
+        while copied < length {
+            let n = (dist + copied).min(length - copied);
+            data.copy_within(src..src + n, pos + copied);
+            copied += n;
+        }
+    }
+}
+
+/// Decodes an entropy-coded image `width` pixels wide that fills `data`:
+/// `DecodeImageData`.
+///
+/// `process_rows` is called with the image and the number of rows complete
+/// each time that reaches a multiple of [`NUM_ARGB_CACHE_ROWS`], and at the
+/// end.
+fn decode_image_data(
+    br: &mut BitReader<'_>,
+    hdr: &mut Metadata,
+    data: &mut [u32],
+    width: usize,
+    process_rows: &mut dyn FnMut(&[u32], usize),
+) -> Result<(), DecodingError> {
+    let mut color_cache = hdr.color_cache.take();
+    let hdr = &*hdr;
+    let tables = &hdr.huffman_tables;
+    let color_cache_limit = LEN_CODE_LIMIT + color_cache.as_ref().map_or(0, ColorCache::size);
+    let mask = hdr.huffman_mask;
+    let src_end = data.len();
+    let mut row = 0;
+    let mut col = 0;
+    let mut src = 0;
+    // Pixels from here on are not in the colour cache yet.
+    let mut last_cached = 0;
+    // A copy, so that it can stay in registers.
+    let mut reader = *br;
+    let mut htree_group = hdr.htree_group_for_pos(0, 0)?;
+
+    'pixels: while src < src_end {
+        // Only look the group up when changing tile.
+        if col & mask == 0 {
+            htree_group = hdr.htree_group_for_pos(col, row)?;
+        }
+        let pixel = 'pixel: {
+            if htree_group.is_trivial_code {
+                break 'pixel htree_group.literal_arb;
+            }
+            reader.fill_bit_window();
+            let code = if htree_group.use_packed_table {
+                match htree_group.read_packed_symbols(&mut reader) {
+                    PackedSymbol::Literal(argb) => {
+                        if reader.is_end_of_stream() {
+                            return Err(DecodingError::BitStreamError);
+                        }
+                        break 'pixel argb;
+                    }
+                    PackedSymbol::NonLiteral(code) => code,
+                }
+            } else {
+                tables.read_symbol(htree_group.htrees[GREEN], &mut reader)
+            };
+            if reader.is_end_of_stream() {
+                return Err(DecodingError::BitStreamError);
+            }
+
+            if code < NUM_LITERAL_CODES {
+                if htree_group.is_trivial_literal {
+                    break 'pixel htree_group.literal_arb | ((code as u32) << 8);
+                }
+                let red = tables.read_symbol(htree_group.htrees[RED], &mut reader);
+                reader.fill_bit_window();
+                let blue = tables.read_symbol(htree_group.htrees[BLUE], &mut reader);
+                let alpha = tables.read_symbol(htree_group.htrees[ALPHA], &mut reader);
+                if reader.is_end_of_stream() {
+                    return Err(DecodingError::BitStreamError);
+                }
+                ((alpha as u32) << 24) | ((red as u32) << 16) | ((code as u32) << 8) | (blue as u32)
+            } else if code < LEN_CODE_LIMIT {
+                // A copy of earlier pixels.
+                let length = get_copy_distance(code - NUM_LITERAL_CODES, &mut reader);
+                let dist_symbol = tables.read_symbol(htree_group.htrees[DIST], &mut reader);
+                reader.fill_bit_window();
+                let dist_code = get_copy_distance(dist_symbol, &mut reader);
+                let dist = plane_code_to_distance(width, dist_code);
+                if reader.is_end_of_stream() || src < dist || src_end - src < length {
+                    return Err(DecodingError::BitStreamError);
+                }
+                copy_block(data, src, dist, length);
+                src += length;
+                col += length;
+                while col >= width {
+                    col -= width;
+                    row += 1;
+                    if row % NUM_ARGB_CACHE_ROWS == 0 {
+                        process_rows(data, row);
+                    }
+                }
+                if col & mask != 0 {
+                    htree_group = hdr.htree_group_for_pos(col, row)?;
+                }
+                if let Some(color_cache) = &mut color_cache {
+                    color_cache.insert_all(&data[last_cached..src]);
+                    last_cached = src;
+                }
+                continue 'pixels;
+            } else if code < color_cache_limit
+                && let Some(color_cache) = &mut color_cache
+            {
+                color_cache.insert_all(&data[last_cached..src]);
+                last_cached = src;
+                color_cache.lookup(code - LEN_CODE_LIMIT)
+            } else {
+                return Err(DecodingError::BitStreamError);
+            }
+        };
+
+        data[src] = pixel;
+        src += 1;
+        col += 1;
+        if col >= width {
+            col = 0;
+            row += 1;
+            if row % NUM_ARGB_CACHE_ROWS == 0 {
+                process_rows(data, row);
+            }
+            if let Some(color_cache) = &mut color_cache {
+                color_cache.insert_all(&data[last_cached..src]);
+                last_cached = src;
+            }
+        }
+    }
+
+    *br = reader;
+    if reader.is_end_of_stream() {
+        return Err(DecodingError::BitStreamError);
+    }
+    // The rows after the last multiple.
+    process_rows(data, row);
+    Ok(())
+}
+
+/// Decodes alpha whose only transform is colour indexing and whose pixels are
+/// all green, one byte each: `DecodeAlphaData` with
+/// `ExtractPalettedAlphaRows`. `width` is that of the packed pixels.
+fn decode_paletted_alpha(
+    br: &mut BitReader<'_>,
+    hdr: &Metadata,
+    transform: &Transform,
+    width: usize,
+    height: usize,
+    alpha: &mut [u8],
+) -> Result<(), DecodingError> {
+    let mut data = vec![0u8; width * height];
+    let mut last_row = 0;
+    let mut extract_rows = |data: &[u8], row: usize| {
+        if row > last_row {
+            dsp::color_index_inverse_transform_alpha(
+                transform,
+                row - last_row,
+                &data[width * last_row..],
+                &mut alpha[transform.xsize * last_row..],
+            );
+            last_row = row;
+        }
+    };
+
+    let tables = &hdr.huffman_tables;
+    let mask = hdr.huffman_mask;
+    let end = data.len();
+    let mut row = 0;
+    let mut col = 0;
+    let mut pos = 0;
+    let mut reader = *br;
+    let mut htree_group = hdr.htree_group_for_pos(0, 0)?;
+
+    while pos < end {
+        // Only look the group up when changing tile.
+        if col & mask == 0 {
+            htree_group = hdr.htree_group_for_pos(col, row)?;
+        }
+        reader.fill_bit_window();
+        let code = tables.read_symbol(htree_group.htrees[GREEN], &mut reader);
+        if code < NUM_LITERAL_CODES {
+            data[pos] = code as u8;
+            pos += 1;
+            col += 1;
+            if col >= width {
+                col = 0;
+                row += 1;
+                if row % NUM_ARGB_CACHE_ROWS == 0 {
+                    extract_rows(&data, row);
+                }
+            }
+        } else if code < LEN_CODE_LIMIT {
+            let length = get_copy_distance(code - NUM_LITERAL_CODES, &mut reader);
+            let dist_symbol = tables.read_symbol(htree_group.htrees[DIST], &mut reader);
+            reader.fill_bit_window();
+            let dist_code = get_copy_distance(dist_symbol, &mut reader);
+            let dist = plane_code_to_distance(width, dist_code);
+            if pos < dist || end - pos < length {
+                return Err(DecodingError::BitStreamError);
+            }
+            copy_block(&mut data, pos, dist, length);
+            pos += length;
+            col += length;
+            while col >= width {
+                col -= width;
+                row += 1;
+                if row % NUM_ARGB_CACHE_ROWS == 0 {
+                    extract_rows(&data, row);
+                }
+            }
+            if pos < end && col & mask != 0 {
+                htree_group = hdr.htree_group_for_pos(col, row)?;
+            }
+        } else {
+            return Err(DecodingError::BitStreamError);
+        }
+        // Reading past the end is only an error with pixels still missing.
+        if pos < end && reader.is_end_of_stream() {
+            return Err(DecodingError::BitStreamError);
+        }
+    }
+    *br = reader;
+    extract_rows(&data, row);
+    Ok(())
 }
