@@ -1,0 +1,549 @@
+// Ported from libwebp 1.6.0 (4fa2191): src/dec/vp8_dec.c, src/dec/vp8i_dec.h
+//
+// Copyright 2010 Google Inc. All Rights Reserved.
+// SPDX-License-Identifier: BSD-3-Clause
+// The licence is in LICENSE-BSD-3-Clause and the patent grant in PATENTS, at
+// the root of this crate.
+//
+// Changes from the original: translated to Rust; the header is parsed
+// before the decoder is made; only whole keyframes are decoded, on one thread;
+// a colour space other than 0 is refused.
+
+//! The main loop: frame header, residuals and the walk over macroblocks.
+
+use std::io;
+
+use crate::decoder::DecodingError;
+use crate::dsp::dec::DecDsp;
+
+use super::bit_reader::BitReader;
+use super::common::{MAX_SEGMENTS, ZIGZAG};
+use super::frame::FrameBuffers;
+use super::io::RowSink;
+use super::quant::{QuantMatrix, parse_quant};
+use super::tree::{B_DC_PRED, BandProbas, IntraContext, Proba, parse_intra_mode_row, parse_proba};
+
+/// The most token partitions a frame can have.
+const MAX_NUM_PARTITIONS: usize = 8;
+
+/// Segment features (Section 9.3).
+pub(super) struct SegmentHeader {
+    pub(super) use_segment: bool,
+    /// Whether to update the segment map or not.
+    update_map: bool,
+    /// Absolute or delta values for quantizer and filter.
+    pub(super) absolute_delta: bool,
+    /// Quantization changes.
+    pub(super) quantizer: [i32; MAX_SEGMENTS],
+    /// Filter strength for segments.
+    pub(super) filter_strength: [i32; MAX_SEGMENTS],
+    /// The probabilities of the segment numbers.
+    probas: [u8; 3],
+}
+
+/// Filter parameters (Section 9.4).
+#[derive(Default)]
+pub(super) struct FilterHeader {
+    /// Whether the simple filter is used instead of the complex one.
+    pub(super) simple: bool,
+    /// [0..63]
+    pub(super) level: i32,
+    /// [0..7]
+    pub(super) sharpness: i32,
+    pub(super) use_lf_delta: bool,
+    pub(super) ref_lf_delta: [i32; 4],
+    pub(super) mode_lf_delta: [i32; 4],
+}
+
+/// Which loop filter a frame uses.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum FilterType {
+    Off,
+    Simple,
+    Complex,
+}
+
+impl FilterHeader {
+    pub(super) const fn filter_type(&self) -> FilterType {
+        if self.level == 0 {
+            FilterType::Off
+        } else if self.simple {
+            FilterType::Simple
+        } else {
+            FilterType::Complex
+        }
+    }
+}
+
+/// Everything that precedes the macroblocks, and where to read these.
+pub(super) struct Headers<'a> {
+    pub(super) profile: u8,
+    pub(super) clamp_type: bool,
+    pub(super) width: u16,
+    pub(super) height: u16,
+    pub(super) segment_hdr: SegmentHeader,
+    pub(super) filter_hdr: FilterHeader,
+    dqm: [QuantMatrix; MAX_SEGMENTS],
+    proba: Proba,
+    br: BitReader<'a>,
+    parts: [BitReader<'a>; MAX_NUM_PARTITIONS],
+    num_parts_minus_one: usize,
+}
+
+/// The data is shorter than it says.
+fn truncated() -> DecodingError {
+    DecodingError::IoError(io::ErrorKind::UnexpectedEof.into())
+}
+
+// Paragraph 9.3
+fn parse_segment_header(br: &mut BitReader<'_>) -> SegmentHeader {
+    let mut hdr = SegmentHeader {
+        use_segment: br.get(),
+        update_map: false,
+        absolute_delta: true,
+        quantizer: [0; MAX_SEGMENTS],
+        filter_strength: [0; MAX_SEGMENTS],
+        probas: [255; 3],
+    };
+    if hdr.use_segment {
+        hdr.update_map = br.get();
+        if br.get() {
+            // update data
+            hdr.absolute_delta = br.get();
+            for quantizer in &mut hdr.quantizer {
+                *quantizer = br.get_optional_signed_value(7);
+            }
+            for strength in &mut hdr.filter_strength {
+                *strength = br.get_optional_signed_value(6);
+            }
+        }
+        if hdr.update_map {
+            for proba in &mut hdr.probas {
+                *proba = if br.get() { br.get_value(8) as u8 } else { 255 };
+            }
+        }
+    }
+    hdr
+}
+
+// Paragraph 9.4
+fn parse_filter_header(br: &mut BitReader<'_>) -> FilterHeader {
+    let mut hdr = FilterHeader {
+        simple: br.get(),
+        level: br.get_value(6),
+        sharpness: br.get_value(3),
+        use_lf_delta: br.get(),
+        ..FilterHeader::default()
+    };
+    if hdr.use_lf_delta && br.get() {
+        // update lf-delta?
+        for delta in &mut hdr.ref_lf_delta {
+            *delta = br.get_optional_signed_value(6);
+        }
+        for delta in &mut hdr.mode_lf_delta {
+            *delta = br.get_optional_signed_value(6);
+        }
+    }
+    hdr
+}
+
+/// Finds the token partitions (Section 9.5) in what follows the first one.
+fn parse_partitions<'a>(
+    br: &mut BitReader<'_>,
+    buf: &'a [u8],
+) -> Result<([BitReader<'a>; MAX_NUM_PARTITIONS], usize), DecodingError> {
+    let last_part = (1_usize << br.get_value(2)) - 1;
+    let (sizes, mut left) = buf.split_at_checked(3 * last_part).ok_or_else(truncated)?;
+    let mut parts = [BitReader::new(&[]); MAX_NUM_PARTITIONS];
+    for (part, sz) in parts.iter_mut().zip(sizes.chunks_exact(3)) {
+        let psize = usize::from(sz[0]) | (usize::from(sz[1]) << 8) | (usize::from(sz[2]) << 16);
+        let (data, rest) = left.split_at_checked(psize).ok_or_else(truncated)?;
+        *part = BitReader::new(data);
+        left = rest;
+    }
+    if left.is_empty() {
+        return Err(truncated());
+    }
+    parts[last_part] = BitReader::new(left);
+    Ok((parts, last_part))
+}
+
+/// Parses the header of a frame.
+pub(super) fn get_headers(data: &[u8]) -> Result<Headers<'_>, DecodingError> {
+    // Paragraph 9.1
+    let (tag, buf) = data.split_first_chunk::<3>().ok_or_else(truncated)?;
+    let bits = u32::from_le_bytes([tag[0], tag[1], tag[2], 0]);
+    if bits & 1 != 0 {
+        return Err(DecodingError::UnsupportedFeature(
+            "Non-keyframe frames".to_owned(),
+        ));
+    }
+    let profile = ((bits >> 1) & 7) as u8;
+    if profile > 3 {
+        return Err(DecodingError::BitStreamError);
+    }
+    if (bits >> 4) & 1 == 0 {
+        return Err(DecodingError::UnsupportedFeature(
+            "Frames that are not displayable".to_owned(),
+        ));
+    }
+    let partition_length = (bits >> 5) as usize;
+
+    // Paragraph 9.2
+    let (signature, buf) = buf.split_first_chunk::<3>().ok_or_else(truncated)?;
+    if *signature != [0x9d, 0x01, 0x2a] {
+        return Err(DecodingError::Vp8MagicInvalid(*signature));
+    }
+    let (size, buf) = buf.split_first_chunk::<4>().ok_or_else(truncated)?;
+    let width = u16::from_le_bytes([size[0], size[1]]) & 0x3fff;
+    let height = u16::from_le_bytes([size[2], size[3]]) & 0x3fff;
+    if width == 0 || height == 0 {
+        return Err(DecodingError::InconsistentImageSizes);
+    }
+
+    // Check if we have all the partition #0 available, and initialize br
+    // to read this partition (and this partition only).
+    let (first, buf) = buf
+        .split_at_checked(partition_length)
+        .ok_or_else(truncated)?;
+    let mut br = BitReader::new(first);
+
+    let colorspace = br.get();
+    let clamp_type = br.get();
+    if colorspace {
+        return Err(DecodingError::ColorSpaceInvalid(1));
+    }
+    let segment_hdr = parse_segment_header(&mut br);
+    if br.eof() {
+        return Err(DecodingError::BitStreamError);
+    }
+    // Filter specs
+    let filter_hdr = parse_filter_header(&mut br);
+    if br.eof() {
+        return Err(DecodingError::BitStreamError);
+    }
+    let (parts, num_parts_minus_one) = parse_partitions(&mut br, buf)?;
+
+    // quantizer change
+    let dqm = parse_quant(&mut br, &segment_hdr);
+
+    br.get(); // ignore the value of 'update_proba'
+
+    let proba = parse_proba(&mut br);
+    if br.eof() {
+        return Err(DecodingError::BitStreamError);
+    }
+
+    Ok(Headers {
+        profile,
+        clamp_type,
+        width,
+        height,
+        segment_hdr,
+        filter_hdr,
+        dqm,
+        proba,
+        br,
+        parts,
+        num_parts_minus_one,
+    })
+}
+
+/// What the entropy decoder remembers of a macroblock.
+#[derive(Clone, Copy, Default)]
+struct Mb {
+    /// Non-zero AC/DC coeffs (4bit for luma + 4bit for chroma).
+    nz: u8,
+    /// Non-zero DC coeff (1bit).
+    nz_dc: u8,
+}
+
+/// Dequantized macroblock.
+#[derive(Clone)]
+pub(super) struct MbData {
+    /// Sixteen blocks of sixteen luma coefficients.
+    pub(super) y_coeffs: [i16; 256],
+    /// Four blocks of sixteen coefficients, for U and for V.
+    pub(super) uv_coeffs: [[i16; 64]; 2],
+    /// True if intra4x4.
+    pub(super) is_i4x4: bool,
+    /// One 16x16 mode (#0) or sixteen 4x4 modes.
+    pub(super) imodes: [u8; 16],
+    /// Chroma prediction mode.
+    pub(super) uvmode: u8,
+    /// Bit-wise info about the content of each sub-4x4 blocks (in decoding
+    /// order). Each of the 4x4 blocks for y/u/v is associated with a 2b code
+    /// according to:
+    ///   code=0 -> no coefficient
+    ///   code=1 -> only DC
+    ///   code=2 -> first three coefficients are non-zero
+    ///   code=3 -> more than three coefficients are non-zero
+    /// This allows to call specialized transform functions.
+    pub(super) non_zero_y: u32,
+    pub(super) non_zero_uv: u32,
+    pub(super) skip: bool,
+    pub(super) segment: u8,
+}
+
+impl MbData {
+    const EMPTY: MbData = MbData {
+        y_coeffs: [0; 256],
+        uv_coeffs: [[0; 64]; 2],
+        is_i4x4: false,
+        imodes: [0; 16],
+        uvmode: 0,
+        non_zero_y: 0,
+        non_zero_uv: 0,
+        skip: false,
+        segment: 0,
+    };
+}
+
+//------------------------------------------------------------------------------
+// Residual decoding (Paragraph 13.2 / 13.3)
+
+const CAT3: [u8; 3] = [173, 148, 140];
+const CAT4: [u8; 4] = [176, 155, 140, 135];
+const CAT5: [u8; 5] = [180, 157, 141, 134, 130];
+const CAT6: [u8; 11] = [254, 254, 243, 230, 196, 177, 153, 140, 133, 130, 129];
+const CAT3456: [&[u8]; 4] = [&CAT3, &CAT4, &CAT5, &CAT6];
+
+/// See section 13-2 of RFC 6386.
+fn get_large_value(br: &mut BitReader<'_>, p: &[u8; 11]) -> i32 {
+    if !br.get_bit(p[3]) {
+        if !br.get_bit(p[4]) {
+            2
+        } else {
+            3 + i32::from(br.get_bit(p[5]))
+        }
+    } else if !br.get_bit(p[6]) {
+        if !br.get_bit(p[7]) {
+            5 + i32::from(br.get_bit(159))
+        } else {
+            let v = 7 + 2 * i32::from(br.get_bit(165));
+            v + i32::from(br.get_bit(145))
+        }
+    } else {
+        let bit1 = usize::from(br.get_bit(p[8]));
+        let bit0 = usize::from(br.get_bit(p[9 + bit1]));
+        let cat = 2 * bit1 + bit0;
+        let mut v = 0;
+        for &proba in CAT3456[cat] {
+            v += v + i32::from(br.get_bit(proba));
+        }
+        v + 3 + (8 << cat)
+    }
+}
+
+/// Returns the position of the last non-zero coeff plus one.
+#[inline]
+fn get_coeffs(
+    br: &mut BitReader<'_>,
+    prob: &[BandProbas; 16 + 1],
+    ctx: usize,
+    dq: [i32; 2],
+    mut n: usize,
+    out: &mut [i16; 16],
+) -> usize {
+    let mut p = &prob[n][ctx];
+    while n < 16 {
+        if !br.get_bit(p[0]) {
+            return n; // previous coeff was last non-zero coeff
+        }
+        while !br.get_bit(p[1]) {
+            // sequence of zero coeffs
+            n += 1;
+            p = &prob[n][0];
+            if n == 16 {
+                return 16;
+            }
+        }
+        // non zero coeff
+        let p_ctx = &prob[n + 1];
+        let v = if !br.get_bit(p[2]) {
+            p = &p_ctx[1];
+            1
+        } else {
+            let v = get_large_value(br, p);
+            p = &p_ctx[2];
+            v
+        };
+        // The products can pass 16 bits when a stream is made for it; as in
+        // the original, what does not fit is dropped.
+        out[usize::from(ZIGZAG[n] & 15)] = (br.get_signed(v) * dq[usize::from(n > 0)]) as i16;
+        n += 1;
+    }
+    16
+}
+
+#[inline]
+fn nz_code_bits(nz_coeffs: u32, nz: usize, dc_nz: bool) -> u32 {
+    let code = if nz > 3 {
+        3
+    } else if nz > 1 {
+        2
+    } else {
+        u32::from(dc_nz)
+    };
+    (nz_coeffs << 2) | code
+}
+
+/// Reads the coefficients of a macroblock. True if there are none.
+fn parse_residuals(
+    dsp: &DecDsp,
+    proba: &Proba,
+    q: &QuantMatrix,
+    mb: &mut Mb,
+    left_mb: &mut Mb,
+    block: &mut MbData,
+    token_br: &mut BitReader<'_>,
+) -> bool {
+    let bands = &proba.bands;
+    block.y_coeffs = [0; 256];
+    block.uv_coeffs = [[0; 64]; 2];
+
+    let (first, ac_proba) = if !block.is_i4x4 {
+        // parse DC
+        let mut dc = [0_i16; 16];
+        let ctx = usize::from(mb.nz_dc + left_mb.nz_dc);
+        let nz = get_coeffs(token_br, &bands[1], ctx, q.y2_mat, 0, &mut dc);
+        mb.nz_dc = u8::from(nz > 0);
+        left_mb.nz_dc = mb.nz_dc;
+        if nz > 1 {
+            // more than just the DC -> perform the full transform
+            dsp.transform_wht(&dc, &mut block.y_coeffs);
+        } else {
+            // only DC is non-zero -> inlined simplified transform
+            let dc0 = ((i32::from(dc[0]) + 3) >> 3) as i16;
+            for dst in block.y_coeffs.as_chunks_mut::<16>().0 {
+                dst[0] = dc0;
+            }
+        }
+        (1, &bands[0])
+    } else {
+        (0, &bands[3])
+    };
+
+    let mut non_zero_y = 0;
+    let mut tnz = mb.nz & 0x0f;
+    let mut lnz = left_mb.nz & 0x0f;
+    for row in block.y_coeffs.as_chunks_mut::<64>().0 {
+        let mut l = lnz & 1;
+        let mut nz_coeffs = 0;
+        for dst in row.as_chunks_mut::<16>().0 {
+            let ctx = usize::from(l + (tnz & 1));
+            let nz = get_coeffs(token_br, ac_proba, ctx, q.y1_mat, first, dst);
+            l = u8::from(nz > first);
+            tnz = (tnz >> 1) | (l << 7);
+            nz_coeffs = nz_code_bits(nz_coeffs, nz, dst[0] != 0);
+        }
+        tnz >>= 4;
+        lnz = (lnz >> 1) | (l << 7);
+        non_zero_y = (non_zero_y << 8) | nz_coeffs;
+    }
+    let mut out_t_nz = tnz;
+    let mut out_l_nz = lnz >> 4;
+
+    let mut non_zero_uv = 0;
+    for (ch, plane) in [0, 2].into_iter().zip(&mut block.uv_coeffs) {
+        let mut nz_coeffs = 0;
+        let mut tnz = mb.nz >> (4 + ch);
+        let mut lnz = left_mb.nz >> (4 + ch);
+        for row in plane.as_chunks_mut::<32>().0 {
+            let mut l = lnz & 1;
+            for dst in row.as_chunks_mut::<16>().0 {
+                let ctx = usize::from(l + (tnz & 1));
+                let nz = get_coeffs(token_br, &bands[2], ctx, q.uv_mat, 0, dst);
+                l = u8::from(nz > 0);
+                tnz = (tnz >> 1) | (l << 3);
+                nz_coeffs = nz_code_bits(nz_coeffs, nz, dst[0] != 0);
+            }
+            tnz >>= 2;
+            lnz = (lnz >> 1) | (l << 5);
+        }
+        // Note: we don't really need the per-4x4 details for U/V blocks.
+        non_zero_uv |= nz_coeffs << (4 * ch);
+        out_t_nz |= (tnz << 4) << ch;
+        out_l_nz |= (lnz & 0xf0) << ch;
+    }
+    mb.nz = out_t_nz;
+    left_mb.nz = out_l_nz;
+
+    block.non_zero_y = non_zero_y;
+    block.non_zero_uv = non_zero_uv;
+
+    (non_zero_y | non_zero_uv) == 0 // will be used for further optimization
+}
+
+//------------------------------------------------------------------------------
+// Main loop
+
+/// Reads the coefficients of a macroblock, if it has any. Returns whether it
+/// has none.
+fn decode_mb(
+    dsp: &DecDsp,
+    headers: &Headers<'_>,
+    mb: &mut Mb,
+    left: &mut Mb,
+    block: &mut MbData,
+    token_br: &mut BitReader<'_>,
+) -> bool {
+    if !block.skip {
+        // The segment number is made of two bits.
+        let q = &headers.dqm[usize::from(block.segment & 3)];
+        parse_residuals(dsp, &headers.proba, q, mb, left, block, token_br)
+    } else {
+        left.nz = 0;
+        mb.nz = 0;
+        if !block.is_i4x4 {
+            left.nz_dc = 0;
+            mb.nz_dc = 0;
+        }
+        block.non_zero_y = 0;
+        block.non_zero_uv = 0;
+        true
+    }
+}
+
+/// Decodes the macroblocks and hands the rows to `sink` as they are finished.
+pub(super) fn parse_frame(
+    headers: Headers<'_>,
+    sink: &mut impl RowSink,
+) -> Result<(), DecodingError> {
+    let dsp = DecDsp::get();
+    let mb_w = usize::from(headers.width).div_ceil(16);
+    let mb_h = usize::from(headers.height).div_ceil(16);
+    // Partition 0 and the token partitions are read in turn.
+    let (mut br, mut parts) = (headers.br, headers.parts);
+
+    let segments = &headers.segment_hdr;
+    let mut context = IntraContext {
+        segments: segments.update_map.then_some(segments.probas),
+        intra_t: vec![[B_DC_PRED; 4]; mb_w],
+        intra_l: [B_DC_PRED; 4],
+    };
+    let mut mb_info = vec![Mb::default(); mb_w];
+    let mut mb_data = vec![MbData::EMPTY; mb_w];
+    let mut buffers = FrameBuffers::new(segments, &headers.filter_hdr, mb_w, mb_h);
+
+    for mb_y in 0..mb_h {
+        // Parse bitstream for this row.
+        context.intra_l = [B_DC_PRED; 4];
+        if !parse_intra_mode_row(&mut br, &headers.proba, &mut context, &mut mb_data) {
+            return Err(DecodingError::BitStreamError);
+        }
+        let token_br = &mut parts[mb_y & headers.num_parts_minus_one];
+        let mut left = Mb::default();
+        for (mb_x, (block, mb)) in mb_data.iter_mut().zip(&mut mb_info).enumerate() {
+            let skip = decode_mb(dsp, &headers, mb, &mut left, block, token_br);
+            if token_br.eof() {
+                return Err(DecodingError::BitStreamError);
+            }
+            buffers.store_filter_info(mb_x, block, skip);
+        }
+
+        // Reconstruct, filter and emit the row.
+        buffers.process_row(dsp, mb_y, &mb_data, sink);
+    }
+    Ok(())
+}
