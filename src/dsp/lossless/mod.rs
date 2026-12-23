@@ -19,7 +19,15 @@ use std::sync::OnceLock;
 
 use super::cpu::{self, CpuFeatures};
 
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+mod avx2;
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+mod neon;
 mod portable;
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+mod sse2;
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+mod sse41;
 #[cfg(test)]
 mod tests;
 
@@ -93,9 +101,114 @@ impl Kernels {
     };
 
     /// The fastest kernels for a CPU: `VP8LDspInit`.
-    fn select(_features: CpuFeatures) -> Kernels {
+    #[allow(unused_variables)]
+    fn select(features: CpuFeatures) -> Kernels {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        {
+            if features.avx2 {
+                return Kernels::AVX2;
+            }
+            if features.sse41 {
+                return Kernels::SSE41;
+            }
+            if features.sse2 {
+                return Kernels::SSE2;
+            }
+        }
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        if features.neon {
+            return Kernels::NEON;
+        }
         Kernels::PORTABLE
     }
+
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    const NEON: Kernels = Kernels {
+        predictors_add: [
+            neon::predictor_add0,
+            neon::predictor_add1,
+            neon::predictor_add2,
+            neon::predictor_add3,
+            neon::predictor_add4,
+            neon::predictor_add5,
+            neon::predictor_add6,
+            neon::predictor_add7,
+            neon::predictor_add8,
+            neon::predictor_add9,
+            neon::predictor_add10,
+            neon::predictor_add11,
+            neon::predictor_add12,
+            neon::predictor_add13,
+            neon::predictor_add0,
+            neon::predictor_add0,
+        ],
+        add_green_to_blue_and_red: neon::add_green_to_blue_and_red,
+        transform_color_inverse: neon::transform_color_inverse,
+        convert_bgra_to_rgb: neon::convert_bgra_to_rgb,
+        convert_bgra_to_rgba: neon::convert_bgra_to_rgba,
+        extract_green: neon::extract_green,
+    };
+
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    const SSE2: Kernels = Kernels {
+        predictors_add: [
+            sse2::predictor_add0,
+            sse2::predictor_add1,
+            sse2::predictor_add2,
+            sse2::predictor_add3,
+            sse2::predictor_add4,
+            sse2::predictor_add5,
+            sse2::predictor_add6,
+            sse2::predictor_add7,
+            sse2::predictor_add8,
+            sse2::predictor_add9,
+            sse2::predictor_add10,
+            sse2::predictor_add11,
+            sse2::predictor_add12,
+            sse2::predictor_add13,
+            sse2::predictor_add0,
+            sse2::predictor_add0,
+        ],
+        add_green_to_blue_and_red: sse2::add_green_to_blue_and_red,
+        transform_color_inverse: sse2::transform_color_inverse,
+        convert_bgra_to_rgb: sse2::convert_bgra_to_rgb,
+        convert_bgra_to_rgba: sse2::convert_bgra_to_rgba,
+        extract_green: sse2::extract_green,
+    };
+
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    const SSE41: Kernels = Kernels {
+        transform_color_inverse: sse41::transform_color_inverse,
+        convert_bgra_to_rgb: sse41::convert_bgra_to_rgb,
+        ..Kernels::SSE2
+    };
+
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    const AVX2: Kernels = Kernels {
+        predictors_add: [
+            avx2::predictor_add0,
+            avx2::predictor_add1,
+            avx2::predictor_add2,
+            avx2::predictor_add3,
+            avx2::predictor_add4,
+            sse2::predictor_add5,
+            sse2::predictor_add6,
+            sse2::predictor_add7,
+            avx2::predictor_add8,
+            avx2::predictor_add9,
+            avx2::predictor_add10,
+            avx2::predictor_add11,
+            avx2::predictor_add12,
+            sse2::predictor_add13,
+            avx2::predictor_add0,
+            avx2::predictor_add0,
+        ],
+        add_green_to_blue_and_red: avx2::add_green_to_blue_and_red,
+        transform_color_inverse: avx2::transform_color_inverse,
+        convert_bgra_to_rgb: sse41::convert_bgra_to_rgb,
+        convert_bgra_to_rgba: avx2::convert_bgra_to_rgba,
+        extract_green: sse2::extract_green,
+    };
 }
 
 /// The kernels for the running CPU.

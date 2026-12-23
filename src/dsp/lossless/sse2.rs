@@ -1,0 +1,582 @@
+// Ported from libwebp 1.6.0 (4fa2191): src/dsp/lossless_sse2.c, with
+// VP8PlanarTo24b_SSE2 and VP8L32bToPlanar_SSE2 from src/dsp/common_sse2.h and
+// ExtractGreen_SSE2 from src/dsp/alpha_processing_sse2.c.
+//
+// Copyright 2014 Google Inc. All Rights Reserved.
+// SPDX-License-Identifier: BSD-3-Clause
+// The licence is in LICENSE-BSD-3-Clause and the patent grant in PATENTS, at
+// the root of this crate.
+//
+// Changes from the original: translated to Rust; only the kernels the decoder
+// calls are here; predictors 5 to 7 and 13 keep the left pixel in a register;
+// the conversion to RGBA does four pixels at a time, not eight.
+
+//! SSE2 kernels. Each does blocks of pixels and leaves the rest of the row to
+//! the portable version.
+
+#[cfg(target_arch = "x86")]
+use std::arch::x86::*;
+#[cfg(target_arch = "x86_64")]
+use std::arch::x86_64::*;
+
+use super::Multipliers;
+use super::portable::{self, ARGB_BLACK};
+
+/// Four pixels.
+///
+/// # Safety
+///
+/// `p[..4]` is readable.
+#[inline]
+#[target_feature(enable = "sse2")]
+unsafe fn load(p: *const u32) -> __m128i {
+    // SAFETY: the caller vouches for the 16 bytes; the load takes any
+    // alignment.
+    unsafe { _mm_loadu_si128(p.cast()) }
+}
+
+/// # Safety
+///
+/// `p[..4]` is writable.
+#[inline]
+#[target_feature(enable = "sse2")]
+unsafe fn store(p: *mut u32, v: __m128i) {
+    // SAFETY: the caller vouches for the 16 bytes; the store takes any
+    // alignment.
+    unsafe { _mm_storeu_si128(p.cast(), v) }
+}
+
+/// One pixel in the low lane, the others zero.
+///
+/// # Safety
+///
+/// `p` is readable.
+#[inline]
+#[target_feature(enable = "sse2")]
+unsafe fn load1(p: *const u32) -> __m128i {
+    // SAFETY: the caller vouches for the pixel.
+    _mm_cvtsi32_si128(unsafe { *p } as i32)
+}
+
+/// The pixel in the low lane.
+#[inline]
+#[target_feature(enable = "sse2")]
+fn low_pixel(v: __m128i) -> u32 {
+    _mm_cvtsi128_si32(v) as u32
+}
+
+/// The average of each byte, rounded down.
+#[inline]
+#[target_feature(enable = "sse2")]
+fn average2(a0: __m128i, a1: __m128i) -> __m128i {
+    // (a + b) >> 1 = ((a + b + 1) >> 1) - ((a ^ b) & 1)
+    let ones = _mm_set1_epi8(1);
+    let avg1 = _mm_avg_epu8(a0, a1);
+    let one = _mm_and_si128(_mm_xor_si128(a0, a1), ones);
+    _mm_sub_epi8(avg1, one)
+}
+
+/// Of the low pixels.
+#[inline]
+#[target_feature(enable = "sse2")]
+fn clamped_add_subtract_half(c0: __m128i, c1: __m128i, c2: __m128i) -> __m128i {
+    let zero = _mm_setzero_si128();
+    let c0 = _mm_unpacklo_epi8(c0, zero);
+    let c1 = _mm_unpacklo_epi8(c1, zero);
+    let b0 = _mm_unpacklo_epi8(c2, zero);
+    let avg = _mm_add_epi16(c1, c0);
+    let a0 = _mm_srli_epi16::<1>(avg);
+    let a1 = _mm_sub_epi16(a0, b0);
+    let bgta = _mm_cmpgt_epi16(b0, a0);
+    let a2 = _mm_sub_epi16(a1, bgta);
+    let a3 = _mm_srai_epi16::<1>(a2);
+    let a4 = _mm_add_epi16(a0, a3);
+    _mm_packus_epi16(a4, a4)
+}
+
+/// Defines a `PredictorAdd` whose prediction does not depend on the pixels it
+/// writes, from the four predictions for the pixels at `$top`.
+macro_rules! predictor_from_top {
+    ($($(#[$doc:meta])* $name:ident: |$top:ident| $prediction:expr;)*) => {$(
+        $(#[$doc])*
+        ///
+        /// # Safety
+        ///
+        /// As for [`super::PredictorAdd`].
+        #[target_feature(enable = "sse2")]
+        pub(super) unsafe fn $name(
+            input: *const u32,
+            upper: *const u32,
+            num_pixels: usize,
+            out: *mut u32,
+        ) {
+            let mut i = 0;
+            // SAFETY: a block is pixels `i..i + 4` with `i + 4 <= num_pixels`,
+            // so it reads no further than `upper[-1..=num_pixels]` and
+            // `input[..num_pixels]`, and writes inside `out[..num_pixels]`.
+            // The portable version gets the ranges that are left.
+            unsafe {
+                while i + 4 <= num_pixels {
+                    let src = load(input.add(i));
+                    let $top = upper.add(i);
+                    store(out.add(i), _mm_add_epi8(src, $prediction));
+                    i += 4;
+                }
+                portable::$name(input.add(i), upper.add(i), num_pixels - i, out.add(i));
+            }
+        }
+    )*};
+}
+
+predictor_from_top! {
+    /// Predictor2: top.
+    predictor_add2: |top| load(top);
+    /// Predictor3: top-right.
+    predictor_add3: |top| load(top.add(1));
+    /// Predictor4: top-left.
+    predictor_add4: |top| load(top.sub(1));
+    /// Predictor8: average TL T.
+    predictor_add8: |top| average2(load(top), load(top.sub(1)));
+    /// Predictor9: average T TR.
+    predictor_add9: |top| average2(load(top), load(top.add(1)));
+}
+
+/// Predictor0: opaque black.
+///
+/// # Safety
+///
+/// As for [`super::PredictorAdd`].
+#[target_feature(enable = "sse2")]
+pub(super) unsafe fn predictor_add0(
+    input: *const u32,
+    upper: *const u32,
+    num_pixels: usize,
+    out: *mut u32,
+) {
+    let black = _mm_set1_epi32(ARGB_BLACK as i32);
+    let mut i = 0;
+    // SAFETY: a block is pixels `i..i + 4` with `i + 4 <= num_pixels`, inside
+    // `input[..num_pixels]` and `out[..num_pixels]`. The portable version gets
+    // the ranges that are left.
+    unsafe {
+        while i + 4 <= num_pixels {
+            store(out.add(i), _mm_add_epi8(load(input.add(i)), black));
+            i += 4;
+        }
+        portable::predictor_add0(input.add(i), upper.add(i), num_pixels - i, out.add(i));
+    }
+}
+
+/// Predictor1: left.
+///
+/// # Safety
+///
+/// As for [`super::PredictorAdd`].
+#[target_feature(enable = "sse2")]
+pub(super) unsafe fn predictor_add1(
+    input: *const u32,
+    upper: *const u32,
+    num_pixels: usize,
+    out: *mut u32,
+) {
+    let mut i = 0;
+    // SAFETY: `out[-1]` is readable. A block is pixels `i..i + 4` with
+    // `i + 4 <= num_pixels`, inside `input[..num_pixels]` and
+    // `out[..num_pixels]`. The portable version gets the ranges that are left.
+    unsafe {
+        let mut prev = _mm_set1_epi32(*out.sub(1) as i32);
+        while i + 4 <= num_pixels {
+            // a | b | c | d
+            let src = load(input.add(i));
+            // 0 | a | b | c
+            let shift0 = _mm_slli_si128::<4>(src);
+            // a | a + b | b + c | c + d
+            let sum0 = _mm_add_epi8(src, shift0);
+            // 0 | 0 | a | a + b
+            let shift1 = _mm_slli_si128::<8>(sum0);
+            // a | a + b | a + b + c | a + b + c + d
+            let sum1 = _mm_add_epi8(sum0, shift1);
+            let res = _mm_add_epi8(sum1, prev);
+            store(out.add(i), res);
+            // Replicate the last output on the four lanes.
+            prev = _mm_shuffle_epi32::<0xff>(res);
+            i += 4;
+        }
+        portable::predictor_add1(input.add(i), upper.add(i), num_pixels - i, out.add(i));
+    }
+}
+
+/// Defines a `PredictorAdd` that takes one pixel at a time: averages round, so
+/// they cannot be accumulated in parallel.
+macro_rules! generate_predictor_add {
+    ($($(#[$doc:meta])* $name:ident: |$left:ident, $top:ident| $prediction:expr;)*) => {$(
+        $(#[$doc])*
+        ///
+        /// # Safety
+        ///
+        /// As for [`super::PredictorAdd`].
+        #[target_feature(enable = "sse2")]
+        pub(super) unsafe fn $name(
+            input: *const u32,
+            upper: *const u32,
+            num_pixels: usize,
+            out: *mut u32,
+        ) {
+            // SAFETY: the caller makes `out[-1]`, `upper[-1..=num_pixels]` and
+            // `input[..num_pixels]` readable and `out[..num_pixels]` writable;
+            // `x < num_pixels`.
+            unsafe {
+                let mut $left = load1(out.sub(1));
+                for x in 0..num_pixels {
+                    let $top = upper.add(x);
+                    $left = _mm_add_epi8($prediction, load1(input.add(x)));
+                    *out.add(x) = low_pixel($left);
+                }
+            }
+        }
+    )*};
+}
+
+generate_predictor_add! {
+    /// Predictor5: average(average(left, TR), T).
+    predictor_add5: |left, top| average2(average2(left, load1(top.add(1))), load1(top));
+    /// Predictor6: average(left, TL).
+    predictor_add6: |left, top| average2(left, load1(top.sub(1)));
+    /// Predictor7: average(left, T).
+    predictor_add7: |left, top| average2(left, load1(top));
+    /// Predictor13: ClampedAddSubtractHalf.
+    predictor_add13: |left, top|
+        clamped_add_subtract_half(left, load1(top), load1(top.sub(1)));
+}
+
+/// Predictor10: average of (average of (L,TL), average of (T, TR)).
+///
+/// # Safety
+///
+/// As for [`super::PredictorAdd`].
+#[target_feature(enable = "sse2")]
+pub(super) unsafe fn predictor_add10(
+    input: *const u32,
+    upper: *const u32,
+    num_pixels: usize,
+    out: *mut u32,
+) {
+    let mut i = 0;
+    // SAFETY: `out[-1]` is readable. A block is pixels `i..i + 4` with
+    // `i + 4 <= num_pixels`, so it reads no further than
+    // `upper[-1..=num_pixels]` and `input[..num_pixels]`, and writes inside
+    // `out[..num_pixels]`. The portable version gets the ranges that are left.
+    unsafe {
+        let mut l = load1(out.sub(1));
+        while i + 4 <= num_pixels {
+            let mut src = load(input.add(i));
+            let mut tl = load(upper.add(i).sub(1));
+            let mut avg_ttr = average2(load(upper.add(i)), load(upper.add(i + 1)));
+            for j in 0..4 {
+                let avg = average2(avg_ttr, average2(l, tl));
+                l = _mm_add_epi8(avg, src);
+                *out.add(i + j) = low_pixel(l);
+                // Shift the precomputed values for the next pixel.
+                avg_ttr = _mm_srli_si128::<4>(avg_ttr);
+                tl = _mm_srli_si128::<4>(tl);
+                src = _mm_srli_si128::<4>(src);
+            }
+            i += 4;
+        }
+        portable::predictor_add10(input.add(i), upper.add(i), num_pixels - i, out.add(i));
+    }
+}
+
+/// Predictor11: select.
+///
+/// # Safety
+///
+/// As for [`super::PredictorAdd`].
+#[target_feature(enable = "sse2")]
+pub(super) unsafe fn predictor_add11(
+    input: *const u32,
+    upper: *const u32,
+    num_pixels: usize,
+    out: *mut u32,
+) {
+    let mut i = 0;
+    // SAFETY: as for `predictor_add10`.
+    unsafe {
+        let mut l = load1(out.sub(1));
+        while i + 4 <= num_pixels {
+            let mut t = load(upper.add(i));
+            let mut tl = load(upper.add(i).sub(1));
+            let mut src = load(input.add(i));
+            // Any value will do in the upper 32 bits provided it is the same
+            // on both sides, so that their sum of absolute differences is
+            // zero. Here it is T.
+            let s_lo = _mm_sad_epu8(_mm_unpacklo_epi32(t, t), _mm_unpacklo_epi32(tl, t));
+            let s_hi = _mm_sad_epu8(_mm_unpackhi_epi32(t, t), _mm_unpackhi_epi32(tl, t));
+            // pa = sum |T-TL|
+            let mut pa = _mm_packs_epi32(s_lo, s_hi);
+            for j in 0..4 {
+                // pb = sum |L-TL|
+                let pb = _mm_sad_epu8(_mm_unpacklo_epi32(l, t), _mm_unpacklo_epi32(tl, t));
+                let mask = _mm_cmpgt_epi32(pb, pa);
+                let pred = _mm_or_si128(_mm_and_si128(mask, l), _mm_andnot_si128(mask, t));
+                l = _mm_add_epi8(src, pred);
+                *out.add(i + j) = low_pixel(l);
+                // Shift the precomputed values for the next pixel.
+                t = _mm_srli_si128::<4>(t);
+                tl = _mm_srli_si128::<4>(tl);
+                src = _mm_srli_si128::<4>(src);
+                pa = _mm_srli_si128::<4>(pa);
+            }
+            i += 4;
+        }
+        portable::predictor_add11(input.add(i), upper.add(i), num_pixels - i, out.add(i));
+    }
+}
+
+/// Predictor12: ClampedAddSubtractFull.
+///
+/// # Safety
+///
+/// As for [`super::PredictorAdd`].
+#[target_feature(enable = "sse2")]
+pub(super) unsafe fn predictor_add12(
+    input: *const u32,
+    upper: *const u32,
+    num_pixels: usize,
+    out: *mut u32,
+) {
+    let zero = _mm_setzero_si128();
+    let mut i = 0;
+    // SAFETY: as for `predictor_add10`.
+    unsafe {
+        let mut l = _mm_unpacklo_epi8(load1(out.sub(1)), zero);
+        while i + 4 <= num_pixels {
+            let mut src = load(input.add(i));
+            let t = load(upper.add(i));
+            let tl = load(upper.add(i).sub(1));
+            let diff_lo = _mm_sub_epi16(_mm_unpacklo_epi8(t, zero), _mm_unpacklo_epi8(tl, zero));
+            let diff_hi = _mm_sub_epi16(_mm_unpackhi_epi8(t, zero), _mm_unpackhi_epi8(tl, zero));
+            let diffs = [
+                diff_lo,
+                _mm_srli_si128::<8>(diff_lo),
+                diff_hi,
+                _mm_srli_si128::<8>(diff_hi),
+            ];
+            for (j, diff) in diffs.into_iter().enumerate() {
+                let all = _mm_add_epi16(l, diff);
+                let res = _mm_add_epi8(src, _mm_packus_epi16(all, all));
+                *out.add(i + j) = low_pixel(res);
+                l = _mm_unpacklo_epi8(res, zero);
+                src = _mm_srli_si128::<4>(src);
+            }
+            i += 4;
+        }
+        portable::predictor_add12(input.add(i), upper.add(i), num_pixels - i, out.add(i));
+    }
+}
+
+/// # Safety
+///
+/// As for [`super::AddGreen`].
+#[target_feature(enable = "sse2")]
+pub(super) unsafe fn add_green_to_blue_and_red(src: *const u32, num_pixels: usize, dst: *mut u32) {
+    let mut i = 0;
+    // SAFETY: a block is pixels `i..i + 4` with `i + 4 <= num_pixels`, inside
+    // both ranges, and the portable version gets what is left.
+    unsafe {
+        while i + 4 <= num_pixels {
+            let input = load(src.add(i)); // argb
+            let a = _mm_srli_epi16::<8>(input); // 0 a 0 g
+            let b = _mm_shufflelo_epi16::<0xa0>(a);
+            let c = _mm_shufflehi_epi16::<0xa0>(b); // 0g0g
+            store(dst.add(i), _mm_add_epi8(input, c));
+            i += 4;
+        }
+        portable::add_green_to_blue_and_red(src.add(i), num_pixels - i, dst.add(i));
+    }
+}
+
+/// A multiplier sign-extended and shifted left by 8 - 5, so that the high half
+/// of its product with a component in the high byte is the colour delta.
+#[inline(always)]
+pub(super) fn cst(x: i8) -> i32 {
+    i32::from(x) << 3
+}
+
+/// # Safety
+///
+/// As for [`super::TransformColorInverse`].
+#[target_feature(enable = "sse2")]
+pub(super) unsafe fn transform_color_inverse(
+    m: Multipliers,
+    src: *const u32,
+    num_pixels: usize,
+    dst: *mut u32,
+) {
+    let mults_rb = _mm_set1_epi32((cst(m.green_to_red) << 16) | (cst(m.green_to_blue) & 0xffff));
+    let mults_b2 = _mm_set1_epi32(cst(m.red_to_blue) << 16);
+    let mask_ag = _mm_set1_epi32(0xff00_ff00_u32 as i32); // alpha-green masks
+    let mut i = 0;
+    // SAFETY: a block is pixels `i..i + 4` with `i + 4 <= num_pixels`, inside
+    // both ranges, and the portable version gets what is left.
+    unsafe {
+        while i + 4 <= num_pixels {
+            let input = load(src.add(i)); // argb
+            let a = _mm_and_si128(input, mask_ag); // a   0   g   0
+            let b = _mm_shufflelo_epi16::<0xa0>(a);
+            let c = _mm_shufflehi_epi16::<0xa0>(b); // g0g0
+            let d = _mm_mulhi_epi16(c, mults_rb); // x dr  x db1
+            let e = _mm_add_epi8(input, d); // x r'  x   b'
+            let f = _mm_slli_epi16::<8>(e); // r' 0   b' 0
+            let g = _mm_mulhi_epi16(f, mults_b2); // x db2  0  0
+            let h = _mm_srli_epi32::<8>(g); // 0  x db2  0
+            let i_ = _mm_add_epi8(h, f); // r' x  b'' 0
+            let j = _mm_srli_epi16::<8>(i_); // 0  r'  0  b''
+            store(dst.add(i), _mm_or_si128(j, a));
+            i += 4;
+        }
+        portable::transform_color_inverse(m, src.add(i), num_pixels - i, dst.add(i));
+    }
+}
+
+/// Splits four registers of BGRA pixels into red, green and blue.
+#[inline]
+#[target_feature(enable = "sse2")]
+fn split_32b_to_planar(v: [__m128i; 4]) -> [__m128i; 3] {
+    // Column-wise transpose.
+    let a0 = _mm_unpacklo_epi8(v[0], v[1]);
+    let a1 = _mm_unpackhi_epi8(v[0], v[1]);
+    let a2 = _mm_unpacklo_epi8(v[2], v[3]);
+    let a3 = _mm_unpackhi_epi8(v[2], v[3]);
+    let b0 = _mm_unpacklo_epi8(a0, a1);
+    let b1 = _mm_unpackhi_epi8(a0, a1);
+    let b2 = _mm_unpacklo_epi8(a2, a3);
+    let b3 = _mm_unpackhi_epi8(a2, a3);
+    // c0 = g7 g6 ... g1 g0 | b7 b6 ... b1 b0
+    // c1 = a7 a6 ... a1 a0 | r7 r6 ... r1 r0
+    let c0 = _mm_unpacklo_epi8(b0, b1);
+    let c1 = _mm_unpackhi_epi8(b0, b1);
+    let c2 = _mm_unpacklo_epi8(b2, b3);
+    let c3 = _mm_unpackhi_epi8(b2, b3);
+    // Gather the channels.
+    [
+        _mm_unpacklo_epi64(c1, c3),
+        _mm_unpackhi_epi64(c0, c2),
+        _mm_unpacklo_epi64(c0, c2),
+    ]
+}
+
+/// Moves the even bytes to the first half and the odd ones to the second.
+#[inline]
+#[target_feature(enable = "sse2")]
+fn planar_to_24b_helper(v: [__m128i; 6]) -> [__m128i; 6] {
+    let mask = _mm_set1_epi16(0x00ff);
+    [
+        _mm_packus_epi16(_mm_and_si128(v[0], mask), _mm_and_si128(v[1], mask)),
+        _mm_packus_epi16(_mm_and_si128(v[2], mask), _mm_and_si128(v[3], mask)),
+        _mm_packus_epi16(_mm_and_si128(v[4], mask), _mm_and_si128(v[5], mask)),
+        _mm_packus_epi16(_mm_srli_epi16::<8>(v[0]), _mm_srli_epi16::<8>(v[1])),
+        _mm_packus_epi16(_mm_srli_epi16::<8>(v[2]), _mm_srli_epi16::<8>(v[3])),
+        _mm_packus_epi16(_mm_srli_epi16::<8>(v[4]), _mm_srli_epi16::<8>(v[5])),
+    ]
+}
+
+/// Packs `rrrr... rrrr... gggg... gggg... bbbb... bbbb...` as `rgbrgb...`.
+///
+/// Five rounds of taking every other byte put each one 32 places apart next to
+/// each other.
+#[inline]
+#[target_feature(enable = "sse2")]
+fn planar_to_24b(v: [__m128i; 6]) -> [__m128i; 6] {
+    let v = planar_to_24b_helper(v);
+    let v = planar_to_24b_helper(v);
+    let v = planar_to_24b_helper(v);
+    let v = planar_to_24b_helper(v);
+    planar_to_24b_helper(v)
+}
+
+/// # Safety
+///
+/// As for [`super::Convert`], with three bytes per pixel.
+#[target_feature(enable = "sse2")]
+pub(super) unsafe fn convert_bgra_to_rgb(src: *const u32, num_pixels: usize, dst: *mut u8) {
+    let mut i = 0;
+    // SAFETY: a block is pixels `i..i + 32` with `i + 32 <= num_pixels`: eight
+    // registers of `src` and six of `dst`, inside both ranges. The portable
+    // version gets what is left.
+    unsafe {
+        while i + 32 <= num_pixels {
+            let four = |at: usize| {
+                [
+                    _mm_loadu_si128(src.add(at).cast()),
+                    _mm_loadu_si128(src.add(at + 4).cast()),
+                    _mm_loadu_si128(src.add(at + 8).cast()),
+                    _mm_loadu_si128(src.add(at + 12).cast()),
+                ]
+            };
+            let [r0, g0, b0] = split_32b_to_planar(four(i));
+            let [r1, g1, b1] = split_32b_to_planar(four(i + 16));
+            let packed = planar_to_24b([r0, r1, g0, g1, b0, b1]);
+            for (j, v) in packed.into_iter().enumerate() {
+                _mm_storeu_si128(dst.add(3 * i + 16 * j).cast(), v);
+            }
+            i += 32;
+        }
+        portable::convert_bgra_to_rgb(src.add(i), num_pixels - i, dst.add(3 * i));
+    }
+}
+
+/// # Safety
+///
+/// As for [`super::Convert`], with four bytes per pixel.
+#[target_feature(enable = "sse2")]
+pub(super) unsafe fn convert_bgra_to_rgba(src: *const u32, num_pixels: usize, dst: *mut u8) {
+    let red_blue_mask = _mm_set1_epi32(0x00ff_00ff);
+    let mut i = 0;
+    // SAFETY: a block is pixels `i..i + 4` with `i + 4 <= num_pixels`: 16
+    // bytes of both ranges. The portable version gets what is left.
+    unsafe {
+        while i + 4 <= num_pixels {
+            let a = load(src.add(i));
+            let b = _mm_and_si128(a, red_blue_mask); // R 0 B 0
+            let c = _mm_andnot_si128(red_blue_mask, a); // 0 G 0 A
+            let d = _mm_shufflelo_epi16::<0xb1>(b);
+            let e = _mm_shufflehi_epi16::<0xb1>(d);
+            _mm_storeu_si128(dst.add(4 * i).cast(), _mm_or_si128(e, c));
+            i += 4;
+        }
+        portable::convert_bgra_to_rgba(src.add(i), num_pixels - i, dst.add(4 * i));
+    }
+}
+
+/// # Safety
+///
+/// As for [`super::Convert`], with one byte per pixel.
+// LANE-SEAM: duplicates src/dsp/picture (WebPExtractGreen).
+#[target_feature(enable = "sse2")]
+pub(super) unsafe fn extract_green(argb: *const u32, size: usize, alpha: *mut u8) {
+    let mask = _mm_set1_epi32(0xff);
+    let mut i = 0;
+    // SAFETY: a block is 16 or 8 pixels from `i` that end at or before `size`:
+    // as many registers of `argb`, and as many bytes of `alpha` as pixels. The
+    // portable version gets what is left.
+    unsafe {
+        while i + 16 <= size {
+            let c0 = _mm_and_si128(_mm_srli_epi32::<8>(load(argb.add(i))), mask);
+            let c1 = _mm_and_si128(_mm_srli_epi32::<8>(load(argb.add(i + 4))), mask);
+            let c2 = _mm_and_si128(_mm_srli_epi32::<8>(load(argb.add(i + 8))), mask);
+            let c3 = _mm_and_si128(_mm_srli_epi32::<8>(load(argb.add(i + 12))), mask);
+            let e = _mm_packus_epi16(_mm_packs_epi32(c0, c1), _mm_packs_epi32(c2, c3));
+            _mm_storeu_si128(alpha.add(i).cast(), e);
+            i += 16;
+        }
+        if i + 8 <= size {
+            let c0 = _mm_and_si128(_mm_srli_epi32::<8>(load(argb.add(i))), mask);
+            let c1 = _mm_and_si128(_mm_srli_epi32::<8>(load(argb.add(i + 4))), mask);
+            let d = _mm_packs_epi32(c0, c1);
+            _mm_storel_epi64(alpha.add(i).cast(), _mm_packus_epi16(d, d));
+            i += 8;
+        }
+        portable::extract_green(argb.add(i), size - i, alpha.add(i));
+    }
+}

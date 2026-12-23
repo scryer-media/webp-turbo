@@ -1,0 +1,486 @@
+// Ported from libwebp 1.6.0 (4fa2191): src/dsp/lossless_neon.c and
+// ExtractGreen_NEON from src/dsp/alpha_processing_neon.c.
+//
+// Copyright 2014 Google Inc. All Rights Reserved.
+// SPDX-License-Identifier: BSD-3-Clause
+// The licence is in LICENSE-BSD-3-Clause and the patent grant in PATENTS, at
+// the root of this crate.
+//
+// Changes from the original: translated to Rust; AArch64 only, so the green
+// shuffles are always one table lookup; only the kernels the decoder calls are
+// here.
+
+//! NEON kernels. Each does blocks of 4 or 16 pixels and leaves the rest of the
+//! row to the portable version.
+
+use std::arch::aarch64::*;
+
+use super::Multipliers;
+use super::portable::{self, ARGB_BLACK};
+
+/// Four pixels as bytes.
+///
+/// # Safety
+///
+/// `p[..4]` is readable.
+#[inline]
+#[target_feature(enable = "neon")]
+unsafe fn load(p: *const u32) -> uint8x16_t {
+    // SAFETY: the caller vouches for the 16 bytes, and no alignment beyond
+    // that of `u32` is needed.
+    vreinterpretq_u8_u32(unsafe { vld1q_u32(p) })
+}
+
+/// # Safety
+///
+/// `p[..4]` is writable.
+#[inline]
+#[target_feature(enable = "neon")]
+unsafe fn store(p: *mut u32, v: uint8x16_t) {
+    // SAFETY: the caller vouches for the 16 bytes.
+    unsafe { vst1q_u32(p, vreinterpretq_u32_u8(v)) }
+}
+
+/// One pixel in all four lanes.
+#[inline]
+#[target_feature(enable = "neon")]
+fn splat(pixel: u32) -> uint8x16_t {
+    vreinterpretq_u8_u32(vdupq_n_u32(pixel))
+}
+
+/// D|C|B|A -> C|B|A|D
+#[inline]
+#[target_feature(enable = "neon")]
+fn rotate32_left(l: uint8x16_t) -> uint8x16_t {
+    vextq_u8::<12>(l, l)
+}
+
+/// Defines a `PredictorAdd` whose prediction does not depend on the pixels it
+/// writes, from the four predictions for the pixels at `$top`.
+macro_rules! predictor_from_top {
+    ($($(#[$doc:meta])* $name:ident: |$top:ident| $prediction:expr;)*) => {$(
+        $(#[$doc])*
+        ///
+        /// # Safety
+        ///
+        /// As for [`super::PredictorAdd`].
+        #[target_feature(enable = "neon")]
+        pub(super) unsafe fn $name(
+            input: *const u32,
+            upper: *const u32,
+            num_pixels: usize,
+            out: *mut u32,
+        ) {
+            let mut i = 0;
+            // SAFETY: a block is pixels `i..i + 4` with `i + 4 <= num_pixels`,
+            // so it reads no further than `upper[-1..=num_pixels]` and
+            // `input[..num_pixels]`, and writes inside `out[..num_pixels]`.
+            // The portable version gets the ranges that are left.
+            unsafe {
+                while i + 4 <= num_pixels {
+                    let src = load(input.add(i));
+                    let $top = upper.add(i);
+                    store(out.add(i), vaddq_u8(src, $prediction));
+                    i += 4;
+                }
+                portable::$name(input.add(i), upper.add(i), num_pixels - i, out.add(i));
+            }
+        }
+    )*};
+}
+
+predictor_from_top! {
+    /// Predictor2: top.
+    predictor_add2: |top| load(top);
+    /// Predictor3: top-right.
+    predictor_add3: |top| load(top.add(1));
+    /// Predictor4: top-left.
+    predictor_add4: |top| load(top.sub(1));
+    /// Predictor8: average TL T.
+    predictor_add8: |top| vhaddq_u8(load(top), load(top.sub(1)));
+    /// Predictor9: average T TR.
+    predictor_add9: |top| vhaddq_u8(load(top), load(top.add(1)));
+}
+
+/// Predictor0: opaque black.
+///
+/// # Safety
+///
+/// As for [`super::PredictorAdd`].
+#[target_feature(enable = "neon")]
+pub(super) unsafe fn predictor_add0(
+    input: *const u32,
+    upper: *const u32,
+    num_pixels: usize,
+    out: *mut u32,
+) {
+    let black = splat(ARGB_BLACK);
+    let mut i = 0;
+    // SAFETY: a block is pixels `i..i + 4` with `i + 4 <= num_pixels`, inside
+    // `input[..num_pixels]` and `out[..num_pixels]`. The portable version gets
+    // the ranges that are left.
+    unsafe {
+        while i + 4 <= num_pixels {
+            store(out.add(i), vaddq_u8(load(input.add(i)), black));
+            i += 4;
+        }
+        portable::predictor_add0(input.add(i), upper.add(i), num_pixels - i, out.add(i));
+    }
+}
+
+/// Predictor1: left.
+///
+/// # Safety
+///
+/// As for [`super::PredictorAdd`].
+#[target_feature(enable = "neon")]
+pub(super) unsafe fn predictor_add1(
+    input: *const u32,
+    upper: *const u32,
+    num_pixels: usize,
+    out: *mut u32,
+) {
+    let zero = splat(0);
+    let mut i = 0;
+    // SAFETY: a block is pixels `i..i + 4` with `i + 4 <= num_pixels`, inside
+    // `input[..num_pixels]` and `out[..num_pixels]`; `out[i - 1]` is `out[-1]`
+    // or a pixel already written. The portable version gets the ranges that
+    // are left.
+    unsafe {
+        while i + 4 <= num_pixels {
+            // a | b | c | d
+            let src = load(input.add(i));
+            // 0 | a | b | c
+            let shift0 = vextq_u8::<12>(zero, src);
+            // a | a + b | b + c | c + d
+            let sum0 = vaddq_u8(src, shift0);
+            // 0 | 0 | a | a + b
+            let shift1 = vextq_u8::<8>(zero, sum0);
+            // a | a + b | a + b + c | a + b + c + d
+            let sum1 = vaddq_u8(sum0, shift1);
+            let prev = splat(*out.add(i).sub(1));
+            store(out.add(i), vaddq_u8(sum1, prev));
+            i += 4;
+        }
+        portable::predictor_add1(input.add(i), upper.add(i), num_pixels - i, out.add(i));
+    }
+}
+
+/// Defines a `PredictorAdd` that needs the pixel to the left, so goes one
+/// pixel at a time. `$setup` runs once per block and declares what `$res`
+/// uses. `$res` gives the output for all four lanes, of which one is kept.
+macro_rules! predictor_from_left {
+    ($($(#[$doc:meta])* $name:ident:
+        |$left:ident, $top:ident, $src:ident| { $($setup:stmt;)* } $res:expr;)*) => {$(
+        $(#[$doc])*
+        ///
+        /// # Safety
+        ///
+        /// As for [`super::PredictorAdd`].
+        #[target_feature(enable = "neon")]
+        pub(super) unsafe fn $name(
+            input: *const u32,
+            upper: *const u32,
+            num_pixels: usize,
+            out: *mut u32,
+        ) {
+            let mut i = 0;
+            // SAFETY: `out[-1]` is readable. A block is pixels `i..i + 4` with
+            // `i + 4 <= num_pixels`, so it reads no further than
+            // `upper[-1..=num_pixels]` and `input[..num_pixels]`, and writes
+            // inside `out[..num_pixels]`. The portable version gets the ranges
+            // that are left.
+            unsafe {
+                let mut $left = splat(*out.sub(1));
+                while i + 4 <= num_pixels {
+                    let $src = load(input.add(i));
+                    let $top = upper.add(i);
+                    $($setup)*
+                    predictor_from_left!(@lanes $left, out.add(i), $res, 0 1 2 3);
+                    i += 4;
+                }
+                portable::$name(input.add(i), upper.add(i), num_pixels - i, out.add(i));
+            }
+        }
+    )*};
+    (@lanes $left:ident, $out:expr, $res:expr, $($lane:literal)*) => {$(
+        let res: uint8x16_t = $res;
+        vst1q_lane_u32::<$lane>($out.add($lane), vreinterpretq_u32_u8(res));
+        $left = rotate32_left(res);
+    )*};
+}
+
+predictor_from_left! {
+    /// Predictor5: average(average(left, TR), T).
+    predictor_add5: |l, top, src| {
+        let t = load(top);
+        let tr = load(top.add(1));
+    } vaddq_u8(vhaddq_u8(vhaddq_u8(l, tr), t), src);
+    /// Predictor6: average(left, TL).
+    predictor_add6: |l, top, src| {
+        let tl = load(top.sub(1));
+    } vaddq_u8(vhaddq_u8(l, tl), src);
+    /// Predictor7: average(left, T).
+    predictor_add7: |l, top, src| {
+        let t = load(top);
+    } vaddq_u8(vhaddq_u8(l, t), src);
+    /// Predictor10: average of (average of (L,TL), average of (T, TR)).
+    predictor_add10: |l, top, src| {
+        let tl = load(top.sub(1));
+        let avg_ttr = vhaddq_u8(load(top), load(top.add(1)));
+    } vaddq_u8(vhaddq_u8(avg_ttr, vhaddq_u8(l, tl)), src);
+    /// Predictor11: select.
+    predictor_add11: |l, top, src| {
+        let t = load(top);
+        let tl = load(top.sub(1));
+        // |T - TL|
+        let pb = sum_components(vabdq_u8(t, tl));
+        // in + T
+        let sum_tin = vaddq_u8(t, src);
+    } {
+        // in + L
+        let sum_lin = vaddq_u8(l, src);
+        // |L - TL|
+        let pa = sum_components(vabdq_u8(l, tl));
+        let mask = vcleq_u32(pa, pb);
+        vbslq_u8(vreinterpretq_u8_u32(mask), sum_tin, sum_lin)
+    };
+}
+
+/// The sum of each pixel's four components.
+#[inline]
+#[target_feature(enable = "neon")]
+fn sum_components(v: uint8x16_t) -> uint32x4_t {
+    vpaddlq_u16(vpaddlq_u8(v))
+}
+
+/// Predictor12: ClampedAddSubtractFull.
+///
+/// # Safety
+///
+/// As for [`super::PredictorAdd`].
+#[target_feature(enable = "neon")]
+pub(super) unsafe fn predictor_add12(
+    input: *const u32,
+    upper: *const u32,
+    num_pixels: usize,
+    out: *mut u32,
+) {
+    let mut i = 0;
+    // SAFETY: `out[-1]` is readable. A block is pixels `i..i + 4` with
+    // `i + 4 <= num_pixels`, so it reads no further than
+    // `upper[-1..num_pixels]` and `input[..num_pixels]`, and writes inside
+    // `out[..num_pixels]`. The portable version gets the ranges that are left.
+    unsafe {
+        let mut l = vmovl_u8(vget_low_u8(splat(*out.sub(1))));
+        macro_rules! do_pred12 {
+            ($diff:expr, $src:expr, $lane:literal, $half_lane:literal) => {
+                let pred = vqmovun_s16(vaddq_s16(vreinterpretq_s16_u16(l), $diff));
+                let res = vadd_u8(pred, $src);
+                let res16 = vmovl_u8(res);
+                vst1_lane_u32::<$half_lane>(out.add(i + $lane), vreinterpret_u32_u8(res));
+                // Rotate in the left predictor for the next pixel.
+                l = vextq_u16::<4>(res16, res16);
+            };
+        }
+        while i + 4 <= num_pixels {
+            let src = load(input.add(i));
+            // Precompute the difference T - TL once for all, stored as s16.
+            let tl = load(upper.add(i).sub(1));
+            let t = load(upper.add(i));
+            let diff_lo = vreinterpretq_s16_u16(vsubl_u8(vget_low_u8(t), vget_low_u8(tl)));
+            let diff_hi = vreinterpretq_s16_u16(vsubl_u8(vget_high_u8(t), vget_high_u8(tl)));
+            do_pred12!(diff_lo, vget_low_u8(src), 0, 0);
+            do_pred12!(diff_lo, vget_low_u8(src), 1, 1);
+            do_pred12!(diff_hi, vget_high_u8(src), 2, 0);
+            do_pred12!(diff_hi, vget_high_u8(src), 3, 1);
+            i += 4;
+        }
+        portable::predictor_add12(input.add(i), upper.add(i), num_pixels - i, out.add(i));
+    }
+}
+
+/// Predictor13: ClampedAddSubtractHalf.
+///
+/// # Safety
+///
+/// As for [`super::PredictorAdd`].
+#[target_feature(enable = "neon")]
+pub(super) unsafe fn predictor_add13(
+    input: *const u32,
+    upper: *const u32,
+    num_pixels: usize,
+    out: *mut u32,
+) {
+    let mut i = 0;
+    // SAFETY: as for `predictor_add12`.
+    unsafe {
+        let mut l = splat(*out.sub(1));
+        macro_rules! do_pred13 {
+            ($t:ident, $tl:ident, $src:ident, $low_or_high:ident, $lane:literal,
+             $half_lane:literal) => {
+                let avg = vhaddq_u8(l, $t);
+                let cmp = vcgtq_u8($tl, avg);
+                let tl_1 = vaddq_u8($tl, cmp);
+                // Compute half of the difference between avg and TL'.
+                let diff_avg = vreinterpret_s8_u8($low_or_high(vhsubq_u8(avg, tl_1)));
+                // Compute the sum with avg and saturate.
+                let avg_16 = vreinterpretq_s16_u16(vmovl_u8($low_or_high(avg)));
+                let delta = vqmovun_s16(vaddw_s8(avg_16, diff_avg));
+                let res = vadd_u8($low_or_high($src), delta);
+                vst1_lane_u32::<$half_lane>(out.add(i + $lane), vreinterpret_u32_u8(res));
+                l = rotate32_left(vcombine_u8(res, res));
+            };
+        }
+        while i + 4 <= num_pixels {
+            let src = load(input.add(i));
+            let t = load(upper.add(i));
+            let tl = load(upper.add(i).sub(1));
+            do_pred13!(t, tl, src, vget_low_u8, 0, 0);
+            do_pred13!(t, tl, src, vget_low_u8, 1, 1);
+            do_pred13!(t, tl, src, vget_high_u8, 2, 0);
+            do_pred13!(t, tl, src, vget_high_u8, 3, 1);
+            i += 4;
+        }
+        portable::predictor_add13(input.add(i), upper.add(i), num_pixels - i, out.add(i));
+    }
+}
+
+/// # Safety
+///
+/// As for [`super::AddGreen`].
+#[target_feature(enable = "neon")]
+pub(super) unsafe fn add_green_to_blue_and_red(src: *const u32, num_pixels: usize, dst: *mut u32) {
+    // 255 = the byte is zeroed.
+    const GREEN_SHUFFLE: [u8; 16] = [
+        1, 255, 1, 255, 5, 255, 5, 255, 9, 255, 9, 255, 13, 255, 13, 255,
+    ];
+    let mut i = 0;
+    // SAFETY: the table is 16 bytes. A block is pixels `i..i + 4` with
+    // `i + 4 <= num_pixels`, inside both ranges, and the portable version gets
+    // what is left.
+    unsafe {
+        let shuffle = vld1q_u8(GREEN_SHUFFLE.as_ptr());
+        while i + 4 <= num_pixels {
+            let argb = load(src.add(i));
+            let greens = vqtbl1q_u8(argb, shuffle);
+            store(dst.add(i), vaddq_u8(argb, greens));
+            i += 4;
+        }
+        portable::add_green_to_blue_and_red(src.add(i), num_pixels - i, dst.add(i));
+    }
+}
+
+/// # Safety
+///
+/// As for [`super::TransformColorInverse`].
+#[target_feature(enable = "neon")]
+pub(super) unsafe fn transform_color_inverse(
+    m: Multipliers,
+    src: *const u32,
+    num_pixels: usize,
+    dst: *mut u32,
+) {
+    // 255 = the byte is zeroed.
+    const G0G0_SHUFFLE: [u8; 16] = [
+        255, 1, 255, 1, 255, 5, 255, 5, 255, 9, 255, 9, 255, 13, 255, 13,
+    ];
+    // Sign-extended multiplying constants, pre-shifted by 6.
+    let cst = |x: i8| (i16::from(x) << 8) >> 6;
+    let (gb, gr, rb) = (
+        cst(m.green_to_blue),
+        cst(m.green_to_red),
+        cst(m.red_to_blue),
+    );
+    let rb_lanes = [gb, gr, gb, gr, gb, gr, gb, gr];
+    let b2_lanes = [0, rb, 0, rb, 0, rb, 0, rb];
+    let mask_ag = vdupq_n_u32(0xff00_ff00);
+    let mut i = 0;
+    // SAFETY: the tables are 16 bytes each. A block is pixels `i..i + 4` with
+    // `i + 4 <= num_pixels`, inside both ranges, and the portable version gets
+    // what is left.
+    unsafe {
+        let mults_rb = vld1q_s16(rb_lanes.as_ptr());
+        let mults_b2 = vld1q_s16(b2_lanes.as_ptr());
+        let shuffle = vld1q_u8(G0G0_SHUFFLE.as_ptr());
+        while i + 4 <= num_pixels {
+            let input = load(src.add(i));
+            let a0g0 = vandq_u32(vreinterpretq_u32_u8(input), mask_ag);
+            // 0 g 0 g
+            let greens = vqtbl1q_u8(input, shuffle);
+            // x dr  x db1
+            let a = vqdmulhq_s16(vreinterpretq_s16_u8(greens), mults_rb);
+            // x r'  x   b'
+            let b = vaddq_s8(vreinterpretq_s8_u8(input), vreinterpretq_s8_s16(a));
+            // r' 0   b' 0
+            let c = vshlq_n_s16::<8>(vreinterpretq_s16_s8(b));
+            // x db2  0  0
+            let d = vqdmulhq_s16(c, mults_b2);
+            // 0  x db2  0
+            let e = vshrq_n_u32::<8>(vreinterpretq_u32_s16(d));
+            // r' x  b'' 0
+            let f = vaddq_s8(vreinterpretq_s8_u32(e), vreinterpretq_s8_s16(c));
+            // 0  r'  0  b''
+            let g = vshrq_n_u16::<8>(vreinterpretq_u16_s8(f));
+            vst1q_u32(dst.add(i), vorrq_u32(vreinterpretq_u32_u16(g), a0g0));
+            i += 4;
+        }
+        portable::transform_color_inverse(m, src.add(i), num_pixels - i, dst.add(i));
+    }
+}
+
+/// # Safety
+///
+/// As for [`super::Convert`], with three bytes per pixel.
+#[target_feature(enable = "neon")]
+pub(super) unsafe fn convert_bgra_to_rgb(src: *const u32, num_pixels: usize, dst: *mut u8) {
+    let mut i = 0;
+    // SAFETY: a block is pixels `i..i + 16` with `i + 16 <= num_pixels`: 64
+    // bytes of `src` and 48 of `dst`, inside both ranges. The portable version
+    // gets what is left.
+    unsafe {
+        while i + 16 <= num_pixels {
+            let uint8x16x4_t(b, g, r, _) = vld4q_u8(src.add(i).cast());
+            vst3q_u8(dst.add(3 * i), uint8x16x3_t(r, g, b));
+            i += 16;
+        }
+        portable::convert_bgra_to_rgb(src.add(i), num_pixels - i, dst.add(3 * i));
+    }
+}
+
+/// # Safety
+///
+/// As for [`super::Convert`], with four bytes per pixel.
+#[target_feature(enable = "neon")]
+pub(super) unsafe fn convert_bgra_to_rgba(src: *const u32, num_pixels: usize, dst: *mut u8) {
+    let mut i = 0;
+    // SAFETY: a block is pixels `i..i + 16` with `i + 16 <= num_pixels`: 64
+    // bytes of both ranges. The portable version gets what is left.
+    unsafe {
+        while i + 16 <= num_pixels {
+            let uint8x16x4_t(b, g, r, a) = vld4q_u8(src.add(i).cast());
+            vst4q_u8(dst.add(4 * i), uint8x16x4_t(r, g, b, a));
+            i += 16;
+        }
+        portable::convert_bgra_to_rgba(src.add(i), num_pixels - i, dst.add(4 * i));
+    }
+}
+
+/// # Safety
+///
+/// As for [`super::Convert`], with one byte per pixel.
+// LANE-SEAM: duplicates src/dsp/picture (WebPExtractGreen).
+#[target_feature(enable = "neon")]
+pub(super) unsafe fn extract_green(argb: *const u32, size: usize, alpha: *mut u8) {
+    let mut i = 0;
+    // SAFETY: a block is pixels `i..i + 16` with `i + 16 <= size`: 64 bytes of
+    // `argb` and 16 of `alpha`. The portable version gets what is left.
+    unsafe {
+        while i + 16 <= size {
+            let uint8x16x4_t(_, greens, _, _) = vld4q_u8(argb.add(i).cast());
+            vst1q_u8(alpha.add(i), greens);
+            i += 16;
+        }
+        portable::extract_green(argb.add(i), size - i, alpha.add(i));
+    }
+}
