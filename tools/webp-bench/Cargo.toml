@@ -1,0 +1,12 @@
+[package]
+name = "webp-bench"
+description = "Times webp-turbo beside libwebp over a directory of WebP files"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.97.1"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+webp-turbo = { path = "../.." }
+libwebp-oracle = { path = "../libwebp-oracle" }

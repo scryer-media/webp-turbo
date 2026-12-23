@@ -119,6 +119,110 @@ jobs:
       - run: cargo nextest run --locked --workspace --no-fail-fast
       - run: cargo test --doc --locked --workspace --no-fail-fast
 
+  # The suite again with the newest instruction sets hidden, so that the kernels
+  # a modern runner would never choose are exercised. See
+  # docs/unsafe-validation.md.
+  cpu-cap:
+    name: cpu-cap (${{ matrix.cap }}, ${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, macos-15-intel, windows-2025, windows-11-arm]
+        cap: [portable]
+        include:
+          - os: ubuntu-24.04
+            cap: sse2
+          - os: ubuntu-24.04
+            cap: sse41
+          - os: macos-15-intel
+            cap: sse2
+          - os: macos-15-intel
+            cap: sse41
+          - os: windows-2025
+            cap: sse2
+          - os: windows-2025
+            cap: sse41
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      WEBP_TURBO_CPU: ${{ matrix.cap }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: taiki-e/install-action@b6b84cf49ebfe0176417bdce007c624f0db37f20 # v2.86.2
+        with:
+          tool: cargo-nextest@0.9.143
+      - run: cargo nextest run --locked --workspace --no-fail-fast
+
+  # The pixel kernels, the only unsafe code in the crate, with every memory
+  # access checked. The C library the tests compare against is not
+  # instrumented.
+  unsafe-address:
+    name: unsafe-address (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      SANITIZER_TARGET: ${{ matrix.target }}
+      RUSTFLAGS: -Zsanitizer=address
+      ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: ${{ env.NIGHTLY_TOOLCHAIN }}
+          components: rust-src
+      - uses: taiki-e/install-action@b6b84cf49ebfe0176417bdce007c624f0db37f20 # v2.86.2
+        with:
+          tool: cargo-nextest@0.9.143
+      - run: cargo "+$NIGHTLY_TOOLCHAIN" nextest run -Zbuild-std --target "$SANITIZER_TARGET" --locked -p webp-turbo --lib -E 'test(/^dsp::/)' --no-fail-fast
+
+  # Miri cannot call into C, so it takes only the tests named for the portable
+  # kernels.
+  unsafe-miri:
+    name: unsafe-miri
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      WEBP_TURBO_CPU: portable
+      MIRIFLAGS: -Zmiri-strict-provenance -Zmiri-env-forward=WEBP_TURBO_CPU
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: ${{ env.NIGHTLY_TOOLCHAIN }}
+          components: miri, rust-src
+      - uses: taiki-e/install-action@b6b84cf49ebfe0176417bdce007c624f0db37f20 # v2.86.2
+        with:
+          tool: cargo-nextest@0.9.143
+      - run: cargo "+$NIGHTLY_TOOLCHAIN" miri nextest run --locked -p webp-turbo --lib -E 'test(/^dsp::/) & test(/portable/)' --no-fail-fast
+
+  unsafe-complete:
+    name: unsafe-complete
+    if: always()
+    needs: [unsafe-address, unsafe-miri]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: python3 -c 'import json, os; assert all(j["result"] == "success" for j in json.loads(os.environ["RESULTS"]).values()), os.environ["RESULTS"]'
+
   wasm:
     name: wasm
     runs-on: ubuntu-24.04
@@ -160,7 +264,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [decode_still, decode_animated]
+        target:
+          - decode_still
+          - decode_animated
+          - encode_lossy
+          - encode_lossless
+          - mux_read
+          - anim_encode
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -187,7 +297,7 @@ jobs:
   ci-complete:
     name: ci-complete
     if: always()
-    needs: [hygiene, fmt, clippy, docs, test, wasm, msrv, fuzz, package]
+    needs: [hygiene, fmt, clippy, docs, test, cpu-cap, unsafe-address, unsafe-miri, unsafe-complete, wasm, msrv, fuzz, package]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
