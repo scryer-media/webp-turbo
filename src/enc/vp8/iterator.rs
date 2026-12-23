@@ -48,12 +48,6 @@ pub(super) struct Iterator {
     pub(super) top_nz: [u32; 9],
     /// Left-non-zero. left_nz[8] is independent.
     pub(super) left_nz: [u32; 9],
-    /// Bit counters for coded levels.
-    pub(super) bit_count: [[u64; 3]; 4],
-    /// Macroblock bit-cost for luma.
-    pub(super) luma_bits: u64,
-    /// Macroblock bit-cost for chroma.
-    pub(super) uv_bits: u64,
     /// If true, perform extra level optimisation.
     pub(super) do_trellis: bool,
     /// Number of mb still to be processed.
@@ -86,9 +80,6 @@ impl Iterator {
             i4: 0,
             top_nz: [0; 9],
             left_nz: [0; 9],
-            bit_count: [[0; 3]; 4],
-            luma_bits: 0,
-            uv_bits: 0,
             do_trellis: false,
             count_down: 0,
             left_derr: [[0; 2]; 2],
@@ -368,23 +359,28 @@ impl Iterator {
         self.nz_to_bytes(enc); // import the non-zero context
     }
 
-    /// Goes to the next 4x4 block; `yuv_out` holds the coded luma so far.
+    /// Goes to the next 4x4 block, with the coded luma so far in `yuv_out2`.
     /// Returns true if not done.
-    pub(super) fn rotate_i4(&mut self, yuv_out: &[u8; YUV_SIZE_ENC]) -> bool {
-        let blk = &yuv_out[DSP_SCAN[self.i4]..];
+    pub(super) fn rotate_i4(&mut self) -> bool {
+        let at = Y_OFF_ENC + DSP_SCAN[self.i4];
+        self.rotate(fresh_samples(&self.yuv_out2[at..]))
+    }
+
+    /// The same, with the coded luma in `yuv_out`.
+    pub(super) fn rotate_i4_with_yuv_out(&mut self) -> bool {
+        let at = Y_OFF_ENC + DSP_SCAN[self.i4];
+        self.rotate(fresh_samples(&self.yuv_out[at..]))
+    }
+
+    fn rotate(&mut self, [bottom, right]: [[u8; 4]; 2]) -> bool {
         let top = self.i4_top;
         let edge = &mut self.i4_boundary;
 
         // Update the cache with 7 fresh samples
-        for i in 0..4 {
-            edge[top - 4 + i] = blk[i + 3 * BPS]; // store future top samples
-        }
+        edge[top - 4..top].copy_from_slice(&bottom); // store future top samples
         if self.i4 & 3 != 3 {
             // if not on the right sub-blocks #3, #7, #11, #15
-            for i in 0..3 {
-                // store future left samples
-                edge[top + i] = blk[3 + (2 - i) * BPS];
-            }
+            edge[top..top + 3].copy_from_slice(&right[..3]); // store future left samples
         } else {
             // else replicate top-right samples, as says the specs.
             edge.copy_within(top + 4..top + 8, top);
@@ -398,6 +394,16 @@ impl Iterator {
         self.i4_top = usize::from(TOP_LEFT_I4[self.i4]);
         true
     }
+}
+
+/// The bottom row of a 4x4 block, and its right column from the bottom up but
+/// without the corner.
+fn fresh_samples(blk: &[u8]) -> [[u8; 4]; 2] {
+    let at = |i: usize| blk[i];
+    [
+        [0, 1, 2, 3].map(|i| at(i + 3 * BPS)),
+        [at(3 + 2 * BPS), at(3 + BPS), at(3), 0],
+    ]
 }
 
 /// The luma samples above macroblock `x`, and those to the right of them.

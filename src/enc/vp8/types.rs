@@ -13,7 +13,8 @@
 use super::bit_writer::BitWriter;
 use super::token::TokenBuffer;
 use crate::dsp::enc::{
-    CostArray, EncDsp, NUM_BANDS, NUM_CTX, NUM_PROBAS, NUM_TYPES, ProbaArray, Vp8Matrix,
+    CostArray, EncDsp, MAX_VARIABLE_LEVEL, NUM_BANDS, NUM_CTX, NUM_PROBAS, NUM_TYPES, ProbaArray,
+    Vp8Matrix,
 };
 use crate::enc::{Config, Picture};
 
@@ -80,6 +81,21 @@ pub(super) struct Proba {
     pub(super) nb_skip: i32,
 }
 
+impl Proba {
+    pub(super) fn new() -> Self {
+        Proba {
+            segments: [255; 3],
+            skip_proba: 0,
+            coeffs: [[[[0; NUM_PROBAS]; NUM_CTX]; NUM_BANDS]; NUM_TYPES],
+            stats: [[[[0; NUM_PROBAS]; NUM_CTX]; NUM_BANDS]; NUM_TYPES],
+            level_cost: [[[[0; MAX_VARIABLE_LEVEL + 1]; NUM_CTX]; NUM_BANDS]; NUM_TYPES],
+            dirty: true,
+            use_skip_proba: false,
+            nb_skip: 0,
+        }
+    }
+}
+
 /// Filter parameters.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct FilterHeader {
@@ -128,7 +144,6 @@ pub(super) struct SegmentInfo {
     pub(super) lambda_i4: i32,
     pub(super) lambda_uv: i32,
     pub(super) lambda_mode: i32,
-    pub(super) lambda_trellis: i32,
     pub(super) tlambda: i32,
     pub(super) lambda_trellis_i16: i32,
     pub(super) lambda_trellis_i4: i32,
@@ -143,9 +158,9 @@ pub(super) type DError = [[i8; 2]; 2];
 /// Sums of SSIM per segment and filter level.
 pub(super) type LfStats = [[f64; MAX_LF_LEVELS]; NUM_MB_SEGMENTS];
 
-/// Accumulates score and info during RD-optimization and mode evaluation.
+/// Distortion and rate of a choice.
 #[derive(Clone, Copy, Debug, Default)]
-pub(super) struct ModeScore {
+pub(super) struct RdScore {
     /// Distortion.
     pub(super) d: Score,
     /// Spectral distortion.
@@ -155,6 +170,14 @@ pub(super) struct ModeScore {
     /// Rate.
     pub(super) r: Score,
     pub(super) score: Score,
+    /// Non-zero blocks.
+    pub(super) nz: u32,
+}
+
+/// Accumulates score and info during RD-optimization and mode evaluation.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct ModeScore {
+    pub(super) rd: RdScore,
     /// Quantized levels for luma-DC, luma-AC, chroma.
     pub(super) y_dc_levels: [i16; 16],
     pub(super) y_ac_levels: [[i16; 16]; 16],
@@ -162,8 +185,6 @@ pub(super) struct ModeScore {
     pub(super) mode_i16: u8,
     pub(super) modes_i4: [u8; 16],
     pub(super) mode_uv: u8,
-    /// Non-zero blocks.
-    pub(super) nz: u32,
     /// DC diffusion errors for U/V for blocks #1/2/3.
     pub(super) derr: [[i8; 3]; 2],
 }
@@ -214,10 +235,6 @@ pub(super) struct Encoder<'a> {
 
     // probabilities and statistics
     pub(super) proba: Box<Proba>,
-    /// Sum of Y/U/V squared errors for all macroblocks.
-    pub(super) sse: [u64; 3],
-    /// Pixel count for the `sse` sums.
-    pub(super) sse_count: u64,
 
     // quality/speed settings
     /// 0=fastest, 6=best/slowest.
