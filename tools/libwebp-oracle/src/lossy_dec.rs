@@ -345,3 +345,35 @@ pub fn sample_row(layout: Layout, y: &[u8], u: &[u8], v: &[u8]) -> Vec<u8> {
     }
     dst
 }
+
+/// Decodes a file to RGBA with `no_fancy_upsampling` set: `WebPDecode`.
+pub fn decode_rgba_point_sampled(file: &[u8]) -> Option<crate::Rgba> {
+    let mut config = crate::sys::WebPDecoderConfig::new().ok()?;
+    config.options.no_fancy_upsampling = 1;
+    config.output.colorspace = crate::sys::WEBP_CSP_MODE::MODE_RGBA;
+    // SAFETY: the pointer and length describe `file`, and `config` was
+    // initialized above.
+    let status = unsafe { crate::sys::WebPDecode(file.as_ptr(), file.len(), &mut config) };
+    let decoded = (status == crate::sys::VP8StatusCode::VP8_STATUS_OK).then(|| {
+        let (width, height) = (config.output.width as usize, config.output.height as usize);
+        // SAFETY: the colour space is an RGB one, so this is the union's field
+        // in use.
+        let rgba = unsafe { config.output.u.RGBA };
+        let mut data = Vec::with_capacity(width * height * 4);
+        for y in 0..height {
+            // SAFETY: on success the buffer holds `height` rows of `width`
+            // pixels, `stride` bytes apart.
+            data.extend_from_slice(unsafe {
+                std::slice::from_raw_parts(rgba.rgba.add(y * rgba.stride as usize), width * 4)
+            });
+        }
+        crate::Rgba {
+            width: width as u32,
+            height: height as u32,
+            data,
+        }
+    });
+    // SAFETY: the buffer is libwebp's own, and nothing refers to it any more.
+    unsafe { crate::sys::WebPFreeDecBuffer(&mut config.output) };
+    decoded
+}
