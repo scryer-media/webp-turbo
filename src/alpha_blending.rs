@@ -57,12 +57,21 @@ fn blend_pixel_nonpremult(src: u32, dst: u32) -> u32 {
     }
 }
 
-pub(crate) fn do_alpha_blending(buffer: [u8; 4], canvas: [u8; 4]) -> [u8; 4] {
+fn do_alpha_blending(buffer: [u8; 4], canvas: [u8; 4]) -> [u8; 4] {
     // The original C code contained different shift functions for different endianness,
     // but they didn't work when ported to Rust directly (and probably didn't work in C either).
     // So instead we reverse the order of bytes on big-endian here, at the interface.
     // `from_le_bytes` is a no-op on little endian (most systems) and a cheap shuffle on big endian.
     blend_pixel_nonpremult(u32::from_le_bytes(buffer), u32::from_le_bytes(canvas)).to_le_bytes()
+}
+
+/// Blends a row of RGBA pixels over another of the same length.
+pub(crate) fn blend_row(frame: &[u8], canvas: &mut [u8]) {
+    let (frame, _) = frame.as_chunks::<4>();
+    let (canvas, _) = canvas.as_chunks_mut::<4>();
+    for (input, output) in frame.iter().zip(canvas) {
+        *output = do_alpha_blending(*input, *output);
+    }
 }
 
 /// Divides by 255, rounding to nearest (as opposed to down, like regular integer division does).

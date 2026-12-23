@@ -3,7 +3,13 @@ use crate::decoder::DecodingError;
 use byteorder_lite::ReadBytesExt;
 use std::io::{BufRead, Read};
 
-use crate::alpha_blending::do_alpha_blending;
+use crate::{
+    alpha_blending::blend_row,
+    dsp::picture::{
+        alpha,
+        filters::{self, FilterType},
+    },
+};
 
 #[derive(Debug, Clone)]
 pub(crate) struct WebPExtendedInfo {
@@ -88,19 +94,15 @@ pub(crate) fn composite_frame(
 
     if frame_has_alpha && frame_use_alpha_blending {
         for y in 0..height {
-            for x in 0..width {
-                let frame_index = (x + y * frame_width as usize) * 4;
-                let canvas_index = ((x + frame_offset_x as usize)
-                    + (y + frame_offset_y as usize) * canvas_width as usize)
-                    * 4;
+            let frame_index = (y * frame_width as usize) * 4;
+            let canvas_index = (frame_offset_x as usize
+                + (y + frame_offset_y as usize) * canvas_width as usize)
+                * 4;
 
-                let input = &frame[frame_index..][..4];
-                let output = &mut canvas[canvas_index..][..4];
-
-                let blended =
-                    do_alpha_blending(input.try_into().unwrap(), output.try_into().unwrap());
-                output.copy_from_slice(&blended);
-            }
+            blend_row(
+                &frame[frame_index..][..width * 4],
+                &mut canvas[canvas_index..][..width * 4],
+            );
         }
     } else if frame_has_alpha {
         for y in 0..height {
@@ -128,66 +130,16 @@ pub(crate) fn composite_frame(
     }
 }
 
+/// What to add to a value of [`AlphaChunk::data`]: nothing, since
+/// [`read_alpha_chunk`] has undone the prediction.
 pub(crate) fn get_alpha_predictor(
-    x: usize,
-    y: usize,
-    width: usize,
-    filtering_method: FilteringMethod,
-    image_slice: &[u8],
+    _x: usize,
+    _y: usize,
+    _width: usize,
+    _filtering_method: FilteringMethod,
+    _image_slice: &[u8],
 ) -> u8 {
-    match filtering_method {
-        FilteringMethod::None => 0,
-        FilteringMethod::Horizontal => {
-            if x == 0 && y == 0 {
-                0
-            } else if x == 0 {
-                let index = (y - 1) * width + x;
-                image_slice[index * 4 + 3]
-            } else {
-                let index = y * width + x - 1;
-                image_slice[index * 4 + 3]
-            }
-        }
-        FilteringMethod::Vertical => {
-            if x == 0 && y == 0 {
-                0
-            } else if y == 0 {
-                let index = y * width + x - 1;
-                image_slice[index * 4 + 3]
-            } else {
-                let index = (y - 1) * width + x;
-                image_slice[index * 4 + 3]
-            }
-        }
-        FilteringMethod::Gradient => {
-            let (left, top, top_left) = match (x, y) {
-                (0, 0) => (0, 0, 0),
-                (0, y) => {
-                    let above_index = (y - 1) * width + x;
-                    let val = image_slice[above_index * 4 + 3];
-                    (val, val, val)
-                }
-                (x, 0) => {
-                    let before_index = y * width + x - 1;
-                    let val = image_slice[before_index * 4 + 3];
-                    (val, val, val)
-                }
-                (x, y) => {
-                    let left_index = y * width + x - 1;
-                    let left = image_slice[left_index * 4 + 3];
-                    let top_index = (y - 1) * width + x;
-                    let top = image_slice[top_index * 4 + 3];
-                    let top_left_index = (y - 1) * width + x - 1;
-                    let top_left = image_slice[top_left_index * 4 + 3];
-
-                    (left, top, top_left)
-                }
-            };
-
-            let combination = i16::from(left) + i16::from(top) - i16::from(top_left);
-            i16::clamp(combination, 0, 255).try_into().unwrap()
-        }
-    }
+    0
 }
 
 pub(crate) fn read_extended_header<R: Read>(
@@ -239,15 +191,41 @@ pub(crate) fn read_3_bytes<R: Read>(reader: &mut R) -> Result<u32, DecodingError
 pub(crate) struct AlphaChunk {
     _preprocessing: bool,
     pub(crate) filtering_method: FilteringMethod,
+    /// The alpha values, `width` of them for each row.
     pub(crate) data: Vec<u8>,
 }
 
+impl AlphaChunk {
+    /// Stores the values in the alpha channel of rows of `width` RGBA pixels.
+    // `WebPDecoder` still does this one pixel at a time.
+    #[allow(dead_code)]
+    pub(crate) fn apply(&self, width: usize, rgba: &mut [u8]) {
+        if width == 0 || rgba.len() < 4 {
+            return;
+        }
+        let height = (rgba.len() / 4 / width).min(self.data.len() / width);
+        let dispatch = alpha::kernels().dispatch_alpha;
+        dispatch(&self.data, width, width, height, &mut rgba[3..], 4 * width);
+    }
+}
+
+/// The filter still to undo. There is none: [`read_alpha_chunk`] does it.
 #[derive(Debug, Copy, Clone)]
 pub(crate) enum FilteringMethod {
     None,
-    Horizontal,
-    Vertical,
-    Gradient,
+}
+
+/// Turns prediction errors back into alpha values, in place.
+fn unfilter(filter: FilterType, width: usize, data: &mut [u8]) {
+    if filter == FilterType::None || width == 0 {
+        return;
+    }
+    let kernels = filters::kernels();
+    let mut prev: Option<&[u8]> = None;
+    for row in data.chunks_exact_mut(width) {
+        kernels.unfilter(filter, prev, row);
+        prev = Some(row);
+    }
 }
 
 pub(crate) fn read_alpha_chunk<R: BufRead>(
@@ -267,12 +245,11 @@ pub(crate) fn read_alpha_chunk<R: BufRead>(
         _ => return Err(DecodingError::InvalidAlphaPreprocessing),
     };
 
-    let filtering_method = match filtering {
-        0 => FilteringMethod::None,
-        1 => FilteringMethod::Horizontal,
-        2 => FilteringMethod::Vertical,
-        3 => FilteringMethod::Gradient,
-        _ => unreachable!(),
+    let filter = match filtering {
+        1 => FilterType::Horizontal,
+        2 => FilterType::Vertical,
+        3 => FilterType::Gradient,
+        _ => FilterType::None,
     };
 
     let lossless_compression = match compression {
@@ -281,26 +258,29 @@ pub(crate) fn read_alpha_chunk<R: BufRead>(
         _ => return Err(DecodingError::InvalidCompressionMethod),
     };
 
-    let data = if lossless_compression {
+    let (width, height) = (usize::from(width), usize::from(height));
+    let mut data = if lossless_compression {
         let mut decoder = LosslessDecoder::new(reader);
 
-        let mut data = vec![0; usize::from(width) * usize::from(height) * 4];
-        decoder.decode_frame(u32::from(width), u32::from(height), true, &mut data)?;
+        let mut data = vec![0; width * height * 4];
+        decoder.decode_frame(width as u32, height as u32, true, &mut data)?;
 
-        let mut green = vec![0; usize::from(width) * usize::from(height)];
-        for (rgba_val, green_val) in data.chunks_exact(4).zip(green.iter_mut()) {
-            *green_val = rgba_val[1];
+        let mut green = vec![0; width * height];
+        if !green.is_empty() {
+            let extract = alpha::kernels().extract_alpha;
+            extract(&data[1..], 4 * width, width, height, &mut green, width);
         }
         green
     } else {
-        let mut framedata = vec![0; width as usize * height as usize];
+        let mut framedata = vec![0; width * height];
         reader.read_exact(&mut framedata)?;
         framedata
     };
+    unfilter(filter, width, &mut data);
 
     let chunk = AlphaChunk {
         _preprocessing: preprocessing,
-        filtering_method,
+        filtering_method: FilteringMethod::None,
         data,
     };
 
@@ -310,6 +290,67 @@ pub(crate) fn read_alpha_chunk<R: BufRead>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The prediction written out from the format's description, one value at
+    /// a time.
+    fn unfilter_reference(filter: u8, width: usize, data: &[u8]) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        for (i, &v) in data.iter().enumerate() {
+            let (x, y) = (i % width, i / width);
+            let at = |dx: usize, dy: usize| i32::from(out[i - dx - dy * width]);
+            let predictor = match (filter, x, y) {
+                (0, _, _) | (_, 0, 0) => 0,
+                (_, 0, _) => at(0, 1),
+                (_, _, 0) | (1, _, _) => at(1, 0),
+                (2, _, _) => at(0, 1),
+                _ => (at(1, 0) + at(0, 1) - at(1, 1)).clamp(0, 255),
+            };
+            out.push(v.wrapping_add(predictor as u8));
+        }
+        out
+    }
+
+    #[test]
+    fn raw_alpha_is_unfiltered() {
+        let data: Vec<u8> = (0..35 * 9).map(|i: u32| (i * i * 37 >> 3) as u8).collect();
+        for filter in 0..4 {
+            for width in [1_u16, 5, 35] {
+                let height = (data.len() / usize::from(width)) as u16;
+                let mut file = vec![filter << 2];
+                file.extend_from_slice(&data);
+                let chunk = read_alpha_chunk(&mut &file[..], width, height).unwrap();
+                let expected = unfilter_reference(filter, width.into(), &data);
+                assert_eq!(chunk.data, expected, "filter {filter}, width {width}");
+            }
+        }
+    }
+
+    #[test]
+    fn alpha_is_applied_to_the_fourth_channel() {
+        let chunk = AlphaChunk {
+            _preprocessing: false,
+            filtering_method: FilteringMethod::None,
+            data: (1..=35 * 3).collect(),
+        };
+        let mut rgba = vec![200; 35 * 3 * 4];
+        chunk.apply(35, &mut rgba);
+        for (pixel, &alpha) in rgba.chunks_exact(4).zip(&chunk.data) {
+            assert_eq!(pixel, [200, 200, 200, alpha]);
+        }
+        // Buffers that do not match are filled as far as they go.
+        chunk.apply(35, &mut rgba[..35 * 4 + 7]);
+        chunk.apply(0, &mut rgba);
+        chunk.apply(200, &mut rgba);
+    }
+
+    #[test]
+    fn an_empty_alpha_plane_is_not_a_panic() {
+        let file = [3 << 2, 1, 2, 3];
+        for (width, height) in [(0, 3), (3, 0)] {
+            let chunk = read_alpha_chunk(&mut &file[..], width, height).unwrap();
+            assert!(chunk.data.is_empty());
+        }
+    }
 
     /// Regression test: clearing the canvas for a non-alpha frame used 3-byte
     /// stride on the always-RGBA canvas, corrupting pixel alignment.

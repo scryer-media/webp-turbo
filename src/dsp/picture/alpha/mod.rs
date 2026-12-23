@@ -1,0 +1,296 @@
+//! Alpha channel kernels: premultiplication and its inverse, moving alpha in
+//! and out of packed pixels, and transparency checks.
+
+use std::sync::OnceLock;
+
+use crate::dsp::cpu::{self, CpuFeatures};
+
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+mod neon;
+mod portable;
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+mod sse2;
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+mod sse41;
+
+/// The alpha kernels for one instruction set.
+///
+/// Where a kernel takes one channel of packed pixels as bytes, the slice
+/// starts at that channel of the first pixel and may end right after that
+/// channel of the last one.
+pub(crate) struct AlphaKernels {
+    /// Multiplies R, G and B by alpha, or with `inverse` divides them by it.
+    /// Fully transparent pixels become zero either way.
+    pub(crate) mult_argb_row: fn(row: &mut [u32], inverse: bool),
+    /// The same for one plane, with alpha in another.
+    pub(crate) mult_row: fn(row: &mut [u8], alpha: &[u8], inverse: bool),
+    /// Premultiplies 4-byte pixels whose alpha is the first byte or the last.
+    pub(crate) apply_alpha_multiply:
+        fn(rgba: &mut [u8], alpha_first: bool, width: usize, height: usize, stride: usize),
+    /// Premultiplies pixels of four 4-bit channels, R and G in the first byte.
+    pub(crate) apply_alpha_multiply_4444:
+        fn(rgba4444: &mut [u8], width: usize, height: usize, stride: usize),
+    /// Stores an alpha plane into every fourth byte of `dst`. Returns whether
+    /// any value was not opaque.
+    pub(crate) dispatch_alpha: fn(
+        alpha: &[u8],
+        alpha_stride: usize,
+        width: usize,
+        height: usize,
+        dst: &mut [u8],
+        dst_stride: usize,
+    ) -> bool,
+    /// Stores an alpha plane into the green channel of `dst`, with the other
+    /// channels zero.
+    pub(crate) dispatch_alpha_to_green: fn(
+        alpha: &[u8],
+        alpha_stride: usize,
+        width: usize,
+        height: usize,
+        dst: &mut [u32],
+        dst_stride: usize,
+    ),
+    /// Copies every fourth byte of `argb` to an alpha plane. Returns whether
+    /// every value was opaque.
+    pub(crate) extract_alpha: fn(
+        argb: &[u8],
+        argb_stride: usize,
+        width: usize,
+        height: usize,
+        alpha: &mut [u8],
+        alpha_stride: usize,
+    ) -> bool,
+    /// Copies the green channel of one pixel for each byte of `alpha`.
+    pub(crate) extract_green: fn(argb: &[u32], alpha: &mut [u8]),
+    /// Whether any byte is not 0xff.
+    pub(crate) has_alpha_8b: fn(src: &[u8]) -> bool,
+    /// Whether any of the first `length` fourth bytes is not 0xff.
+    pub(crate) has_alpha_32b: fn(src: &[u8], length: usize) -> bool,
+    /// Replaces fully transparent pixels with `color`.
+    pub(crate) alpha_replace: fn(row: &mut [u32], color: u32),
+}
+
+/// The kernels for the running CPU.
+pub(crate) fn kernels() -> &'static AlphaKernels {
+    static KERNELS: OnceLock<&'static AlphaKernels> = OnceLock::new();
+    KERNELS.get_or_init(|| select(cpu::features()))
+}
+
+fn select(features: CpuFeatures) -> &'static AlphaKernels {
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    if features.neon {
+        return &neon::KERNELS;
+    }
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        if features.sse41 {
+            return &sse41::KERNELS;
+        }
+        if features.sse2 {
+            return &sse2::KERNELS;
+        }
+    }
+    let _ = features;
+    &portable::KERNELS
+}
+
+/// Applies [`AlphaKernels::mult_argb_row`] to each row.
+pub(crate) fn mult_argb_rows(
+    argb: &mut [u32],
+    stride: usize,
+    width: usize,
+    height: usize,
+    inverse: bool,
+) {
+    let mult_argb_row = kernels().mult_argb_row;
+    for row in argb.chunks_mut(stride).take(height) {
+        mult_argb_row(&mut row[..width], inverse);
+    }
+}
+
+/// Applies [`AlphaKernels::mult_row`] to each row.
+pub(crate) fn mult_rows(
+    plane: &mut [u8],
+    stride: usize,
+    alpha: &[u8],
+    alpha_stride: usize,
+    width: usize,
+    height: usize,
+    inverse: bool,
+) {
+    let mult_row = kernels().mult_row;
+    let rows = plane.chunks_mut(stride).zip(alpha.chunks(alpha_stride));
+    for (row, alpha) in rows.take(height) {
+        mult_row(&mut row[..width], &alpha[..width], inverse);
+    }
+}
+
+/// Packs opaque pixels from three channels, each `step` bytes from one pixel
+/// to the next.
+pub(crate) fn pack_rgb(r: &[u8], g: &[u8], b: &[u8], step: usize, out: &mut [u32]) {
+    let channels = r
+        .iter()
+        .step_by(step)
+        .zip(g.iter().step_by(step))
+        .zip(b.iter().step_by(step));
+    for (out, ((&r, &g), &b)) in out.iter_mut().zip(channels) {
+        *out = u32::from_be_bytes([0xFF, r, g, b]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use libwebp_oracle::picture as oracle;
+
+    use super::*;
+    use crate::dsp::picture::test_util::{Random, WIDTHS};
+
+    /// Every table the CPU can run, the portable one included.
+    fn tables() -> Vec<&'static AlphaKernels> {
+        let features = cpu::features();
+        vec![
+            &portable::KERNELS,
+            select(CpuFeatures {
+                sse41: false,
+                avx2: false,
+                ..features
+            }),
+            select(features),
+        ]
+    }
+
+    #[test]
+    fn premultiplication_matches_libwebp() {
+        let mut random = Random::new(1);
+        for &width in WIDTHS {
+            let argb = random.argb(width);
+            let (row, alpha) = (random.bytes(width), random.bytes(width));
+            for inverse in [false, true] {
+                // The inverse is defined for premultiplied values, which do
+                // not exceed alpha.
+                let mut argb = argb.clone();
+                let mut row = row.clone();
+                if inverse {
+                    (portable::KERNELS.mult_argb_row)(&mut argb, false);
+                    (portable::KERNELS.mult_row)(&mut row, &alpha, false);
+                }
+                let expected_argb = oracle::mult_argb_row(&argb, inverse);
+                let expected_row = oracle::mult_row(&row, &alpha, inverse);
+                for table in tables() {
+                    let mut out = argb.clone();
+                    (table.mult_argb_row)(&mut out, inverse);
+                    assert_eq!(out, expected_argb, "width {width}, inverse {inverse}");
+                    let mut out = row.clone();
+                    (table.mult_row)(&mut out, &alpha, inverse);
+                    assert_eq!(out, expected_row, "width {width}, inverse {inverse}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn premultiplied_output_modes_match_libwebp() {
+        let mut random = Random::new(2);
+        let height = 3;
+        for &width in WIDTHS {
+            let stride = 4 * width + 3;
+            let rgba = random.bytes(stride * height);
+            for alpha_first in [false, true] {
+                let expected =
+                    oracle::apply_alpha_multiply(&rgba, alpha_first, width, height, stride);
+                for table in tables() {
+                    let mut out = rgba.clone();
+                    (table.apply_alpha_multiply)(&mut out, alpha_first, width, height, stride);
+                    assert_eq!(out, expected, "width {width}, alpha first {alpha_first}");
+                }
+            }
+            let expected = oracle::apply_alpha_multiply_4444(&rgba, width, height, stride);
+            for table in tables() {
+                let mut out = rgba.clone();
+                (table.apply_alpha_multiply_4444)(&mut out, width, height, stride);
+                assert_eq!(out, expected, "width {width}, 4444");
+            }
+        }
+    }
+
+    /// An alpha plane with no padding: opaque, or with one translucent sample.
+    fn planes(random: &mut Random, width: usize, height: usize) -> Vec<Vec<u8>> {
+        let mut planes = vec![vec![0xFF; width * height], random.bytes(width * height)];
+        for _ in 0..4 {
+            let mut plane = vec![0xFF; width * height];
+            plane[random.below((width * height) as u32) as usize] = 0xFE;
+            planes.push(plane);
+        }
+        planes
+    }
+
+    #[test]
+    fn alpha_moves_as_in_libwebp() {
+        let mut random = Random::new(3);
+        let height = 3;
+        for &width in WIDTHS {
+            for alpha in planes(&mut random, width, height) {
+                // Alpha is the last byte of each pixel, so nothing follows the
+                // last sample.
+                let dst = random.bytes(4 * width * height);
+                let (expected, expected_mask) =
+                    oracle::dispatch_alpha(&alpha, width, height, &dst[3..]);
+                let expected_green = oracle::dispatch_alpha_to_green(&alpha, width, height);
+                for table in tables() {
+                    let mut out = dst.clone();
+                    let mask = (table.dispatch_alpha)(
+                        &alpha,
+                        width,
+                        width,
+                        height,
+                        &mut out[3..],
+                        4 * width,
+                    );
+                    assert_eq!(out[3..], expected, "width {width}");
+                    assert_eq!(mask, expected_mask, "width {width}");
+
+                    let mut extracted = vec![0; width * height];
+                    let opaque = (table.extract_alpha)(
+                        &out[3..],
+                        4 * width,
+                        width,
+                        height,
+                        &mut extracted,
+                        width,
+                    );
+                    assert_eq!(extracted, alpha, "width {width}");
+                    assert_eq!(opaque, !mask, "width {width}");
+                    assert_eq!((table.has_alpha_8b)(&alpha), mask, "width {width}");
+                    assert_eq!(
+                        (table.has_alpha_32b)(&out[3..], width * height),
+                        mask,
+                        "width {width}"
+                    );
+
+                    let mut green = vec![1; width * height];
+                    (table.dispatch_alpha_to_green)(
+                        &alpha, width, width, height, &mut green, width,
+                    );
+                    assert_eq!(green, expected_green, "width {width}");
+                    let mut extracted = vec![0; width * height];
+                    (table.extract_green)(&green, &mut extracted);
+                    assert_eq!(extracted, alpha, "width {width}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn transparent_pixels_are_replaced_as_in_libwebp() {
+        let mut random = Random::new(4);
+        for &width in WIDTHS {
+            let argb = random.argb(width);
+            let expected = oracle::alpha_replace(&argb, 0x1234_5678);
+            for table in tables() {
+                let mut out = argb.clone();
+                (table.alpha_replace)(&mut out, 0x1234_5678);
+                assert_eq!(out, expected, "width {width}");
+            }
+        }
+    }
+}
