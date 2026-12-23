@@ -1,0 +1,156 @@
+//! The prediction filters of the alpha plane, applied before coding it and
+//! undone after decoding it.
+
+use std::sync::OnceLock;
+
+use crate::dsp::cpu::{self, CpuFeatures};
+
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+mod neon;
+mod portable;
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+mod sse2;
+
+pub(crate) use portable::gradient_predictor;
+
+/// How each sample is predicted from its neighbours. The values are the ones
+/// stored in the header of the alpha chunk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FilterType {
+    /// Not predicted.
+    None = 0,
+    /// From the sample to the left.
+    Horizontal = 1,
+    /// From the sample above.
+    Vertical = 2,
+    /// From left + above - above left, clipped.
+    Gradient = 3,
+}
+
+impl FilterType {
+    /// Every filter, in the order of the stored values.
+    pub(crate) const ALL: [FilterType; 4] = [
+        FilterType::None,
+        FilterType::Horizontal,
+        FilterType::Vertical,
+        FilterType::Gradient,
+    ];
+}
+
+/// Writes the prediction errors of the `width` by `height` plane `data` to
+/// `out`. Both have the same stride.
+type FilterFn = fn(data: &[u8], width: usize, height: usize, stride: usize, out: &mut [u8]);
+
+/// Turns the prediction errors in `row` back into samples. `prev` is the row
+/// above, already restored, or `None` for the first one.
+type UnfilterFn = fn(prev: Option<&[u8]>, row: &mut [u8]);
+
+/// The filter kernels for one instruction set.
+pub(crate) struct FilterKernels {
+    horizontal: FilterFn,
+    vertical: FilterFn,
+    gradient: FilterFn,
+    horizontal_unfilter: UnfilterFn,
+    vertical_unfilter: UnfilterFn,
+    gradient_unfilter: UnfilterFn,
+}
+
+impl FilterKernels {
+    /// Applies `filter` to a plane. [`FilterType::None`] copies it.
+    pub(crate) fn filter(
+        &self,
+        filter: FilterType,
+        data: &[u8],
+        width: usize,
+        height: usize,
+        stride: usize,
+        out: &mut [u8],
+    ) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        match filter {
+            FilterType::None => {
+                let rows = data.chunks(stride).zip(out.chunks_mut(stride));
+                for (data, out) in rows.take(height) {
+                    out[..width].copy_from_slice(&data[..width]);
+                }
+            }
+            FilterType::Horizontal => (self.horizontal)(data, width, height, stride, out),
+            FilterType::Vertical => (self.vertical)(data, width, height, stride, out),
+            FilterType::Gradient => (self.gradient)(data, width, height, stride, out),
+        }
+    }
+
+    /// Undoes `filter` on one row in place, given the restored row above.
+    pub(crate) fn unfilter(&self, filter: FilterType, prev: Option<&[u8]>, row: &mut [u8]) {
+        if row.is_empty() {
+            return;
+        }
+        match filter {
+            FilterType::None => {}
+            FilterType::Horizontal => (self.horizontal_unfilter)(prev, row),
+            FilterType::Vertical => (self.vertical_unfilter)(prev, row),
+            FilterType::Gradient => (self.gradient_unfilter)(prev, row),
+        }
+    }
+}
+
+/// The kernels for the running CPU.
+pub(crate) fn kernels() -> &'static FilterKernels {
+    static KERNELS: OnceLock<&'static FilterKernels> = OnceLock::new();
+    KERNELS.get_or_init(|| select(cpu::features()))
+}
+
+fn select(features: CpuFeatures) -> &'static FilterKernels {
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    if features.neon {
+        return &neon::KERNELS;
+    }
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if features.sse2 {
+        return &sse2::KERNELS;
+    }
+    let _ = features;
+    &portable::KERNELS
+}
+
+#[cfg(test)]
+mod tests {
+    use libwebp_oracle::picture as oracle;
+
+    use super::*;
+    use crate::dsp::picture::test_util::{Random, WIDTHS};
+
+    #[test]
+    fn filters_match_libwebp_and_can_be_undone() {
+        let mut random = Random::new(1);
+        for &width in WIDTHS {
+            for (height, padding) in [(1, 0), (2, 3), (5, 0), (9, 1)] {
+                let stride = width + padding;
+                let data = random.bytes(stride * height);
+                for filter in FilterType::ALL {
+                    if filter == FilterType::None {
+                        continue;
+                    }
+                    let expected = oracle::filter(filter as usize, &data, width, height, stride);
+                    for table in [&portable::KERNELS, select(cpu::features())] {
+                        let mut out = vec![0; stride * height];
+                        table.filter(filter, &data, width, height, stride, &mut out);
+                        assert_eq!(out, expected, "{filter:?} {width}x{height}+{padding}");
+
+                        for y in 0..height {
+                            let (above, below) = out.split_at_mut(y * stride);
+                            let prev = (y > 0).then(|| &above[(y - 1) * stride..][..width]);
+                            let row = &mut below[..width];
+                            let expected = oracle::unfilter(filter as usize, prev, row);
+                            table.unfilter(filter, prev, row);
+                            assert_eq!(row, expected, "{filter:?} {width}x{height} row {y}");
+                            assert_eq!(*row, data[y * stride..][..width]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

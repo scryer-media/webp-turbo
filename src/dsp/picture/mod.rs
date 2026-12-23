@@ -1,4 +1,44 @@
 //! Picture kernels shared by encoding and decoding: RGB to YUV conversion,
-//! rescaling, alpha premultiplication and extraction, and the alpha plane's
-//! prediction filters. Ported from libwebp's `src/dsp/yuv*.c` (the RGB to YUV
-//! half), `rescaler*.c`, `alpha_processing*.c` and `filters*.c`.
+//! rescaling, alpha premultiplication and extraction, the alpha plane's
+//! prediction filters, and the inner loops of the sharp RGB to YUV
+//! conversion. Ported from libwebp's `src/dsp/yuv*.c` (the RGB to YUV half),
+//! `rescaler*.c`, `alpha_processing*.c`, `filters*.c` and
+//! `sharpyuv/sharpyuv_dsp.c` with its vector versions.
+//!
+//! Each group is a table of functions chosen once for the running CPU. The
+//! functions take slices and check every length they rely on, so all of them
+//! are safe to call. Row widths are the length of the slice the kernel writes,
+//! or of the one named in its documentation.
+
+pub(crate) mod alpha;
+pub(crate) mod filters;
+pub(crate) mod rescaler;
+pub(crate) mod sharpyuv;
+pub(crate) mod yuv;
+
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+mod neon;
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+mod x86;
+
+#[cfg(test)]
+pub(crate) mod test_util;
+
+/// Where the bytes of an `0xAARRGGBB` value are in memory: the offset of the
+/// alpha byte in the output of [`argb_as_bytes`].
+pub(crate) const ARGB_ALPHA_OFFSET: usize = if cfg!(target_endian = "little") { 3 } else { 0 };
+
+/// The bytes of ARGB pixels, in memory order.
+pub(crate) fn argb_as_bytes(argb: &[u32]) -> &[u8] {
+    // SAFETY: the pointer and length cover exactly the memory of `argb`, `u8`
+    // has no alignment to break and no invalid values, and the result borrows
+    // `argb`, so the memory stays valid and unchanged for its lifetime.
+    unsafe { std::slice::from_raw_parts(argb.as_ptr().cast(), size_of_val(argb)) }
+}
+
+/// The bytes of ARGB pixels, in memory order, to change in place.
+pub(crate) fn argb_as_bytes_mut(argb: &mut [u32]) -> &mut [u8] {
+    // SAFETY: as in `argb_as_bytes`; the result borrows `argb` mutably, so
+    // nothing else reaches the memory, and any bytes make a valid `u32`.
+    unsafe { std::slice::from_raw_parts_mut(argb.as_mut_ptr().cast(), size_of_val(argb)) }
+}
