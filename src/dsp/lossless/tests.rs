@@ -46,6 +46,7 @@ fn tables() -> Vec<Kernels> {
             sse41: f.sse41 && sse41,
             avx2: f.avx2 && avx2,
             neon: f.neon && neon,
+            ..CpuFeatures::default()
         })
     };
     vec![
