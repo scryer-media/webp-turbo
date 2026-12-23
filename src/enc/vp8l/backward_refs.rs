@@ -1,0 +1,1010 @@
+// Ported from libwebp 1.6.0 (4fa2191): src/enc/backward_references_enc.c,
+// src/enc/backward_references_enc.h
+//
+// Copyright 2012 Google Inc. All Rights Reserved.
+// SPDX-License-Identifier: BSD-3-Clause
+// The licence is in LICENSE-BSD-3-Clause and the patent grant in PATENTS, at
+// the root of this crate.
+//
+// Changes from the original: translated to Rust; the
+// references are kept in vectors.
+
+//! Finds the backward references of an image, and the size of its colour
+//! cache.
+
+use super::{
+    backward_refs_cost::trace_backwards,
+    color_cache::{ColorCache, hash_pix},
+    histogram::Histogram,
+    try_vec,
+};
+use crate::{
+    dsp::lossless_enc::{dsp, prefix_encode_bits},
+    enc::EncodeError,
+};
+
+/// The largest size of the colour cache, as a power of two.
+pub(super) const MAX_COLOR_CACHE_BITS: u32 = 10;
+
+const HASH_BITS: u32 = 18;
+const HASH_SIZE: usize = 1 << HASH_BITS;
+
+// MAX_LENGTH_BITS + WINDOW_SIZE_BITS <= 32, as both are in one integer of the
+// hash chain.
+const MAX_LENGTH_BITS: u32 = 12;
+const WINDOW_SIZE_BITS: u32 = 20;
+/// The longest copy: the max value is attainable and stored in
+/// `MAX_LENGTH_BITS` bits.
+pub(super) const MAX_LENGTH: usize = (1 << MAX_LENGTH_BITS) - 1;
+
+/// 1M window (4M bytes) minus 120 special codes for short distances.
+const WINDOW_SIZE: usize = (1 << WINDOW_SIZE_BITS) - 120;
+
+/// Minimum number of pixels for which it is cheaper to encode a distance +
+/// length instead of each pixel as a literal.
+const MIN_LENGTH: usize = 4;
+
+/// The kinds of backward references to try.
+pub(super) const LZ77_STANDARD: u32 = 1;
+pub(super) const LZ77_RLE: u32 = 2;
+pub(super) const LZ77_BOX: u32 = 4;
+
+// -----------------------------------------------------------------------------
+
+/// A symbol of the image.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PixOrCopy {
+    Literal(u32),
+    /// The slot of a colour in the cache.
+    CacheIdx(u16),
+    Copy {
+        distance: u32,
+        len: u16,
+    },
+}
+
+impl PixOrCopy {
+    /// The number of pixels it stands for.
+    #[inline]
+    pub(super) fn len(&self) -> usize {
+        match *self {
+            PixOrCopy::Copy { len, .. } => usize::from(len),
+            _ => 1,
+        }
+    }
+}
+
+/// The symbols of an image, in order.
+pub(super) type BackwardRefs = Vec<PixOrCopy>;
+
+/// Adds a symbol.
+#[inline]
+pub(super) fn add_ref(refs: &mut BackwardRefs, v: PixOrCopy) -> Result<(), EncodeError> {
+    if refs.len() == refs.capacity() {
+        refs.try_reserve(1).map_err(|_| EncodeError::OutOfMemory)?;
+    }
+    refs.push(v);
+    Ok(())
+}
+
+fn clone_refs(from: &BackwardRefs, to: &mut BackwardRefs) -> Result<(), EncodeError> {
+    to.clear();
+    to.try_reserve(from.len())
+        .map_err(|_| EncodeError::OutOfMemory)?;
+    to.extend_from_slice(from);
+    Ok(())
+}
+
+// -----------------------------------------------------------------------------
+
+#[rustfmt::skip]
+static PLANE_TO_CODE_LUT: [u8; 128] = [
+     96,  73,  55,  39,  23,  13,   5,   1, 255, 255, 255, 255, 255, 255, 255, 255,
+    101,  78,  58,  42,  26,  16,   8,   2,   0,   3,   9,  17,  27,  43,  59,  79,
+    102,  86,  62,  46,  32,  20,  10,   6,   4,   7,  11,  21,  33,  47,  63,  87,
+    105,  90,  70,  52,  37,  28,  18,  14,  12,  15,  19,  29,  38,  53,  71,  91,
+    110,  99,  82,  66,  48,  35,  30,  24,  22,  25,  31,  36,  49,  67,  83, 100,
+    115, 108,  94,  76,  64,  50,  44,  40,  34,  41,  45,  51,  65,  77,  95, 109,
+    118, 113, 103,  92,  80,  68,  60,  56,  54,  57,  61,  69,  81,  93, 104, 114,
+    119, 116, 111, 106,  97,  88,  84,  74,  72,  75,  85,  89,  98, 107, 112, 117,
+];
+
+/// The code of a distance in pixels, which is short for the pixels around the
+/// current one.
+pub(super) fn distance_to_plane_code(xsize: usize, dist: u32) -> u32 {
+    let xsize = xsize as i32;
+    let dist = dist as i32;
+    let yoffset = dist / xsize;
+    let xoffset = dist - yoffset * xsize;
+    if xoffset <= 8 && yoffset < 8 {
+        u32::from(PLANE_TO_CODE_LUT[(yoffset * 16 + 8 - xoffset) as usize]) + 1
+    } else if xoffset > xsize - 8 && yoffset < 7 {
+        let index = (yoffset + 1) * 16 + 8 + (xsize - xoffset);
+        u32::from(PLANE_TO_CODE_LUT[index as usize]) + 1
+    } else {
+        dist as u32 + 120
+    }
+}
+
+/// Returns the exact index where the two arrays are different. For an index
+/// inferior or equal to best_len_match, the return value just has to be
+/// strictly inferior to best_len_match. The current behavior is to return 0 if
+/// this index is best_len_match, and the index itself otherwise.
+/// If no two elements are the same, it returns max_limit.
+#[inline]
+fn find_match_length(
+    argb: &[u32],
+    pos1: usize,
+    pos2: usize,
+    best_len_match: usize,
+    max_limit: usize,
+) -> usize {
+    // Before 'expensive' linear match, check if the two arrays match at the
+    // current best length index.
+    if argb[pos1 + best_len_match] != argb[pos2 + best_len_match] {
+        return 0;
+    }
+    (dsp().vector_mismatch)(&argb[pos1..][..max_limit], &argb[pos2..][..max_limit])
+}
+
+// -----------------------------------------------------------------------------
+// Hash chains
+
+/// The best match of each pixel with pixels before it.
+pub(super) struct HashChain {
+    /// The 20 most significant bits contain the offset at which the best match
+    /// is found. These 20 bits are the limit defined by the window size.
+    /// The lower 12 bits contain the length of the match.
+    offset_length: Vec<u32>,
+}
+
+/// The hash of two consecutive pixels.
+#[inline]
+fn get_pix_pair_hash64(argb0: u32, argb1: u32) -> usize {
+    const HASH_MULTIPLIER_HI: u32 = 0xC6A4_A793;
+    const HASH_MULTIPLIER_LO: u32 = 0x5BD1_E996;
+    let key = argb1
+        .wrapping_mul(HASH_MULTIPLIER_HI)
+        .wrapping_add(argb0.wrapping_mul(HASH_MULTIPLIER_LO));
+    (key >> (32 - HASH_BITS)) as usize
+}
+
+/// Returns the maximum number of hash chain lookups to do for a given
+/// compression quality. Return value in range [8, 86].
+fn get_max_iters_for_quality(quality: i32) -> i32 {
+    8 + (quality * quality) / 128
+}
+
+fn get_window_size_for_hash_chain(quality: i32, xsize: usize) -> usize {
+    let max_window_size = match quality {
+        76.. => WINDOW_SIZE,
+        51.. => xsize << 8,
+        26.. => xsize << 6,
+        _ => xsize << 4,
+    };
+    max_window_size.min(WINDOW_SIZE)
+}
+
+impl HashChain {
+    /// A chain for an image of `size` pixels.
+    pub(super) fn new(size: usize) -> Result<HashChain, EncodeError> {
+        Ok(HashChain {
+            offset_length: try_vec(size, 0)?,
+        })
+    }
+
+    #[inline]
+    pub(super) fn find_offset(&self, base_position: usize) -> u32 {
+        self.offset_length[base_position] >> MAX_LENGTH_BITS
+    }
+
+    #[inline]
+    pub(super) fn find_length(&self, base_position: usize) -> usize {
+        self.offset_length[base_position] as usize & MAX_LENGTH
+    }
+
+    /// Finds the matches of the pixels of an image, which may be smaller than
+    /// the one the chain was made for.
+    pub(super) fn fill(
+        &mut self,
+        quality: i32,
+        argb: &[u32],
+        xsize: usize,
+        ysize: usize,
+        low_effort: bool,
+    ) -> Result<(), EncodeError> {
+        /// The chain and the first indices hold positions, or this.
+        const NONE: u32 = u32::MAX;
+
+        let size = xsize * ysize;
+        let argb = &argb[..size];
+        let iter_max = get_max_iters_for_quality(quality);
+        let window_size = get_window_size_for_hash_chain(quality, xsize);
+        // It is a hash chain first. The matches replace it from the end, where
+        // it is no longer needed.
+        let chain = &mut self.offset_length[..size];
+
+        if size <= 2 {
+            chain[0] = 0;
+            chain[size - 1] = 0;
+            return Ok(());
+        }
+
+        let mut hash_to_first_index = try_vec(HASH_SIZE, NONE)?;
+        let mut link = |chain: &mut [u32], pos: usize, hash_code: usize| {
+            chain[pos] = hash_to_first_index[hash_code];
+            hash_to_first_index[hash_code] = pos as u32;
+        };
+
+        // Fill the chain linking pixels with the same hash.
+        let mut argb_comp = argb[0] == argb[1];
+        let mut pos = 0;
+        while pos < size - 2 {
+            let argb_comp_next = argb[pos + 1] == argb[pos + 2];
+            if argb_comp && argb_comp_next {
+                // Consecutive pixels with the same color will share the same
+                // hash. We therefore use a different hash: the color and its
+                // repetition length.
+                let color = argb[pos];
+                // Figure out how far the pixels are the same.
+                // The last pixel has a different 64 bit hash, as its next pixel
+                // does not have the same color, so we just need to get to the
+                // last pixel equal to its follower.
+                let mut len = 1;
+                while pos + len + 2 < size && argb[pos + len + 2] == color {
+                    len += 1;
+                }
+                if len > MAX_LENGTH {
+                    // Skip the pixels that match for distance=1 and
+                    // length>MAX_LENGTH because they are linked to their
+                    // predecessor and we automatically check that in the main
+                    // for loop below. Skipping means setting no predecessor in
+                    // the chain.
+                    let skipped = len - MAX_LENGTH;
+                    chain[pos..pos + skipped].fill(NONE);
+                    pos += skipped;
+                    len = MAX_LENGTH;
+                }
+                // Process the rest of the hash chain.
+                while len > 0 {
+                    link(chain, pos, get_pix_pair_hash64(color, len as u32));
+                    len -= 1;
+                    pos += 1;
+                }
+                argb_comp = false;
+            } else {
+                // Just move one pixel forward.
+                link(chain, pos, get_pix_pair_hash64(argb[pos], argb[pos + 1]));
+                pos += 1;
+                argb_comp = argb_comp_next;
+            }
+        }
+        // Process the penultimate pixel.
+        link(chain, pos, get_pix_pair_hash64(argb[pos], argb[pos + 1]));
+        drop(hash_to_first_index);
+
+        // Find the best match interval at each pixel, defined by an offset to
+        // the pixel and a length. The right-most pixel cannot match anything to
+        // the right (hence a best length of 0) and the left-most pixel nothing
+        // to the left (hence an offset of 0).
+        chain[0] = 0;
+        chain[size - 1] = 0;
+        let vector_mismatch = dsp().vector_mismatch;
+        let mut base_position = size - 2;
+        while base_position > 0 {
+            let max_len = (size - 1 - base_position).min(MAX_LENGTH);
+            let mut iter = iter_max;
+            let mut best_length = 0;
+            let mut best_distance = 0;
+            let min_pos = base_position.saturating_sub(window_size);
+            let length_max = max_len.min(256);
+
+            // NONE is above any position.
+            let mut pos = chain[base_position];
+            if !low_effort {
+                // Heuristic: use the comparison with the above line as an
+                // initialization.
+                if base_position >= xsize {
+                    let curr_length = find_match_length(
+                        argb,
+                        base_position - xsize,
+                        base_position,
+                        best_length,
+                        max_len,
+                    );
+                    if curr_length > best_length {
+                        best_length = curr_length;
+                        best_distance = xsize;
+                    }
+                    iter -= 1;
+                }
+                // Heuristic: compare to the previous pixel.
+                let curr_length =
+                    find_match_length(argb, base_position - 1, base_position, best_length, max_len);
+                if curr_length > best_length {
+                    best_length = curr_length;
+                    best_distance = 1;
+                }
+                iter -= 1;
+                // Skip the for loop if we already have the maximum.
+                if best_length == MAX_LENGTH {
+                    pos = NONE;
+                }
+            }
+            let mut best_argb = argb[base_position + best_length];
+
+            while pos != NONE && pos as usize >= min_pos {
+                iter -= 1;
+                if iter == 0 {
+                    break;
+                }
+                let candidate = pos as usize;
+                pos = chain[candidate];
+                if argb[candidate + best_length] != best_argb {
+                    continue;
+                }
+
+                let curr_length = vector_mismatch(
+                    &argb[candidate..][..max_len],
+                    &argb[base_position..][..max_len],
+                );
+                if best_length < curr_length {
+                    best_length = curr_length;
+                    best_distance = base_position - candidate;
+                    best_argb = argb[base_position + best_length];
+                    // Stop if we have reached a good enough length.
+                    if best_length >= length_max {
+                        break;
+                    }
+                }
+            }
+            // We have the best match but in case the two intervals continue
+            // matching to the left, we have the best matches for the
+            // left-extended pixels.
+            let mut max_base_position = base_position;
+            loop {
+                debug_assert!(best_length <= MAX_LENGTH);
+                debug_assert!(best_distance <= WINDOW_SIZE);
+                chain[base_position] =
+                    (best_distance as u32) << MAX_LENGTH_BITS | best_length as u32;
+                base_position -= 1;
+                // Stop if we don't have a match or if we are out of bounds.
+                if best_distance == 0 || base_position == 0 {
+                    break;
+                }
+                // Stop if we cannot extend the matching intervals to the left.
+                if base_position < best_distance
+                    || argb[base_position - best_distance] != argb[base_position]
+                {
+                    break;
+                }
+                // Stop if we are matching at its limit because there could be a
+                // closer matching interval with the same maximum length. Then
+                // again, if the matching interval is as close as possible
+                // (best_distance == 1), we will never find anything better so
+                // let's continue.
+                if best_length == MAX_LENGTH
+                    && best_distance != 1
+                    && base_position + MAX_LENGTH < max_base_position
+                {
+                    break;
+                }
+                if best_length < MAX_LENGTH {
+                    best_length += 1;
+                    max_base_position = base_position;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+// -----------------------------------------------------------------------------
+
+/// Adds a pixel, as a slot of the cache if it is there.
+#[inline]
+fn add_single_literal(
+    pixel: u32,
+    hashers: &mut Option<ColorCache>,
+    refs: &mut BackwardRefs,
+) -> Result<(), EncodeError> {
+    let mut v = PixOrCopy::Literal(pixel);
+    if let Some(hashers) = hashers {
+        let key = hashers.index(pixel);
+        if hashers.lookup(key) == pixel {
+            v = PixOrCopy::CacheIdx(key as u16);
+        } else {
+            hashers.set(key, pixel);
+        }
+    }
+    add_ref(refs, v)
+}
+
+fn backward_references_rle(
+    xsize: usize,
+    ysize: usize,
+    argb: &[u32],
+    cache_bits: u32,
+    refs: &mut BackwardRefs,
+) -> Result<(), EncodeError> {
+    let pix_count = xsize * ysize;
+    let mut hashers = (cache_bits > 0).then(|| ColorCache::new(cache_bits));
+    refs.clear();
+    // Add first pixel as literal.
+    add_single_literal(argb[0], &mut hashers, refs)?;
+    let mut i = 1;
+    while i < pix_count {
+        let max_len = (pix_count - i).min(MAX_LENGTH);
+        let rle_len = find_match_length(argb, i, i - 1, 0, max_len);
+        let prev_row_len = if i < xsize {
+            0
+        } else {
+            find_match_length(argb, i, i - xsize, 0, max_len)
+        };
+        if rle_len >= prev_row_len && rle_len >= MIN_LENGTH {
+            let v = PixOrCopy::Copy {
+                distance: 1,
+                len: rle_len as u16,
+            };
+            add_ref(refs, v)?;
+            // We don't need to update the color cache here since it is always
+            // the same pixel being copied, and that does not change the color
+            // cache state.
+            i += rle_len;
+        } else if prev_row_len >= MIN_LENGTH {
+            let v = PixOrCopy::Copy {
+                distance: xsize as u32,
+                len: prev_row_len as u16,
+            };
+            add_ref(refs, v)?;
+            if let Some(hashers) = &mut hashers {
+                for &pixel in &argb[i..i + prev_row_len] {
+                    hashers.insert(pixel);
+                }
+            }
+            i += prev_row_len;
+        } else {
+            add_single_literal(argb[i], &mut hashers, refs)?;
+            i += 1;
+        }
+    }
+    Ok(())
+}
+
+fn backward_references_lz77(
+    xsize: usize,
+    ysize: usize,
+    argb: &[u32],
+    cache_bits: u32,
+    hash_chain: &HashChain,
+    refs: &mut BackwardRefs,
+) -> Result<(), EncodeError> {
+    let pix_count = xsize * ysize;
+    let mut hashers = (cache_bits > 0).then(|| ColorCache::new(cache_bits));
+    refs.clear();
+    // The first position whose reach has not been checked yet, less one.
+    let mut i_last_check = None::<usize>;
+    let mut i = 0;
+    while i < pix_count {
+        // Alternative#1: Code the pixels starting at 'i' using backward
+        // reference.
+        let offset = hash_chain.find_offset(i);
+        let mut len = hash_chain.find_length(i);
+        if len >= MIN_LENGTH {
+            let mut max_reach = 0;
+            let j_max = (i + len).min(pix_count - 1);
+            // Only start from what we have not checked already.
+            let first = i_last_check.map_or(i, |last| last.max(i));
+            i_last_check = Some(first);
+            // We know the best match for the current pixel but we try to find
+            // the best matches for the current pixel AND the next one combined.
+            // The naive method would use the intervals:
+            // [i,i+len) + [i+len, length of best match at i+len)
+            // while we check if we can use:
+            // [i,j) (where j<=i+len) + [j, length of best match at j)
+            for j in first + 1..=j_max {
+                let len_j = hash_chain.find_length(j);
+                // 1 for single literal.
+                let reach = j + if len_j >= MIN_LENGTH { len_j } else { 1 };
+                if reach > max_reach {
+                    len = j - i;
+                    max_reach = reach;
+                    if max_reach >= pix_count {
+                        break;
+                    }
+                }
+            }
+        } else {
+            len = 1;
+        }
+        // Go with literal or backward reference.
+        debug_assert!(len > 0);
+        if len == 1 {
+            add_single_literal(argb[i], &mut hashers, refs)?;
+        } else {
+            let v = PixOrCopy::Copy {
+                distance: offset,
+                len: len as u16,
+            };
+            add_ref(refs, v)?;
+            if let Some(hashers) = &mut hashers {
+                for &pixel in &argb[i..i + len] {
+                    hashers.insert(pixel);
+                }
+            }
+        }
+        i += len;
+    }
+    Ok(())
+}
+
+/// Compute an LZ77 by forcing matches to happen within a given distance cost.
+/// We therefore limit the algorithm to the lowest 32 values in the PlaneCode
+/// definition. The matches are left in `hash_chain`.
+fn backward_references_lz77_box(
+    xsize: usize,
+    ysize: usize,
+    argb: &[u32],
+    cache_bits: u32,
+    hash_chain_best: &HashChain,
+    hash_chain: &mut HashChain,
+    refs: &mut BackwardRefs,
+) -> Result<(), EncodeError> {
+    const WINDOW_OFFSETS_SIZE_MAX: usize = 32;
+
+    let pix_count = xsize * ysize;
+    // counts[i] counts how many times a pixel is repeated starting at position
+    // i, up to MAX_LENGTH.
+    let mut counts = try_vec(pix_count, 1u16)?;
+    for i in (0..pix_count - 1).rev() {
+        if argb[i] == argb[i + 1] {
+            counts[i] = (counts[i + 1] + 1).min(MAX_LENGTH as u16);
+        }
+    }
+
+    // Figure out the window offsets around a pixel. They are stored in a
+    // spiraling order around the pixel as defined by distance_to_plane_code.
+    let mut window_offsets = [0; WINDOW_OFFSETS_SIZE_MAX];
+    for y in 0..=6 {
+        for x in -6..=6 {
+            let offset = y * xsize as i32 + x;
+            // Ignore offsets that bring us after the pixel.
+            if offset <= 0 {
+                continue;
+            }
+            let plane_code = distance_to_plane_code(xsize, offset as u32) as usize - 1;
+            if plane_code < WINDOW_OFFSETS_SIZE_MAX {
+                window_offsets[plane_code] = offset as usize;
+            }
+        }
+    }
+    // For narrow images, not all plane codes are reached, so remove those.
+    let mut window_offsets_size = 0;
+    for i in 0..WINDOW_OFFSETS_SIZE_MAX {
+        if window_offsets[i] != 0 {
+            window_offsets[window_offsets_size] = window_offsets[i];
+            window_offsets_size += 1;
+        }
+    }
+    let window_offsets = &window_offsets[..window_offsets_size];
+    // Given a pixel P, find the offsets that reach pixels unreachable from P-1
+    // with any of the offsets in window_offsets[].
+    let mut window_offsets_new = [0; WINDOW_OFFSETS_SIZE_MAX];
+    let mut window_offsets_new_size = 0;
+    for &offset in window_offsets {
+        if !window_offsets.contains(&(offset - 1)) {
+            window_offsets_new[window_offsets_new_size] = offset;
+            window_offsets_new_size += 1;
+        }
+    }
+    let window_offsets_new = &window_offsets_new[..window_offsets_new_size];
+
+    let mut best_offset_prev = 0;
+    let mut best_length_prev = 0;
+    hash_chain.offset_length[0] = 0;
+    for i in 1..pix_count {
+        let mut best_length = hash_chain_best.find_length(i);
+        let mut best_offset = hash_chain_best.find_offset(i) as usize;
+        // Do not recompute the best match if we already have a maximal one in
+        // the window.
+        if best_length < MAX_LENGTH || !window_offsets.contains(&best_offset) {
+            // Figure out if we should use the offset/length from the previous
+            // pixel as an initial guess and therefore only inspect the offsets
+            // in window_offsets_new[].
+            let use_prev = best_length_prev > 1 && best_length_prev < MAX_LENGTH;
+            let offsets = if use_prev {
+                best_length = best_length_prev - 1;
+                best_offset = best_offset_prev;
+                window_offsets_new
+            } else {
+                best_length = 0;
+                best_offset = 0;
+                window_offsets
+            };
+            // Find the longest match in a window around the pixel.
+            for &offset in offsets {
+                if offset > i || argb[i - offset] != argb[i] {
+                    continue;
+                }
+                let mut curr_length = 0;
+                let mut j = i;
+                let mut j_offset = i - offset;
+                // The longest match is the sum of how many times each pixel is
+                // repeated.
+                loop {
+                    let counts_j_offset = usize::from(counts[j_offset]);
+                    let counts_j = usize::from(counts[j]);
+                    if counts_j_offset != counts_j {
+                        curr_length += counts_j_offset.min(counts_j);
+                        break;
+                    }
+                    // The same color is repeated counts_pos times at j_offset
+                    // and j.
+                    curr_length += counts_j_offset;
+                    j_offset += counts_j_offset;
+                    j += counts_j_offset;
+                    if curr_length > MAX_LENGTH || j >= pix_count || argb[j_offset] != argb[j] {
+                        break;
+                    }
+                }
+                if best_length < curr_length {
+                    best_offset = offset;
+                    if curr_length >= MAX_LENGTH {
+                        best_length = MAX_LENGTH;
+                        break;
+                    }
+                    best_length = curr_length;
+                }
+            }
+        }
+
+        debug_assert!(i + best_length <= pix_count);
+        if best_length <= MIN_LENGTH {
+            hash_chain.offset_length[i] = 0;
+            best_offset_prev = 0;
+            best_length_prev = 0;
+        } else {
+            hash_chain.offset_length[i] =
+                (best_offset as u32) << MAX_LENGTH_BITS | best_length as u32;
+            best_offset_prev = best_offset;
+            best_length_prev = best_length;
+        }
+    }
+
+    backward_references_lz77(xsize, ysize, argb, cache_bits, hash_chain, refs)
+}
+
+// -----------------------------------------------------------------------------
+
+fn backward_references_2d_locality(xsize: usize, refs: &mut BackwardRefs) {
+    for v in refs {
+        if let PixOrCopy::Copy { distance, .. } = v {
+            *distance = distance_to_plane_code(xsize, *distance);
+        }
+    }
+}
+
+/// Evaluate optimal cache bits for the local color cache.
+/// `cache_bits_max` sets the maximum cache bits to use (passing 0 implies
+/// disabling the local color cache). The local color cache is also disabled for
+/// the lower (<= 25) quality.
+fn calculate_best_cache_size(
+    argb: &[u32],
+    quality: i32,
+    refs: &BackwardRefs,
+    cache_bits_max: u32,
+) -> Result<u32, EncodeError> {
+    debug_assert!(cache_bits_max <= MAX_COLOR_CACHE_BITS);
+    if quality <= 25 || cache_bits_max == 0 {
+        // Local color cache is disabled.
+        return Ok(0);
+    }
+
+    // The histogram for each size, and the cache for each size but 0.
+    let mut histo0 = Histogram::new(0)?;
+    let mut caches = Vec::with_capacity(cache_bits_max as usize);
+    for i in 1..=cache_bits_max {
+        caches.push((Histogram::new(i)?, ColorCache::new(i)));
+    }
+
+    // Find the cache_bits giving the lowest entropy. The search is done in a
+    // brute-force way as the function (entropy w.r.t cache_bits) can be
+    // anything in practice.
+    let mut pos = 0;
+    for v in refs {
+        match *v {
+            PixOrCopy::Copy { len, .. } => {
+                // We should compute the contribution of the (distance,length)
+                // histograms but those are the same independently from the cache
+                // size. As those constant contributions are in the end added to
+                // the other histogram contributions, we can ignore them, except
+                // for the length prefix that is part of the 'literal'
+                // histogram.
+                let (code, _) = prefix_encode_bits(u32::from(len));
+                histo0.add_length_code(code);
+                for (histo, _) in &mut caches {
+                    histo.add_length_code(code);
+                }
+                // Update the color caches.
+                let pixels = &argb[pos..pos + usize::from(len)];
+                let mut argb_prev = !pixels[0];
+                for &pix in pixels {
+                    if pix != argb_prev {
+                        // Efficiency: insert only if the color changes.
+                        let mut key = hash_pix(pix, 32 - cache_bits_max);
+                        for (_, cache) in caches.iter_mut().rev() {
+                            cache.set(key, pix);
+                            key >>= 1;
+                        }
+                        argb_prev = pix;
+                    }
+                }
+                pos += pixels.len();
+            }
+            _ => {
+                let pix = argb[pos];
+                pos += 1;
+                // Do not use the color cache for cache_bits = 0.
+                histo0.add_literal(pix);
+                // The keys of the caches can be derived from the longest one.
+                let mut key = hash_pix(pix, 32 - cache_bits_max);
+                for (histo, cache) in caches.iter_mut().rev() {
+                    if cache.lookup(key) == pix {
+                        histo.add_cache_idx(key);
+                    } else {
+                        cache.set(key, pix);
+                        histo.add_literal(pix);
+                    }
+                    key >>= 1;
+                }
+            }
+        }
+    }
+
+    let mut best_cache_bits = 0;
+    let mut entropy_min = histo0.estimate_bits();
+    for (i, (histo, _)) in caches.iter().enumerate() {
+        let entropy = histo.estimate_bits();
+        if entropy < entropy_min {
+            entropy_min = entropy;
+            best_cache_bits = i as u32 + 1;
+        }
+    }
+    Ok(best_cache_bits)
+}
+
+/// Update (in-place) backward references for specified cache_bits.
+fn backward_refs_with_local_cache(argb: &[u32], cache_bits: u32, refs: &mut BackwardRefs) {
+    let mut pixel_index = 0;
+    let mut hashers = ColorCache::new(cache_bits);
+    for v in refs {
+        match *v {
+            PixOrCopy::Copy { len, .. } => {
+                let len = usize::from(len);
+                for &pixel in &argb[pixel_index..pixel_index + len] {
+                    hashers.insert(pixel);
+                }
+                pixel_index += len;
+            }
+            PixOrCopy::Literal(argb_literal) => {
+                if let Some(ix) = hashers.contains(argb_literal) {
+                    *v = PixOrCopy::CacheIdx(ix as u16);
+                } else {
+                    hashers.insert(argb_literal);
+                }
+                pixel_index += 1;
+            }
+            // refs was created without local cache, so it can not have cache
+            // indexes.
+            PixOrCopy::CacheIdx(_) => debug_assert!(false),
+        }
+    }
+}
+
+#[expect(clippy::too_many_arguments, reason = "the signature is libwebp's")]
+fn get_backward_references_best(
+    width: usize,
+    height: usize,
+    argb: &[u32],
+    quality: i32,
+    lz77_types_to_try: u32,
+    cache_bits_max: u32,
+    do_no_cache: bool,
+    hash_chain: &HashChain,
+    refs: &mut [BackwardRefs],
+) -> Result<u32, EncodeError> {
+    // Index 0 is for a color cache, index 1 for no cache (if needed).
+    let mut lz77_types_best = [0; 2];
+    let mut bit_costs_best = [u64::MAX; 2];
+    let mut cache_bits_best = 0;
+    let mut hash_chain_box = None;
+    let tmp = if do_no_cache { 2 } else { 1 };
+
+    for lz77_type in [LZ77_STANDARD, LZ77_RLE, LZ77_BOX] {
+        if lz77_types_to_try & lz77_type == 0 {
+            continue;
+        }
+        let refs_tmp = &mut refs[tmp];
+        match lz77_type {
+            LZ77_RLE => backward_references_rle(width, height, argb, 0, refs_tmp)?,
+            // Compute LZ77 with no cache (0 bits), as the ideal LZ77 with a
+            // color cache is not that different in practice.
+            LZ77_STANDARD => {
+                backward_references_lz77(width, height, argb, 0, hash_chain, refs_tmp)?;
+            }
+            _ => {
+                let chain = hash_chain_box.insert(HashChain::new(width * height)?);
+                backward_references_lz77_box(width, height, argb, 0, hash_chain, chain, refs_tmp)?;
+            }
+        }
+
+        // Start with the no color cache case.
+        let mut bit_cost = 0;
+        if do_no_cache {
+            bit_cost = Histogram::create(&refs[tmp], 0)?.estimate_bits();
+            if bit_cost < bit_costs_best[1] {
+                // Do not swap as the full cache analysis would have the wrong
+                // references to start with.
+                let (best, refs_tmp) = refs.split_at_mut(tmp);
+                clone_refs(&refs_tmp[0], &mut best[1])?;
+                bit_costs_best[1] = bit_cost;
+                lz77_types_best[1] = lz77_type;
+            }
+        }
+        // Try with a color cache.
+        let cache_bits = calculate_best_cache_size(argb, quality, &refs[tmp], cache_bits_max)?;
+        if cache_bits > 0 {
+            backward_refs_with_local_cache(argb, cache_bits, &mut refs[tmp]);
+        }
+        // No need to re-compute bit_cost if it was computed without a cache.
+        if !do_no_cache || cache_bits > 0 {
+            bit_cost = Histogram::create(&refs[tmp], cache_bits)?.estimate_bits();
+        }
+        if bit_cost < bit_costs_best[0] {
+            refs.swap(tmp, 0);
+            bit_costs_best[0] = bit_cost;
+            lz77_types_best[0] = lz77_type;
+            cache_bits_best = cache_bits;
+        }
+    }
+    debug_assert!(lz77_types_best[0] > 0);
+    debug_assert!(!do_no_cache || lz77_types_best[1] > 0);
+
+    // Improve on simple LZ77 but only for high quality (TraceBackwards is
+    // costly).
+    for i in if do_no_cache { &[1, 0][..] } else { &[0] } {
+        let i = *i;
+        if quality >= 25 {
+            let hash_chain_tmp = match lz77_types_best[i] {
+                LZ77_STANDARD => Some(hash_chain),
+                LZ77_BOX => hash_chain_box.as_ref(),
+                _ => None,
+            };
+            if let Some(hash_chain_tmp) = hash_chain_tmp {
+                let cache_bits = if i == 1 { 0 } else { cache_bits_best };
+                let (best, refs_tmp) = refs.split_at_mut(tmp);
+                trace_backwards(
+                    width,
+                    height,
+                    argb,
+                    cache_bits,
+                    hash_chain_tmp,
+                    &best[i],
+                    &mut refs_tmp[0],
+                )?;
+                let bit_cost_trace = Histogram::create(&refs[tmp], cache_bits)?.estimate_bits();
+                if bit_cost_trace < bit_costs_best[i] {
+                    refs.swap(tmp, i);
+                }
+            }
+        }
+
+        backward_references_2d_locality(width, &mut refs[i]);
+
+        if i == 1 && lz77_types_best[0] == lz77_types_best[1] && cache_bits_best == 0 {
+            // If the best cache size is 0 and we have the same best LZ77, just
+            // copy the data over and stop here.
+            let (first, second) = refs.split_at_mut(1);
+            clone_refs(&second[0], &mut first[0])?;
+            break;
+        }
+    }
+    Ok(cache_bits_best)
+}
+
+/// Finds the best symbols for an image, and the best size of its cache, which
+/// is returned. The symbols are in `refs[0]`, and those without a cache are in
+/// `refs[1]` if `do_no_cache`. The next slot is for temporary data.
+#[expect(clippy::too_many_arguments, reason = "the signature is libwebp's")]
+pub(super) fn get_backward_references(
+    width: usize,
+    height: usize,
+    argb: &[u32],
+    quality: i32,
+    low_effort: bool,
+    lz77_types_to_try: u32,
+    cache_bits_max: u32,
+    do_no_cache: bool,
+    hash_chain: &HashChain,
+    refs: &mut [BackwardRefs],
+) -> Result<u32, EncodeError> {
+    let argb = &argb[..width * height];
+    if low_effort {
+        backward_references_lz77(width, height, argb, 0, hash_chain, &mut refs[0])?;
+        backward_references_2d_locality(width, &mut refs[0]);
+        Ok(0)
+    } else {
+        get_backward_references_best(
+            width,
+            height,
+            argb,
+            quality,
+            lz77_types_to_try,
+            cache_bits_max,
+            do_no_cache,
+            hash_chain,
+            refs,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The pixels the symbols stand for, with distances in pixels.
+    fn expand(refs: &BackwardRefs) -> Vec<u32> {
+        let mut argb = Vec::new();
+        for v in refs {
+            match *v {
+                PixOrCopy::Literal(pixel) => argb.push(pixel),
+                PixOrCopy::CacheIdx(_) => unreachable!(),
+                PixOrCopy::Copy { distance, len } => {
+                    for _ in 0..len {
+                        argb.push(argb[argb.len() - distance as usize]);
+                    }
+                }
+            }
+        }
+        argb
+    }
+
+    #[test]
+    fn references_stand_for_the_image() {
+        let xsize = 37;
+        let ysize = 300;
+        let mut argb: Vec<u32> = (0..xsize as u32 * ysize as u32)
+            .map(|i| i.wrapping_mul(i / 5) % 7)
+            .collect();
+        // Runs longer than the longest copy.
+        argb[1000..10_000].fill(3);
+        let mut hash_chain = HashChain::new(argb.len()).unwrap();
+        for quality in [0, 30, 60, 100] {
+            for low_effort in [false, true] {
+                hash_chain
+                    .fill(quality, &argb, xsize, ysize, low_effort)
+                    .unwrap();
+                let mut refs = Vec::new();
+                backward_references_rle(xsize, ysize, &argb, 0, &mut refs).unwrap();
+                assert!(expand(&refs) == argb);
+                backward_references_lz77(xsize, ysize, &argb, 0, &hash_chain, &mut refs).unwrap();
+                assert!(expand(&refs) == argb);
+                let mut traced = Vec::new();
+                trace_backwards(xsize, ysize, &argb, 0, &hash_chain, &refs, &mut traced).unwrap();
+                assert!(expand(&traced) == argb);
+                let mut chain = HashChain::new(argb.len()).unwrap();
+                backward_references_lz77_box(
+                    xsize,
+                    ysize,
+                    &argb,
+                    0,
+                    &hash_chain,
+                    &mut chain,
+                    &mut refs,
+                )
+                .unwrap();
+                assert!(expand(&refs) == argb);
+            }
+        }
+    }
+}

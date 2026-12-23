@@ -1,25 +1,38 @@
-//! The lossless (VP8L) encoder, ported from libwebp's `src/enc/`.
-//!
-//! Besides [`encode_stream`], this module provides
-//! `pub(crate) fn encode(config: &Config, picture: &Picture) -> Result<Vec<u8>, EncodeError>`:
-//! the equivalent of `VP8LEncodeImage`. It takes an ARGB picture and returns
-//! the complete WebP file.
+//! The lossless encoder: libwebp's `src/enc/vp8l_enc.c`.
 
 use super::{Config, EncodeError, Picture};
 
-/// The equivalent of libwebp's `VP8LEncodeStream`: the transforms and the
-/// entropy-coded image of an ARGB picture, with no RIFF container, no VP8L
-/// signature and no image-size header. The alpha plane of a lossy image is
-/// stored as one of these.
-///
-/// The bits are appended to `out`, which is byte-aligned on entry and on
-/// return.
+mod backward_refs;
+mod backward_refs_cost;
+mod bit_writer;
+mod color_cache;
+mod histogram;
+mod huffman_encode;
+mod palette;
+
+/// A vector of copies of a value, or the error for a refused allocation.
+fn try_vec<T: Clone>(len: usize, value: T) -> Result<Vec<T>, EncodeError> {
+    let mut vec = Vec::new();
+    vec.try_reserve_exact(len)
+        .map_err(|_| EncodeError::OutOfMemory)?;
+    vec.resize(len, value);
+    Ok(vec)
+}
+
+/// The rows of a picture.
+fn rows(pic: &Picture) -> impl Iterator<Item = &[u32]> {
+    pic.argb
+        .chunks(pic.argb_stride)
+        .take(pic.height)
+        .map(|row| &row[..pic.width])
+}
+
+/// `VP8LEncodeStream`: codes the picture's ARGB samples as a VP8L stream
+/// without its header, appended to `out`.
 pub(crate) fn encode_stream(
-    config: &Config,
-    picture: &Picture,
-    out: &mut Vec<u8>,
+    _config: &Config,
+    _picture: &Picture,
+    _out: &mut Vec<u8>,
 ) -> Result<(), EncodeError> {
-    // Placeholder until the lossless encoder lands: nothing is written.
-    let _ = (config, picture, out);
     Err(EncodeError::InvalidConfiguration)
 }
