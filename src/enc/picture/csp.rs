@@ -1,0 +1,705 @@
+// Ported from libwebp 1.6.0 (4fa2191): src/enc/picture_csp_enc.c
+//
+// Copyright 2014 Google Inc. All Rights Reserved.
+// SPDX-License-Identifier: BSD-3-Clause
+// The licence is in LICENSE-BSD-3-Clause and the patent grant in PATENTS, at
+// the root of this crate.
+//
+// Changes from the original: translated to Rust; the
+// inverse-alpha table is computed rather than written out.
+
+//! Importing pixels and converting between ARGB and YUV 4:2:0.
+
+use std::{borrow::Cow, sync::LazyLock};
+
+use super::{
+    alloc::{plane_fits, validate_size, zeroed},
+    random::Random,
+    upsample::upsample_row,
+};
+use crate::{
+    dsp::picture::{
+        ARGB_ALPHA_OFFSET, alpha, argb_as_bytes,
+        yuv::{self, YUV_FIX, YUV_HALF, rgb_to_u, rgb_to_v, rgb_to_y},
+    },
+    enc::{EncodeError, Picture},
+    sharpyuv::{self, MatrixType, RgbSource, SharpYuvError, YuvPlanes},
+};
+
+/// The byte order of pixels to import. `X` is a byte that is skipped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PixelLayout {
+    /// `WebPPictureImportRGB`.
+    Rgb,
+    /// `WebPPictureImportRGBA`.
+    Rgba,
+    /// `WebPPictureImportRGBX`.
+    Rgbx,
+    /// `WebPPictureImportBGR`.
+    Bgr,
+    /// `WebPPictureImportBGRA`.
+    Bgra,
+    /// `WebPPictureImportBGRX`.
+    Bgrx,
+}
+
+impl PixelLayout {
+    /// Bytes from one pixel to the next.
+    pub(crate) fn step(self) -> usize {
+        match self {
+            PixelLayout::Rgb | PixelLayout::Bgr => 3,
+            _ => 4,
+        }
+    }
+
+    fn has_alpha(self) -> bool {
+        matches!(self, PixelLayout::Rgba | PixelLayout::Bgra)
+    }
+
+    fn is_bgr(self) -> bool {
+        matches!(
+            self,
+            PixelLayout::Bgr | PixelLayout::Bgra | PixelLayout::Bgrx
+        )
+    }
+}
+
+/// How ARGB becomes YUV 4:2:0.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum YuvConversion {
+    /// `WebPPictureARGBToYUVA`: chroma is averaged in linear light.
+    Plain,
+    /// `WebPPictureARGBToYUVADithered`: the same with dithering of this
+    /// strength, in 0.0..=1.0.
+    Dithered(f32),
+    /// `WebPPictureSharpARGBToYUVA`, which `WebPPictureSmartARGBToYUVA` is
+    /// another name for. Pictures under 4 pixels wide or high are converted
+    /// as with `Plain`.
+    Sharp,
+}
+
+// Gamma correction makes up for the loss of resolution of chroma subsampling.
+
+const GAMMA: f64 = 0.80;
+/// Fixed-point precision of linear values.
+const GAMMA_FIX: u32 = 12;
+/// Fractional bits of a table position.
+const GAMMA_TAB_FIX: u32 = 7;
+const GAMMA_TAB_SIZE: usize = 1 << (GAMMA_FIX - GAMMA_TAB_FIX);
+const GAMMA_SCALE: f64 = ((1 << GAMMA_FIX) - 1) as f64;
+const GAMMA_TAB_SCALE: u32 = 1 << GAMMA_TAB_FIX;
+
+struct GammaTables {
+    linear_to_gamma: [u32; GAMMA_TAB_SIZE + 1],
+    gamma_to_linear: [u16; 256],
+}
+
+static GAMMA_TABLES: LazyLock<GammaTables> = LazyLock::new(|| {
+    let scale = f64::from(GAMMA_TAB_SCALE) / GAMMA_SCALE;
+    let norm = 1. / 255.;
+    GammaTables {
+        linear_to_gamma: std::array::from_fn(|v| {
+            (255. * (scale * v as f64).powf(1. / GAMMA) + 0.5) as u32
+        }),
+        gamma_to_linear: std::array::from_fn(|v| {
+            ((norm * v as f64).powf(GAMMA) * GAMMA_SCALE + 0.5) as u16
+        }),
+    }
+});
+
+impl GammaTables {
+    #[inline]
+    fn to_linear(&self, v: u8) -> u32 {
+        self.gamma_to_linear[usize::from(v)].into()
+    }
+
+    /// Converts the sum of four linear values to the sum of four 8-bit ones,
+    /// which is what the chroma kernels take.
+    #[inline]
+    fn from_linear(&self, v: u32) -> u16 {
+        let position = (v >> (GAMMA_TAB_FIX + 2)) as usize;
+        let x = v & ((GAMMA_TAB_SCALE << 2) - 1);
+        let v0 = self.linear_to_gamma[position];
+        let v1 = self.linear_to_gamma[position + 1];
+        let y = v1 * x + v0 * ((GAMMA_TAB_SCALE << 2) - x);
+        ((y + (GAMMA_TAB_SCALE >> 1)) >> GAMMA_TAB_FIX) as u16
+    }
+
+    /// The gamma-corrected sum of a 2x2 block of one channel.
+    #[inline]
+    fn sum_4(&self, block: [u8; 4]) -> u16 {
+        let [a, b, c, d] = block.map(|v| self.to_linear(v));
+        self.from_linear(a + b + c + d)
+    }
+
+    /// The same with each value weighted by its alpha. `total_a` is the sum
+    /// of the four, and not zero.
+    #[inline]
+    fn sum_4_weighted(&self, block: [u8; 4], alpha: [u8; 4], total_a: u32) -> u16 {
+        let mut sum = 0;
+        for (v, a) in block.into_iter().zip(alpha) {
+            sum += u32::from(a) * self.to_linear(v);
+        }
+        // The result is four times the average, so the shift is two less.
+        self.from_linear((sum * INV_ALPHA[total_a as usize]) >> (ALPHA_FIX - 2))
+    }
+}
+
+/// Fixed-point precision of [`INV_ALPHA`]. With the sums that are divided by
+/// alpha, this just fits 32 bits.
+const ALPHA_FIX: u32 = 19;
+
+/// `(1 << ALPHA_FIX) / alpha` for a sum of four alpha values.
+static INV_ALPHA: [u32; 4 * 0xFF + 1] = {
+    let mut table = [0; 4 * 0xFF + 1];
+    let mut alpha = 1;
+    while alpha < table.len() {
+        table[alpha] = (1 << ALPHA_FIX) / alpha as u32;
+        alpha += 1;
+    }
+    table
+};
+
+/// Interleaved pixels to convert, with the position of each channel in one.
+struct Source<'a> {
+    pixels: &'a [u8],
+    stride: usize,
+    step: usize,
+    rgb: [usize; 3],
+    alpha: Option<usize>,
+    /// The same pixels and stride as values, if that is what they are.
+    argb: Option<(&'a [u32], usize)>,
+}
+
+impl Source<'_> {
+    fn row(&self, y: usize, width: usize) -> &[u8] {
+        &self.pixels[y * self.stride..][..width * self.step]
+    }
+
+    /// `ConvertRowToY`, or the kernel that does the same.
+    fn luma(&self, y: usize, random: Option<&mut Random>, dst: &mut [u8]) {
+        let kernels = yuv::kernels();
+        let row = self.row(y, dst.len());
+        let [r, g, b] = self.rgb;
+        let pixels = row.chunks_exact(self.step).zip(&mut *dst);
+        if let Some(random) = random {
+            for (p, dst) in pixels {
+                *dst = rgb_to_y(p[r].into(), p[g].into(), p[b].into(), random.bits(YUV_FIX));
+            }
+        } else if let Some((argb, stride)) = self.argb {
+            (kernels.argb_to_y)(&argb[y * stride..][..dst.len()], dst);
+        } else if self.step == 3 && r < b {
+            (kernels.rgb24_to_y)(row, dst);
+        } else if self.step == 3 {
+            (kernels.bgr24_to_y)(row, dst);
+        } else {
+            for (p, dst) in pixels {
+                *dst = rgb_to_y(p[r].into(), p[g].into(), p[b].into(), YUV_HALF);
+            }
+        }
+    }
+
+    /// `CheckNonOpaque`.
+    fn has_transparency(&self, width: usize, height: usize) -> bool {
+        self.alpha.is_some_and(|alpha| {
+            let has_alpha = alpha::kernels().has_alpha_32b;
+            (0..height).any(|y| has_alpha(&self.row(y, width)[alpha..], width))
+        })
+    }
+}
+
+/// A 2x2 block of pixels.
+struct Block<'a> {
+    row0: &'a [u8],
+    row1: &'a [u8],
+    /// Bytes from the left pixels to the right ones.
+    step: usize,
+}
+
+impl Block<'_> {
+    #[inline(always)]
+    fn channel(&self, offset: usize) -> [u8; 4] {
+        [
+            self.row0[offset],
+            self.row0[offset + self.step],
+            self.row1[offset],
+            self.row1[offset + self.step],
+        ]
+    }
+}
+
+/// Splits two rows into 2x2 blocks and stores the four sums of each. The last
+/// column of an odd width counts twice.
+#[inline(always)]
+fn accumulate<const STEP: usize>(
+    row0: &[u8],
+    row1: &[u8],
+    dst: &mut [u16],
+    sums: impl Fn(Block<'_>) -> [u16; 4],
+) {
+    let blocks0 = row0.chunks_exact(2 * STEP);
+    let blocks1 = row1.chunks_exact(2 * STEP);
+    let (last0, last1) = (blocks0.remainder(), blocks1.remainder());
+    let mut dst = dst.chunks_exact_mut(4);
+    for ((row0, row1), dst) in blocks0.zip(blocks1).zip(&mut dst) {
+        let step = STEP;
+        dst.copy_from_slice(&sums(Block { row0, row1, step }));
+    }
+    if !last0.is_empty()
+        && let Some(dst) = dst.next()
+    {
+        dst.copy_from_slice(&sums(Block {
+            row0: last0,
+            row1: last1,
+            step: 0,
+        }));
+    }
+}
+
+/// `AccumulateRGB`: the sums of R, G and B, and an unused value.
+fn accumulate_rgb<const STEP: usize>(
+    gamma: &GammaTables,
+    [r, g, b]: [usize; 3],
+    row0: &[u8],
+    row1: &[u8],
+    dst: &mut [u16],
+) {
+    accumulate::<STEP>(row0, row1, dst, |block| {
+        let sum = |offset: usize| gamma.sum_4(block.channel(offset));
+        [sum(r), sum(g), sum(b), 0]
+    });
+}
+
+/// `AccumulateRGBA`: the same with the pixels weighted by alpha, and the sum
+/// of alpha.
+fn accumulate_rgba(
+    gamma: &GammaTables,
+    [r, g, b]: [usize; 3],
+    a: usize,
+    row0: &[u8],
+    row1: &[u8],
+    dst: &mut [u16],
+) {
+    accumulate::<4>(row0, row1, dst, |block| {
+        let alpha = block.channel(a);
+        let total_a: u32 = alpha.iter().map(|&a| u32::from(a)).sum();
+        let sum = |offset: usize| {
+            if total_a == 4 * 0xFF || total_a == 0 {
+                gamma.sum_4(block.channel(offset))
+            } else {
+                gamma.sum_4_weighted(block.channel(offset), alpha, total_a)
+            }
+        };
+        [sum(r), sum(g), sum(b), total_a as u16]
+    });
+}
+
+fn convert_rows_to_uv(rgb: &[u16], u: &mut [u8], v: &mut [u8], random: &mut Random) {
+    for ((rgb, u), v) in rgb.chunks_exact(4).zip(u).zip(v) {
+        let (r, g, b) = (rgb[0].into(), rgb[1].into(), rgb[2].into());
+        *u = rgb_to_u(r, g, b, random.bits(YUV_FIX + 2));
+        *v = rgb_to_v(r, g, b, random.bits(YUV_FIX + 2));
+    }
+}
+
+/// libwebp's `kMinDimensionIterativeConversion`: below it the sharp conversion
+/// is not worth its cost.
+const MIN_DIMENSION_SHARP: usize = 4;
+
+/// `ImportYUVAFromRGBA`. The caller has checked that the source holds `width`
+/// by `height` pixels, neither of them zero.
+fn import_yuva(
+    source: &Source<'_>,
+    width: usize,
+    height: usize,
+    conversion: YuvConversion,
+) -> Result<Picture, EncodeError> {
+    let alpha_offset = source
+        .alpha
+        .filter(|_| source.has_transparency(width, height));
+    let mut picture = Picture::alloc_yuva(width, height, alpha_offset.is_some())?;
+    let extract_alpha = alpha::kernels().extract_alpha;
+
+    if conversion == YuvConversion::Sharp
+        && width >= MIN_DIMENSION_SHARP
+        && height >= MIN_DIMENSION_SHARP
+    {
+        let [r, g, b] = source.rgb.map(|offset| &source.pixels[offset..]);
+        sharpyuv::convert(
+            &RgbSource {
+                r,
+                g,
+                b,
+                step: source.step,
+                stride: source.stride,
+                bit_depth: 8,
+            },
+            &mut YuvPlanes {
+                y: &mut picture.y,
+                u: &mut picture.u,
+                v: &mut picture.v,
+                y_stride: picture.y_stride,
+                uv_stride: picture.uv_stride,
+                bit_depth: 8,
+            },
+            width,
+            height,
+            MatrixType::WebP.matrix(),
+        )
+        .map_err(|error| match error {
+            SharpYuvError::InvalidArgument => EncodeError::InvalidConfiguration,
+            SharpYuvError::OutOfMemory => EncodeError::OutOfMemory,
+        })?;
+        if let Some(offset) = alpha_offset {
+            let argb = &source.pixels[offset..];
+            extract_alpha(argb, source.stride, width, height, &mut picture.a, width);
+        }
+        return Ok(picture);
+    }
+
+    let mut random = match conversion {
+        YuvConversion::Dithered(dithering) if dithering > 0. => Some(Random::new(dithering)),
+        _ => None,
+    };
+    let gamma = &*GAMMA_TABLES;
+    let rgba32_to_uv = yuv::kernels().rgba32_to_uv;
+    let uv_width = picture.uv_width();
+    let mut sums = zeroed::<u16>(uv_width.checked_mul(4))?;
+
+    let chroma_rows = picture
+        .u
+        .chunks_exact_mut(uv_width)
+        .zip(picture.v.chunks_exact_mut(uv_width));
+    for ((pair, luma), (u, v)) in picture.y.chunks_mut(2 * width).enumerate().zip(chroma_rows) {
+        let y = 2 * pair;
+        let rows = luma.len() / width;
+        for (row, luma) in luma.chunks_exact_mut(width).enumerate() {
+            source.luma(y + row, random.as_mut(), luma);
+        }
+        let rows_alpha = alpha_offset.filter(|&offset| {
+            let argb = &source.pixels[y * source.stride + offset..];
+            let alpha = &mut picture.a[y * width..][..rows * width];
+            !extract_alpha(argb, source.stride, width, rows, alpha, width)
+        });
+
+        // The last row of an odd height counts twice.
+        let row0 = source.row(y, width);
+        let row1 = source.row(y + rows - 1, width);
+        if let Some(offset) = rows_alpha {
+            accumulate_rgba(gamma, source.rgb, offset, row0, row1, &mut sums);
+        } else if source.step == 3 {
+            accumulate_rgb::<3>(gamma, source.rgb, row0, row1, &mut sums);
+        } else {
+            accumulate_rgb::<4>(gamma, source.rgb, row0, row1, &mut sums);
+        }
+        match &mut random {
+            Some(random) => convert_rows_to_uv(&sums, u, v, random),
+            None => rgba32_to_uv(&sums, u, v),
+        }
+    }
+    Ok(picture)
+}
+
+impl Picture {
+    /// `WebPPictureImportRGB` and its relatives: a picture from `height` rows
+    /// of `width` pixels, `stride` bytes apart, held as ARGB if `use_argb` and
+    /// as YUV otherwise. The last row may end with its last pixel.
+    pub(crate) fn import(
+        width: usize,
+        height: usize,
+        pixels: &[u8],
+        stride: usize,
+        layout: PixelLayout,
+        use_argb: bool,
+    ) -> Result<Picture, EncodeError> {
+        validate_size(width, height)?;
+        let step = layout.step();
+        let row_len = width.checked_mul(step).ok_or(EncodeError::BadDimension)?;
+        if !plane_fits(pixels.len(), row_len, height, stride) {
+            return Err(EncodeError::InvalidConfiguration);
+        }
+        let rgb = if layout.is_bgr() {
+            [2, 1, 0]
+        } else {
+            [0, 1, 2]
+        };
+        if !use_argb {
+            let source = Source {
+                pixels,
+                stride,
+                step,
+                rgb,
+                alpha: layout.has_alpha().then_some(3),
+                argb: None,
+            };
+            return import_yuva(&source, width, height, YuvConversion::Plain);
+        }
+
+        let mut picture = Picture::alloc_argb(width, height)?;
+        let rows = pixels.chunks(stride).zip(picture.argb.chunks_mut(width));
+        for (row, dst) in rows {
+            let row = &row[..row_len];
+            match layout {
+                PixelLayout::Bgra => {
+                    for (p, dst) in row.chunks_exact(4).zip(dst) {
+                        *dst = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
+                    }
+                }
+                PixelLayout::Rgba => {
+                    for (p, dst) in row.chunks_exact(4).zip(dst) {
+                        *dst = u32::from_be_bytes([p[3], p[0], p[1], p[2]]);
+                    }
+                }
+                _ => alpha::pack_rgb(&row[rgb[0]..], &row[1..], &row[rgb[2]..], step, dst),
+            }
+        }
+        Ok(picture)
+    }
+
+    /// `WebPPictureHasTransparency`.
+    pub(crate) fn has_transparency(&self) -> bool {
+        if self.use_argb {
+            let has_alpha = alpha::kernels().has_alpha_32b;
+            let mut rows = self.argb.chunks(self.argb_stride.max(1)).take(self.height);
+            rows.any(|row| {
+                let row = &row[..self.width];
+                !row.is_empty() && has_alpha(&argb_as_bytes(row)[ARGB_ALPHA_OFFSET..], self.width)
+            })
+        } else {
+            let has_alpha = alpha::kernels().has_alpha_8b;
+            let mut rows = self.a.chunks(self.a_stride.max(1)).take(self.height);
+            rows.any(|row| has_alpha(&row[..self.width]))
+        }
+    }
+
+    /// Turns an ARGB picture into a YUV one, which has an alpha plane if any
+    /// pixel is not opaque. The picture is unchanged on error.
+    pub(crate) fn argb_to_yuva(&mut self, conversion: YuvConversion) -> Result<(), EncodeError> {
+        self.validate()?;
+        if !self.use_argb {
+            return Err(EncodeError::InvalidConfiguration);
+        }
+        let rgb = if cfg!(target_endian = "little") {
+            [2, 1, 0]
+        } else {
+            [1, 2, 3]
+        };
+        let source = Source {
+            pixels: argb_as_bytes(&self.argb),
+            stride: 4 * self.argb_stride,
+            step: 4,
+            rgb,
+            alpha: Some(ARGB_ALPHA_OFFSET),
+            argb: Some((&self.argb, self.argb_stride)),
+        };
+        *self = import_yuva(&source, self.width, self.height, conversion)?;
+        Ok(())
+    }
+
+    /// The conversion of `WebPPictureYUVAToARGB`: the pixels of a YUV picture
+    /// in rows of `width`.
+    fn yuva_pixels(&self) -> Result<Vec<u32>, EncodeError> {
+        let (width, height) = (self.width, self.height);
+        let mut argb = zeroed::<u32>(width.checked_mul(height))?;
+        for (y, dst) in argb.chunks_exact_mut(width).enumerate() {
+            let near = y / 2;
+            // The other chroma row next to this one, or the same at the top
+            // and the bottom.
+            let far = if y % 2 == 0 {
+                near.saturating_sub(1)
+            } else {
+                (near + 1).min(self.uv_height() - 1)
+            };
+            let chroma = |row: usize| {
+                let start = row * self.uv_stride;
+                [&self.u[start..], &self.v[start..]]
+            };
+            let luma = &self.y[y * self.y_stride..][..width];
+            upsample_row(luma, chroma(near), chroma(far), dst);
+            if self.has_alpha_plane() {
+                let alpha = &self.a[y * self.a_stride..][..width];
+                for (dst, &alpha) in dst.iter_mut().zip(alpha) {
+                    *dst = (*dst & 0x00FF_FFFF) | u32::from(alpha) << 24;
+                }
+            }
+        }
+        Ok(argb)
+    }
+
+    /// `WebPPictureYUVAToARGB`: turns a YUV picture into an ARGB one. The
+    /// picture is unchanged on error.
+    pub(crate) fn yuva_to_argb(&mut self) -> Result<(), EncodeError> {
+        self.validate()?;
+        if self.use_argb {
+            return Err(EncodeError::InvalidConfiguration);
+        }
+        *self = Picture {
+            use_argb: true,
+            width: self.width,
+            height: self.height,
+            argb: self.yuva_pixels()?,
+            argb_stride: self.width,
+            ..Picture::default()
+        };
+        Ok(())
+    }
+
+    /// The picture's pixels and their stride, converted if it is YUV.
+    pub(super) fn to_argb(&self) -> Result<(Cow<'_, [u32]>, usize), EncodeError> {
+        self.validate()?;
+        if self.use_argb {
+            Ok((Cow::Borrowed(&self.argb), self.argb_stride))
+        } else {
+            Ok((Cow::Owned(self.yuva_pixels()?), self.width))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use libwebp_oracle::{
+        Source as OracleSource, ToYuv,
+        picture::{self as oracle, Layout, Pixels},
+        to_yuva,
+    };
+
+    use super::*;
+    use crate::{
+        dsp::picture::test_util::Random as TestRandom,
+        enc::picture::test_util::{SIZES, argb, pixels, yuva},
+    };
+
+    /// A picture whose colours change slowly, as in a photograph.
+    fn smooth(width: usize, height: usize, step: usize) -> Vec<u8> {
+        (0..width * height * step)
+            .map(|i| {
+                let (x, y, c) = (i / step % width, i / step / width, i % step);
+                ((x * (3 + c) + y * (7 - c) + c * 60) % 256) as u8
+            })
+            .collect()
+    }
+
+    #[test]
+    fn conversions_to_yuv_match_libwebp() {
+        let conversions = [
+            (YuvConversion::Plain, ToYuv::Plain),
+            (YuvConversion::Sharp, ToYuv::Sharp),
+            (YuvConversion::Sharp, ToYuv::Smart),
+            (YuvConversion::Dithered(0.0), ToYuv::Dithered(0.0)),
+            (YuvConversion::Dithered(0.4), ToYuv::Dithered(0.4)),
+            (YuvConversion::Dithered(1.0), ToYuv::Dithered(1.0)),
+        ];
+        let mut random = TestRandom::new(3);
+        for &(width, height) in SIZES {
+            let images = [
+                (PixelLayout::Rgb, random.bytes(3 * width * height)),
+                (PixelLayout::Rgb, smooth(width, height, 3)),
+                (PixelLayout::Rgba, random.bytes(4 * width * height)),
+                (PixelLayout::Rgba, smooth(width, height, 4)),
+            ];
+            for (index, (layout, image)) in images.iter().enumerate() {
+                for (ours, theirs) in conversions {
+                    let source = match layout {
+                        PixelLayout::Rgb => OracleSource::Rgb(image),
+                        _ => OracleSource::Rgba(image),
+                    };
+                    let expected = to_yuva(width as u32, height as u32, source, theirs).unwrap();
+                    let stride = width * layout.step();
+                    let mut picture =
+                        Picture::import(width, height, image, stride, *layout, true).unwrap();
+                    picture.argb_to_yuva(ours).unwrap();
+                    assert!(
+                        pixels(&picture) == Pixels::Yuva(expected),
+                        "{width}x{height}, image {index}, {theirs:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn imports_match_libwebp() {
+        let mut random = TestRandom::new(4);
+        let layouts = [
+            (PixelLayout::Rgb, Layout::Rgb),
+            (PixelLayout::Rgba, Layout::Rgba),
+            (PixelLayout::Rgbx, Layout::Rgbx),
+            (PixelLayout::Bgr, Layout::Bgr),
+            (PixelLayout::Bgra, Layout::Bgra),
+            (PixelLayout::Bgrx, Layout::Bgrx),
+        ];
+        for &(width, height) in SIZES {
+            for (ours, theirs) in layouts {
+                let stride = width * ours.step() + 5;
+                // The last row ends with its last pixel.
+                let image = random.bytes(stride * height - 5);
+                for use_argb in [false, true] {
+                    let expected =
+                        oracle::import(theirs, width, height, &image, stride, use_argb).unwrap();
+                    let picture =
+                        Picture::import(width, height, &image, stride, ours, use_argb).unwrap();
+                    assert!(
+                        pixels(&picture) == expected,
+                        "{width}x{height}, {ours:?}, ARGB {use_argb}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_opaque_alpha_channel_gives_no_alpha_plane() {
+        let mut image = smooth(9, 7, 4);
+        image.iter_mut().skip(3).step_by(4).for_each(|a| *a = 0xFF);
+        let picture = Picture::import(9, 7, &image, 36, PixelLayout::Rgba, false).unwrap();
+        assert!(!picture.has_alpha_plane() && !picture.has_transparency());
+        *image.last_mut().unwrap() = 0xFE;
+        let picture = Picture::import(9, 7, &image, 36, PixelLayout::Rgba, false).unwrap();
+        assert!(picture.has_alpha_plane() && picture.has_transparency());
+    }
+
+    #[test]
+    fn conversion_to_argb_matches_libwebp() {
+        let mut random = TestRandom::new(5);
+        for &(width, height) in SIZES {
+            for alpha in [false, true] {
+                let mut picture = yuva(&mut random, width, height, alpha);
+                let expected = oracle::yuva_to_argb(&pixels(&picture)).unwrap();
+                picture.yuva_to_argb().unwrap();
+                assert!(
+                    pixels(&picture) == expected,
+                    "{width}x{height}, alpha {alpha}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn transparency_matches_libwebp() {
+        let mut random = TestRandom::new(6);
+        for &(width, height) in SIZES {
+            for picture in [
+                argb(&mut random, width, height),
+                yuva(&mut random, width, height, true),
+                yuva(&mut random, width, height, false),
+            ] {
+                assert_eq!(
+                    picture.has_transparency(),
+                    oracle::has_transparency(&pixels(&picture))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn short_buffers_are_refused() {
+        let import = |len: usize, stride: usize| {
+            let image = vec![0; len];
+            Picture::import(4, 3, &image, stride, PixelLayout::Rgb, true).map(|_| ())
+        };
+        assert_eq!(import(36, 12), Ok(()));
+        assert_eq!(import(35, 12), Err(EncodeError::InvalidConfiguration));
+        assert_eq!(import(36, 11), Err(EncodeError::InvalidConfiguration));
+        assert_eq!(import(36, 0), Err(EncodeError::InvalidConfiguration));
+    }
+}
