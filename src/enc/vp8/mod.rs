@@ -29,6 +29,8 @@ mod iterator;
 mod quant;
 mod syntax;
 mod tables;
+#[cfg(test)]
+mod tests;
 mod token;
 mod tree;
 mod types;

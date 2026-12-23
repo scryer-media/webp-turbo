@@ -21,7 +21,7 @@ pub(crate) mod filter;
 mod portable;
 pub(crate) mod ssim;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 pub(crate) use cost_tables::{ENTROPY_COST, LEVEL_FIXED_COSTS};
 
