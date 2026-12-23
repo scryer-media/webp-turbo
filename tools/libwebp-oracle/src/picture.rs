@@ -7,7 +7,13 @@
 
 #![allow(non_upper_case_globals, reason = "names of libwebp's symbols")]
 
-use std::{ffi::c_int, ptr, sync::Once};
+use std::{
+    ffi::{c_int, c_void},
+    ptr, slice,
+    sync::Once,
+};
+
+use super::{Picture, Source, Yuva, sys};
 
 #[repr(C)]
 struct WebPRescaler {
@@ -460,4 +466,394 @@ pub fn sharp_yuv_filter_row(a: &[i16], b: &[i16], best_y: &[u16], bit_depth: u32
         bit_depth as c_int,
     );
     out
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SharpYuvConversionMatrix([c_int; 12]);
+
+#[repr(C)]
+struct SharpYuvOptions {
+    yuv_matrix: *const SharpYuvConversionMatrix,
+    transfer_type: c_int,
+}
+
+#[repr(C)]
+struct SharpYuvColorSpace {
+    kr: f32,
+    kb: f32,
+    bit_depth: c_int,
+    range: c_int,
+}
+
+// SAFETY: these repeat the declarations in libwebp's sharpyuv/ headers,
+// src/enc/vp8i_enc.h, src/utils/filters_utils.h and
+// src/utils/quant_levels_utils.h.
+unsafe extern "C" {
+    fn SharpYuvConvertWithOptions(
+        r: *const c_void,
+        g: *const c_void,
+        b: *const c_void,
+        rgb_step: c_int,
+        rgb_stride: c_int,
+        rgb_bit_depth: c_int,
+        y: *mut c_void,
+        y_stride: c_int,
+        u: *mut c_void,
+        u_stride: c_int,
+        v: *mut c_void,
+        v_stride: c_int,
+        yuv_bit_depth: c_int,
+        width: c_int,
+        height: c_int,
+        options: *const SharpYuvOptions,
+    ) -> c_int;
+    fn SharpYuvGetConversionMatrix(matrix_type: c_int) -> *const SharpYuvConversionMatrix;
+    fn SharpYuvComputeConversionMatrix(
+        color_space: *const SharpYuvColorSpace,
+        matrix: *mut SharpYuvConversionMatrix,
+    );
+    fn SharpYuvGammaToLinear(v: u16, bit_depth: c_int, transfer: c_int) -> u32;
+    fn SharpYuvLinearToGamma(v: u32, bit_depth: c_int, transfer: c_int) -> u16;
+
+    fn WebPReplaceTransparentPixels(picture: *mut sys::WebPPicture, color: u32);
+    fn WebPEstimateBestFilter(data: *const u8, width: c_int, height: c_int, stride: c_int)
+    -> c_int;
+    fn QuantizeLevels(
+        data: *mut u8,
+        width: c_int,
+        height: c_int,
+        num_levels: c_int,
+        sse: *mut u64,
+    ) -> c_int;
+}
+
+/// `SharpYuvConvertWithOptions` from packed R, G, B samples of type `S` to
+/// planes of type `D`.
+fn sharp_yuv_convert<S, D: Clone + Default>(
+    rgb: &[S],
+    width: usize,
+    height: usize,
+    (rgb_bit_depth, yuv_bit_depth): (u32, u32),
+    matrix: &[i32; 12],
+    transfer: i32,
+) -> [Vec<D>; 3] {
+    assert!(width > 0 && height > 0 && rgb.len() >= 3 * width * height);
+    init();
+    let (uv_width, uv_height) = (width.div_ceil(2), height.div_ceil(2));
+    let mut y = vec![D::default(); width * height];
+    let mut u = vec![D::default(); uv_width * uv_height];
+    let mut v = u.clone();
+    let matrix = SharpYuvConversionMatrix(*matrix);
+    let options = SharpYuvOptions {
+        yuv_matrix: &matrix,
+        transfer_type: transfer,
+    };
+    let (src_size, dst_size) = (size_of::<S>(), size_of::<D>());
+    // SAFETY: the strides and steps, in bytes, describe `rgb` and the three
+    // planes, whose sample types the callers match to the bit depths.
+    let ok = unsafe {
+        SharpYuvConvertWithOptions(
+            rgb.as_ptr().cast(),
+            rgb[1..].as_ptr().cast(),
+            rgb[2..].as_ptr().cast(),
+            (3 * src_size) as c_int,
+            (3 * width * src_size) as c_int,
+            rgb_bit_depth as c_int,
+            y.as_mut_ptr().cast(),
+            (width * dst_size) as c_int,
+            u.as_mut_ptr().cast(),
+            (uv_width * dst_size) as c_int,
+            v.as_mut_ptr().cast(),
+            (uv_width * dst_size) as c_int,
+            yuv_bit_depth as c_int,
+            width as c_int,
+            height as c_int,
+            &options,
+        )
+    };
+    assert!(ok != 0);
+    [y, u, v]
+}
+
+/// `SharpYuvConvert` with 8 bits everywhere: the Y, U and V planes.
+pub fn sharp_yuv_convert_8(
+    rgb: &[u8],
+    width: usize,
+    height: usize,
+    matrix: &[i32; 12],
+) -> [Vec<u8>; 3] {
+    const SRGB: i32 = 13;
+    sharp_yuv_convert(rgb, width, height, (8, 8), matrix, SRGB)
+}
+
+/// `SharpYuvConvertWithOptions` with more than 8 bits on both sides.
+pub fn sharp_yuv_convert_16(
+    rgb: &[u16],
+    width: usize,
+    height: usize,
+    bit_depths: (u32, u32),
+    matrix: &[i32; 12],
+    transfer: i32,
+) -> [Vec<u16>; 3] {
+    assert!(bit_depths.0 > 8 && bit_depths.1 > 8);
+    sharp_yuv_convert(rgb, width, height, bit_depths, matrix, transfer)
+}
+
+/// `SharpYuvGetConversionMatrix`, by number from 0 to 4.
+pub fn sharp_yuv_matrix(matrix_type: i32) -> [i32; 12] {
+    assert!((0..5).contains(&matrix_type));
+    // SAFETY: for these numbers it returns a pointer to a static matrix.
+    unsafe { (*SharpYuvGetConversionMatrix(matrix_type)).0 }
+}
+
+/// `SharpYuvComputeConversionMatrix`.
+pub fn sharp_yuv_compute_matrix(kr: f32, kb: f32, bit_depth: i32, limited: bool) -> [i32; 12] {
+    let color_space = SharpYuvColorSpace {
+        kr,
+        kb,
+        bit_depth,
+        range: limited.into(),
+    };
+    let mut matrix = SharpYuvConversionMatrix([0; 12]);
+    // SAFETY: both pointers are valid for the call.
+    unsafe { SharpYuvComputeConversionMatrix(&color_space, &mut matrix) };
+    matrix.0
+}
+
+/// `SharpYuvGammaToLinear`.
+pub fn sharp_yuv_gamma_to_linear(v: u16, bit_depth: u32, transfer: i32) -> u32 {
+    assert!((10..=14).contains(&bit_depth) && v >> bit_depth == 0);
+    init();
+    // SAFETY: `init` has filled the tables, and the value is inside them.
+    unsafe { SharpYuvGammaToLinear(v, bit_depth as c_int, transfer) }
+}
+
+/// `SharpYuvLinearToGamma`.
+pub fn sharp_yuv_linear_to_gamma(v: u32, bit_depth: u32, transfer: i32) -> u16 {
+    assert!((10..=14).contains(&bit_depth) && v <= 1 << 16);
+    init();
+    // SAFETY: as above.
+    unsafe { SharpYuvLinearToGamma(v, bit_depth as c_int, transfer) }
+}
+
+/// `WebPEstimateBestFilter`: the number of the filter.
+pub fn estimate_best_filter(data: &[u8], width: usize, height: usize) -> i32 {
+    assert!(data.len() >= width * height);
+    // SAFETY: `data` holds `height` rows of `width` bytes.
+    unsafe {
+        WebPEstimateBestFilter(
+            data.as_ptr(),
+            width as c_int,
+            height as c_int,
+            width as c_int,
+        )
+    }
+}
+
+/// `QuantizeLevels`: the new values and the sum of the squared errors.
+pub fn quantize_levels(data: &[u8], num_levels: usize) -> (Vec<u8>, u64) {
+    let mut out = data.to_vec();
+    let mut sse = 0;
+    let (width, height) = (out.len() as c_int, 1);
+    // SAFETY: `out` holds `width * height` bytes, and `sse` is valid.
+    let ok = unsafe {
+        QuantizeLevels(
+            out.as_mut_ptr(),
+            width,
+            height,
+            num_levels as c_int,
+            &mut sse,
+        )
+    };
+    assert!(ok != 0);
+    (out, sse)
+}
+
+/// The byte order of imported pixels.
+#[derive(Clone, Copy, Debug)]
+pub enum Layout {
+    Rgb,
+    Rgba,
+    Rgbx,
+    Bgr,
+    Bgra,
+    Bgrx,
+}
+
+/// The pixels of a picture in either form, with no padding.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Pixels {
+    Argb {
+        width: usize,
+        height: usize,
+        argb: Vec<u32>,
+    },
+    Yuva(Yuva),
+}
+
+/// A libwebp picture with these pixels.
+fn load(pixels: &Pixels) -> Picture {
+    init();
+    match pixels {
+        Pixels::Yuva(yuva) => {
+            Picture::import(yuva.width, yuva.height, Source::Yuva(yuva), false).unwrap()
+        }
+        Pixels::Argb {
+            width,
+            height,
+            argb,
+        } => {
+            assert_eq!(argb.len(), width * height);
+            let mut picture = Picture::new(*width as u32, *height as u32);
+            picture.0.use_argb = 1;
+            // SAFETY: the picture has its size set, and `argb_stride` is then
+            // the width, so the pixels fill it.
+            unsafe {
+                assert!(sys::WebPPictureAlloc(&mut picture.0) != 0);
+                assert_eq!(picture.0.argb_stride as usize, *width);
+                ptr::copy_nonoverlapping(argb.as_ptr(), picture.0.argb, argb.len());
+            }
+            picture
+        }
+    }
+}
+
+fn store(picture: &Picture) -> Pixels {
+    if picture.0.use_argb == 0 {
+        return Pixels::Yuva(picture.yuva());
+    }
+    let (width, height) = (picture.0.width as usize, picture.0.height as usize);
+    let stride = picture.0.argb_stride as usize;
+    let argb = (0..height)
+        .flat_map(|y| {
+            // SAFETY: an ARGB picture owns `height` rows of `stride` values,
+            // and the slice is copied before the picture is freed.
+            unsafe { slice::from_raw_parts(picture.0.argb.add(y * stride), width) }
+        })
+        .copied()
+        .collect();
+    Pixels::Argb {
+        width,
+        height,
+        argb,
+    }
+}
+
+/// Runs a libwebp function on a picture. `None` if it returns zero.
+fn operate(
+    pixels: &Pixels,
+    operation: impl FnOnce(&mut sys::WebPPicture) -> c_int,
+) -> Option<Pixels> {
+    let mut picture = load(pixels);
+    (operation(&mut picture.0) != 0).then(|| store(&picture))
+}
+
+/// `WebPPictureImportRGB` and its relatives.
+pub fn import(
+    layout: Layout,
+    width: usize,
+    height: usize,
+    pixels: &[u8],
+    stride: usize,
+    use_argb: bool,
+) -> Option<Pixels> {
+    let row_len = width
+        * match layout {
+            Layout::Rgb | Layout::Bgr => 3,
+            _ => 4,
+        };
+    assert!(stride >= row_len && pixels.len() >= (height - 1) * stride + row_len);
+    let import = match layout {
+        Layout::Rgb => sys::WebPPictureImportRGB,
+        Layout::Rgba => sys::WebPPictureImportRGBA,
+        Layout::Rgbx => sys::WebPPictureImportRGBX,
+        Layout::Bgr => sys::WebPPictureImportBGR,
+        Layout::Bgra => sys::WebPPictureImportBGRA,
+        Layout::Bgrx => sys::WebPPictureImportBGRX,
+    };
+    let mut picture = Picture::new(width as u32, height as u32);
+    picture.0.use_argb = use_argb.into();
+    // SAFETY: `pixels` holds `height` rows as checked above.
+    let ok = unsafe { import(&mut picture.0, pixels.as_ptr(), stride as c_int) };
+    (ok != 0).then(|| store(&picture))
+}
+
+/// `WebPPictureYUVAToARGB`.
+pub fn yuva_to_argb(pixels: &Pixels) -> Option<Pixels> {
+    // SAFETY: the picture is valid.
+    operate(pixels, |picture| unsafe {
+        sys::WebPPictureYUVAToARGB(picture)
+    })
+}
+
+/// `WebPPictureHasTransparency`.
+pub fn has_transparency(pixels: &Pixels) -> bool {
+    let picture = load(pixels);
+    // SAFETY: the picture is valid.
+    unsafe { sys::WebPPictureHasTransparency(&picture.0) != 0 }
+}
+
+/// `WebPReplaceTransparentPixels`.
+pub fn replace_transparent_pixels(pixels: &Pixels, color: u32) -> Pixels {
+    let mut picture = load(pixels);
+    // SAFETY: the picture is valid.
+    unsafe { WebPReplaceTransparentPixels(&mut picture.0, color) };
+    store(&picture)
+}
+
+/// `WebPCleanupTransparentArea`.
+pub fn cleanup_transparent_area(pixels: &Pixels) -> Pixels {
+    let mut picture = load(pixels);
+    // SAFETY: the picture is valid.
+    unsafe { sys::WebPCleanupTransparentArea(&mut picture.0) };
+    store(&picture)
+}
+
+/// `WebPBlendAlpha`.
+pub fn blend_alpha(pixels: &Pixels, background_rgb: u32) -> Pixels {
+    let mut picture = load(pixels);
+    // SAFETY: the picture is valid.
+    unsafe { sys::WebPBlendAlpha(&mut picture.0, background_rgb) };
+    store(&picture)
+}
+
+/// `WebPPictureCrop`.
+pub fn crop(
+    pixels: &Pixels,
+    left: usize,
+    top: usize,
+    width: usize,
+    height: usize,
+) -> Option<Pixels> {
+    // SAFETY: the picture is valid, and libwebp checks the rectangle.
+    operate(pixels, |picture| unsafe {
+        sys::WebPPictureCrop(
+            picture,
+            left as c_int,
+            top as c_int,
+            width as c_int,
+            height as c_int,
+        )
+    })
+}
+
+/// `WebPPictureRescale`.
+pub fn picture_rescale(pixels: &Pixels, width: usize, height: usize) -> Option<Pixels> {
+    // SAFETY: the picture is valid, and libwebp checks the size.
+    operate(pixels, |picture| unsafe {
+        sys::WebPPictureRescale(picture, width as c_int, height as c_int)
+    })
+}
+
+/// `WebPPictureDistortion`: B, G, R, A and all. The metric is 0 for PSNR, 1
+/// for SSIM and 2 for LSIM.
+pub fn distortion(pixels: &Pixels, reference: &Pixels, metric: i32) -> Option<[f32; 5]> {
+    let (picture, reference) = (load(pixels), load(reference));
+    let mut result = [0.; 5];
+    // SAFETY: the pictures are valid and `result` has room for five values.
+    let ok = unsafe {
+        sys::WebPPictureDistortion(&picture.0, &reference.0, metric, result.as_mut_ptr())
+    };
+    (ok != 0).then_some(result)
 }
