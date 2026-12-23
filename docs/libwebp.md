@@ -30,6 +30,15 @@ ported file whose libwebp source changed between the two versions.
   allows it.
 - **A vector kernel** produces exactly what the portable kernel produces.
 
+## Kernels libwebp does not have
+
+libwebp 1.6.0 has SSE2, SSE4.1 and NEON kernels throughout, and AVX2 kernels
+for lossless only. It has no AVX-512 code. An AVX2 or AVX-512 kernel with no
+libwebp counterpart is written here, not ported: its file carries this
+crate's licence and no libwebp header, it is added only where a measurement
+on a named corpus shows it pays, and it is held to the same rule as every
+other vector kernel.
+
 ## Header for a ported file
 
 ```rust

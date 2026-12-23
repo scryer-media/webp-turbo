@@ -1,8 +1,8 @@
 //! Which vector instruction sets the running CPU has.
 //!
 //! Detected once. `WEBP_TURBO_CPU` caps the answer for testing: `portable`
-//! turns every vector path off, and `sse2`, `sse41` and `avx2` allow nothing
-//! newer than the one named. It is read once, with the first detection.
+//! turns every vector path off, and `sse2`, `sse41`, `avx2` and `avx512` allow
+//! nothing newer than the one named. It is read once, with the first detection.
 
 use std::sync::OnceLock;
 
@@ -16,6 +16,9 @@ pub(crate) struct CpuFeatures {
     pub(crate) sse41: bool,
     /// x86 AVX2. Implies `sse41`.
     pub(crate) avx2: bool,
+    /// x86 AVX-512 with the F, BW, DQ and VL extensions, which is what a
+    /// kernel working on bytes and words needs. Implies `avx2`.
+    pub(crate) avx512: bool,
     /// AArch64 NEON.
     pub(crate) neon: bool,
 }
@@ -27,6 +30,7 @@ enum Cap {
     Sse2,
     Sse41,
     Avx2,
+    Avx512,
     Native,
 }
 
@@ -37,6 +41,7 @@ impl Cap {
             "sse2" => Cap::Sse2,
             "sse41" => Cap::Sse41,
             "avx2" => Cap::Avx2,
+            "avx512" => Cap::Avx512,
             _ => Cap::Native,
         }
     }
@@ -50,10 +55,16 @@ impl CpuFeatures {
             let sse2 = std::arch::is_x86_feature_detected!("sse2");
             let sse41 = sse2 && std::arch::is_x86_feature_detected!("sse4.1");
             let avx2 = sse41 && std::arch::is_x86_feature_detected!("avx2");
+            let avx512 = avx2
+                && std::arch::is_x86_feature_detected!("avx512f")
+                && std::arch::is_x86_feature_detected!("avx512bw")
+                && std::arch::is_x86_feature_detected!("avx512dq")
+                && std::arch::is_x86_feature_detected!("avx512vl");
             CpuFeatures {
                 sse2,
                 sse41,
                 avx2,
+                avx512,
                 neon: false,
             }
         }
@@ -75,6 +86,7 @@ impl CpuFeatures {
             sse2: self.sse2 && cap >= Cap::Sse2,
             sse41: self.sse41 && cap >= Cap::Sse41,
             avx2: self.avx2 && cap >= Cap::Avx2,
+            avx512: self.avx512 && cap >= Cap::Avx512,
             neon: self.neon && cap == Cap::Native,
         }
     }
@@ -97,6 +109,7 @@ mod tests {
         sse2: true,
         sse41: true,
         avx2: true,
+        avx512: true,
         neon: true,
     };
 
@@ -109,7 +122,16 @@ mod tests {
                 sse2: true,
                 sse41: true,
                 avx2: false,
+                avx512: false,
                 neon: false
+            }
+        );
+        assert_eq!(
+            ALL.capped(Cap::Avx2),
+            CpuFeatures {
+                avx512: false,
+                neon: false,
+                ..ALL
             }
         );
         assert_eq!(ALL.capped(Cap::Native), ALL);
@@ -119,5 +141,6 @@ mod tests {
     fn an_unknown_cap_changes_nothing() {
         assert_eq!(Cap::parse("fastest"), Cap::Native);
         assert_eq!(Cap::parse("sse2"), Cap::Sse2);
+        assert_eq!(Cap::parse("avx512"), Cap::Avx512);
     }
 }
