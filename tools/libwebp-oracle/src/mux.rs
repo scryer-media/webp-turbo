@@ -438,3 +438,27 @@ pub fn refine_rect(
     };
     (ok != 0).then_some((x, y, w, h))
 }
+
+/// Decodes a still file of this width into packed RGB or RGBA:
+/// `WebPDecodeRGBInto` and `WebPDecodeRGBAInto`. False when libwebp refuses the
+/// file or `pixels` is too small.
+pub fn decode_into(file: &[u8], width: u32, has_alpha: bool, pixels: &mut [u8]) -> bool {
+    let decode = if has_alpha {
+        sys::WebPDecodeRGBAInto
+    } else {
+        sys::WebPDecodeRGBInto
+    };
+    let stride = width as c_int * if has_alpha { 4 } else { 3 };
+    // SAFETY: the pointers and lengths describe `file` and `pixels`, and
+    // libwebp writes nothing when the image does not fit in them.
+    let out = unsafe {
+        decode(
+            file.as_ptr(),
+            file.len(),
+            pixels.as_mut_ptr(),
+            pixels.len(),
+            stride,
+        )
+    };
+    !out.is_null()
+}
