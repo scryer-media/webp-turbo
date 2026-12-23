@@ -6,7 +6,7 @@ use std::io::{self, BufRead, Cursor, Read, Seek};
 use std::num::NonZeroU16;
 use std::ops::Range;
 
-use crate::extended::{self, get_alpha_predictor, read_alpha_chunk, WebPExtendedInfo};
+use crate::extended::{self, WebPExtendedInfo, get_alpha_predictor, read_alpha_chunk};
 
 use super::lossless::LosslessDecoder;
 use super::lossy::Vp8Decoder;
@@ -514,7 +514,7 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
                         }
                         Ok(None) => return Err(DecodingError::ChunkMissing),
                         Err(DecodingError::MemoryLimitExceeded) => {
-                            return Err(DecodingError::InvalidChunkSize)
+                            return Err(DecodingError::InvalidChunkSize);
                         }
                         Err(e) => return Err(e),
                     }

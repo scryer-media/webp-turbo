@@ -2,13 +2,13 @@ use std::io::Write;
 
 use byteorder_lite::{LittleEndian, WriteBytesExt};
 
+use super::Frame;
 use super::arithmetic_encoder::ArithmeticEncoder;
 use super::common::*;
 use super::prediction::*;
 use super::transform;
 use super::yuv::convert_image_y;
 use super::yuv::convert_image_yuv;
-use super::Frame;
 use crate::ColorType;
 use crate::EncodingError;
 
@@ -270,11 +270,11 @@ impl<W: Write> Vp8Encoder<W> {
     }
 
     fn write_macroblock_header(&mut self, macroblock_info: &MacroblockInfo, mbx: usize) {
-        if self.segments_enabled {
-            if let Some(_segment_id) = macroblock_info.segment_id {
-                // TODO: set segment for macroblock
-                todo!();
-            }
+        if self.segments_enabled
+            && let Some(_segment_id) = macroblock_info.segment_id
+        {
+            // TODO: set segment for macroblock
+            todo!();
         }
 
         if let Some(prob) = self.macroblock_no_skip_coeff {

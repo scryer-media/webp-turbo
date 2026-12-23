@@ -36,7 +36,7 @@ impl<W: Write> BitWriter<W> {
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        if self.nbits % 8 != 0 {
+        if !self.nbits.is_multiple_of(8) {
             self.write_bits(0, 8 - self.nbits % 8)?;
         }
         if self.nbits > 0 {
@@ -115,7 +115,7 @@ fn write_run<W: Write>(
 
 /// Allows fine-tuning some encoder parameters.
 ///
-/// Pass to [`WebPEncoder::set_params()`].
+/// Pass to [`WebPEncoder::set_params()`](crate::WebPEncoder::set_params).
 #[non_exhaustive]
 #[derive(Clone, Debug)]
 pub struct EncoderParams {

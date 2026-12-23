@@ -8,12 +8,12 @@ mod reverse_transform;
 use std::io::BufRead;
 use std::mem;
 
-use super::{CODE_LENGTH_CODES, CODE_LENGTH_CODE_ORDER, DISTANCE_MAP};
+use super::{CODE_LENGTH_CODE_ORDER, CODE_LENGTH_CODES, DISTANCE_MAP};
 use crate::decoder::DecodingError;
 use huffman::HuffmanTree;
 use reverse_transform::{
-    apply_color_indexing_transform, apply_color_transform, apply_predictor_transform,
-    apply_subtract_green_transform, TransformType,
+    TransformType, apply_color_indexing_transform, apply_color_transform,
+    apply_predictor_transform, apply_subtract_green_transform,
 };
 
 const GREEN: usize = 0;
@@ -310,10 +310,10 @@ impl<R: BufRead> LosslessDecoder<R> {
             let mut group: HuffmanCodeGroup = Default::default();
             for j in 0..HUFFMAN_CODES_PER_META_CODE {
                 let mut alphabet_size = ALPHABET_SIZE[j];
-                if j == 0 {
-                    if let Some(color_cache) = color_cache.as_ref() {
-                        alphabet_size += 1 << color_cache.color_cache_bits;
-                    }
+                if j == 0
+                    && let Some(color_cache) = color_cache.as_ref()
+                {
+                    alphabet_size += 1 << color_cache.color_cache_bits;
                 }
 
                 let tree = self.read_huffman_code(alphabet_size)?;
@@ -584,15 +584,14 @@ impl<R: BufRead> LosslessDecoder<R> {
                 data[index * 4..][..4].copy_from_slice(&color);
                 index += 1;
 
-                if index < next_block_start {
-                    if let Some((bits, code)) = tree[GREEN].peek_symbol(&self.bit_reader) {
-                        if code >= 280 {
-                            self.bit_reader.consume(bits)?;
-                            data[index * 4..][..4]
-                                .copy_from_slice(&color_cache.lookup((code - 280).into()));
-                            index += 1;
-                        }
-                    }
+                if index < next_block_start
+                    && let Some((bits, code)) = tree[GREEN].peek_symbol(&self.bit_reader)
+                    && code >= 280
+                {
+                    self.bit_reader.consume(bits)?;
+                    data[index * 4..][..4]
+                        .copy_from_slice(&color_cache.lookup((code - 280).into()));
+                    index += 1;
                 }
             }
         }

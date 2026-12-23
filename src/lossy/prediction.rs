@@ -501,7 +501,7 @@ pub(crate) fn predict_bhupred(a: &mut [u8], x0: usize, y0: usize, stride: usize)
 #[cfg(all(test, feature = "_benchmarks"))]
 mod benches {
     use super::*;
-    use test::{black_box, Bencher};
+    use test::{Bencher, black_box};
 
     const W: usize = 256;
     const H: usize = 256;

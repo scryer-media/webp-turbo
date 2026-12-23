@@ -4,7 +4,7 @@ use std::io::{self, Write};
 use quick_error::quick_error;
 
 use crate::{
-    lossless::{encode_frame_lossless, EncoderParams},
+    lossless::{EncoderParams, encode_frame_lossless},
     lossy::encoder::encode_frame_lossy,
 };
 

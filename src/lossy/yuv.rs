@@ -301,10 +301,10 @@ pub(crate) fn fill_rgb_buffer_simple<const BPP: usize>(
 ) {
     let u_row_twice_iter = u_buffer
         .chunks_exact(buffer_width / 2)
-        .flat_map(|n| std::iter::repeat(n).take(2));
+        .flat_map(|n| std::iter::repeat_n(n, 2));
     let v_row_twice_iter = v_buffer
         .chunks_exact(buffer_width / 2)
-        .flat_map(|n| std::iter::repeat(n).take(2));
+        .flat_map(|n| std::iter::repeat_n(n, 2));
 
     for (((row, y_row), u_row), v_row) in buffer
         .chunks_exact_mut(width * BPP)
@@ -361,23 +361,23 @@ fn fill_rgba_row_simple<const BPP: usize>(
     }
 
     let remainder = rgb_chunks.into_remainder();
-    if remainder.len() >= 3 {
-        if let (Some(&y), Some(&u), Some(&v)) = (
+    if remainder.len() >= 3
+        && let (Some(&y), Some(&u), Some(&v)) = (
             y_chunks.remainder().iter().next(),
             u_iter.next(),
             v_iter.next(),
-        ) {
-            let coeffs = [
-                mulhi(v, 26149),
-                mulhi(u, 6419),
-                mulhi(v, 13320),
-                mulhi(u, 33050),
-            ];
+        )
+    {
+        let coeffs = [
+            mulhi(v, 26149),
+            mulhi(u, 6419),
+            mulhi(v, 13320),
+            mulhi(u, 33050),
+        ];
 
-            remainder[0] = clip(mulhi(y, 19077) + coeffs[0] - 14234);
-            remainder[1] = clip(mulhi(y, 19077) - coeffs[1] - coeffs[2] + 8708);
-            remainder[2] = clip(mulhi(y, 19077) + coeffs[3] - 17685);
-        }
+        remainder[0] = clip(mulhi(y, 19077) + coeffs[0] - 14234);
+        remainder[1] = clip(mulhi(y, 19077) - coeffs[1] - coeffs[2] + 8708);
+        remainder[2] = clip(mulhi(y, 19077) + coeffs[3] - 17685);
     }
 }
 
