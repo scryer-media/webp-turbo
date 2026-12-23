@@ -1,8 +1,10 @@
 //! Operations on a [`Picture`](super::Picture): import from RGB, colourspace
+//! conversion, rescaling, cropping, transparent-area cleanup and distortion
 //! metrics. Ported from libwebp's `src/enc/picture*.c`.
 
 mod alloc;
 mod csp;
+mod distortion;
 mod random;
 mod rescale;
 mod tools;
@@ -10,6 +12,7 @@ mod upsample;
 
 pub(super) use alloc::zeroed;
 pub(crate) use csp::{PixelLayout, YuvConversion};
+pub(crate) use distortion::{Distortion, Metric, plane_distortion};
 
 #[cfg(test)]
 mod test_util {
