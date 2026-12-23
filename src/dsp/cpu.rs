@@ -1,8 +1,9 @@
 //! Which vector instruction sets the running CPU has.
 //!
 //! Detected once. `WEBP_TURBO_CPU` caps the answer for testing: `portable`
-//! turns every vector path off, and `sse2`, `sse41`, `avx2` and `avx512` allow
-//! nothing newer than the one named. It is read once, with the first detection.
+//! turns every vector path off; `sse2`, `sse41`, `avx2` and `avx512` on x86,
+//! and `neon` on AArch64, allow nothing newer than the one named. A name from
+//! the other architecture turns every vector path off. It is read once, with the first detection.
 
 use std::sync::OnceLock;
 
@@ -21,6 +22,8 @@ pub(crate) struct CpuFeatures {
     pub(crate) avx512: bool,
     /// AArch64 NEON.
     pub(crate) neon: bool,
+    /// AArch64 SVE2. Implies `neon`.
+    pub(crate) sve2: bool,
 }
 
 /// The newest instruction set `WEBP_TURBO_CPU` allows.
@@ -31,6 +34,7 @@ enum Cap {
     Sse41,
     Avx2,
     Avx512,
+    Neon,
     Native,
 }
 
@@ -42,6 +46,7 @@ impl Cap {
             "sse41" => Cap::Sse41,
             "avx2" => Cap::Avx2,
             "avx512" => Cap::Avx512,
+            "neon" => Cap::Neon,
             _ => Cap::Native,
         }
     }
@@ -65,13 +70,15 @@ impl CpuFeatures {
                 sse41,
                 avx2,
                 avx512,
-                neon: false,
+                ..CpuFeatures::default()
             }
         }
         #[cfg(target_arch = "aarch64")]
         {
+            let neon = std::arch::is_aarch64_feature_detected!("neon");
             CpuFeatures {
-                neon: std::arch::is_aarch64_feature_detected!("neon"),
+                neon,
+                sve2: neon && std::arch::is_aarch64_feature_detected!("sve2"),
                 ..CpuFeatures::default()
             }
         }
@@ -82,12 +89,15 @@ impl CpuFeatures {
     }
 
     fn capped(self, cap: Cap) -> CpuFeatures {
+        // Each architecture has its own ladder; `Native` tops both.
+        let x86 = |level: Cap| cap == Cap::Native || (cap >= level && cap <= Cap::Avx512);
         CpuFeatures {
-            sse2: self.sse2 && cap >= Cap::Sse2,
-            sse41: self.sse41 && cap >= Cap::Sse41,
-            avx2: self.avx2 && cap >= Cap::Avx2,
-            avx512: self.avx512 && cap >= Cap::Avx512,
-            neon: self.neon && cap == Cap::Native,
+            sse2: self.sse2 && x86(Cap::Sse2),
+            sse41: self.sse41 && x86(Cap::Sse41),
+            avx2: self.avx2 && x86(Cap::Avx2),
+            avx512: self.avx512 && x86(Cap::Avx512),
+            neon: self.neon && cap >= Cap::Neon,
+            sve2: self.sve2 && cap == Cap::Native,
         }
     }
 }
@@ -111,6 +121,7 @@ mod tests {
         avx2: true,
         avx512: true,
         neon: true,
+        sve2: true,
     };
 
     #[test]
@@ -121,9 +132,7 @@ mod tests {
             CpuFeatures {
                 sse2: true,
                 sse41: true,
-                avx2: false,
-                avx512: false,
-                neon: false
+                ..CpuFeatures::default()
             }
         );
         assert_eq!(
@@ -131,7 +140,15 @@ mod tests {
             CpuFeatures {
                 avx512: false,
                 neon: false,
+                sve2: false,
                 ..ALL
+            }
+        );
+        assert_eq!(
+            ALL.capped(Cap::Neon),
+            CpuFeatures {
+                neon: true,
+                ..CpuFeatures::default()
             }
         );
         assert_eq!(ALL.capped(Cap::Native), ALL);
@@ -142,5 +159,6 @@ mod tests {
         assert_eq!(Cap::parse("fastest"), Cap::Native);
         assert_eq!(Cap::parse("sse2"), Cap::Sse2);
         assert_eq!(Cap::parse("avx512"), Cap::Avx512);
+        assert_eq!(Cap::parse("neon"), Cap::Neon);
     }
 }

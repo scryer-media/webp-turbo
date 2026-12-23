@@ -33,11 +33,16 @@ ported file whose libwebp source changed between the two versions.
 ## Kernels libwebp does not have
 
 libwebp 1.6.0 has SSE2, SSE4.1 and NEON kernels throughout, and AVX2 kernels
-for lossless only. It has no AVX-512 code. An AVX2 or AVX-512 kernel with no
-libwebp counterpart is written here, not ported: its file carries this
+for lossless only. It has no AVX-512 and no SVE2 code. An AVX2, AVX-512 or
+SVE2 kernel with no libwebp counterpart is written here, not ported: its file carries this
 crate's licence and no libwebp header, it is added only where a measurement
 on a named corpus shows it pays, and it is held to the same rule as every
 other vector kernel.
+
+SVE2 kernels are written in inline assembly (`core::arch::asm!`) inside a
+function marked `#[target_feature(enable = "sve2")]`: Rust 1.97.1 has the SVE
+intrinsics only behind an unstable feature. They must be correct for every
+vector length, not only 128 bits.
 
 ## Header for a ported file
 
