@@ -1,0 +1,208 @@
+// Ported from libwebp 1.6.0 (4fa2191): src/enc/cost_enc.c, src/enc/cost_enc.h
+//
+// Copyright 2011 Google Inc. All Rights Reserved.
+// SPDX-License-Identifier: BSD-3-Clause
+// The licence is in LICENSE-BSD-3-Clause and the patent grant in PATENTS, at
+// the root of this crate.
+//
+// Changes from the original: translated to Rust; the tables are in tables.rs; the
+// statistics are not part of the residual.
+
+//! Costs of levels, blocks and modes, and the recording of token statistics.
+
+use super::iterator::Iterator;
+use super::tables::LEVEL_CODES;
+use super::types::{Encoder, ModeScore, Proba, StatsArray};
+use crate::dsp::enc::cost::bit_cost;
+use crate::dsp::enc::{ENC_BANDS, MAX_VARIABLE_LEVEL, NUM_PROBAS, Vp8Residual};
+
+/// The coefficients of one block.
+#[derive(Clone, Copy)]
+pub(super) struct Levels<'a> {
+    pub(super) first: usize,
+    /// The index of the last non-zero coefficient, or -1.
+    pub(super) last: i32,
+    pub(super) coeffs: &'a [i16; 16],
+    pub(super) coeff_type: usize,
+}
+
+impl<'a> Levels<'a> {
+    pub(super) fn new(
+        enc: &Encoder,
+        first: usize,
+        coeff_type: usize,
+        coeffs: &'a [i16; 16],
+    ) -> Self {
+        debug_assert!(first == 0 || coeffs[0] == 0);
+        Levels {
+            first,
+            last: (enc.dsp.last_non_zero)(coeffs),
+            coeffs,
+            coeff_type,
+        }
+    }
+
+    fn cost(&self, enc: &Encoder, ctx: u32) -> i32 {
+        let residual = Vp8Residual {
+            first: self.first,
+            last: self.last,
+            coeffs: self.coeffs,
+            coeff_type: self.coeff_type,
+            prob: &enc.proba.coeffs[self.coeff_type],
+            costs: &enc.proba.level_cost[self.coeff_type],
+        };
+        (enc.dsp.get_residual_cost)(ctx as usize, &residual)
+    }
+}
+
+/// Counts one event with outcome `bit`.
+#[inline(always)]
+pub(super) fn record_stats(bit: bool, stats: &mut u32) -> bool {
+    let mut p = *stats;
+    // An overflow is inbound. Note we handle this at 0xfffe0000 instead of
+    // 0xffff0000 to make sure p + 1 does not overflow.
+    if p >= 0xfffe_0000 {
+        p = ((p + 1) >> 1) & 0x7fff_7fff; // -> divide the stats by 2.
+    }
+    // record bit count (lower 16 bits) and increment total count (upper 16 bits).
+    *stats = p + 0x0001_0000 + u32::from(bit);
+    bit
+}
+
+fn variable_level_cost(level: usize, probas: &[u8; NUM_PROBAS]) -> i32 {
+    let [mut pattern, mut bits] = LEVEL_CODES[level - 1];
+    let mut cost = 0;
+    let mut i = 2;
+    while pattern != 0 {
+        if pattern & 1 != 0 {
+            cost += bit_cost(bits & 1 != 0, probas[i]);
+        }
+        bits >>= 1;
+        pattern >>= 1;
+        i += 1;
+    }
+    cost
+}
+
+/// Computes the level costs if the probabilities have changed.
+pub(super) fn calculate_level_costs(proba: &mut Proba) {
+    if !proba.dirty {
+        return; // nothing to do.
+    }
+    for (coeffs, costs) in proba.coeffs.iter().zip(&mut proba.level_cost) {
+        for (coeffs, costs) in coeffs.iter().zip(costs) {
+            for (ctx, (p, table)) in coeffs.iter().zip(costs).enumerate() {
+                let cost0 = if ctx > 0 { bit_cost(true, p[0]) } else { 0 };
+                let cost_base = bit_cost(true, p[1]) + cost0;
+                table[0] = (bit_cost(false, p[1]) + cost0) as u16;
+                for v in 1..=MAX_VARIABLE_LEVEL {
+                    table[v] = (cost_base + variable_level_cost(v, p)) as u16;
+                }
+                // Starting at level 67 and up, the variable part of the cost is
+                // actually constant.
+            }
+        }
+    }
+    proba.dirty = false;
+}
+
+//------------------------------------------------------------------------------
+// Mode costs
+
+/// The cost of the current 4x4 luma block.
+pub(super) fn get_cost_luma4(it: &Iterator, enc: &Encoder, levels: &[i16; 16]) -> i32 {
+    let (x, y) = (it.i4 & 3, it.i4 >> 2);
+    let ctx = it.top_nz[x] + it.left_nz[y];
+    Levels::new(enc, 0, 3, levels).cost(enc, ctx)
+}
+
+/// The cost of the luma of a macroblock with 16x16 prediction.
+pub(super) fn get_cost_luma16(it: &mut Iterator, enc: &Encoder, rd: &ModeScore) -> i32 {
+    it.nz_to_bytes(enc); // re-import the non-zero context
+
+    // DC
+    let mut r = Levels::new(enc, 0, 1, &rd.y_dc_levels).cost(enc, it.top_nz[8] + it.left_nz[8]);
+
+    // AC
+    for y in 0..4 {
+        for x in 0..4 {
+            let ctx = it.top_nz[x] + it.left_nz[y];
+            let res = Levels::new(enc, 1, 0, &rd.y_ac_levels[x + y * 4]);
+            r += res.cost(enc, ctx);
+            let nz = u32::from(res.last >= 0);
+            it.top_nz[x] = nz;
+            it.left_nz[y] = nz;
+        }
+    }
+    r
+}
+
+/// The cost of the chroma of a macroblock.
+pub(super) fn get_cost_uv(it: &mut Iterator, enc: &Encoder, rd: &ModeScore) -> i32 {
+    it.nz_to_bytes(enc); // re-import the non-zero context
+
+    let mut r = 0;
+    for ch in [0, 2] {
+        for y in 0..2 {
+            for x in 0..2 {
+                let ctx = it.top_nz[4 + ch + x] + it.left_nz[4 + ch + y];
+                let res = Levels::new(enc, 0, 2, &rd.uv_levels[ch * 2 + x + y * 2]);
+                r += res.cost(enc, ctx);
+                let nz = u32::from(res.last >= 0);
+                it.top_nz[4 + ch + x] = nz;
+                it.left_nz[4 + ch + y] = nz;
+            }
+        }
+    }
+    r
+}
+
+//------------------------------------------------------------------------------
+// Recording of token probabilities.
+
+/// Simulates block coding, but only records statistics.
+/// Note: no need to record the fixed probas.
+pub(super) fn record_coeffs(ctx: u32, res: &Levels, stats: &mut StatsArray) -> bool {
+    let band = |n: usize| usize::from(ENC_BANDS[n]);
+    let mut n = res.first;
+    let mut s = &mut stats[band(n)][ctx as usize];
+    if res.last < 0 {
+        record_stats(false, &mut s[0]);
+        return false;
+    }
+    let last = res.last as usize;
+    while n <= last {
+        record_stats(true, &mut s[0]); // order of record doesn't matter
+        let mut v = res.coeffs[n];
+        n += 1;
+        while v == 0 {
+            record_stats(false, &mut s[1]);
+            s = &mut stats[band(n)][0];
+            v = res.coeffs[n];
+            n += 1;
+        }
+        record_stats(true, &mut s[1]);
+        let v = usize::from(v.unsigned_abs());
+        if !record_stats(v > 1, &mut s[2]) {
+            // v = -1 or 1
+            s = &mut stats[band(n)][1];
+        } else {
+            let [pattern, bits] = LEVEL_CODES[v.min(MAX_VARIABLE_LEVEL) - 1];
+            let mut pattern = pattern >> 1;
+            let mut i = 0;
+            while pattern != 0 {
+                let mask = 2 << i;
+                if pattern & 1 != 0 {
+                    record_stats(bits & mask != 0, &mut s[3 + i]);
+                }
+                pattern >>= 1;
+                i += 1;
+            }
+            s = &mut stats[band(n)][2];
+        }
+    }
+    if n < 16 {
+        record_stats(false, &mut s[0]);
+    }
+    true
+}

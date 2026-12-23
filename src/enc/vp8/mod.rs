@@ -7,3 +7,11 @@
 //! complete WebP file, with the `ALPH` chunk from
 //! [`alpha::encode_alpha`](super::alpha::encode_alpha) when the picture has an
 //! alpha plane.
+
+mod bit_writer;
+mod cost;
+mod iterator;
+mod tables;
+mod token;
+mod tree;
+mod types;
