@@ -1,4 +1,26 @@
-# Release Notes
+# Changelog
+
+## Fork
+
+How this crate differs from [image-webp](https://github.com/image-rs/image-webp)
+at the commit it was taken from, `9a82a7f` (just after v0.2.5).
+
+- The crate is named `webp-turbo` and its library `webp_turbo`.
+- The licence is `(MIT OR Apache-2.0) AND BSD-3-Clause`. The crate ships
+  libwebp's `LICENSE-BSD-3-Clause` and `PATENTS` beside the MIT and Apache
+  texts, for the code based on libwebp.
+- The minimum Rust version is 1.97.1, up from 1.80.1, and the edition is 2024.
+
+## 0.3.0 (unreleased)
+
+The first version of the fork. It decodes and encodes exactly as image-webp
+does at `9a82a7f`.
+
+## image-webp releases
+
+The notes below are image-webp's own, for the versions this crate descends
+from.
+
 
 ### Version 0.2.5
 

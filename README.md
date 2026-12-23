@@ -1,53 +1,62 @@
-# image-webp
+# webp-turbo
 
-[![crates.io](https://img.shields.io/crates/v/image-webp.svg)](https://crates.io/crates/image-webp)
-[![Documentation](https://docs.rs/image-webp/badge.svg)](https://docs.rs/image-webp)
-[![Build Status](https://github.com/image-rs/image-webp/workflows/Rust%20CI/badge.svg)](https://github.com/image-rs/image-webp/actions)
+[![ci](https://github.com/scryer-media/webp-turbo/actions/workflows/ci.yml/badge.svg)](https://github.com/scryer-media/webp-turbo/actions/workflows/ci.yml)
+[![crates.io](https://img.shields.io/crates/v/webp-turbo.svg)](https://crates.io/crates/webp-turbo)
+[![docs.rs](https://docs.rs/webp-turbo/badge.svg)](https://docs.rs/webp-turbo)
 
-This crate is an independent implementation of the WebP image format, written so
-that the `image` crate can have a pure-Rust WebP backend for both encoding and
-decoding.
+WebP images for Rust: decode and encode, lossy and lossless, with alpha and
+animation, and no C in the build.
 
-## Current Status
-
-* **Decoder:** Supports all WebP format features including both lossless and
-  lossy compression, alpha channel, and animation. Both the "simple" and
-  "extended" formats are handled, and it exposes methods to extract ICC, EXIF,
-  and XMP chunks. Decoding speed is generally in the range of **70-100%** of the
-  speed of libwebp.
-
-* **Encoder:** This crate supports lossy and lossless encoding. The encoder
-  implementation is relatively basic which makes it very fast, but it doesn't
-  get as good compression ratios as libwebp can. Nonetheless, it often produces
-  smaller files than PNG, even when compared against the slowest/highest
-  compression options of PNG encoders.
-
-## Unsafe code
-
-Both this crate and all of its dependencies currently contain no unsafe code.
-
-NOTE: This isn't a guarantee that unsafe code will never be added. It may prove
-necessary in the future to improve performance, but we will always strive to
-minimize the use of unsafe code and ensure that it is well-tested and
-documented.
-
+```toml
+[dependencies]
+webp-turbo = "0.3"
 ```
-$ cargo geiger
 
-Metric output format: x/y
-    x = unsafe code used by the build
-    y = total unsafe code found in the crate
+It needs Rust 1.97.1 or newer.
 
-Symbols:
-    🔒  = No `unsafe` usage found, declares #![forbid(unsafe_code)]
-    ❓  = No `unsafe` usage found, missing #![forbid(unsafe_code)]
-    ☢️   = `unsafe` usage found
+## Status
 
-Functions  Expressions  Impls  Traits  Methods  Dependency
+- **Decoder:** every WebP feature: lossy and lossless, alpha, animation, the
+  simple and extended formats, and the ICC, EXIF and XMP chunks.
+- **Encoder:** lossless and lossy. Today it is image-webp's encoder, which is
+  fast and basic: its files are larger than libwebp's at the same quality.
+  Porting libwebp's encoder is the work this fork exists for; the
+  [changelog](CHANGELOG.md) records what has landed.
 
-0/0        0/0          0/0    0/0     0/0      🔒 image-webp 0.2.3
-0/0        0/0          0/0    0/0     0/0      🔒 ├── byteorder-lite 0.1.0
-0/0        0/0          0/0    0/0     0/0      ❓ └── quick-error 2.0.1
+## Why a fork?
 
-0/0        0/0          0/0    0/0     0/0
-```
+`webp-turbo` is a fork of
+**[image-webp](https://github.com/image-rs/image-webp)** by the image-rs
+developers (MIT OR Apache-2.0), taken at upstream `9a82a7f`, just after
+v0.2.5. It is a hard fork: it is not rebased onto image-webp, nothing is sent
+back, and the two will diverge.
+
+image-webp is an independent implementation that keeps its encoder simple and
+forbids `unsafe`. The `-turbo` crates aim elsewhere: output and speed on par
+with the reference implementation, here Google's
+[libwebp](https://chromium.googlesource.com/webm/libwebp), by porting its
+code to Rust and using architecture-specific code where it pays. Every such
+path is checked against libwebp and against the portable Rust path.
+
+### Moving from image-webp
+
+The API started as image-webp's, so most code moves over by renaming
+`image_webp::` to `webp_turbo::`. Every difference is listed in
+[CHANGELOG.md](CHANGELOG.md) under "Fork".
+
+## Licence
+
+`(MIT OR Apache-2.0) AND BSD-3-Clause`.
+
+- The code from image-webp, and the code written for this fork, is under
+  either the [MIT licence](LICENSE-MIT) or the
+  [Apache License 2.0](LICENSE-APACHE), at your option.
+- The code ported from libwebp is Google's, under the
+  [BSD 3-Clause licence](LICENSE-BSD-3-Clause). Each file that holds such
+  code says so in its header. Google's patent grant for libwebp is in
+  [PATENTS](PATENTS).
+
+To use the crate you comply with both: keep the copyright notices, and for
+the first part pick MIT or Apache-2.0. None of it is copyleft.
+
+[CONTRIBUTORS.md](CONTRIBUTORS.md) names the people whose work this is.

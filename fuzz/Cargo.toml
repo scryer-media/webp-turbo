@@ -2,7 +2,7 @@
 name = "webp-fuzz"
 version = "0.0.0"
 publish = false
-edition = "2021"
+edition = "2024"
 
 [package.metadata]
 cargo-fuzz = true
@@ -10,7 +10,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 
-[dependencies.image-webp]
+[dependencies.webp-turbo]
 path = ".."
 
 # Prevent this from interfering with workspaces

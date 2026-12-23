@@ -1,3 +1,40 @@
 /target
-/Cargo.lock
+/target-*/
+.DS_Store
+**/.DS_Store
+._*
+.idea
+
+# Images the tests write while comparing against their references.
 tests/out/
+
+# Local CI/release artifacts
+/.ci-*.txt
+/dist/
+/package/
+/logs/
+
+# Rust profiling/coverage
+/coverage/
+*.profraw
+*.profdata
+/perf.data*
+/*.trace/
+
+# Local environment/secrets
+.env
+.env.*
+!.env.example
+
+# Cargo-fuzz build state and generated crash artifacts.
+**/fuzz/target/
+**/fuzz/artifacts/
+**/fuzz/coverage/
+
+# Raw benchmark evidence belongs in an external local archive.
+/docs/**/*.json
+/docs/**/*.json.zst
+/docs/**/*.csv
+/docs/**/*.tsv
+/docs/**/*.tar.gz
+/docs/**/*.log

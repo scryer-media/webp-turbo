@@ -1,16 +1,25 @@
 [package]
-name = "image-webp"
-version = "0.2.5"
-edition = "2021"
-license = "MIT OR Apache-2.0"
-rust-version = "1.80.1"
+name = "webp-turbo"
+version = "0.3.0"
+edition = "2024"
+license = "(MIT OR Apache-2.0) AND BSD-3-Clause"
+rust-version = "1.97.1"
 
-description = "WebP encoding and decoding in pure Rust"
-homepage = "https://github.com/image-rs/image-webp"
-repository = "https://github.com/image-rs/image-webp"
+description = "WebP encoding and decoding in Rust; a fork of image-webp that ports libwebp's encoder and focuses on speed and compression"
+homepage = "https://github.com/scryer-media/webp-turbo"
+repository = "https://github.com/scryer-media/webp-turbo"
+readme = "README.md"
+keywords = ["webp", "image", "encoder", "decoder"]
 categories = ["multimedia::images", "multimedia::encoding", "encoding"]
 
-include = ["/src", "LICENSE-APACHE", "LICENSE-MIT", "README.md"]
+include = ["/src", "LICENSE-APACHE", "LICENSE-MIT", "LICENSE-BSD-3-Clause", "PATENTS", "README.md", "CHANGELOG.md", "CONTRIBUTORS.md"]
+
+# `fuzz` is a cargo-fuzz crate with a workspace and a nightly toolchain of its
+# own.
+[workspace]
+members = ["xtask"]
+exclude = ["fuzz"]
+resolver = "3"
 
 [dependencies]
 byteorder-lite = "0.1.0"
@@ -20,7 +29,10 @@ quick-error = "2.0.1"
 paste = "1.0.14"
 png = "0.17.12"
 rand = "0.8.5"
+# libwebp itself, built from C: the reference the tests compare against. It is
+# never a dependency of the published crate.
 webp = "0.3.0"
 
 [features]
+# Nightly-only `#[bench]` functions; never enabled by default.
 _benchmarks = []

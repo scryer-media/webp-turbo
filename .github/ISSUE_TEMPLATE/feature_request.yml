@@ -1,0 +1,20 @@
+name: Feature request
+description: Something the WebP decoder or encoder should do that it does not.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: need
+    attributes:
+      label: What you need and why
+    validations:
+      required: true
+  - type: textarea
+    id: scope
+    attributes:
+      label: Scope check
+      description: >
+        This crate reads and writes WebP, and aims to match libwebp's output
+        and speed. Say whether libwebp does what you are asking for, and with
+        which option.
+    validations:
+      required: true

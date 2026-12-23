@@ -37,18 +37,18 @@ fn save_image(data: &[u8], file: &str, i: Option<u32>, has_alpha: bool, width: u
 }
 
 fn reference_test(file: &str) {
-    reference_test_with_options(file, image_webp::WebPDecodeOptions::default(), None);
+    reference_test_with_options(file, webp_turbo::WebPDecodeOptions::default(), None);
 }
 
 fn reference_test_with_options(
     file: &str,
-    options: image_webp::WebPDecodeOptions,
+    options: webp_turbo::WebPDecodeOptions,
     custom_reference_file: Option<&str>,
 ) {
     // Prepare WebP decoder
     let contents = std::fs::read(format!("tests/images/{file}.webp")).unwrap();
     let mut decoder =
-        image_webp::WebPDecoder::new_with_options(Cursor::new(contents), options).unwrap();
+        webp_turbo::WebPDecoder::new_with_options(Cursor::new(contents), options).unwrap();
     let (width, height) = decoder.dimensions();
 
     // Decode reference PNG
@@ -171,8 +171,8 @@ macro_rules! reftest_nofancy {
         paste::paste! {
             #[test]
             fn [<reftest_nofancy_ $basename _ $name>]() {
-                let mut options = image_webp::WebPDecodeOptions::default();
-                options.lossy_upsampling = image_webp::UpsamplingMethod::Simple;
+                let mut options = webp_turbo::WebPDecodeOptions::default();
+                options.lossy_upsampling = webp_turbo::UpsamplingMethod::Simple;
                 reference_test_with_options(
                     concat!(stringify!($basename), "/", stringify!($name)),
                     options,
@@ -231,21 +231,21 @@ fn test_vp8l_max_width_dimensions() {
     // value is 0x3FFF, because adding 1 carries into bit 14 before the mask is applied.
     // The correct formula is `(header & 0x3FFF) + 1`.
     let data = vp8l_dimensions_only_webp(16383, 0);
-    let decoder = image_webp::WebPDecoder::new(Cursor::new(data)).unwrap();
+    let decoder = webp_turbo::WebPDecoder::new(Cursor::new(data)).unwrap();
     assert_eq!(decoder.dimensions(), (16384, 1));
 }
 
 #[test]
 fn test_vp8l_max_height_dimensions() {
     let data = vp8l_dimensions_only_webp(0, 16383);
-    let decoder = image_webp::WebPDecoder::new(Cursor::new(data)).unwrap();
+    let decoder = webp_turbo::WebPDecoder::new(Cursor::new(data)).unwrap();
     assert_eq!(decoder.dimensions(), (1, 16384));
 }
 
 #[test]
 fn test_vp8l_max_width_and_height_dimensions() {
     let data = vp8l_dimensions_only_webp(16383, 16383);
-    let decoder = image_webp::WebPDecoder::new(Cursor::new(data)).unwrap();
+    let decoder = webp_turbo::WebPDecoder::new(Cursor::new(data)).unwrap();
     assert_eq!(decoder.dimensions(), (16384, 16384));
 }
 
@@ -259,7 +259,7 @@ fn test_vp8l_max_width_and_height_dimensions() {
 #[test]
 fn reset_animation_restores_initial_canvas() {
     let contents = std::fs::read("tests/images/animated/reset_animation.webp").unwrap();
-    let mut decoder = image_webp::WebPDecoder::new(Cursor::new(contents)).unwrap();
+    let mut decoder = webp_turbo::WebPDecoder::new(Cursor::new(contents)).unwrap();
 
     let (width, height) = decoder.dimensions();
     let bytes_per_pixel = if decoder.has_alpha() { 4 } else { 3 };
