@@ -17,8 +17,10 @@ rules:
 
 - It produces exactly the portable version's output for every input the
   portable version accepts. A test compares the two.
-- It is selected through `dsp::cpu::features()`, never by a compile-time
-  assumption. It carries `#[target_feature]` for the instructions it uses.
+- It is selected through `dsp::cpu::features()`, but for the few that
+  [the build target chooses](#capping-the-instruction-set). It carries
+  `#[target_feature]` for the instructions it uses. A body that several kernels
+  share is `#[inline(always)]` without one, and is compiled as part of each.
 - Its slice lengths are checked by the safe function that calls it, before
   the first pointer is formed.
 - Each `unsafe` block has a `// SAFETY:` comment stating which instruction set
@@ -27,6 +29,10 @@ rules:
 - One written in assembly, as the dot product and SVE2 kernels are, touches no
   memory in the assembly, names every register it changes, and gives the same
   result for every vector length.
+
+Some portable kernels have two forms, one for the compiler to make vector code
+of and one for targets without vectors. `dsp::cpu::VECTORS` chooses, and the
+tests run both on every target.
 
 ## Capping the instruction set
 
@@ -37,8 +43,8 @@ process.
 | --- | --- |
 | `portable` | None but the portable ones, on every architecture |
 | `sse2` | Nothing newer than SSE2; NEON off |
-| `sse41` | Nothing newer than SSE4.1; NEON off |
-| `avx2` | Nothing newer than AVX2; NEON off |
+| `sse41` | Nothing newer than SSE4.1; NEON off. POPCNT is used where the CPU has it |
+| `avx2` | Nothing newer than AVX2; NEON off. POPCNT is part of this level. BMI1, BMI2 and LZCNT are used where the CPU has all three |
 | `avx512` | Nothing newer than AVX-512 (F, BW, DQ and VL); NEON off |
 | `neon` | NEON without dot product or SVE2; every x86 set off |
 | `dotprod` | NEON and dot product without SVE2; every x86 set off |
@@ -48,11 +54,17 @@ process.
 A cap never turns on what the CPU lacks, so a capped run needs a CPU that has
 the named instructions to mean anything.
 
-A few kernels of the lossless encoder are chosen when the crate is compiled, not
-when it runs: the match length, the match tags, the run counter and the streak
-costs in `dsp::lossless_enc`. They use what the build target always has, which
-is NEON on AArch64, SSE2 on x86-64, and AVX2 in a build made for it. A cap does
-not reach them, `portable` included.
+A few kernels of `dsp::lossless_enc` are chosen when the crate is compiled, not
+when it runs, by what every CPU of the build target has. A cap does not reach
+them, `portable` included:
+
+- On AArch64, `closest_tag`, `find_last_tag`, `same_tags`, `combined_streaks`,
+  `prefetch` and the match length (`vector_mismatch`) are the NEON ones.
+- On x86-64, `same_tags`, `prefetch`, the first twelve pixels of a match length
+  and the tag searches among up to sixteen tags are the SSE2 ones. Longer ones and
+  `combined_streaks` are selected like any other kernel.
+- In an x86 build for AVX2, `closest_tag`, `find_last_tag`, `combined_streaks` and
+  the match length are the AVX2 ones.
 
 ## What checks what
 
@@ -73,8 +85,8 @@ or two. The three targets that read files, `decode_still`, `decode_animated` and
 `mux_read`, start from the images under `tests/images/` and the tags in
 `fuzz/webp.dict`; random bytes do not get past the headers. The two that decode
 do it twice: from memory, then through a reader with a small buffer, with the
-other upsampling and, for two inputs in three, a memory limit and larger images. The animations are then also put on a
-background color. For a longer run:
+other upsampling and, for two inputs in three, a memory limit and larger images.
+The animations are then also put on a background color. For a longer run:
 
 ```
 mkdir -p fuzz/corpus/decode_animated
@@ -209,7 +221,7 @@ damaged stream has, to the portable kernel.
 | `sve2.rs` | SVE2, in assembly | The same, with `collect_histogram` | `portable.rs` | `sve2_kernels_match_plain_code`, `metrics_match_libwebp`, `kernels_stay_within_the_smallest_slices` |
 | `sse2.rs` | SSE2 | What `neon.rs` has, with `mean16x4`, `ssim_get` and `accumulate_sse` | As for `neon.rs`; `ssim_get` and `accumulate_sse` in `ssim.rs` | As for `neon.rs` |
 | `sse41.rs` | SSE4.1 | 4x4 prediction (`intra4_preds`); spectral distortion; quantisation; `trellis_quantize_block`; `quantize_modes` and `score_modes`; coefficient histogram. `bound_modes` is the portable one compiled for SSE4.1 | `portable.rs`; `trellis_quantize_block` in `trellis.rs` | `predictions_match_libwebp`, `metrics_match_libwebp`, `quantisation_matches_libwebp`, `trellis_quantisation_matches_the_reference`, `trials_of_4x4_predictions_match_libwebp`, `kernels_stay_within_the_smallest_slices` |
-| `avx2.rs` | AVX2 | What `sse2.rs` has; the bounds of the scores of the 4x4 modes (`bound_modes`); the kernels that gain nothing from the width, `intra4_preds` among them, are those of `sse2.rs` and `sse41.rs` compiled for AVX2 | As for `sse2.rs` | As for `sse2.rs`, `avx2_quantises_the_full_range`, `bounds_of_4x4_modes_match_a_plain_loop` |
+| `avx2.rs` | AVX2 | What `sse2.rs` has, but for `quantize_modes` and `collect_histogram`, which are those of `sse41.rs`; the bounds of the scores of the 4x4 modes (`bound_modes`); the other kernels that gain nothing from the width, `intra4_preds` among them, are those of `sse2.rs` and `sse41.rs` compiled for AVX2 | As for `sse2.rs` | As for `sse2.rs`, `avx2_quantises_the_full_range`, `bounds_of_4x4_modes_match_a_plain_loop` |
 
 ### `src/dsp/lossless`
 
@@ -217,10 +229,10 @@ damaged stream has, to the portable kernel.
 | --- | --- | --- | --- | --- |
 | `mod.rs` | None | The loops over rows, blocks of rows and tiles of the inverse transforms, colour indexing among them, through pointers; aligned bytes as pixels (`as_pixels`), RGBA output to pixels and the calls that give each byte its colour | libwebp; for the output, `convert_bgra_to_rgba` | `row_transforms_match_libwebp`, `predictors_in_blocks_match_libwebp`, `color_indexing_matches_libwebp`, `palettes_match_two_steps_of_libwebp`, `the_portable_kernels_give_known_pixels`, `pixel_kernels_match_libwebp`, `bytes_are_pixels_if_they_are_aligned` |
 | `portable.rs` | None | Predictors 0 to 13, subtract-green and colour transform inverses, RGB and RGBA output, the RGB or RGBA colour of each byte, all through pointers | libwebp | `predictors_match_libwebp`, `pixel_kernels_match_libwebp`, `row_transforms_match_libwebp`, `palettes_match_two_steps_of_libwebp`, `the_portable_kernels_give_known_pixels` |
-| `neon.rs` | NEON | What `portable.rs` has, with colours looked up only among up to 128, and predictors 6, 7 and 11 to 13 for blocks of 4, 8 and 16 rows | `portable.rs`; the blocks, the same predictors row by row | `predictors_match_libwebp`, `pixel_kernels_match_libwebp`, `row_transforms_match_libwebp`, `predictors_in_blocks_match_libwebp`, `colours_are_looked_up_as_by_the_portable_kernel` |
+| `neon.rs` | NEON | What `portable.rs` has, with colours looked up only among up to 128, and predictors 6, 7 and 11 to 13 for blocks of 4, 8 and 16 rows. The sum of absolute differences in predictor 11 is one instruction in assembly, without memory | `portable.rs`; the blocks, the same predictors row by row | `predictors_match_libwebp`, `pixel_kernels_match_libwebp`, `row_transforms_match_libwebp`, `predictors_in_blocks_match_libwebp`, `colours_are_looked_up_as_by_the_portable_kernel` |
 | `sse2.rs` | SSE2 | What `portable.rs` has, but for looking up colours. Predictors 5 to 7 and 10 to 13 are used at every x86 level. Predictors 6, 7 and 11 to 13 for blocks of 4 and 8 rows | `portable.rs`; the blocks, the same predictors row by row | As above, `predictors_12_and_13_work_on_bytes`, `averages_work_on_inverted_bytes` |
 | `sse41.rs` | SSE4.1 | Colour transform inverse, RGB output, the RGB or RGBA colour of each byte among up to 64 | `portable.rs` | `pixel_kernels_match_libwebp`, `row_transforms_match_libwebp`, `colours_are_looked_up_as_by_the_portable_kernel` |
-| `avx2.rs` | AVX2 | Predictors 0 to 4, 8 and 9, subtract-green and colour transform inverses, RGBA output; used with AVX-512 too, the RGB or RGBA colour of each byte among up to 64 and predictors 6, 7 and 11 to 13 for blocks of 8 and 16 rows | `portable.rs`; the blocks, the same predictors row by row | `predictors_match_libwebp`, `pixel_kernels_match_libwebp`, `row_transforms_match_libwebp`, `predictors_in_blocks_match_libwebp`, `colours_are_looked_up_as_by_the_portable_kernel` |
+| `avx2.rs` | AVX2 | Predictors 0 to 4, 8 and 9, subtract-green and colour transform inverses, RGBA output; the RGB or RGBA colour of each byte among up to 64 and predictors 6, 7 and 11 to 13 for blocks of 8 and 16 rows, both used with AVX-512 too | `portable.rs`; the blocks, the same predictors row by row | `predictors_match_libwebp`, `pixel_kernels_match_libwebp`, `row_transforms_match_libwebp`, `predictors_in_blocks_match_libwebp`, `colours_are_looked_up_as_by_the_portable_kernel` |
 | `avx512.rs` | AVX-512 | Predictors 0 to 4, 8 and 9, subtract-green and colour transform inverses, RGB and RGBA output | `portable.rs` | As above |
 
 ### `src/dsp/lossless_enc`
@@ -230,10 +242,10 @@ damaged stream has, to the portable kernel.
 | `neon.rs` | NEON | `subtract_green`, `transform_color` | `portable.rs` | `colour_transforms_match_libwebp`, `pixel_kernels_match_plain_code` |
 | `neon_more.rs` | NEON | `collect_color_blue`, `collect_color_red`, `added_slog2`, `get_entropy_unrefined`, `get_combined_entropy_unrefined`, `vector_mismatch`, `predictors_sub`, `closest_tag`, `find_last_tag`, `same_tags`, `combined_streaks`; `prefetch`, a hint in assembly that has no output | `portable.rs` | `colour_transforms_match_libwebp`, `colour_histograms_match_plain_code`, `entropies_match_libwebp`, `entropies_match_plain_code`, `vector_helpers_match_libwebp`, `vector_helpers_match_plain_code`, `predictors_match_libwebp`, `pixel_kernels_match_plain_code`, `tag_searches_match_plain_code`, `combined_streaks_match_plain_code` |
 | `sse2.rs` | SSE2 | `subtract_green`, `transform_color`, `collect_color_blue`, `collect_color_red`, `add_vector`, `add_vector_eq`, `added_slog2`, `vector_mismatch`, `bundle_color_map`, `predictors_sub` | `portable.rs` | As above |
-| `sse2_more.rs` | SSE2, and POPCNT for one of two versions of `combined_streaks` | `get_entropy_unrefined`, `get_combined_entropy_unrefined`, `closest_tag`, `find_last_tag`, `same_tags`, `combined_streaks`; `prefetch`, a hint that has no output | `portable.rs` | `entropies_match_libwebp`, `entropies_match_plain_code`, `tag_searches_match_plain_code`, `combined_streaks_match_plain_code` |
+| `sse2_more.rs` | SSE2, and POPCNT for one of two versions of `combined_streaks` | `get_entropy_unrefined`, `get_combined_entropy_unrefined`, `closest_tag`, `find_last_tag`, `same_tags`, `combined_streaks`; the start of a match length (`short_mismatch`), with the kernel of `sse2.rs`; `prefetch`, a hint that has no output | `portable.rs` | `entropies_match_libwebp`, `entropies_match_plain_code`, `vector_helpers_match_libwebp`, `tag_searches_match_plain_code`, `combined_streaks_match_plain_code` |
 | `sse41.rs` | SSE4.1 | `extra_cost`, `subtract_green`, `collect_color_blue`, `collect_color_red` | `portable.rs` | `entropies_match_libwebp`, `entropies_match_plain_code`, `colour_transforms_match_libwebp`, `pixel_kernels_match_plain_code`, `colour_histograms_match_plain_code` |
 | `avx2.rs` | AVX2 | What `sse2.rs` has | `portable.rs` | As for `sse2.rs` |
-| `avx2_more.rs` | AVX2, and POPCNT for `combined_streaks` | What `sse2_more.rs` has, less `prefetch` and `same_tags` | `portable.rs` | As for `sse2_more.rs` |
+| `avx2_more.rs` | AVX2, and POPCNT for `combined_streaks` | What `sse2_more.rs` has, less `prefetch`, `same_tags` and `short_mismatch` | `portable.rs` | As for `sse2_more.rs` |
 | `avx512.rs` | AVX-512 | What `sse2.rs` has, with `get_entropy_unrefined`, `get_combined_entropy_unrefined` and `shannon_entropy` | `portable.rs` | As for `sse2.rs` |
 
 ### `src/dsp/picture`
