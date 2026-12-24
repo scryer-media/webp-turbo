@@ -447,8 +447,10 @@ impl Picture {
                     }
                 }
                 PixelLayout::Rgba => {
-                    for (p, dst) in row.chunks_exact(4).zip(dst) {
-                        *dst = u32::from_be_bytes([p[3], p[0], p[1], p[2]]);
+                    // A swap and a rotation, which compilers do several of at
+                    // a time.
+                    for (p, dst) in row.as_chunks::<4>().0.iter().zip(dst) {
+                        *dst = u32::from_be_bytes(*p).rotate_right(8);
                     }
                 }
                 _ => alpha::pack_rgb(&row[rgb[0]..], &row[1..], &row[rgb[2]..], step, dst),
