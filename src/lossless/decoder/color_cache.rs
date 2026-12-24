@@ -6,7 +6,8 @@
 // the root of this crate.
 //
 // Changes from the original: translated to Rust; the table always has the
-// largest size, so that no access needs a bounds check.
+// largest size, so that no access needs a bounds check; many colours are put
+// in a small cache from the last one back, until all its keys have theirs.
 
 //! The cache of recently used colours.
 
@@ -18,12 +19,16 @@ pub(super) const MAX_CACHE_BITS: u32 = 11;
 
 const HASH_MUL: u32 = 0x1e35_a7bd;
 const MAX_SIZE: usize = 1 << MAX_CACHE_BITS;
+/// Log2 of the largest size of a [`SmallCache`], which has a bit for each key.
+const MAX_SMALL_BITS: u32 = 5;
 
 /// Colours by hash.
 #[derive(Clone, Debug)]
 pub(super) struct ColorCache {
     colors: Box<[u32; MAX_SIZE]>,
     hash_bits: u32,
+    /// The keys of all colours so far, for a [`SmallCache`].
+    keys: u32,
 }
 
 impl ColorCache {
@@ -34,6 +39,7 @@ impl ColorCache {
         Ok(Self {
             colors: Box::new([0; MAX_SIZE]),
             hash_bits,
+            keys: 0,
         })
     }
 
@@ -41,7 +47,22 @@ impl ColorCache {
     pub(super) fn size(&self) -> usize {
         1 << self.hash_bits
     }
+
+    #[inline(always)]
+    fn key(&self, argb: u32) -> usize {
+        let hash_shift = 32 - self.hash_bits;
+        (argb.wrapping_mul(HASH_MUL) >> (hash_shift & 31)) as usize & (MAX_SIZE - 1)
+    }
+
+    /// The same cache, if it is small.
+    pub(super) fn as_small(&mut self) -> Option<SmallCache<'_>> {
+        (self.hash_bits <= MAX_SMALL_BITS).then_some(SmallCache(self))
+    }
 }
+
+/// A cache that is faster at inserting many colours. It keeps track of the keys
+/// that were used, which takes some time for each literal.
+pub(super) struct SmallCache<'a>(&'a mut ColorCache);
 
 /// What the loop over the pixels does with the cache of an image, or without
 /// one.
@@ -54,6 +75,12 @@ pub(super) trait Cache<P: Copy> {
 
     fn insert(&mut self, pixel: P);
 
+    /// Has to be told about a pixel that is new, rather than a copy, and is to
+    /// be inserted later.
+    fn expect(&mut self, pixel: P);
+
+    /// Inserts the pixels in order. Those that were read as literals have to be
+    /// [expected](Self::expect).
     #[inline(always)]
     fn insert_all(&mut self, pixels: &[P]) {
         for &pixel in pixels {
@@ -72,9 +99,49 @@ impl Cache<u32> for ColorCache {
 
     #[inline(always)]
     fn insert(&mut self, argb: u32) {
-        let hash_shift = 32 - self.hash_bits;
-        let key = argb.wrapping_mul(HASH_MUL) >> (hash_shift & 31);
-        self.colors[key as usize & (MAX_SIZE - 1)] = argb;
+        let key = self.key(argb);
+        self.colors[key] = argb;
+    }
+
+    #[inline(always)]
+    fn expect(&mut self, _: u32) {}
+}
+
+impl Cache<u32> for SmallCache<'_> {
+    const KEEPS_COLORS: bool = true;
+
+    #[inline(always)]
+    fn get(&self, key: usize) -> Option<u32> {
+        self.0.get(key)
+    }
+
+    #[inline(always)]
+    fn insert(&mut self, argb: u32) {
+        self.expect(argb);
+        self.0.insert(argb);
+    }
+
+    #[inline(always)]
+    fn expect(&mut self, argb: u32) {
+        self.0.keys |= 1 << (self.0.key(argb) & 31);
+    }
+
+    /// Goes back from the last pixel, until all keys have been seen. Only the
+    /// last colour of each matters.
+    #[inline(always)]
+    fn insert_all(&mut self, pixels: &[u32]) {
+        let mut missing = self.0.keys;
+        for &argb in pixels.iter().rev() {
+            let key = self.0.key(argb);
+            let bit = 1 << (key & 31);
+            if missing & bit != 0 {
+                self.0.colors[key] = argb;
+                missing ^= bit;
+                if missing == 0 {
+                    break;
+                }
+            }
+        }
     }
 }
 
@@ -91,6 +158,9 @@ impl<P: Copy> Cache<P> for NoCache {
 
     #[inline(always)]
     fn insert(&mut self, _: P) {}
+
+    #[inline(always)]
+    fn expect(&mut self, _: P) {}
 
     #[inline(always)]
     fn insert_all(&mut self, _: &[P]) {}

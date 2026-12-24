@@ -464,6 +464,42 @@ fn large_images_are_read_like_libwebp() {
     }
 }
 
+/// Going back from the last pixel leaves the same colours as inserting all in
+/// order.
+#[test]
+fn a_small_colour_cache_has_the_last_colour_of_each_key() {
+    let mut rng = 0x1357_9bdf;
+    for bits in 1..=MAX_CACHE_BITS {
+        let mut memory = Budget::UNLIMITED;
+        let mut cache = ColorCache::new(bits, &mut memory).unwrap();
+        let mut in_order = cache.clone();
+        assert_eq!(cache.as_small().is_some(), bits <= 5);
+        let Some(mut small) = cache.as_small() else {
+            continue;
+        };
+        for num_colors in [1, 2, 5, 40] {
+            // Transparent black is what an unused key has.
+            let mut colors = vec![0];
+            colors.resize_with(num_colors, || xorshift(&mut rng));
+            for len in 0..200 {
+                let mut color = || colors[(xorshift(&mut rng) >> 8) as usize % num_colors];
+                let first = color();
+                small.insert(first);
+                in_order.insert(first);
+                let pixels: Vec<u32> = (0..len).map(|_| color()).collect();
+                for &pixel in &pixels {
+                    small.expect(pixel);
+                }
+                small.insert_all(&pixels);
+                in_order.insert_all(&pixels);
+                for key in 0..1 << bits {
+                    assert_eq!(small.get(key), in_order.get(key), "{bits} bits, key {key}");
+                }
+            }
+        }
+    }
+}
+
 /// Copies from before the image and past its end are refused, and those that
 /// repeat a pattern are as in libwebp.
 #[test]

@@ -989,6 +989,9 @@ impl Pixel for u32 {
     ) -> Result<usize, DecodingError> {
         if group.is_trivial_code {
             run.data[run.pos..run.run_end].fill(group.literal_arb);
+            if let Some(mut cache) = run.color_cache.and_then(ColorCache::as_small) {
+                cache.expect(group.literal_arb);
+            }
             return Ok(run.run_end);
         }
         if group.use_packed_table {
@@ -1071,7 +1074,12 @@ impl Pixel for u32 {
     }
 
     fn insert_all(cache: &mut ColorCache, pixels: &[u32]) {
-        cache.insert_all(pixels);
+        // These can be literals that a small cache was not told about.
+        if let Some(mut small) = cache.as_small() {
+            pixels.iter().for_each(|&pixel| small.insert(pixel));
+        } else {
+            cache.insert_all(pixels);
+        }
     }
 
     fn lookup(cache: &ColorCache, key: usize) -> Option<u32> {
@@ -1116,7 +1124,10 @@ impl Run<'_, u32> {
         literals: impl Literals<u32>,
     ) -> Result<usize, DecodingError> {
         match self.color_cache.take() {
-            Some(cache) => self.decode_with(cache, group, tables, ahead, literals),
+            Some(cache) => match cache.as_small() {
+                Some(mut small) => self.decode_with(&mut small, group, tables, ahead, literals),
+                None => self.decode_with(cache, group, tables, ahead, literals),
+            },
             None => self.decode_with(&mut NoCache, group, tables, ahead, literals),
         }
     }
@@ -1166,6 +1177,8 @@ impl<P: Pixel> Run<'_, P> {
                     Ok(value) => {
                         if is_cached {
                             cache.insert(value);
+                        } else {
+                            cache.expect(value);
                         }
                         value
                     }
@@ -1539,6 +1552,12 @@ fn decode_image_data<P: Pixel>(
             let out = &mut data[pos..run_end];
             let (num_literals, code) = P::read_literals(htree_group, tables, &mut reader, out);
             pos += num_literals;
+            if num_literals > 0
+                && let Some(color_cache) = &mut color_cache
+            {
+                P::insert_all(color_cache, &data[last_cached..pos]);
+                last_cached = pos;
+            }
             if let Some(code) = code {
                 if code < LEN_CODE_LIMIT {
                     // A copy of earlier pixels.
