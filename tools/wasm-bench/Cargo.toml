@@ -1,0 +1,11 @@
+[package]
+name = "wasm-bench"
+description = "Times webp-turbo in a WebAssembly engine, or natively"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.97.1"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+webp-turbo = { path = "../.." }

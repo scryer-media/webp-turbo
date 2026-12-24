@@ -17,7 +17,7 @@ include = ["/src", "LICENSE-APACHE", "LICENSE-MIT", "LICENSE-BSD-3-Clause", "PAT
 # `fuzz` is a cargo-fuzz crate with a workspace and a nightly toolchain of its
 # own.
 [workspace]
-members = ["tools/libwebp-oracle", "tools/webp-bench", "xtask"]
+members = ["tools/libwebp-oracle", "tools/wasm-bench", "tools/webp-bench", "xtask"]
 exclude = ["fuzz"]
 resolver = "3"
 
