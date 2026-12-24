@@ -434,11 +434,13 @@ impl Picture {
         let row_len = width * step;
         let rgb = layout.rgb();
 
+        let pack_rgb24 = alpha::kernels().pack_rgb24;
         let mut picture = Picture::alloc_argb(width, height)?;
         let rows = pixels.chunks(stride).zip(picture.argb.chunks_mut(width));
         for (row, dst) in rows {
             let row = &row[..row_len];
             match layout {
+                PixelLayout::Rgb => pack_rgb24(row, dst),
                 PixelLayout::Bgra => {
                     for (p, dst) in row.chunks_exact(4).zip(dst) {
                         *dst = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
@@ -452,6 +454,61 @@ impl Picture {
                 _ => alpha::pack_rgb(&row[rgb[0]..], &row[1..], &row[rgb[2]..], step, dst),
             }
         }
+        Ok(picture)
+    }
+
+    /// A picture from grey pixels: `height` rows of `width` with none between
+    /// them, each a byte or with `has_alpha` two. Gives what
+    /// [`import`](Self::import) gives for three equal channels.
+    pub(crate) fn import_grey(
+        width: usize,
+        height: usize,
+        pixels: &[u8],
+        has_alpha: bool,
+        use_argb: bool,
+    ) -> Result<Picture, EncodeError> {
+        validate_size(width, height)?;
+        let len = width.checked_mul(height).ok_or(EncodeError::BadDimension)?;
+        let step = 1 + usize::from(has_alpha);
+        if Some(pixels.len()) != len.checked_mul(step) {
+            return Err(EncodeError::InvalidConfiguration);
+        }
+        if use_argb {
+            let mut picture = Picture::alloc_argb(width, height)?;
+            let argb = |grey: u8, alpha: u8| u32::from_be_bytes([alpha, grey, grey, grey]);
+            if has_alpha {
+                for (dst, p) in picture.argb.iter_mut().zip(pixels.chunks_exact(2)) {
+                    *dst = argb(p[0], p[1]);
+                }
+            } else {
+                for (dst, &grey) in picture.argb.iter_mut().zip(pixels) {
+                    *dst = argb(grey, 0xFF);
+                }
+            }
+            return Ok(picture);
+        }
+
+        let transparent = has_alpha && pixels.chunks_exact(2).any(|p| p[1] != 0xFF);
+        let mut picture = Picture::alloc_yuva(width, height, transparent)?;
+        let luma = |grey: u8| {
+            let grey = i32::from(grey);
+            rgb_to_y(grey, grey, grey, YUV_HALF)
+        };
+        if has_alpha {
+            for (y, p) in picture.y.iter_mut().zip(pixels.chunks_exact(2)) {
+                *y = luma(p[0]);
+            }
+            for (a, p) in picture.a.iter_mut().zip(pixels.chunks_exact(2)) {
+                *a = p[1];
+            }
+        } else {
+            for (y, &grey) in picture.y.iter_mut().zip(pixels) {
+                *y = luma(grey);
+            }
+        }
+        // The coefficients of U and of V add up to zero.
+        picture.u.fill(128);
+        picture.v.fill(128);
         Ok(picture)
     }
 
@@ -672,6 +729,32 @@ mod tests {
                         "{width}x{height}, {ours:?}, ARGB {use_argb}"
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn grey_pixels_import_as_three_equal_channels() {
+        let mut random = TestRandom::new(7);
+        for &(width, height) in SIZES {
+            let noise = random.bytes(2 * width * height);
+            let opaque: Vec<u8> = noise.chunks_exact(2).flat_map(|p| [p[0], 0xFF]).collect();
+            for use_argb in [false, true] {
+                for image in [&noise, &opaque] {
+                    let rgba = image.chunks_exact(2);
+                    let rgba: Vec<u8> = rgba.flat_map(|p| [p[0], p[0], p[0], p[1]]).collect();
+                    let layout = PixelLayout::Rgba;
+                    let expected =
+                        Picture::import(width, height, &rgba, 4 * width, layout, use_argb);
+                    let grey = Picture::import_grey(width, height, image, true, use_argb);
+                    assert_eq!(grey, expected, "{width}x{height}, ARGB {use_argb}");
+                }
+                let image = &noise[..width * height];
+                let rgb: Vec<u8> = image.iter().flat_map(|&p| [p; 3]).collect();
+                let layout = PixelLayout::Rgb;
+                let expected = Picture::import(width, height, &rgb, 3 * width, layout, use_argb);
+                let grey = Picture::import_grey(width, height, image, false, use_argb);
+                assert_eq!(grey, expected, "{width}x{height}, ARGB {use_argb}");
             }
         }
     }

@@ -68,6 +68,9 @@ pub(crate) struct AlphaKernels {
     pub(crate) has_alpha_32b: fn(src: &[u8], length: usize) -> bool,
     /// Replaces fully transparent pixels with `color`.
     pub(crate) alpha_replace: fn(row: &mut [u32], color: u32),
+    /// Makes an opaque pixel of three bytes of R, G and B for each value of
+    /// `out`.
+    pub(crate) pack_rgb24: fn(rgb: &[u8], out: &mut [u32]),
 }
 
 /// The kernels for the running CPU.
@@ -289,6 +292,22 @@ mod tests {
             for table in tables() {
                 let mut out = vec![0; width];
                 (table.extract_green)(&argb, &mut out);
+                assert_eq!(out, expected, "width {width}");
+            }
+        }
+    }
+
+    #[test]
+    fn packed_pixels_are_opaque_and_in_order() {
+        let mut random = Random::new(6);
+        for &width in WIDTHS {
+            let rgb = random.bytes(3 * width);
+            let pixels = rgb.chunks_exact(3);
+            let expected = pixels.map(|p| u32::from_be_bytes([0xFF, p[0], p[1], p[2]]));
+            let expected: Vec<u32> = expected.collect();
+            for table in tables() {
+                let mut out = vec![0; width];
+                (table.pack_rgb24)(&rgb, &mut out);
                 assert_eq!(out, expected, "width {width}");
             }
         }

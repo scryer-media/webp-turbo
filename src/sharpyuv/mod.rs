@@ -21,7 +21,10 @@ mod gamma;
 pub(crate) use csp::{ConversionMatrix, MatrixType};
 pub(crate) use gamma::TransferFunction;
 
-use crate::dsp::picture::sharpyuv::{self as dsp, SharpYuvKernels};
+use crate::dsp::picture::{
+    self, Zeroable,
+    sharpyuv::{self as dsp, SharpYuvKernels},
+};
 use gamma::Gamma;
 
 const NUM_ITERATIONS: usize = 4;
@@ -271,13 +274,10 @@ fn convert_wrgb_to_yuv<D: Sample>(
     }
 }
 
-fn zeroed<T: Clone + Default>(a: usize, b: usize) -> Result<Vec<T>, SharpYuvError> {
-    let len = a.checked_mul(b).ok_or(SharpYuvError::OutOfMemory)?;
-    let mut v = Vec::new();
-    v.try_reserve_exact(len)
-        .map_err(|_| SharpYuvError::OutOfMemory)?;
-    v.resize(len, T::default());
-    Ok(v)
+fn zeroed<T: Zeroable>(a: usize, b: usize) -> Result<Vec<T>, SharpYuvError> {
+    a.checked_mul(b)
+        .and_then(picture::zeroed)
+        .ok_or(SharpYuvError::OutOfMemory)
 }
 
 fn do_sharp_argb_to_yuv<S: Sample, D: Sample>(

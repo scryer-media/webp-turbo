@@ -48,6 +48,7 @@ pub(super) static KERNELS: AlphaKernels = AlphaKernels {
     has_alpha_32b: |src, length| unsafe { has_alpha_32b(src, length) },
     // SAFETY: as above.
     alpha_replace: |row, color| unsafe { alpha_replace(row, color) },
+    pack_rgb24: portable::pack_rgb24,
 };
 
 /// Whether every byte is 0xff.

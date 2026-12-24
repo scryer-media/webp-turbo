@@ -21,6 +21,7 @@ pub(super) static KERNELS: AlphaKernels = AlphaKernels {
     has_alpha_8b,
     has_alpha_32b,
     alpha_replace,
+    pack_rgb24,
 };
 
 /// Fixed-point precision of the premultiplication.
@@ -223,6 +224,13 @@ pub(super) fn has_alpha_8b(src: &[u8]) -> bool {
 
 pub(super) fn has_alpha_32b(src: &[u8], length: usize) -> bool {
     src.chunks(4).take(length).any(|pixel| pixel[0] != 0xFF)
+}
+
+pub(super) fn pack_rgb24(rgb: &[u8], out: &mut [u32]) {
+    let rgb = &rgb[..3 * out.len()];
+    for (p, out) in rgb.chunks_exact(3).zip(out) {
+        *out = u32::from_be_bytes([0xFF, p[0], p[1], p[2]]);
+    }
 }
 
 pub(super) fn alpha_replace(row: &mut [u32], color: u32) {

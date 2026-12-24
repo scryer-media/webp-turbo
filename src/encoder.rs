@@ -122,6 +122,17 @@ fn import_as(
     color: ColorType,
     conversion: Option<YuvConversion>,
 ) -> Result<Picture, EncodingError> {
+    let side = |side| usize::try_from(side).map_err(|_| EncodingError::InvalidDimensions);
+    let (width, height) = (side(width)?, side(height)?);
+    if matches!(color, ColorType::L8 | ColorType::La8)
+        && matches!(conversion, None | Some(YuvConversion::Plain))
+    {
+        let has_alpha = color == ColorType::La8;
+        let use_argb = conversion.is_none();
+        let picture = Picture::import_grey(width, height, data, has_alpha, use_argb)?;
+        return Ok(picture);
+    }
+
     let expanded: Vec<u8>;
     let (pixels, layout) = match color {
         ColorType::L8 => {
@@ -136,8 +147,6 @@ fn import_as(
         ColorType::Rgb8 => (data, PixelLayout::Rgb),
         ColorType::Rgba8 => (data, PixelLayout::Rgba),
     };
-    let side = |side| usize::try_from(side).map_err(|_| EncodingError::InvalidDimensions);
-    let (width, height) = (side(width)?, side(height)?);
     let stride = width
         .checked_mul(layout.step())
         .ok_or(EncodingError::InvalidDimensions)?;

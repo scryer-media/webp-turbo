@@ -11,19 +11,13 @@
 
 //! Allocating a picture's buffers.
 
+use crate::dsp::picture::{self, Zeroable};
 use crate::enc::{EncodeError, Picture};
 
 /// A buffer of `len` zeros. `None` stands for a length that overflowed.
-pub(in crate::enc) fn zeroed<T: Clone + Default>(
-    len: Option<usize>,
-) -> Result<Vec<T>, EncodeError> {
-    let len = len.ok_or(EncodeError::OutOfMemory)?;
-    let mut buffer = Vec::new();
-    buffer
-        .try_reserve_exact(len)
-        .map_err(|_| EncodeError::OutOfMemory)?;
-    buffer.resize(len, T::default());
-    Ok(buffer)
+pub(in crate::enc) fn zeroed<T: Zeroable>(len: Option<usize>) -> Result<Vec<T>, EncodeError> {
+    len.and_then(picture::zeroed)
+        .ok_or(EncodeError::OutOfMemory)
 }
 
 /// Whether `len` values hold `height` rows of `width`, `stride` apart.
