@@ -1,19 +1,24 @@
-// Ported from libwebp 1.6.0 (4fa2191): src/enc/picture_psnr_enc.c,
-// src/dsp/ssim.c
+// Ported from libwebp 1.6.0 (4fa2191): src/enc/picture_psnr_enc.c
 //
 // Copyright 2014 Google Inc. All Rights Reserved.
 // SPDX-License-Identifier: BSD-3-Clause
 // The licence is in LICENSE-BSD-3-Clause and the patent grant in PATENTS, at
 // the root of this crate.
 //
-// Changes from the original: translated to Rust; the
-// sums that are whole numbers are kept in integers.
+// Changes from the original: translated to Rust; the sums that are
+// whole numbers are kept in integers.
 
 //! How far one picture is from another.
 
 use super::alloc::{plane_fits, zeroed};
 use crate::{
-    dsp::picture::argb_as_bytes,
+    dsp::{
+        enc::{
+            dsp,
+            ssim::{SSIM_KERNEL, ssim_get_clipped},
+        },
+        picture::argb_as_bytes,
+    },
     enc::{EncodeError, Picture},
 };
 
@@ -53,8 +58,11 @@ impl<'a> Plane<'a> {
 }
 
 fn accumulate_sse(src: Plane<'_>, reference: Plane<'_>) -> f64 {
-    let pairs = src.samples.iter().zip(reference.samples);
-    let sum: u64 = pairs.map(|(&a, &b)| u64::from(a.abs_diff(b)).pow(2)).sum();
+    /// How many samples the kernel takes at most.
+    const MAX: usize = 65535;
+    let accumulate_sse = dsp().accumulate_sse;
+    let parts = src.samples.chunks(MAX).zip(reference.samples.chunks(MAX));
+    let sum: u64 = parts.map(|(a, b)| u64::from(accumulate_sse(a, b))).sum();
     sum as f64
 }
 
@@ -80,89 +88,22 @@ fn accumulate_lsim(src: Plane<'_>, reference: Plane<'_>) -> f64 {
     total as f64
 }
 
-// LANE-SEAM: duplicates src/dsp/enc (the kernels of src/dsp/ssim.c).
-
-/// Half the size of the window, without its centre.
-const SSIM_KERNEL: usize = 3;
-
-/// A hat-shaped filter. Its sum is 16.
-const SSIM_WEIGHT: [u32; 2 * SSIM_KERNEL + 1] = [1, 2, 3, 4, 3, 2, 1];
-
-/// `VP8DistoStats`: weighted sums over a window.
-#[derive(Default)]
-struct DistoStats {
-    w: u32,
-    xm: u32,
-    ym: u32,
-    xxm: u32,
-    xym: u32,
-    yym: u32,
-}
-
-impl DistoStats {
-    /// `SSIMCalculation`.
-    fn ssim(&self) -> f64 {
-        let n = u64::from(self.w);
-        let w2 = n * n;
-        let c1 = 20 * w2;
-        let c2 = 60 * w2;
-        let c3 = 8 * 8 * w2; // The dark limit is about 6.
-        let (xm, ym) = (u64::from(self.xm), u64::from(self.ym));
-        let xmxm = xm * xm;
-        let ymym = ym * ym;
-        if xmxm + ymym < c3 {
-            return 1.; // The area is too dark to contribute meaningfully.
-        }
-        let xmym = xm * ym;
-        let sxy = (u64::from(self.xym) * n).saturating_sub(xmym); // Can be negative.
-        let sxx = u64::from(self.xxm) * n - xmxm;
-        let syy = u64::from(self.yym) * n - ymym;
-        // These are divided by 256 so that the products do not overflow.
-        let num_s = (2 * sxy + c2) >> 8;
-        let den_s = (sxx + syy + c2) >> 8;
-        let fnum = (2 * xmym + c1) * num_s;
-        let fden = (xmxm + ymym + c1) * den_s;
-        fnum as f64 / fden as f64
-    }
-}
-
-/// `VP8SSIMGet` and `VP8SSIMGetClipped`: the similarity around a pixel, from
-/// the part of the window that is inside the picture.
-fn ssim_get(src: Plane<'_>, reference: Plane<'_>, xo: usize, yo: usize) -> f64 {
-    // The first weight, and the range of samples.
-    let window = |center: usize, end: usize| {
-        let first = SSIM_KERNEL.saturating_sub(center);
-        (
-            first,
-            center + first - SSIM_KERNEL..(center + SSIM_KERNEL + 1).min(end),
-        )
-    };
-    let (first_row, rows) = window(yo, src.height);
-    let (first_column, columns) = window(xo, src.width);
-    let mut stats = DistoStats::default();
-    for (y, weight_y) in rows.zip(&SSIM_WEIGHT[first_row..]) {
-        let row1 = &src.row(y)[columns.clone()];
-        let row2 = &reference.row(y)[columns.clone()];
-        let samples = row1.iter().zip(row2);
-        for ((&s1, &s2), weight_x) in samples.zip(&SSIM_WEIGHT[first_column..]) {
-            let w = weight_x * weight_y;
-            let (s1, s2) = (u32::from(s1), u32::from(s2));
-            stats.w += w;
-            stats.xm += w * s1;
-            stats.ym += w * s2;
-            stats.xxm += w * s1 * s1;
-            stats.xym += w * s1 * s2;
-            stats.yym += w * s2 * s2;
-        }
-    }
-    stats.ssim()
-}
-
 fn accumulate_ssim(src: Plane<'_>, reference: Plane<'_>) -> f64 {
+    let ssim_get = dsp().ssim_get;
+    let (w, h) = (src.width, src.height);
+    let (src, reference) = (src.samples, reference.samples);
+    // Where the whole window is inside the picture. As in libwebp, the last such
+    // position counts as an edge, which gives the same value.
+    let inside = |i: usize, end: usize| i >= SSIM_KERNEL && i + SSIM_KERNEL + 1 < end;
     let mut sum = 0.;
-    for y in 0..src.height {
-        for x in 0..src.width {
-            sum += ssim_get(src, reference, x, y);
+    for y in 0..h {
+        for x in 0..w {
+            sum += if inside(x, w) && inside(y, h) {
+                let first = (y - SSIM_KERNEL) * w + x - SSIM_KERNEL;
+                ssim_get(&src[first..], w, &reference[first..], w)
+            } else {
+                ssim_get_clipped(src, w, reference, w, x, y, w, h)
+            };
         }
     }
     sum
