@@ -121,6 +121,8 @@ Decoding:
    file arrives, in pieces (`push`) or in a buffer that grows (`update`), and the
    rows that are finished can be used at once. It takes the limits and options of
    an `Image`, and gives the same pixels. Animations are refused.
+   Decoding takes a time in proportion to the file however small the pieces are:
+   what could not be decoded yet is tried again once there is an eighth more of it.
  - Added `decode_from`, which decodes from any `std::io::Read` and gives
    `DecodedPixels` in the format that the options ask for: a still image while it is
    read, in pieces of 16 KiB, and an animation to its first frame once all of it is there.

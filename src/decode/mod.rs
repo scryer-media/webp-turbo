@@ -19,6 +19,8 @@ pub(crate) mod memory;
 mod options;
 mod rows;
 mod stream;
+#[cfg(test)]
+pub(crate) mod work;
 
 use std::num::NonZeroU16;
 
