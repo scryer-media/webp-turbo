@@ -28,7 +28,7 @@ use super::internal::{MAX_DURATION, MAX_IMAGE_AREA};
 use super::{AnimParams, Blend, Dispose, Frame, Mux, MuxError};
 use crate::decoder::WebPDecoder;
 use crate::enc::picture::replace_transparent_pixels;
-use crate::enc::{self, Config, EncodeError, Picture};
+use crate::enc::{self, Config, EncodeError, Picture, vp8l};
 use crate::encoder::EncodingError;
 
 /// How an animation is encoded: libwebp's `WebPAnimEncoderOptions`.
@@ -1012,35 +1012,10 @@ fn swap_pixels(picture: &mut Picture, rect: &Rect, pixels: &mut [u32]) {
 
 /// How many colours a rectangle has, or 257 when it has more than 256:
 /// `WebPGetColorPalette` with no palette.
-// LANE-SEAM: duplicates src/enc/vp8l (GetColorPalette)
 fn count_colors(picture: &Picture, rect: &Rect) -> usize {
-    const MAX_PALETTE_SIZE: usize = 256;
-    const HASH_BITS: u32 = 10;
-    const HASH_SIZE: usize = 1 << HASH_BITS;
-    let mut table = [None; HASH_SIZE];
-    let mut num_colors = 0;
-    let mut last = None;
-    for &pixel in rows(picture, rect).flatten() {
-        if last == Some(pixel) {
-            continue;
-        }
-        last = Some(pixel);
-        let mut key = (pixel.wrapping_mul(0x1e35_a7bd) >> (32 - HASH_BITS)) as usize;
-        // There are always free entries.
-        while let Some(color) = table[key]
-            && color != pixel
-        {
-            key = (key + 1) % HASH_SIZE;
-        }
-        if table[key].is_none() {
-            table[key] = Some(pixel);
-            num_colors += 1;
-            if num_colors > MAX_PALETTE_SIZE {
-                break;
-            }
-        }
-    }
-    num_colors
+    let start = (rect.y * picture.argb_stride + rect.x).min(picture.argb.len());
+    let argb = &picture.argb[start..];
+    vp8l::count_colors(argb, picture.argb_stride, rect.width, rect.height)
 }
 
 /// `PixelsAreSimilar`: the same alpha, and no channel further apart than
@@ -1439,6 +1414,32 @@ mod rect_tests {
             let canvas = picture(30, 20, colors.collect());
             let expected = count.min(257) as usize;
             assert_eq!(count_colors(&canvas, &Rect::of(&canvas)), expected);
+        }
+        // Rectangles inside a canvas, up to its last pixel, of which each has
+        // a colour of its own.
+        let canvas = picture(30, 20, (0..600).collect());
+        for (x, y, width, height) in [
+            (29, 19, 1, 1),
+            (5, 3, 7, 11),
+            (14, 4, 16, 16),
+            (13, 4, 17, 16),
+        ] {
+            let rect = Rect {
+                x,
+                y,
+                width,
+                height,
+            };
+            assert_eq!(count_colors(&canvas, &rect), (width * height).min(257));
+        }
+        for (width, height) in [(0, 0), (0, 5), (5, 0)] {
+            let rect = Rect {
+                x: 30,
+                y: 20,
+                width,
+                height,
+            };
+            assert_eq!(count_colors(&canvas, &rect), 0);
         }
     }
 }

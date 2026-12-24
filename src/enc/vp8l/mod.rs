@@ -13,7 +13,10 @@
 
 //! The lossless encoder: libwebp's `src/enc/vp8l_enc.c`.
 
-use self::bit_writer::BitWriter;
+use self::{
+    bit_writer::BitWriter,
+    palette::{MAX_PALETTE_SIZE, get_color_palette},
+};
 use super::{Config, EncodeError, ImageHint, Picture};
 
 mod backward_refs;
@@ -91,6 +94,22 @@ impl<'a> Source<'a> {
     fn first_pixel(&self) -> u32 {
         self.pixel(self.argb[0])
     }
+}
+
+/// How many colours a rectangle of pixels has, or 257 when it has more than
+/// 256. The pixels start with its first one.
+pub(crate) fn count_colors(argb: &[u32], stride: usize, width: usize, height: usize) -> usize {
+    if width == 0 || height == 0 {
+        return 0;
+    }
+    let source = Source {
+        width,
+        height,
+        argb,
+        stride,
+        clear_transparent: false,
+    };
+    get_color_palette(source).map_or(MAX_PALETTE_SIZE + 1, |palette| palette.len())
 }
 
 /// The largest width or height of a picture.
