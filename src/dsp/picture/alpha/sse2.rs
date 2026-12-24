@@ -6,7 +6,8 @@
 // the root of this crate.
 //
 // Changes from the original: translated to Rust, on slices; alpha is merged
-// into packed pixels with a load and a store in place of a masked store.
+// into packed pixels with a load and a store in place of a masked store;
+// `pack_rgb24` is new.
 
 #[cfg(target_arch = "x86")]
 use std::arch::x86::*;
@@ -18,7 +19,7 @@ use crate::dsp::picture::x86::*;
 
 /// Only for CPUs with SSE2: `select` hands this out after checking.
 pub(super) static KERNELS: AlphaKernels = AlphaKernels {
-    // SAFETY: (all ten) this table is private to `alpha` and only returned
+    // SAFETY: (all eleven) this table is private to `alpha` and only returned
     // when the CPU has SSE2, the one feature these functions need.
     mult_argb_row: |row, inverse| unsafe { mult_argb_row(row, inverse) },
     // SAFETY: as above.
@@ -48,8 +49,47 @@ pub(super) static KERNELS: AlphaKernels = AlphaKernels {
     has_alpha_32b: |src, length| unsafe { has_alpha_32b(src, length) },
     // SAFETY: as above.
     alpha_replace: |row, color| unsafe { alpha_replace(row, color) },
-    pack_rgb24: portable::pack_rgb24,
+    // SAFETY: as above.
+    pack_rgb24: |rgb, out| unsafe { pack_rgb24(rgb, out) },
 };
+
+/// Opaque pixels out of the first 12 bytes, which are R, G, B four times. In
+/// memory a result is B, G, R, A.
+#[inline]
+#[target_feature(enable = "sse2")]
+fn argb_from_rgb(rgb: __m128i) -> __m128i {
+    // Two pixels in each half, then one in each of its halves.
+    let pairs = _mm_unpacklo_epi64(rgb, _mm_srli_si128::<6>(rgb));
+    let even = _mm_and_si128(pairs, _mm_setr_epi32(0xFF_FFFF, 0, 0xFF_FFFF, 0));
+    let odd = _mm_slli_epi64::<8>(pairs);
+    let odd = _mm_and_si128(odd, _mm_setr_epi32(0, 0xFF_FFFF, 0, 0xFF_FFFF));
+    let bgr = _mm_or_si128(even, odd);
+    // Exchange R and B, the even bytes.
+    let rb = _mm_and_si128(bgr, _mm_set1_epi32(0x00FF_00FF));
+    let rb = _mm_shufflehi_epi16::<0b10_11_00_01>(_mm_shufflelo_epi16::<0b10_11_00_01>(rb));
+    let g = _mm_and_si128(bgr, _mm_set1_epi32(0xFF00));
+    let opaque = _mm_set1_epi32(0xFF00_0000_u32 as i32);
+    _mm_or_si128(_mm_or_si128(rb, g), opaque)
+}
+
+/// Not in libwebp, which has this loop in C only.
+#[target_feature(enable = "sse2")]
+fn pack_rgb24(rgb: &[u8], out: &mut [u32]) {
+    let width = out.len();
+    let rgb = &rgb[..3 * width];
+    let mut i = 0;
+    while i + 16 <= width {
+        // Four pixels take 12 bytes. The last four are read from 32, not 36,
+        // so as to end with the last pixel.
+        let last = _mm_srli_si128::<4>(load_u8x16(rgb, 3 * i + 32));
+        store_u32x4(out, i, argb_from_rgb(load_u8x16(rgb, 3 * i)));
+        store_u32x4(out, i + 4, argb_from_rgb(load_u8x16(rgb, 3 * i + 12)));
+        store_u32x4(out, i + 8, argb_from_rgb(load_u8x16(rgb, 3 * i + 24)));
+        store_u32x4(out, i + 12, argb_from_rgb(last));
+        i += 16;
+    }
+    portable::pack_rgb24(&rgb[3 * i..], &mut out[i..]);
+}
 
 /// Whether every byte is 0xff.
 #[inline]
