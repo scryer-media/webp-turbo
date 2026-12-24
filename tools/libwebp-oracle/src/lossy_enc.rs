@@ -50,9 +50,6 @@ type Fdct = unsafe extern "C" fn(*const u8, *const u8, *mut i16);
 type Wht = unsafe extern "C" fn(*const i16, *mut i16);
 type IntraPreds = unsafe extern "C" fn(*mut u8, *const u8, *const u8);
 type Quantize = unsafe extern "C" fn(*mut i16, *mut i16, *const Matrix) -> c_int;
-type LumaFilter = unsafe extern "C" fn(*mut u8, c_int, c_int, c_int, c_int);
-type ChromaFilter = unsafe extern "C" fn(*mut u8, *mut u8, c_int, c_int, c_int, c_int);
-type SimpleFilter = unsafe extern "C" fn(*mut u8, c_int, c_int);
 type SsimGet = unsafe extern "C" fn(*const u8, c_int, *const u8, c_int) -> c_double;
 type SsimGetClipped = unsafe extern "C" fn(
     *const u8,
@@ -96,12 +93,6 @@ unsafe extern "C" {
     static mut VP8SSIMGet: Option<SsimGet>;
     static mut VP8SSIMGetClipped: Option<SsimGetClipped>;
     static mut VP8AccumulateSSE: Option<unsafe extern "C" fn(*const u8, *const u8, c_int) -> u32>;
-    static mut VP8SimpleVFilter16i: Option<SimpleFilter>;
-    static mut VP8SimpleHFilter16i: Option<SimpleFilter>;
-    static mut VP8VFilter16i: Option<LumaFilter>;
-    static mut VP8HFilter16i: Option<LumaFilter>;
-    static mut VP8VFilter8i: Option<ChromaFilter>;
-    static mut VP8HFilter8i: Option<ChromaFilter>;
 }
 
 fn init() {
@@ -359,50 +350,4 @@ pub fn accumulate_sse(src1: &[u8], src2: &[u8]) -> u32 {
     let f = kernel!(VP8AccumulateSSE);
     // SAFETY: both slices have the length that is passed.
     unsafe { f(src1.as_ptr(), src2.as_ptr(), src1.len() as c_int) }
-}
-
-/// The loop filters over inner edges.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum InnerFilter {
-    /// `VP8SimpleVFilter16i`.
-    SimpleV16,
-    /// `VP8SimpleHFilter16i`.
-    SimpleH16,
-    /// `VP8VFilter16i`.
-    V16,
-    /// `VP8HFilter16i`.
-    H16,
-    /// `VP8VFilter8i`, on U at offset 0 and V at offset 8.
-    V8,
-    /// `VP8HFilter8i`, on U at offset 0 and V at offset 8.
-    H8,
-}
-
-/// Applies `filter` to the macroblock at the start of `p`. The simple filters
-/// use `thresh` only.
-pub fn inner_filter(filter: InnerFilter, p: &mut [u8], thresh: i32, ithresh: i32, hev: i32) {
-    assert!(p.len() >= 16 * BPS);
-    let stride = BPS as c_int;
-    let p = p.as_mut_ptr();
-    let simple = |f: SimpleFilter| {
-        // SAFETY: the filters stay inside the 16 rows checked above, because
-        // they reach at most four samples to either side of an inner edge.
-        unsafe { f(p, stride, thresh) }
-    };
-    let luma = |f: LumaFilter| {
-        // SAFETY: as above.
-        unsafe { f(p, stride, thresh, ithresh, hev) }
-    };
-    let chroma = |f: ChromaFilter| {
-        // SAFETY: as above; V lies in the same rows as U, 8 bytes on.
-        unsafe { f(p, p.add(8), stride, thresh, ithresh, hev) }
-    };
-    match filter {
-        InnerFilter::SimpleV16 => simple(kernel!(VP8SimpleVFilter16i)),
-        InnerFilter::SimpleH16 => simple(kernel!(VP8SimpleHFilter16i)),
-        InnerFilter::V16 => luma(kernel!(VP8VFilter16i)),
-        InnerFilter::H16 => luma(kernel!(VP8HFilter16i)),
-        InnerFilter::V8 => chroma(kernel!(VP8VFilter8i)),
-        InnerFilter::H8 => chroma(kernel!(VP8HFilter8i)),
-    }
 }

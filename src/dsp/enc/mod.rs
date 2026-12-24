@@ -37,7 +37,6 @@ macro_rules! kernel {
 mod avx2;
 pub(crate) mod cost;
 mod cost_tables;
-pub(crate) mod filter;
 #[cfg(target_arch = "aarch64")]
 mod neon;
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]

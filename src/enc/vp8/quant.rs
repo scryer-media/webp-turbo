@@ -23,7 +23,7 @@ use super::types::{
     Encoder, MAX_COST, ModeScore, NUM_MB_SEGMENTS, NUM_PRED_MODES, RdLevel, RdScore, Score,
     SegmentInfo,
 };
-use crate::dsp::enc::filter::transform_wht;
+use crate::dsp::dec::DecDsp;
 use crate::dsp::enc::{
     BPS, C8DC8, C8HE8, C8TM8, C8VE8, DSP_SCAN, I4Coeffs, I4DC4, I4HD4, I4HE4, I4HU4, I4LD4, I4RD4,
     I4Scores, I4TM4, I4VE4, I4VL4, I4VR4, I16DC16, I16HE16, I16TM16, I16VE16, LEVEL_FIXED_COSTS,
@@ -507,7 +507,7 @@ fn reconstruct_intra16(
     }
 
     // Transform back
-    transform_wht(&dc_tmp, &mut tmp);
+    DecDsp::get().transform_wht(&dc_tmp, &mut tmp);
     for (n, tmp) in pairs(&mut tmp).iter().enumerate() {
         let scan = DSP_SCAN[2 * n];
         (enc.dsp.itransform)(&reference[scan..], tmp, &mut yuv_out[scan..], true);
