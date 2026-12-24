@@ -6,8 +6,9 @@
 // the root of this crate.
 //
 // Changes from the original: translated to Rust; there are no progress reports
-// and no statistics; a palette is applied through a
-// lookup of the sorted colours when no perfect hash is found first.
+// and no statistics; a palette is applied through a lookup of the sorted colours
+// when no perfect hash is found first; the pixels between two copies are written
+// in pieces of a tile, two at a time if only their green differs.
 
 //! Chooses the transforms of a lossless image and codes it.
 

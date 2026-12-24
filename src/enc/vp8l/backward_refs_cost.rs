@@ -7,7 +7,8 @@
 //
 // Changes from the original: translated to Rust; the intervals are in one array
 // and linked by index; costs are kept only for the pixels that are still to be
-// decided.
+// decided; pixels that follow each other in an interval, with the same offset,
+// are passed over in one step.
 
 //! Improves backward references with the estimated cost of each symbol.
 
@@ -610,12 +611,17 @@ fn backward_references_hash_chain_distance_only(
         &cost_model,
         &lengths,
         &mut CostManager::new(dist_array)?,
+        cost_model.singles_have_a_cost(),
     );
     Ok(())
 }
 
 /// The loop over the pixels. It is a function of its own so that the models
 /// are behind pointers and not deep in a large stack frame.
+///
+/// `singles_have_a_cost` is what [`CostModel::singles_have_a_cost`] says, or
+/// false to look at every pixel.
+#[expect(clippy::too_many_arguments, reason = "all that the loop needs")]
 #[inline(never)]
 fn find_cheapest_symbols(
     xsize: usize,
@@ -625,6 +631,7 @@ fn find_cheapest_symbols(
     cost_model: &CostModel,
     lengths: &LengthCosts,
     cost_manager: &mut CostManager<'_>,
+    singles_have_a_cost: bool,
 ) {
     let pix_count = argb.len();
     // No offset is that large.
@@ -640,7 +647,6 @@ fn find_cheapest_symbols(
     add_single_literal_with_cost_model(argb[0], &mut hashers, cost_model, 0, 0, cost_manager);
     let mut prev_cost = cost_manager.cost(0);
 
-    let singles_have_a_cost = cost_model.singles_have_a_cost();
     let matches = &matches[..pix_count];
     let mut i = 1;
     while i < pix_count {
@@ -813,4 +819,83 @@ pub(super) fn trace_backwards(
         hash_chain,
         refs_dst,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn intervals_have_the_cost_of_each_length() {
+        let length = std::array::from_fn(|i| ((i as u32 * 7919) % 1000) << 13);
+        let cost_model = CostModel {
+            alpha: [1; NUM_LITERAL_CODES],
+            red: [1; NUM_LITERAL_CODES],
+            blue: [1; NUM_LITERAL_CODES],
+            distance: [1; NUM_DISTANCE_CODES],
+            green: [1; NUM_LITERAL_CODES],
+            length,
+            cache: Vec::new(),
+        };
+        for pix_count in [1, 9, 1000, 100_000] {
+            let lengths = LengthCosts::new(pix_count, &cost_model);
+            let mut next = 0;
+            for interval in &lengths.cache_intervals {
+                assert_eq!(interval.start, next);
+                for length in interval.start..interval.end {
+                    assert_eq!(interval.cost, cost_model.length_cost(length));
+                }
+                next = interval.end;
+            }
+            assert_eq!(next, pix_count.min(MAX_LENGTH));
+        }
+    }
+
+    #[test]
+    fn pixels_passed_over_have_the_symbols_they_would_have() {
+        let mut state = 1u32;
+        let mut random = |n: u32| {
+            state = state.wrapping_mul(0x915F_77F5).wrapping_add(0x2545_F491);
+            (state >> 8) % n
+        };
+        let (xsize, ysize) = (93, 200);
+        for changes in [3, 30, 300] {
+            // Rows like the ones above but for some pixels, and runs.
+            let mut argb: Vec<u32> = (0..xsize as u32).map(|i| (i / 8) << 8).collect();
+            while argb.len() < xsize * ysize {
+                let above = argb[argb.len() - xsize];
+                let is_new = random(changes) == 0;
+                argb.push(if is_new { random(20) << 8 } else { above });
+            }
+            argb[3000..9000].fill(0x300);
+            argb.copy_within(1000..2500, 12_000);
+            let mut hash_chain = HashChain::new(argb.len()).unwrap();
+            hash_chain.fill(75, &argb, xsize, ysize, false).unwrap();
+            for cache_bits in [0, 5] {
+                let mut refs = BackwardRefs::new(argb.len());
+                refs.push_single();
+                refs.push_copy(1, 3).unwrap();
+                (4..argb.len()).for_each(|_| refs.push_single());
+                refs.use_cache(&argb, cache_bits).unwrap();
+                let cost_model = CostModel::build(xsize, &argb, cache_bits, &refs).unwrap();
+                assert!(cost_model.singles_have_a_cost());
+                let lengths = LengthCosts::new(argb.len(), &cost_model);
+                let [stepwise, passed] = [false, true].map(|singles_have_a_cost| {
+                    let mut dist_array = vec![0; argb.len()];
+                    find_cheapest_symbols(
+                        xsize,
+                        &argb,
+                        (cache_bits > 0).then(|| ColorCache::new(cache_bits)),
+                        &hash_chain.matches()[..argb.len()],
+                        &cost_model,
+                        &lengths,
+                        &mut CostManager::new(&mut dist_array).unwrap(),
+                        singles_have_a_cost,
+                    );
+                    dist_array
+                });
+                assert!(stepwise == passed, "{changes} {cache_bits}");
+            }
+        }
+    }
 }

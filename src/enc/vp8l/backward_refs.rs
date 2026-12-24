@@ -7,13 +7,14 @@
 // the root of this crate.
 //
 // Changes from the original: translated to Rust; the references hold the copies
-// and which of the other pixels are in the cache, but not the pixels; the search for a cache size counts the hits
+// and which of the other pixels are in the cache, but not the pixels, and are
+// gone through in pieces of a tile; the search for a cache size counts the hits
 // of a pixel once, at the smallest size that has it, which one cache and a bit
-// for each slot of the others tell; the matches with the row
-// above and with the previous pixel are extended from one position to the next,
-// and others several pixels at a time;
-// at high qualities, where a sample of the image shows many positions with the
-// same hash, they are sorted into buckets, and tags tell which of them has the
+// for each slot of the others tell; the matches with the row above and with the
+// previous pixel are extended from one position to the next, and others several
+// pixels at a time; small images have a small table of hashes; at high
+// qualities, where a sample of the image shows many positions with the same
+// hash, they are sorted into buckets, and tags tell which of them has the
 // longest match.
 
 //! Finds the backward references of an image, and the size of its colour
@@ -2362,6 +2363,85 @@ mod tests {
                 )
                 .unwrap();
                 assert!(expand(&argb, &refs) == argb);
+            }
+        }
+    }
+
+    #[test]
+    fn a_table_of_few_hashes_keeps_a_number_for_each() {
+        let mut table = FewHashes::new(300).unwrap();
+        let mut expected = vec![0; HASH_SIZE];
+        for i in 0..2000 {
+            // Many have the same lowest bits.
+            let hash = ((i * 7 % 300) << 9) + i % 2;
+            let hash = hash % (150 << 9);
+            assert_eq!(table.get(hash), expected[hash]);
+            let new = i as u32 + 1;
+            assert_eq!(table.replace(hash, |old| old.max(new)), expected[hash]);
+            expected[hash] = new;
+        }
+        assert_eq!(table.get(HASH_SIZE - 1), 0);
+        // The largest image has room for all of its positions.
+        let size = FewHashes::MAX_SIZE;
+        let argb: Vec<u32> = (0..size as u32).map(|i| i.wrapping_mul(i)).collect();
+        let mut chain = vec![0; size];
+        Links::new(&argb, &mut chain).unwrap();
+        let mut latest = vec![Links::NONE; HASH_SIZE];
+        for (pos, pair) in argb.windows(2).enumerate() {
+            let hash = get_pix_pair_hash64(pair[0], pair[1]);
+            assert_eq!(chain[pos], latest[hash]);
+            latest[hash] = pos as u32;
+        }
+    }
+
+    #[test]
+    fn pieces_have_all_symbols_and_their_tiles() {
+        let (xsize, ysize) = (45, 60);
+        let argb: Vec<u32> = (0..xsize as u32 * ysize as u32)
+            .map(|i| (i.wrapping_mul(i / 9) % 40) << 8)
+            .collect();
+        let mut hash_chain = HashChain::new(argb.len()).unwrap();
+        hash_chain.fill(75, &argb, xsize, ysize, false).unwrap();
+        for cache_bits in [0, 4] {
+            let mut refs = BackwardRefs::new(argb.len());
+            backward_references_lz77(xsize, ysize, &hash_chain, &mut refs).unwrap();
+            refs.use_cache(&argb, cache_bits).unwrap();
+            assert_eq!(refs.has_no_cache(), cache_bits == 0);
+            let mut symbols = Vec::new();
+            let mut pos = 0;
+            refs.for_each(&argb, |symbol| {
+                symbols.push((pos, symbol));
+                pos += symbol.len();
+            });
+            for tile_bits in [0, 3] {
+                let mut found = Vec::new();
+                let mut next = 0;
+                refs.for_each_piece(&argb, xsize, tile_bits, |tile, piece| {
+                    let expected = |pos: usize| match tile_bits {
+                        0 => 0,
+                        bits => {
+                            ((pos / xsize) >> bits) * xsize.div_ceil(1 << bits)
+                                + ((pos % xsize) >> bits)
+                        }
+                    };
+                    match piece {
+                        Piece::Singles { pos, pixels } => {
+                            assert_eq!((pos, &argb[pos..][..pixels.len()]), (next, pixels));
+                            for (pos, &pixel) in (pos..).zip(pixels) {
+                                assert_eq!(tile, expected(pos));
+                                found.push((pos, refs.single(pos, pixel)));
+                            }
+                            next += pixels.len();
+                        }
+                        Piece::Copy { distance, len } => {
+                            assert_eq!(tile, expected(next));
+                            let len = len as u16;
+                            found.push((next, PixOrCopy::Copy { distance, len }));
+                            next += usize::from(len);
+                        }
+                    }
+                });
+                assert!(found == symbols);
             }
         }
     }

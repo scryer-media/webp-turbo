@@ -9,7 +9,7 @@
 // use the counts of the tiles until they have some of their own, where the
 // original started with a copy of all tiles; pairs of histograms whose sum costs
 // too much are recognised by lower bounds of its cost, before its entropy is
-// computed.
+// computed; the symbols of a tile are counted in pieces of a row.
 
 //! Histograms of the symbols of a tile, and their clustering.
 

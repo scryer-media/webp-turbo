@@ -5,8 +5,9 @@
 // The licence is in LICENSE-BSD-3-Clause and the patent grant in PATENTS, at
 // the root of this crate.
 //
-// Changes from the original: translated to Rust; the
-// trees being built are kept in vectors.
+// Changes from the original: translated to Rust; the trees being built are kept
+// in vectors; a code is only computed up to the last symbol that is used, and
+// not at all if there is one symbol.
 
 //! Builds Huffman codes, and codes their lengths.
 
@@ -331,13 +332,32 @@ pub(super) fn create_huffman_tree(
         return code;
     };
     let histogram = &mut histogram[..=last];
-    // Many histograms have one symbol. Its count is not mistaken for one of the
-    // zeros before it if it is not small, and the bits of its code are zero.
-    if (4..1 << 31).contains(&histogram[last]) && histogram[..last].iter().all(|&count| count == 0)
-    {
+    // Many histograms have one symbol. The bits of its code are zero.
+    if is_single_symbol(histogram) {
         code.code_lengths[last] = 1;
-        return code;
+    } else {
+        code_symbols(histogram, tree_depth_limit, scratch, &mut code);
     }
+    code
+}
+
+/// Whether only the last count is not zero, and too large for
+/// [`optimize_huffman_for_rle`] to take it and the zeros before it for a run.
+fn is_single_symbol(histogram: &[u32]) -> bool {
+    let Some((&last, others)) = histogram.split_last() else {
+        return false;
+    };
+    (8..1 << 31).contains(&last) && others.iter().all(|&count| count == 0)
+}
+
+/// Fills in the code of a histogram whose last count is not zero.
+fn code_symbols(
+    histogram: &mut [u32],
+    tree_depth_limit: u8,
+    scratch: &mut HuffmanScratch,
+    code: &mut HuffmanTreeCode,
+) {
+    let code_lengths = &mut code.code_lengths[..histogram.len()];
     let good_for_rle = &mut scratch.good_for_rle;
     good_for_rle.clear();
     good_for_rle.resize(histogram.len(), false);
@@ -347,11 +367,10 @@ pub(super) fn create_huffman_tree(
         &mut scratch.tree,
         &mut scratch.pool,
         tree_depth_limit,
-        &mut code.code_lengths[..=last],
+        code_lengths,
     );
     // Create the actual bit codes for the bit lengths.
-    convert_bit_depths_to_symbols(&code.code_lengths[..=last], &mut code.codes);
-    code
+    convert_bit_depths_to_symbols(code_lengths, &mut code.codes);
 }
 
 #[cfg(test)]
@@ -389,6 +408,31 @@ mod tests {
         let code = code_lengths(&[0, 0, 9], 15);
         assert_eq!(code.code_lengths, [0, 0, 1]);
         assert_eq!(code.codes, [0, 0, 0]);
+    }
+
+    #[test]
+    fn a_single_symbol_has_the_code_that_the_tree_gives() {
+        let mut number = 0;
+        for last in 0..300 {
+            for count in (1..40).chain([1000, u32::MAX / 2]) {
+                let mut histogram = vec![0; last + 1];
+                histogram[last] = count;
+                if !is_single_symbol(&histogram) {
+                    continue;
+                }
+                number += 1;
+                let code = code_lengths(&histogram, 15);
+                let mut expected = HuffmanTreeCode {
+                    code_lengths: vec![0; last + 1],
+                    codes: vec![0; last + 1],
+                };
+                let scratch = &mut HuffmanScratch::default();
+                code_symbols(&mut histogram, 15, scratch, &mut expected);
+                assert_eq!(code.code_lengths, expected.code_lengths);
+                assert_eq!(code.codes, expected.codes);
+            }
+        }
+        assert!(number > 300);
     }
 
     #[test]
