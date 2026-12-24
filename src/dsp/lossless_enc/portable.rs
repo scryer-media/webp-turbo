@@ -16,6 +16,9 @@ use super::{
     ARGB_BLACK, BitEntropy, LOG_2_PRECISION_BITS, LosslessEncDsp, Multipliers, Streaks,
     bits_log2_floor, div_round, fast_slog2, sub_pixels, tables::LOG2_TABLE,
 };
+use crate::dsp::lossless::{
+    average2, average3, average4, clamped_add_subtract_full, clamped_add_subtract_half, select,
+};
 
 pub(super) const DSP: LosslessEncDsp = LosslessEncDsp {
     subtract_green,
@@ -403,55 +406,6 @@ pub(super) fn add_vector_eq(a: &[u32], out: &mut [u32]) {
 //------------------------------------------------------------------------------
 // Predictors
 
-// LANE-SEAM: duplicates src/dsp/lossless/ (the predictors of lossless.c).
-
-#[inline]
-fn average2(a0: u32, a1: u32) -> u32 {
-    (((a0 ^ a1) & 0xFEFE_FEFE) >> 1) + (a0 & a1)
-}
-
-/// `a`, a component of a pixel plus or minus others, held to 0..=255.
-#[inline]
-fn clip255(a: i32) -> u32 {
-    a.clamp(0, 255) as u32
-}
-
-/// Computes each of the four components of a pixel from those of others.
-#[inline]
-fn per_component(f: impl Fn(u32) -> u32) -> u32 {
-    (f(24) << 24) | (f(16) << 16) | (f(8) << 8) | f(0)
-}
-
-#[inline]
-fn component(argb: u32, shift: u32) -> i32 {
-    ((argb >> shift) & 0xFF) as i32
-}
-
-#[inline]
-fn clamped_add_subtract_full(c0: u32, c1: u32, c2: u32) -> u32 {
-    per_component(|s| clip255(component(c0, s) + component(c1, s) - component(c2, s)))
-}
-
-#[inline]
-fn clamped_add_subtract_half(c0: u32, c1: u32, c2: u32) -> u32 {
-    let ave = average2(c0, c1);
-    per_component(|s| {
-        let a = component(ave, s);
-        clip255(a + (a - component(c2, s)) / 2)
-    })
-}
-
-#[inline]
-fn select(a: u32, b: u32, c: u32) -> u32 {
-    let mut pa_minus_pb = 0;
-    for s in [24, 16, 8, 0] {
-        let pb = component(b, s) - component(c, s);
-        let pa = component(a, s) - component(c, s);
-        pa_minus_pb += pb.abs() - pa.abs();
-    }
-    if pa_minus_pb <= 0 { a } else { b }
-}
-
 /// The prediction `MODE` from the pixels to the left, above to the left,
 /// above, and above to the right.
 #[inline(always)]
@@ -461,12 +415,12 @@ fn predictor<const MODE: usize>(left: u32, top_left: u32, top: u32, top_right: u
         2 => top,
         3 => top_right,
         4 => top_left,
-        5 => average2(average2(left, top_right), top),
+        5 => average3(left, top, top_right),
         6 => average2(left, top_left),
         7 => average2(left, top),
         8 => average2(top_left, top),
         9 => average2(top, top_right),
-        10 => average2(average2(left, top_left), average2(top, top_right)),
+        10 => average4(left, top_left, top, top_right),
         11 => select(top, left, top_left),
         12 => clamped_add_subtract_full(left, top, top_left),
         13 => clamped_add_subtract_half(left, top, top_left),

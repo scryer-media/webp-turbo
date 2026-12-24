@@ -34,6 +34,11 @@ mod sse41;
 #[cfg(test)]
 mod tests;
 
+/// What the predictors are made of, which the encoder shares.
+pub(super) use portable::{
+    average2, average3, average4, clamped_add_subtract_full, clamped_add_subtract_half, select,
+};
+
 /// Adds a prediction to each residual in `input` to give `out`.
 ///
 /// # Safety
