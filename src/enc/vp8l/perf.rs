@@ -274,7 +274,8 @@ fn chosen_config() -> Config {
 
 /// Repeats the encoding of all inputs, or of the one numbered in
 /// `VP8L_PERF_INPUT`, for a few seconds under a profiler. With
-/// `VP8L_PERF_LIBWEBP` set, it is libwebp that encodes.
+/// `VP8L_PERF_LIBWEBP` set, it is libwebp that encodes. `VP8L_PERF_RUNS` sets the
+/// number of runs instead of the time, to compare the cycles of whole processes.
 #[test]
 #[ignore = "measurement"]
 fn profile() {
@@ -284,8 +285,14 @@ fn profile() {
     }
     let libwebp = std::env::var_os("VP8L_PERF_LIBWEBP").is_some();
     let config = chosen_config();
+    let runs = std::env::var("VP8L_PERF_RUNS").map(|runs| runs.parse::<usize>().unwrap());
     let start = Instant::now();
-    while start.elapsed().as_secs() < 6 {
+    let mut done = 0;
+    while runs
+        .as_ref()
+        .map_or_else(|_| start.elapsed().as_secs() < 6, |&runs| done < runs)
+    {
+        done += 1;
         for input in &inputs {
             black_box(if libwebp {
                 input.theirs(&config)
