@@ -11,7 +11,7 @@
 //! Collects the colours of an image and puts them in an order that
 //! compresses well.
 
-use super::{super::Picture, color_cache::hash_pix, rows, try_vec};
+use super::{Source, color_cache::hash_pix, try_vec};
 use crate::{dsp::lossless_enc::sub_pixels, enc::EncodeError};
 
 /// The largest number of colours a palette holds.
@@ -76,13 +76,13 @@ const COLOR_HASH_RIGHT_SHIFT: u32 = 22; // 32 - log2(COLOR_HASH_SIZE).
 
 /// The colours of a picture in increasing order, or `None` if there are more
 /// than a palette can hold.
-pub(super) fn get_color_palette(pic: &Picture) -> Option<Vec<u32>> {
+pub(super) fn get_color_palette(pic: Source<'_>) -> Option<Vec<u32>> {
     let mut num_colors = 0;
     let mut colors = [None::<u32>; COLOR_HASH_SIZE];
-    let mut last_pix = !pic.argb[0]; // so we're sure that last_pix != argb[0]
+    let mut last_pix = !pic.first_pixel(); // so we're sure that last_pix != argb[0]
 
-    for row in rows(pic) {
-        for &pix in row {
+    for row in pic.rows() {
+        for pix in row {
             if pix == last_pix {
                 continue;
             }
@@ -199,16 +199,16 @@ fn co_occurrence_find_max(cooccurrence: &[u32], num_colors: usize) -> (usize, us
 }
 
 /// Builds the cooccurrence matrix.
-fn co_occurrence_build(pic: &Picture, palette: &[u32]) -> Result<Vec<u32>, EncodeError> {
+fn co_occurrence_build(pic: Source<'_>, palette: &[u32]) -> Result<Vec<u32>, EncodeError> {
     let num_colors = palette.len();
     let mut cooccurrence = try_vec(num_colors * num_colors, 0u32)?;
-    let mut prev_pix = !pic.argb[0];
+    let mut prev_pix = !pic.first_pixel();
     let mut prev_idx = 0;
     let mut line_top = try_vec(pic.width, 0usize)?;
     let mut line_current = try_vec(pic.width, 0usize)?;
     let (palette_sorted, idx_map) = prepare_map_to_palette(palette);
-    for (y, src) in rows(pic).enumerate() {
-        for (x, &pix) in src.iter().enumerate() {
+    for (y, src) in pic.rows().enumerate() {
+        for (x, pix) in src.enumerate() {
             if pix != prev_pix {
                 prev_idx = idx_map[search_color(&palette_sorted, pix)] as usize;
                 prev_pix = pix;
@@ -233,7 +233,10 @@ fn co_occurrence_build(pic: &Picture, palette: &[u32]) -> Result<Vec<u32>, Encod
     Ok(cooccurrence)
 }
 
-fn palette_sort_modified_zeng(pic: &Picture, palette_in: &[u32]) -> Result<Vec<u32>, EncodeError> {
+fn palette_sort_modified_zeng(
+    pic: Source<'_>,
+    palette_in: &[u32],
+) -> Result<Vec<u32>, EncodeError> {
     let num_colors = palette_in.len();
     if num_colors <= 1 {
         // libwebp leaves the palette of the previous attempt, which holds the
@@ -317,7 +320,7 @@ fn palette_sort_modified_zeng(pic: &Picture, palette_in: &[u32]) -> Result<Vec<u
 /// Sorts a palette. `palette_sorted` is what [`get_color_palette`] returned.
 pub(super) fn palette_sort(
     method: PaletteSorting,
-    pic: &Picture,
+    pic: Source<'_>,
     palette_sorted: &[u32],
 ) -> Result<Vec<u32>, EncodeError> {
     match method {
@@ -337,27 +340,26 @@ pub(super) fn palette_sort(
 mod tests {
     use super::*;
 
-    fn picture(width: usize, argb: &[u32]) -> Picture {
-        Picture {
-            use_argb: true,
+    fn source(width: usize, argb: &[u32]) -> Source<'_> {
+        Source {
             width,
             height: argb.len() / width,
-            argb: argb.to_vec(),
-            argb_stride: width,
-            ..Picture::default()
+            argb,
+            stride: width,
+            clear_transparent: false,
         }
     }
 
     #[test]
     fn palettes_are_collected_up_to_256_colours() {
         let argb: Vec<u32> = (0..512).map(|i| 0xFF00_0000 | (511 - i) / 2).collect();
-        let palette = get_color_palette(&picture(16, &argb)).unwrap();
+        let palette = get_color_palette(source(16, &argb)).unwrap();
         assert_eq!(
             palette,
             (0..256).map(|i| 0xFF00_0000 | i).collect::<Vec<_>>()
         );
         let argb: Vec<u32> = (0..257).collect();
-        assert_eq!(get_color_palette(&picture(257, &argb)), None);
+        assert_eq!(get_color_palette(source(257, &argb)), None);
     }
 
     #[test]
@@ -365,14 +367,14 @@ mod tests {
         let argb: Vec<u32> = (0..900u32)
             .map(|i| (i * i % 23).wrapping_mul(0x0913_2745))
             .collect();
-        let pic = picture(30, &argb);
-        let sorted = get_color_palette(&pic).unwrap();
+        let pic = source(30, &argb);
+        let sorted = get_color_palette(pic).unwrap();
         for method in [
             PaletteSorting::SortedDefault,
             PaletteSorting::MinimizeDelta,
             PaletteSorting::ModifiedZeng,
         ] {
-            let mut palette = palette_sort(method, &pic, &sorted).unwrap();
+            let mut palette = palette_sort(method, pic, &sorted).unwrap();
             palette.sort_unstable();
             assert_eq!(palette, sorted);
         }

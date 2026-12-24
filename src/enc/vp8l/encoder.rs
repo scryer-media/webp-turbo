@@ -12,7 +12,8 @@
 //! Chooses the transforms of a lossless image and codes it.
 
 use super::{
-    super::{Config, EncodeError, Picture},
+    super::{Config, EncodeError},
+    Source,
     backward_refs::{
         BackwardRefs, HashChain, LZ77_BOX, LZ77_RLE, LZ77_STANDARD, MAX_COLOR_CACHE_BITS,
         PixOrCopy, get_backward_references,
@@ -32,7 +33,7 @@ use super::{
         search_color,
     },
     predictor::{MAX_TRANSFORM_BITS, color_space_transform, optimize_sampling, residual_image},
-    rows, try_vec,
+    try_vec,
 };
 use crate::dsp::lossless_enc::{
     LOG_2_PRECISION_BITS, bits_log2_floor, dsp, fast_log2, prefix_encode, sub_pixels,
@@ -119,7 +120,7 @@ fn hash_pix(pix: u32) -> usize {
 /// The transforms that seem best, and whether they leave nothing in red and
 /// blue.
 fn analyze_entropy(
-    pic: &Picture,
+    pic: Source<'_>,
     palette_size: Option<usize>,
     transform_bits: u32,
 ) -> (EntropyIx, bool) {
@@ -130,13 +131,14 @@ fn analyze_entropy(
     }
 
     let mut histo: Histograms = [[0; 256]; HISTO_TOTAL];
-    let mut prev_row: Option<&[u32]> = None;
-    let mut pix_prev = pic.argb[0]; // Skip the first pixel.
-    for curr_row in rows(pic) {
-        for (x, &pix) in curr_row.iter().enumerate() {
+    let mut pix_prev = pic.first_pixel(); // Skip the first pixel.
+    // The first row has no row above, and is compared with itself.
+    let rows_above = pic.rows().take(1).chain(pic.rows());
+    for (y, (curr_row, prev_row)) in pic.rows().zip(rows_above).enumerate() {
+        for (pix, above) in curr_row.zip(prev_row) {
             let pix_diff = sub_pixels(pix, pix_prev);
             pix_prev = pix;
-            if pix_diff == 0 || prev_row.is_some_and(|row| pix == row[x]) {
+            if pix_diff == 0 || (y > 0 && pix == above) {
                 continue;
             }
             add_single(
@@ -166,7 +168,6 @@ fn analyze_entropy(
             // hash.
             histo[HISTO_PALETTE][hash_pix(pix)] += 1;
         }
-        prev_row = Some(curr_row);
     }
 
     // Let's add one zero to the predicted histograms. The zeros are removed
@@ -328,7 +329,7 @@ struct Analysis {
     red_and_blue_always_zero: bool,
 }
 
-fn encoder_analyze(config: &Config, pic: &Picture) -> Analysis {
+fn encoder_analyze(config: &Config, pic: Source<'_>) -> Analysis {
     let method = u32::from(config.method);
     let low_effort = method == 0;
 
@@ -706,7 +707,7 @@ fn encode_image_no_huffman(
 /// What is kept between the configurations.
 struct Encoder<'a> {
     config: &'a Config,
-    pic: &'a Picture,
+    pic: Source<'a>,
     analysis: &'a Analysis,
     /// The image, transformed so far. Its rows are `current_width` long.
     argb: Vec<u32>,
@@ -960,8 +961,8 @@ impl Encoder<'_> {
         self.argb
             .try_reserve_exact(self.pic.width * self.pic.height)
             .map_err(|_| EncodeError::OutOfMemory)?;
-        for row in rows(self.pic) {
-            self.argb.extend_from_slice(row);
+        for row in self.pic.rows() {
+            self.argb.extend(row);
         }
         self.current_width = self.pic.width;
         Ok(())
@@ -1098,7 +1099,7 @@ impl Encoder<'_> {
 /// Remap argb values of the picture to packed palettes entries in the rows
 /// `dst`. All values have a corresponding entry in the palette.
 fn apply_palette<'a>(
-    pic: &Picture,
+    pic: Source<'_>,
     dst: impl Iterator<Item = &'a mut [u32]>,
     palette: &[u32],
     xbits: u32,
@@ -1145,7 +1146,7 @@ fn apply_palette<'a>(
 }
 
 fn apply_palette_for<'a>(
-    pic: &Picture,
+    pic: Source<'_>,
     dst: impl Iterator<Item = &'a mut [u32]>,
     first_color: u32,
     xbits: u32,
@@ -1156,8 +1157,8 @@ fn apply_palette_for<'a>(
     // Use 1 pixel cache for ARGB pixels.
     let mut prev_pix = first_color;
     let mut prev_idx = 0;
-    for (src, dst) in rows(pic).zip(dst) {
-        for (idx, &pix) in tmp_row.iter_mut().zip(src) {
+    for (src, dst) in pic.rows().zip(dst) {
+        for (idx, pix) in tmp_row.iter_mut().zip(src) {
             if pix != prev_pix {
                 prev_idx = color_index(pix);
                 prev_pix = pix;
@@ -1175,7 +1176,7 @@ fn apply_palette_for<'a>(
 /// `EncodeStreamHook`: writes the smallest result of some configurations.
 fn encode_configs(
     config: &Config,
-    pic: &Picture,
+    pic: Source<'_>,
     analysis: &Analysis,
     crunch_configs: &[CrunchConfig],
     bw: &mut BitWriter,
@@ -1219,7 +1220,7 @@ fn encode_configs(
 /// The picture has been checked.
 pub(super) fn encode_stream(
     config: &Config,
-    pic: &Picture,
+    pic: Source<'_>,
     bw: &mut BitWriter,
 ) -> Result<(), EncodeError> {
     // Analyze image (entropy, num_palettes etc)

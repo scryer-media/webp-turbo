@@ -243,6 +243,27 @@ fn near_lossless_and_exact_match_libwebp() {
 }
 
 #[test]
+fn transparent_colours_match_libwebp_with_a_palette() {
+    for colours in [4, 13, 60] {
+        let mut image = Image::new(Content::Palette(colours), 66, 40);
+        // Several colours that are only told apart if the coding is exact.
+        for pixel in &mut image.argb {
+            if *pixel & 0x100 != 0 {
+                *pixel &= 0x00FF_FFFF;
+            }
+        }
+        for method in 0..=6 {
+            for exact in [false, true] {
+                image.check(&Config {
+                    exact,
+                    ..lossless(method, 75.0)
+                });
+            }
+        }
+    }
+}
+
+#[test]
 fn hints_threads_and_memory_do_not_change_the_match() {
     for content in CONTENTS {
         let image = Image::new(content, 45, 33);
