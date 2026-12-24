@@ -9,12 +9,13 @@
 // their own type; runs that need no change to the source are predicted by the
 // batch kernels even when transparent pixels may be changed; costs leave out
 // what is the same for all choices, and keep what is the same for several;
-// channels that are constant around a tile are not predicted.
+// channels that are constant around a tile are not predicted; the cross-colour multipliers
+// are chosen from the colours of a tile and their numbers when there are few.
 
 //! Image transform methods for the lossless encoder: the choice of the spatial
 //! predictors and of the cross-colour multipliers, and their application.
 
-use super::try_vec;
+use super::{color_cache::hash_pix, try_vec};
 use crate::{
     dsp::lossless_enc::{
         ARGB_BLACK, LOG_2_PRECISION_BITS, Multipliers, add_pixels, dsp, fast_slog2,
@@ -1123,8 +1124,95 @@ fn prediction_cost_cross_color(accumulated: &Accumulated, counts: &[u32; 256]) -
     accumulated.relative_entropy(counts) + prediction_cost_bias(counts, 3, &WEIGHTS)
 }
 
+/// The colours of a tile, each with the number of its pixels, as far as a small
+/// table finds that they are the same. A colour may be there more than once.
+struct TileColors {
+    /// Where the last colour of each hash may be. It need not be cleared: what
+    /// it leads to is compared.
+    places: Vec<u32>,
+    colors: Vec<u32>,
+    counts: Vec<u32>,
+    /// The components of the colours; red and green have a sign.
+    red: Vec<i16>,
+    green: Vec<i16>,
+    blue: Vec<i16>,
+    /// The number of colours.
+    len: usize,
+}
+
+impl TileColors {
+    const HASH_BITS: u32 = 11;
+
+    /// For tiles of up to `max_pixels`.
+    fn new(max_pixels: usize) -> Result<TileColors, EncodeError> {
+        Ok(TileColors {
+            places: try_vec(1 << Self::HASH_BITS, 0)?,
+            colors: try_vec(max_pixels, 0)?,
+            counts: try_vec(max_pixels, 0)?,
+            red: try_vec(max_pixels, 0)?,
+            green: try_vec(max_pixels, 0)?,
+            blue: try_vec(max_pixels, 0)?,
+            len: 0,
+        })
+    }
+
+    /// Collects the colours of the rows of a tile.
+    fn fill<'a>(&mut self, rows: impl Iterator<Item = &'a [u32]>) {
+        let mut len = 0;
+        for &pixel in rows.flatten() {
+            let color = pixel & !MASK_ALPHA;
+            let place = &mut self.places[hash_pix(color, 32 - Self::HASH_BITS)];
+            let known = *place as usize;
+            // Without a branch, as it would be hard to predict.
+            let is_known = known < len && self.colors[known] == color;
+            let index = if is_known { known } else { len };
+            let count = if is_known { self.counts[index] } else { 0 };
+            *place = index as u32;
+            self.colors[index] = color;
+            self.counts[index] = count + 1;
+            len += usize::from(!is_known);
+        }
+        self.len = len;
+        let components = self.red.iter_mut().zip(&mut self.green).zip(&mut self.blue);
+        for (((red, green), blue), &color) in components.zip(&self.colors[..len]) {
+            *red = i16::from((color >> 16) as i8);
+            *green = i16::from((color >> 8) as i8);
+            *blue = (color & 0xFF) as i16;
+        }
+    }
+
+    /// Counts the values of a component from which multiples of others are
+    /// taken, as `ColorTransformDelta` has them.
+    #[inline]
+    fn count<const N: usize>(
+        &self,
+        component: &[i16],
+        others: [(&[i16], i32); N],
+        histo: &mut [u32; 256],
+    ) {
+        const BLOCK: usize = 64;
+        let mut values = [0i16; BLOCK];
+        for start in (0..self.len).step_by(BLOCK) {
+            let end = (start + BLOCK).min(self.len);
+            let values = &mut values[..end - start];
+            values.copy_from_slice(&component[start..end]);
+            for (other, multiplier) in others {
+                let multiplier = i16::from(multiplier as i8);
+                for (value, &other) in values.iter_mut().zip(&other[start..end]) {
+                    *value = value.wrapping_sub((other * multiplier) >> 5);
+                }
+            }
+            for (&value, &count) in values.iter().zip(&self.counts[start..end]) {
+                histo[usize::from(value as u8)] += count;
+            }
+        }
+    }
+}
+
 /// What a tile's multipliers are chosen from.
 struct ColorTile<'a> {
+    /// The colours, if there are clearly fewer of them than pixels.
+    colors: Option<&'a TileColors>,
     argb: &'a [u32],
     stride: usize,
     width: usize,
@@ -1147,14 +1235,18 @@ impl ColorTile<'_> {
 
     fn cost_red(&self, green_to_red: i32) -> i64 {
         let mut histo = [0; 256];
-        (dsp().collect_color_red)(
-            self.argb,
-            self.stride,
-            self.width,
-            self.height,
-            green_to_red,
-            &mut histo,
-        );
+        if let Some(colors) = self.colors {
+            colors.count(&colors.red, [(&colors.green, green_to_red)], &mut histo);
+        } else {
+            (dsp().collect_color_red)(
+                self.argb,
+                self.stride,
+                self.width,
+                self.height,
+                green_to_red,
+                &mut histo,
+            );
+        }
         prediction_cost_cross_color(self.accumulated_red, &histo)
             - Self::bonus(
                 green_to_red,
@@ -1187,15 +1279,23 @@ impl ColorTile<'_> {
 
     fn cost_blue(&self, green_to_blue: i32, red_to_blue: i32) -> i64 {
         let mut histo = [0; 256];
-        (dsp().collect_color_blue)(
-            self.argb,
-            self.stride,
-            self.width,
-            self.height,
-            green_to_blue,
-            red_to_blue,
-            &mut histo,
-        );
+        if let Some(colors) = self.colors {
+            let others = [
+                (&colors.green[..], green_to_blue),
+                (&colors.red[..], red_to_blue),
+            ];
+            colors.count(&colors.blue, others, &mut histo);
+        } else {
+            (dsp().collect_color_blue)(
+                self.argb,
+                self.stride,
+                self.width,
+                self.height,
+                green_to_blue,
+                red_to_blue,
+                &mut histo,
+            );
+        }
         prediction_cost_cross_color(self.accumulated_blue, &histo)
             - Self::bonus(
                 green_to_blue,
@@ -1297,6 +1397,7 @@ pub(super) fn color_space_transform(
     let mut accumulated_blue = Accumulated::NEW;
     let mut prev_x = Multipliers::default();
     let mut prev_y = Multipliers::default();
+    let mut colors = TileColors::new(max_tile_size.min(width) * max_tile_size.min(height))?;
     for tile_y in 0..tile_ysize {
         for tile_x in 0..tile_xsize {
             let tile_x_offset = tile_x * max_tile_size;
@@ -1307,11 +1408,18 @@ pub(super) fn color_space_transform(
             if tile_y != 0 {
                 prev_y = color_code_to_multipliers(image[offset - tile_xsize]);
             }
+            let tile = &argb[tile_y_offset * width + tile_x_offset..];
+            let tile_width = all_x_max - tile_x_offset;
+            let tile_height = all_y_max - tile_y_offset;
+            let rows = tile.chunks(width).take(tile_height);
+            colors.fill(rows.map(|row| &row[..tile_width]));
+            let few_colors = colors.len * 4 <= tile_width * tile_height * 3;
             prev_x = ColorTile {
-                argb: &argb[tile_y_offset * width + tile_x_offset..],
+                colors: few_colors.then_some(&colors),
+                argb: tile,
                 stride: width,
-                width: all_x_max - tile_x_offset,
-                height: all_y_max - tile_y_offset,
+                width: tile_width,
+                height: tile_height,
                 prev_x,
                 prev_y,
                 quality,
@@ -1352,4 +1460,48 @@ pub(super) fn color_space_transform(
     }
     let best_bits = optimize_sampling(&mut image, width, height, bits, MAX_TRANSFORM_BITS);
     Ok((image, best_bits))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn colours_of_a_tile_count_as_its_pixels() {
+        let (width, height, stride) = (64, 50, 70);
+        // A few colours, more of them than the table has places, and one.
+        for num_colors in [40, 1 << 20, 1] {
+            let argb: Vec<u32> = (0..stride as u32 * height as u32)
+                .map(|i| (i.wrapping_mul(i / 3) % num_colors).wrapping_mul(0x9E37_79B1))
+                .collect();
+            let rows = argb.chunks(stride).map(|row| &row[..width]);
+            let mut colors = TileColors::new(width * height).unwrap();
+            // What is left of another tile does not matter.
+            colors.fill(argb.chunks(stride).map(|row| &row[stride - width..]));
+            colors.fill(rows);
+            let counts = &colors.counts[..colors.len];
+            assert_eq!(counts.iter().sum::<u32>() as usize, width * height);
+            for (first, second) in [(0, 0), (1, -1), (-128, 127), (127, -128), (37, 90)] {
+                let mut red = [0; 256];
+                colors.count(&colors.red, [(&colors.green, first)], &mut red);
+                let mut expected = [0; 256];
+                (dsp().collect_color_red)(&argb, stride, width, height, first, &mut expected);
+                assert_eq!(red, expected);
+                let mut blue = [0; 256];
+                let others = [(&colors.green[..], first), (&colors.red[..], second)];
+                colors.count(&colors.blue, others, &mut blue);
+                let mut expected = [0; 256];
+                (dsp().collect_color_blue)(
+                    &argb,
+                    stride,
+                    width,
+                    height,
+                    first,
+                    second,
+                    &mut expected,
+                );
+                assert_eq!(blue, expected);
+            }
+        }
+    }
 }
