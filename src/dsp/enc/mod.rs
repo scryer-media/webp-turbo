@@ -45,6 +45,8 @@ mod sse2;
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 mod sse41;
 pub(crate) mod ssim;
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+mod sve2;
 #[cfg(test)]
 pub(crate) mod tests;
 
@@ -254,6 +256,10 @@ pub(crate) fn dsp() -> &'static EncDsp {
     static TABLE: OnceLock<EncDsp> = OnceLock::new();
     TABLE.get_or_init(|| {
         let features = features();
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        if features.sve2 {
+            return sve2::TABLE;
+        }
         #[cfg(target_arch = "aarch64")]
         if features.neon {
             return neon::TABLE;
