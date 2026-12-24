@@ -675,11 +675,25 @@ fn tag_searches_match_plain_code() {
 #[test]
 fn combined_streaks_match_plain_code() {
     let mut rng = Rng(0x7A65_0002);
+    let tables = tables();
     for round in 0..3000 {
         let len = [0, 1, 3, 40, 63, 64, 65, 128, 256, 280, 1304][round % 11];
         let (x, y) = (rng.histogram(len), rng.histogram(len));
-        let y = if round % 3 == 0 { x.clone() } else { y };
+        let y = match round % 4 {
+            0 => x.clone(),
+            // Sums that are zero, one, or that have only the highest bit.
+            1 => {
+                let sums = extreme_histogram(&mut rng, len);
+                (sums.iter().zip(&x))
+                    .map(|(&sum, &x)| (sum & 0x8000_0001).wrapping_sub(x))
+                    .collect()
+            }
+            _ => y,
+        };
         let expected = portable::combined_streaks(&x, &y);
         assert_eq!(combined_streaks(&x, &y), expected, "{x:?} {y:?}");
+        for dsp in &tables {
+            assert_eq!((dsp.combined_streaks)(&x, &y), expected, "{x:?} {y:?}");
+        }
     }
 }

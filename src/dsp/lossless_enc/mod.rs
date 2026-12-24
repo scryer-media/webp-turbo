@@ -29,6 +29,12 @@ mod neon;
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 mod neon_more;
 mod portable;
+#[cfg(any(
+    target_arch = "x86",
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_endian = "little")
+))]
+mod run_counter;
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 mod sse2;
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
@@ -132,6 +138,9 @@ pub(crate) struct LosslessEncDsp {
     pub(crate) shannon_entropy: fn(&[u32]) -> u64,
     pub(crate) get_entropy_unrefined: fn(&[u32], &mut BitEntropy, &mut Streaks),
     pub(crate) get_combined_entropy_unrefined: fn(&[u32], &[u32], &mut BitEntropy, &mut Streaks),
+    /// The runs alone that the one above counts.
+    #[allow(dead_code, reason = "called directly where all CPUs have a good one")]
+    pub(crate) combined_streaks: fn(&[u32], &[u32]) -> Streaks,
     /// The sum of two histograms.
     pub(crate) add_vector: fn(&[u32], &[u32], &mut [u32]),
     /// Adds a histogram to another.
@@ -231,19 +240,13 @@ pub(crate) use neon_more::{closest_tag, combined_streaks, find_last_tag, prefetc
     any(target_arch = "x86", target_arch = "x86_64"),
     target_feature = "avx2"
 ))]
-pub(crate) use avx2_more::{closest_tag, find_last_tag};
+pub(crate) use avx2_more::{closest_tag, combined_streaks, find_last_tag};
 
 #[cfg(all(
     any(target_arch = "x86", target_arch = "x86_64"),
     target_feature = "sse2"
 ))]
 pub(crate) use sse2_more::prefetch;
-
-#[cfg(all(
-    any(target_arch = "x86", target_arch = "x86_64"),
-    target_feature = "sse2"
-))]
-pub(crate) use portable::combined_streaks;
 
 /// The compiler makes good vector code of the portable kernels for the others.
 #[cfg(not(any(
@@ -299,6 +302,17 @@ pub(crate) fn find_last_tag(tags: &[u32], tag: u32, limit: u32) -> Option<usize>
     } else {
         (dsp().find_last_tag)(rest, tag, limit)
     }
+}
+
+/// As [`portable::combined_streaks`].
+#[cfg(all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    target_feature = "sse2",
+    not(target_feature = "avx2")
+))]
+#[inline]
+pub(crate) fn combined_streaks(x: &[u32], y: &[u32]) -> Streaks {
+    (dsp().combined_streaks)(x, y)
 }
 
 /// Where every CPU has a good kernel, there is nothing to look up.
@@ -383,10 +397,16 @@ pub(crate) fn fast_slog2(v: u32) -> u64 {
 
 /// Whether [`combined_streaks`] takes much less time than the kernel that finds
 /// the entropy as well.
-pub(crate) const HAS_FAST_STREAKS: bool = cfg!(all(
-    target_arch = "aarch64",
-    target_endian = "little",
-    target_feature = "neon"
+pub(crate) const HAS_FAST_STREAKS: bool = cfg!(any(
+    all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon"
+    ),
+    all(
+        any(target_arch = "x86", target_arch = "x86_64"),
+        target_feature = "sse2"
+    )
 ));
 
 /// `v * log2(v)` in fixed point, less up to `v / 2^14`.

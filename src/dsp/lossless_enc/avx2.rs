@@ -145,7 +145,7 @@ fn predictor_sub<const MODE: usize>(input: &[u32], upper: &[u32], out: &mut [u32
 
 #[inline]
 #[target_feature(enable = "avx2")]
-fn load(values: &[u32; 8]) -> __m256i {
+pub(super) fn load(values: &[u32; 8]) -> __m256i {
     // SAFETY: the array holds the 32 bytes read, and the load needs no
     // alignment.
     unsafe { _mm256_loadu_si256(values.as_ptr().cast()) }

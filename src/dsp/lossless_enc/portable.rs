@@ -27,6 +27,7 @@ pub(super) const DSP: LosslessEncDsp = LosslessEncDsp {
     shannon_entropy,
     get_entropy_unrefined,
     get_combined_entropy_unrefined,
+    combined_streaks,
     add_vector,
     add_vector_eq,
     vector_mismatch,
@@ -228,10 +229,6 @@ fn get_combined_entropy_unrefined(
 /// The runs of the sums of two populations, as
 /// [`get_combined_entropy_unrefined`] counts them.
 #[inline]
-#[cfg_attr(
-    all(target_arch = "aarch64", target_endian = "little", not(test)),
-    allow(dead_code, reason = "the twin of the NEON kernel")
-)]
 pub(crate) fn combined_streaks(x: &[u32], y: &[u32]) -> Streaks {
     let mut stats = Streaks::default();
     get_combined_entropy_unrefined(x, y, &mut BitEntropy::default(), &mut stats);

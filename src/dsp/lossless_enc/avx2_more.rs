@@ -10,7 +10,8 @@ use std::arch::x86::*;
 use std::arch::x86_64::*;
 
 use super::{
-    BitEntropy, LosslessEncDsp, Streaks,
+    BitEntropy, LosslessEncDsp, Streaks, avx2,
+    run_counter::streaks_of_sums,
     sse2_more::{self, DIFFERENCES, Runs, SIGN},
 };
 
@@ -24,6 +25,7 @@ pub(super) unsafe fn init(dsp: &mut LosslessEncDsp) {
     dsp.get_combined_entropy_unrefined = get_combined_entropy_unrefined;
     dsp.closest_tag = closest_tag;
     dsp.find_last_tag = find_last_tag;
+    dsp.combined_streaks = combined_streaks;
 }
 
 fn get_entropy_unrefined(x: &[u32], bit_entropy: &mut BitEntropy, stats: &mut Streaks) {
@@ -54,6 +56,11 @@ pub(crate) fn closest_tag(tags: &[u32], positions: &[u32], tag: u32, min_positio
 pub(crate) fn find_last_tag(tags: &[u32], tag: u32, limit: u32) -> Option<usize> {
     // SAFETY: as for `closest_tag`.
     unsafe { find_last_tag_avx2(tags, tag, limit) }
+}
+
+pub(crate) fn combined_streaks(x: &[u32], y: &[u32]) -> Streaks {
+    // SAFETY: as for `closest_tag`.
+    unsafe { combined_streaks_avx2(x, y) }
 }
 
 #[inline]
@@ -161,19 +168,31 @@ fn same<const COMBINED: bool>(x: &[u32; 33], y: &[u32; 33], at: usize) -> __m256
     )
 }
 
+/// A bit for each of 32 values, the first one the lowest. The masks have all
+/// or no bits set for each value.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn to_bits([a, b, c, d]: [__m256i; 4]) -> u32 {
+    // The masks are 0 or -1, which packing with signed saturation keeps.
+    let (low, high) = (_mm256_packs_epi32(a, b), _mm256_packs_epi32(c, d));
+    let packed = _mm256_packs_epi16(low, high);
+    // Packing works on each half of the vectors: the lower half holds the
+    // first four values of each group of eight and the upper half the others.
+    let order = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+    _mm256_movemask_epi8(_mm256_permutevar8x32_epi32(packed, order)) as u32
+}
+
 /// A bit for each value but the first, set where it differs from the one
 /// before.
 #[inline]
 #[target_feature(enable = "avx2")]
 fn changes<const COMBINED: bool>(x: &[u32; 33], y: &[u32; 33]) -> u64 {
-    // The masks are 0 or -1, which packing with signed saturation keeps.
-    let low = _mm256_packs_epi32(same::<COMBINED>(x, y, 0), same::<COMBINED>(x, y, 8));
-    let high = _mm256_packs_epi32(same::<COMBINED>(x, y, 16), same::<COMBINED>(x, y, 24));
-    let packed = _mm256_packs_epi16(low, high);
-    // Packing works on each half of the vectors: the lower half holds the
-    // first four values of each group of eight and the upper half the others.
-    let order = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
-    let same = _mm256_movemask_epi8(_mm256_permutevar8x32_epi32(packed, order)) as u32;
+    let same = to_bits([
+        same::<COMBINED>(x, y, 0),
+        same::<COMBINED>(x, y, 8),
+        same::<COMBINED>(x, y, 16),
+        same::<COMBINED>(x, y, 24),
+    ]);
     u64::from(!same)
 }
 
@@ -208,4 +227,39 @@ fn entropy_of_runs<const COMBINED: bool>(
         runs.rest(done + 1);
     }
     runs.finish(bit_entropy, stats);
+}
+
+#[target_feature(enable = "avx2")]
+fn combined_streaks_avx2(x: &[u32], y: &[u32]) -> Streaks {
+    streaks_of_sums(x, y, _mm256_setzero_si256(), |x, y, last| {
+        // SAFETY: the caller has AVX2, as the target feature says.
+        unsafe { compare_sums(x, y, last) }
+    })
+}
+
+/// Which of 64 sums are the same as the one before them, and which are not
+/// zero. `last` has the last sums of the block before.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn compare_sums(x: &[u32; 64], y: &[u32; 64], last: &mut __m256i) -> (u64, u64) {
+    let zero = _mm256_setzero_si256();
+    let (mut same, mut nonzero) = (0, 0);
+    for i in 0..2 {
+        let x = x.as_chunks::<32>().0[i].as_chunks::<8>().0;
+        let y = y.as_chunks::<32>().0[i].as_chunks::<8>().0;
+        let mut sames = [zero; 4];
+        let mut zeros = [zero; 4];
+        for j in 0..4 {
+            let sums = _mm256_add_epi32(avx2::load(&x[j]), avx2::load(&y[j]));
+            // The upper half of the last sums and the lower one of these.
+            let middle = _mm256_permute2x128_si256::<0x21>(*last, sums);
+            let before = _mm256_alignr_epi8::<12>(sums, middle);
+            sames[j] = _mm256_cmpeq_epi32(sums, before);
+            zeros[j] = _mm256_cmpeq_epi32(sums, zero);
+            *last = sums;
+        }
+        same |= u64::from(to_bits(sames)) << (32 * i);
+        nonzero |= u64::from(!to_bits(zeros)) << (32 * i);
+    }
+    (same, nonzero)
 }

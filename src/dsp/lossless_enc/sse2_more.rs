@@ -9,11 +9,11 @@ use std::arch::x86::*;
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
 
-#[cfg(all(target_feature = "sse2", not(target_feature = "avx2")))]
-use super::sse2;
 use super::{
     BitEntropy, LosslessEncDsp, Streaks, fast_slog2,
     portable::{self, add_streak},
+    run_counter::streaks_of_sums,
+    sse2,
 };
 
 /// Installs the kernels of this file.
@@ -26,6 +26,7 @@ pub(super) unsafe fn init(dsp: &mut LosslessEncDsp) {
     dsp.get_combined_entropy_unrefined = get_combined_entropy_unrefined;
     dsp.closest_tag = closest_tag;
     dsp.find_last_tag = find_last_tag;
+    dsp.combined_streaks = combined_streaks;
 }
 
 fn get_entropy_unrefined(x: &[u32], bit_entropy: &mut BitEntropy, stats: &mut Streaks) {
@@ -43,6 +44,12 @@ fn get_combined_entropy_unrefined(
     // SAFETY: only `init` hands this function out, and its caller promises
     // SSE2.
     unsafe { entropy_of_runs::<true>(x, y, bit_entropy, stats) }
+}
+
+fn combined_streaks(x: &[u32], y: &[u32]) -> Streaks {
+    // SAFETY: only `init` hands this function out, and its caller promises
+    // SSE2.
+    unsafe { combined_streaks_sse2(x, y) }
 }
 
 /// Says that the value at an index is about to be read. The index may be past
@@ -301,16 +308,28 @@ fn same<const COMBINED: bool>(x: &[u32; 17], y: &[u32; 17], at: usize) -> __m128
     )
 }
 
+/// A bit for each of 16 values, the first one the lowest. The masks have all
+/// or no bits set for each value.
+#[inline]
+#[target_feature(enable = "sse2")]
+fn to_bits([a, b, c, d]: [__m128i; 4]) -> u16 {
+    // The masks are 0 or -1, which packing with signed saturation keeps.
+    let (low, high) = (_mm_packs_epi32(a, b), _mm_packs_epi32(c, d));
+    _mm_movemask_epi8(_mm_packs_epi16(low, high)) as u16
+}
+
 /// A bit for each value but the first, set where it differs from the one
 /// before.
 #[inline]
 #[target_feature(enable = "sse2")]
 fn changes<const COMBINED: bool>(x: &[u32; 17], y: &[u32; 17]) -> u64 {
-    // The masks are 0 or -1, which packing with signed saturation keeps.
-    let low = _mm_packs_epi32(same::<COMBINED>(x, y, 0), same::<COMBINED>(x, y, 4));
-    let high = _mm_packs_epi32(same::<COMBINED>(x, y, 8), same::<COMBINED>(x, y, 12));
-    let same = _mm_movemask_epi8(_mm_packs_epi16(low, high)) as u32;
-    u64::from(same ^ 0xFFFF)
+    let same = to_bits([
+        same::<COMBINED>(x, y, 0),
+        same::<COMBINED>(x, y, 4),
+        same::<COMBINED>(x, y, 8),
+        same::<COMBINED>(x, y, 12),
+    ]);
+    u64::from(!same)
 }
 
 #[target_feature(enable = "sse2")]
@@ -344,4 +363,37 @@ fn entropy_of_runs<const COMBINED: bool>(
         runs.rest(done + 1);
     }
     runs.finish(bit_entropy, stats);
+}
+
+#[target_feature(enable = "sse2")]
+fn combined_streaks_sse2(x: &[u32], y: &[u32]) -> Streaks {
+    streaks_of_sums(x, y, _mm_setzero_si128(), |x, y, last| {
+        // SAFETY: the caller has SSE2, as the target feature says.
+        unsafe { compare_sums(x, y, last) }
+    })
+}
+
+/// Which of 64 sums are the same as the one before them, and which are not
+/// zero. `last` has the last sums of the block before.
+#[inline]
+#[target_feature(enable = "sse2")]
+fn compare_sums(x: &[u32; 64], y: &[u32; 64], last: &mut __m128i) -> (u64, u64) {
+    let zero = _mm_setzero_si128();
+    let (mut same, mut nonzero) = (0, 0);
+    for i in 0..4 {
+        let x = x.as_chunks::<16>().0[i].as_chunks::<4>().0;
+        let y = y.as_chunks::<16>().0[i].as_chunks::<4>().0;
+        let mut sames = [zero; 4];
+        let mut zeros = [zero; 4];
+        for j in 0..4 {
+            let sums = _mm_add_epi32(sse2::load(&x[j]), sse2::load(&y[j]));
+            let before = _mm_or_si128(_mm_slli_si128::<4>(sums), _mm_srli_si128::<12>(*last));
+            sames[j] = _mm_cmpeq_epi32(sums, before);
+            zeros[j] = _mm_cmpeq_epi32(sums, zero);
+            *last = sums;
+        }
+        same |= u64::from(to_bits(sames)) << (16 * i);
+        nonzero |= u64::from(!to_bits(zeros)) << (16 * i);
+    }
+    (same, nonzero)
 }
