@@ -9,7 +9,7 @@
 // cropping, scaling and YUV output are left out; failures are errors at the
 // point they are found instead of a status; storage for Huffman codes grows as
 // they are read; alpha comes out unfiltered; the pixels are decoded in a window
-// as long as the longest copy distance instead of a whole image, or right where
+// sized by the longest distance that the image has a code for, not a whole image, or right where
 // the RGBA output goes; the loop over
 // them is split into runs of literals and what ends them; all but the end of the
 // data is read with a `Lookahead`, a tile's row at a time, where a table gives
@@ -224,7 +224,9 @@ impl<'a> LosslessDecoder<'a> {
         {
             let unpacker = dsp::AlphaUnpacker::new(transform);
             let num_pixels = dec.width * height;
-            let mut pixels = dec.memory.zeros::<u8>(window_len(num_pixels))?;
+            let mut pixels = dec
+                .memory
+                .zeros::<u8>(dec.hdr.window_len(dec.width, height))?;
             decode_image_data(
                 &mut dec.br,
                 &mut dec.hdr,
@@ -300,6 +302,8 @@ struct Metadata {
     huffman_image: Vec<u32>,
     htree_groups: Vec<HTreeGroup>,
     huffman_tables: HuffmanTables,
+    /// The highest distance symbol that has a code.
+    last_dist_symbol: usize,
 }
 
 impl Metadata {
@@ -311,6 +315,7 @@ impl Metadata {
         huffman_image: Vec::new(),
         htree_groups: Vec::new(),
         huffman_tables: HuffmanTables::new(),
+        last_dist_symbol: 0,
     };
 
     /// The codes for a pixel: `GetHtreeGroupForPos`. There always are some
@@ -327,6 +332,36 @@ impl Metadata {
         meta_index
             .and_then(|index| self.htree_groups.get(index))
             .ok_or(DecodingError::HuffmanError)
+    }
+
+    /// The longest distance that a copy can have in an image of this width.
+    fn longest_distance(&self, width: usize) -> usize {
+        let extra_bits = (self.last_dist_symbol.max(2) - 2) >> 1;
+        let last_code = if self.last_dist_symbol < 4 {
+            self.last_dist_symbol + 1
+        } else {
+            (3 + (self.last_dist_symbol & 1)) << extra_bits
+        };
+        let distance = |code| plane_code_to_distance(width, code);
+        // The codes for near pixels are not in order.
+        let near = (1..=last_code.min(CODE_TO_PLANE.len())).map(distance).max();
+        near.unwrap_or(1).max(distance(last_code))
+    }
+
+    /// How many pixels are still needed when decoding goes on: those that can be
+    /// copied, and rows that were not processed yet.
+    fn num_kept(&self, width: usize) -> usize {
+        self.longest_distance(width)
+            .max(NUM_ARGB_CACHE_ROWS * width)
+    }
+
+    /// The length of the buffer [`decode_image_data`] needs for an image. Often
+    /// it is not that of the image, and the decoder moves the pixels to keep to
+    /// its start each time it is full.
+    fn window_len(&self, width: usize, height: usize) -> usize {
+        let num_kept = self.num_kept(width);
+        let room = num_kept.max(SMALL_WINDOW.min(3 * num_kept));
+        (num_kept + room + width + MAX_LENGTH).min(width * height)
     }
 
     /// Whether only the green symbols take any bits: `Is8bOptimizable`.
@@ -447,7 +482,8 @@ impl<'a> Decoder<'a> {
         emit: &mut dyn FnMut(usize, &[u32]),
     ) -> Result<(), DecodingError> {
         let width = self.width;
-        let mut pixels = self.memory.zeros::<u32>(window_len(width * height))?;
+        let window_len = self.hdr.window_len(width, height);
+        let mut pixels = self.memory.zeros::<u32>(window_len)?;
         let mut argb_cache = if self.transforms.is_empty() {
             Vec::new()
         } else {
@@ -485,6 +521,7 @@ impl<'a> Decoder<'a> {
         out: &mut [u32],
     ) -> Result<(), DecodingError> {
         let width = self.width;
+        let longest_distance = self.hdr.longest_distance(width);
         let mut argb_cache = argb_cache(&mut self.memory, final_width, height)?;
         let kernels = dsp::kernels();
         let transforms = &self.transforms;
@@ -496,7 +533,7 @@ impl<'a> Decoder<'a> {
             &mut out[..num_packed],
             width,
             num_packed,
-            MAX_DISTANCE,
+            longest_distance,
             &mut |first_row, pixels| {
                 if !is_packed {
                     let rows = pixels.len() / width;
@@ -710,11 +747,13 @@ fn read_huffman_codes(
             None => {
                 let group = read_htree_group(br, memory, &mut hdr.huffman_tables, &mut code)?;
                 memory.reserve(&mut hdr.htree_groups, 1)?;
+                hdr.last_dist_symbol = hdr.last_dist_symbol.max(code.last_symbol());
                 hdr.htree_groups.push(group);
             }
             Some(places) if places[i] != UNMAPPED => {
                 let group = read_htree_group(br, memory, &mut hdr.huffman_tables, &mut code)?;
                 hdr.htree_groups[places[i] as usize] = group;
+                hdr.last_dist_symbol = hdr.last_dist_symbol.max(code.last_symbol());
             }
             Some(_) => {
                 // Not used. The codes still have to be valid.
@@ -939,15 +978,11 @@ fn copy_block<T: Copy>(data: &mut [T], pos: usize, dist: usize, length: usize) {
 /// No copy reaches further back: the largest distance symbol comes with 18
 /// extra bits.
 const MAX_DISTANCE: usize = 1 << 20;
+/// Up to this many pixels, a window has room for more than twice those it has to
+/// keep, so that they are moved less often.
+const SMALL_WINDOW: usize = 1 << 17;
 /// No copy is longer.
 const MAX_LENGTH: usize = 1 << 12;
-
-/// The length of the buffer [`decode_image_data`] needs for an image. Past a
-/// certain size it is not that of the image, and the decoder moves the pixels
-/// that can still be copied to its start each time it is full.
-fn window_len(num_pixels: usize) -> usize {
-    num_pixels.min(2 * MAX_DISTANCE)
-}
 
 /// A pixel being decoded.
 trait Pixel: Copy {
@@ -1484,11 +1519,11 @@ impl Pixel for u8 {
 /// Decodes an entropy-coded image of `num_pixels` pixels in rows of `width`:
 /// `DecodeImageData`.
 ///
-/// `data` has room for the whole image, or [`window_len`] pixels.
+/// `data` has room for the whole image, or [`Metadata::window_len`] pixels.
 /// `process_rows` gets the number of the first of up to
 /// [`NUM_ARGB_CACHE_ROWS`] rows and their pixels, from the first row to the
 /// last. It may change them, and gets them once no copy can reach them if `keep`
-/// is [`MAX_DISTANCE`]. That needs room for the whole image. With 0 it gets them
+/// is [`Metadata::longest_distance`]. That needs room for the whole image. With 0 it gets them
 /// as soon as they are there.
 fn decode_image_data<P: Pixel>(
     br: &mut BitReader<'_>,
@@ -1501,6 +1536,7 @@ fn decode_image_data<P: Pixel>(
 ) -> Result<(), DecodingError> {
     let mut color_cache = hdr.color_cache.take();
     let hdr = &*hdr;
+    let num_kept = hdr.num_kept(width);
     let tables = &hdr.huffman_tables;
     let mask = hdr.huffman_mask;
     let mut row = 0;
@@ -1613,7 +1649,7 @@ fn decode_image_data<P: Pixel>(
             if let Some(color_cache) = &mut color_cache {
                 P::insert_all(color_cache, &data[last_cached..pos]);
             }
-            let start = pos - MAX_DISTANCE;
+            let start = pos - num_kept;
             data.copy_within(start..pos, 0);
             pos -= start;
             end -= start;

@@ -120,6 +120,12 @@ impl CodeReader {
         self.lengths.len()
     }
 
+    /// The highest symbol with a code.
+    pub(super) fn last_symbol(&self) -> usize {
+        let symbols = &self.code.sorted[..self.code.num_codes];
+        symbols.iter().max().map_or(0, |&symbol| symbol.into())
+    }
+
     /// The longest code's length.
     pub(super) fn max_length(&self) -> u32 {
         let longest = self.code.count.iter().rposition(|&count| count > 0);

@@ -328,7 +328,7 @@ fn a_short_buffer_or_a_wrong_size_is_an_error() {
 #[test]
 fn far_copies_in_a_large_image() {
     let (width, height) = (1000, 2300);
-    assert!(window_len(width * height) < width * height);
+    assert!(2 * MAX_DISTANCE < width * height);
     let mut rng = 0x1234_5678;
     // Noise that is repeated 1040 rows further down, except for some pixels.
     let mut pixels: Vec<[u8; 4]> = Vec::new();
@@ -360,6 +360,72 @@ fn far_copies_in_a_large_image() {
     );
     let (width, height) = (width as u32, height as u32);
     assert!(check(&vp8l_payload(&file), width, height, "far copies"));
+}
+
+/// Copies from the furthest pixel that a distance symbol can reach, in an image
+/// with more pixels than are kept while decoding.
+#[test]
+fn the_furthest_pixel_of_every_distance_symbol_is_kept() {
+    let mut rng = 0x7a5c_3b1d;
+    for width in [2, 5, 41] {
+        let num_pixels = width * (30_000 / width);
+        for symbol in 0..=24 {
+            for cache_bits in [0, 3] {
+                let mut w = BitWriter::header(width as u32, (num_pixels / width) as u32);
+                w.put(0, 1).put(u32::from(cache_bits > 0), 1);
+                if cache_bits > 0 {
+                    w.put(cache_bits, 4);
+                }
+                w.put(0, 1);
+                // 12 literals, and copies of 1, 2, 4 or 33 to 48 pixels.
+                let mut lengths = vec![0; NUM_LITERAL_CODES + 11];
+                (0..12).for_each(|i| lengths[20 * i] = 4);
+                for i in [0, 1, 3, 10] {
+                    lengths[NUM_LITERAL_CODES + i] = 4;
+                }
+                w.put_code(&lengths).put_simple_code(&[1, 2]);
+                w.put_simple_code(&[3]).put_simple_code(&[255]);
+                w.put_simple_code(&[symbol]);
+                let extra_bits = (symbol.max(2) - 2) >> 1;
+                let last_code = match symbol {
+                    0..4 => symbol + 1,
+                    _ => (3 + (symbol & 1)) << extra_bits,
+                };
+                let mut hdr = Metadata::EMPTY;
+                hdr.last_dist_symbol = symbol as usize;
+                let longest = hdr.longest_distance(width);
+                assert!(longest >= plane_code_to_distance(width, last_code as usize));
+                assert!(hdr.window_len(width, num_pixels / width) < num_pixels);
+                let mut pos = 0;
+                while pos < num_pixels {
+                    let random = xorshift(&mut rng) >> 4;
+                    let can_copy = pos >= longest && num_pixels - pos >= 48;
+                    let i = if can_copy { random % 16 } else { random % 12 };
+                    w.put(i.reverse_bits() >> 28, 4);
+                    if i < 12 {
+                        w.put(random >> 8 & 1, 1);
+                        pos += 1;
+                        continue;
+                    }
+                    let extra = random >> 9 & 15;
+                    if i == 15 {
+                        w.put(extra, 4);
+                    }
+                    pos += [1, 2, 4, 33 + extra as usize][i as usize - 12];
+                    // Most are from as far as can be.
+                    let nearer = if random >> 13 & 7 == 0 {
+                        random >> 16
+                    } else {
+                        0
+                    };
+                    w.put(!nearer, extra_bits);
+                }
+                let what = format!("width {width}, symbol {symbol}, {cache_bits} cache bits");
+                let height = (num_pixels / width) as u32;
+                assert!(check(&w.bytes(), width as u32, height, &what), "{what}");
+            }
+        }
+    }
 }
 
 /// Codes as long as they can be, so that a pixel takes 60 bits, in data that

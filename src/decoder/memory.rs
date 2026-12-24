@@ -117,8 +117,8 @@ pub(super) fn alpha(width: u32, height: u32, info: u8) -> u64 {
     }
 }
 
-/// The least number of pixels that are kept while decoding: up to twice the
-/// longest copy distance, with up to eight pixels packed in one.
+/// The least number of pixels that are kept while decoding: twice 16 rows, with
+/// up to eight pixels packed in one. Copies from further back need more.
 fn least_window(width: u32, height: u32) -> u64 {
-    (u64::from(width.div_ceil(8)) * u64::from(height)).min(2 << 20)
+    u64::from(width.div_ceil(8)) * u64::from(height.min(32))
 }
