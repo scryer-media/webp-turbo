@@ -454,11 +454,22 @@ pub(crate) fn _mm_mul_epu32(a: __m128i, b: __m128i) -> __m128i {
     u64x2_extmul_low_u32x4(even(a), even(b))
 }
 
+#[inline(always)]
+fn absolute_differences(a: __m128i, b: __m128i) -> __m128i {
+    v128_or(u8x16_sub_sat(a, b), u8x16_sub_sat(b, a))
+}
+
+/// The sums of the absolute differences of every four bytes. SSE has no such
+/// instruction.
+#[inline(always)]
+pub(crate) fn pixel_distances(a: __m128i, b: __m128i) -> __m128i {
+    u32x4_extadd_pairwise_u16x8(u16x8_extadd_pairwise_u8x16(absolute_differences(a, b)))
+}
+
 /// The sums of the absolute differences of the bytes of each half.
 #[inline(always)]
 pub(crate) fn _mm_sad_epu8(a: __m128i, b: __m128i) -> __m128i {
-    let differences = v128_or(u8x16_sub_sat(a, b), u8x16_sub_sat(b, a));
-    let sums = u32x4_extadd_pairwise_u16x8(u16x8_extadd_pairwise_u8x16(differences));
+    let sums = pixel_distances(a, b);
     v128_and(
         i64x2_add(sums, u64x2_shr(sums, 32)),
         i64x2_splat(0xffff_ffff),

@@ -319,7 +319,14 @@ pub(super) unsafe fn predictor_add10(
 #[inline]
 #[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn distance(a: __m128i, b: __m128i) -> __m128i {
-    _mm_sad_epu8(a, b)
+    #[cfg(target_arch = "wasm32")]
+    {
+        pixel_distances(a, b)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        _mm_sad_epu8(a, b)
+    }
 }
 
 /// Lanes of `a` where the mask is set, and of `b` elsewhere.
@@ -547,8 +554,9 @@ macro_rules! predictor_rows {
 
 /// Whether each pixel of `a` is farther from that of `c` than the one of `b` is,
 /// by the sum of the absolute differences of the bytes.
+#[cfg(not(target_arch = "wasm32"))]
 #[inline]
-#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
+#[target_feature(enable = "sse2")]
 fn is_farther(a: __m128i, b: __m128i, c: __m128i) -> __m128i {
     // The sums of the two pairs of bytes of a pixel, at most 510 each.
     let distances = |v| {
@@ -559,6 +567,13 @@ fn is_farther(a: __m128i, b: __m128i, c: __m128i) -> __m128i {
     let more = _mm_sub_epi16(distances(a), distances(b));
     let more = _mm_madd_epi16(more, _mm_set1_epi16(1));
     _mm_cmpgt_epi32(more, _mm_setzero_si128())
+}
+
+/// The same with sums of neighbours, which WebAssembly has an instruction for.
+#[cfg(target_arch = "wasm32")]
+#[inline(always)]
+fn is_farther(a: __m128i, b: __m128i, c: __m128i) -> __m128i {
+    _mm_cmpgt_epi32(pixel_distances(a, c), pixel_distances(b, c))
 }
 
 /// Half of each byte, rounded down.
