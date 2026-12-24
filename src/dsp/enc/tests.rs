@@ -1,0 +1,345 @@
+//! The kernels against libwebp's own, and the vector kernels against the
+//! portable ones.
+
+use super::*;
+use libwebp_oracle::lossy_enc as oracle;
+use libwebp_oracle::lossy_enc::InnerFilter;
+
+/// A small generator with a fixed seed (xorshift).
+pub(crate) struct Rng(u32);
+
+impl Rng {
+    pub(crate) fn new(seed: u32) -> Self {
+        Rng(seed.wrapping_mul(0x9e37_79b9) | 1)
+    }
+
+    pub(crate) fn next(&mut self) -> u32 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 17;
+        self.0 ^= self.0 << 5;
+        self.0
+    }
+
+    pub(crate) fn below(&mut self, n: u32) -> u32 {
+        (self.next() >> 8) % n
+    }
+}
+
+const ROUNDS: u32 = 64;
+const AREA: usize = 20 * BPS;
+
+/// Two blocks: unrelated noise, noise around a common base, or extremes.
+fn pair(rng: &mut Rng, round: u32) -> ([u8; AREA], [u8; AREA]) {
+    let mut a = [0; AREA];
+    let mut b = [0; AREA];
+    let base = rng.below(256) as i32;
+    for (a, b) in a.iter_mut().zip(&mut b) {
+        match round % 4 {
+            0 => {
+                *a = rng.next() as u8;
+                *b = (rng.next() >> 9) as u8;
+            }
+            1 => {
+                let v = base + rng.below(24) as i32;
+                *a = v.clamp(0, 255) as u8;
+                *b = (v + rng.below(9) as i32 - 4).clamp(0, 255) as u8;
+            }
+            2 => {
+                *a = if rng.below(2) == 0 { 0 } else { 255 };
+                *b = if rng.below(2) == 0 { 0 } else { 255 };
+            }
+            _ => {
+                *a = 255;
+                *b = rng.below(2) as u8;
+            }
+        }
+    }
+    (a, b)
+}
+
+/// The tables to compare: the portable one, the one this CPU gets, and any that
+/// the CPU could use but that a better one replaces.
+fn tables() -> Vec<EncDsp> {
+    #[allow(unused_mut)]
+    let mut tables = vec![PORTABLE, *dsp()];
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if features().sse2 {
+        tables.push(sse2::TABLE);
+    }
+    tables
+}
+
+#[test]
+fn transforms_match_libwebp() {
+    let mut rng = Rng::new(1);
+    for round in 0..ROUNDS {
+        let (src, reference) = pair(&mut rng, round);
+        let mut coeffs = [0i16; 32];
+        for c in &mut coeffs {
+            // As large as 16-bit arithmetic allows.
+            let range = [4096, 64, 8192][round as usize % 3];
+            *c = (rng.below(range) as i32 - range as i32 / 2) as i16 / 2;
+        }
+        let mut dc_in = [0i16; 256];
+        for c in &mut dc_in {
+            *c = rng.below(4096) as i16 - 2048; // 12b signed
+        }
+        let y2: [i16; 16] = std::array::from_fn(|_| rng.below(8192) as i16 - 4096);
+        for (t, table) in tables().into_iter().enumerate() {
+            let mut out = [[0i16; 32]; 2];
+            (table.ftransform)(&src, &reference, &mut out[0]);
+            oracle::ftransform(&src, &reference, &mut out[1], false);
+            assert_eq!(out[0], out[1], "ftransform {t} {round}");
+            (table.ftransform2)(&src, &reference, &mut out[0]);
+            oracle::ftransform(&src, &reference, &mut out[1], true);
+            assert_eq!(out[0], out[1], "ftransform2 {t} {round}");
+
+            for do_two in [false, true] {
+                let mut dst = [[7u8; AREA]; 2];
+                (table.itransform)(&reference, &coeffs, &mut dst[0], do_two);
+                oracle::itransform(&reference, &coeffs, &mut dst[1], do_two);
+                assert!(dst[0] == dst[1], "itransform {t} {round} {do_two}");
+            }
+
+            let mut wht = [[0i16; 16]; 2];
+            (table.ftransform_wht)(&dc_in, &mut wht[0]);
+            oracle::ftransform_wht(&dc_in, &mut wht[1]);
+            assert_eq!(wht[0], wht[1], "ftransform_wht {t} {round}");
+        }
+        let mut dcs = [[3i16; 256]; 2];
+        filter::transform_wht(&y2, &mut dcs[0]);
+        oracle::transform_wht(&y2, &mut dcs[1]);
+        assert_eq!(dcs[0], dcs[1], "transform_wht {round}");
+    }
+}
+
+#[test]
+fn predictions_match_libwebp() {
+    let mut rng = Rng::new(2);
+    for round in 0..ROUNDS {
+        let (a, b) = pair(&mut rng, round);
+        let left: &[u8; 32] = a[..32].try_into().unwrap();
+        let top: &[u8; 32] = b[..32].try_into().unwrap();
+        let edge: &[u8; 16] = a[40..56].try_into().unwrap();
+        for (t, table) in tables().into_iter().enumerate() {
+            let mut dst = [[0u8; PRED_SIZE_ENC]; 2];
+            (table.pred_luma4)(&mut dst[0], edge);
+            oracle::pred_luma4(&mut dst[1], edge);
+            assert!(dst[0] == dst[1], "pred_luma4 {t} {round}");
+            for (left, top) in [
+                (None, None),
+                (Some(left), None),
+                (None, Some(top)),
+                (Some(left), Some(top)),
+            ] {
+                let edges = (left.map(|l| &l[..]), top.map(|t| &t[..]));
+                (table.pred_luma16)(&mut dst[0], edges.0, edges.1);
+                oracle::pred_luma16(&mut dst[1], left, top);
+                assert!(dst[0] == dst[1], "pred_luma16 {t} {round}");
+                (table.pred_chroma8)(&mut dst[0], edges.0, edges.1);
+                oracle::pred_chroma8(&mut dst[1], left, top);
+                assert!(dst[0] == dst[1], "pred_chroma8 {t} {round}");
+            }
+        }
+    }
+}
+
+#[test]
+fn metrics_match_libwebp() {
+    // The weights that the encoder uses, and larger ones.
+    let weights: [[u16; 16]; 2] = [
+        [38, 32, 20, 9, 32, 28, 17, 7, 20, 17, 10, 4, 9, 7, 4, 2],
+        [30, 27, 19, 11, 27, 24, 17, 10, 19, 17, 12, 8, 11, 10, 8, 6],
+    ];
+    let mut rng = Rng::new(3);
+    for round in 0..ROUNDS {
+        let (a, b) = pair(&mut rng, round);
+        for (t, table) in tables().into_iter().enumerate() {
+            for (f, w, h) in [
+                (table.sse16x16, 16, 16),
+                (table.sse16x8, 16, 8),
+                (table.sse8x8, 8, 8),
+                (table.sse4x4, 4, 4),
+            ] {
+                assert_eq!(f(&a, &b), oracle::sse(&a, &b, w, h), "{w}x{h} {t} {round}");
+            }
+            for w in &weights {
+                assert_eq!(
+                    (table.tdisto4x4)(&a, &b, w),
+                    oracle::tdisto(&a, &b, w, false),
+                    "tdisto4x4 {t} {round}"
+                );
+                assert_eq!(
+                    (table.tdisto16x16)(&a, &b, w),
+                    oracle::tdisto(&a, &b, w, true),
+                    "tdisto16x16 {t} {round}"
+                );
+            }
+            let mut dc = [0; 4];
+            (table.mean16x4)(&a, &mut dc);
+            assert_eq!(dc, oracle::mean16x4(&a), "mean16x4 {t} {round}");
+            for (start, end) in [(0, 16), (3, 9), (5, 5)] {
+                let h = (table.collect_histogram)(&a, &b, start, end);
+                assert_eq!(
+                    (h.max_value, h.last_non_zero),
+                    oracle::collect_histogram(&a, &b, start, end),
+                    "collect_histogram {t} {round}"
+                );
+            }
+            assert_eq!(
+                (table.accumulate_sse)(&a[..round as usize * 7], &b[..round as usize * 7]),
+                oracle::accumulate_sse(&a[..round as usize * 7], &b[..round as usize * 7]),
+                "accumulate_sse {t} {round}"
+            );
+            let ssim = (table.ssim_get)(&a, BPS, &b, BPS);
+            let expected = oracle::ssim_get(&a, BPS, &b, BPS);
+            assert_eq!(ssim.to_bits(), expected.to_bits(), "ssim_get {t} {round}");
+        }
+        let (w, h) = (1 + round as usize % 11, 1 + round as usize % 7);
+        for yo in 0..h {
+            for xo in 0..w {
+                assert_eq!(
+                    ssim::ssim_get_clipped(&a, w, &b, w, xo, yo, w, h).to_bits(),
+                    oracle::ssim_get_clipped(&a, &b, xo, yo, w, h).to_bits(),
+                    "ssim_get_clipped {w}x{h} at {xo},{yo}"
+                );
+            }
+        }
+    }
+}
+
+fn matrix(rng: &mut Rng) -> (Vp8Matrix, oracle::Matrix) {
+    let mut m = Vp8Matrix::default();
+    let (q0, q1) = (4 + rng.below(153), 4 + rng.below(436));
+    let bias = [96, 110, 115][rng.below(3) as usize];
+    for i in 0..16 {
+        let q = if i == 0 { q0 } else { q1 };
+        m.q[i] = q as u16;
+        m.iq[i] = ((1 << QFIX) / q) as u16;
+        m.bias[i] = bias << (QFIX - 8);
+        m.zthresh[i] = ((1 << QFIX) - 1 - m.bias[i]) / u32::from(m.iq[i]);
+        m.sharpen[i] = ((rng.below(91) * q) >> 11) as u16;
+    }
+    let o = oracle::Matrix {
+        q: m.q,
+        iq: m.iq,
+        bias: m.bias,
+        zthresh: m.zthresh,
+        sharpen: m.sharpen,
+    };
+    (m, o)
+}
+
+#[test]
+fn quantisation_matches_libwebp() {
+    let mut rng = Rng::new(4);
+    for round in 0..4 * ROUNDS {
+        let (m, o) = matrix(&mut rng);
+        let range = [16, 256, 4096, 24000][round as usize % 4];
+        let input: [i16; 32] =
+            std::array::from_fn(|_| (rng.below(range) as i32 - range as i32 / 2) as i16);
+        let first: [i16; 16] = input[..16].try_into().unwrap();
+        // The second-order luma block is never sharpened.
+        let (mut m_wht, mut o_wht) = (m, o);
+        m_wht.sharpen = [0; 16];
+        o_wht.sharpen = [0; 16];
+        for (t, table) in tables().into_iter().enumerate() {
+            let mut a = (input, [0i16; 32]);
+            let mut b = (input, [0i16; 32]);
+            let nz = (table.quantize2_blocks)(&mut a.0, &mut a.1, &m);
+            assert_eq!(nz, oracle::quantize2_blocks(&mut b.0, &mut b.1, &o));
+            assert_eq!(a, b, "quantize2_blocks {t} {round}");
+            for (f, wht, m, o) in [
+                (table.quantize_block, false, &m, &o),
+                (table.quantize_block_wht, true, &m_wht, &o_wht),
+            ] {
+                let mut a = (first, [0i16; 16]);
+                let mut b = (first, [0i16; 16]);
+                let nz = f(&mut a.0, &mut a.1, m);
+                assert_eq!(nz, oracle::quantize_block(&mut b.0, &mut b.1, o, wht));
+                assert_eq!(a, b, "quantize_block {t} {round} {wht}");
+            }
+        }
+    }
+}
+
+#[test]
+fn residual_costs_match_libwebp() {
+    let mut rng = Rng::new(5);
+    let mut prob: ProbaArray = Default::default();
+    let mut costs: CostArray = [[[0; MAX_VARIABLE_LEVEL + 1]; NUM_CTX]; NUM_BANDS];
+    for v in prob.as_flattened_mut().as_flattened_mut() {
+        *v = 1 + rng.below(255) as u8;
+    }
+    for v in costs.as_flattened_mut().as_flattened_mut() {
+        *v = rng.below(4000) as u16;
+    }
+    for round in 0..8 * ROUNDS {
+        let range = [3, 9, 200, 4095][round as usize % 4];
+        let zeros = rng.below(17);
+        let mut coeffs: [i16; 16] = std::array::from_fn(|_| {
+            if rng.below(16) < zeros {
+                0
+            } else {
+                rng.below(range) as i16 - range as i16 / 2
+            }
+        });
+        let first = rng.below(2) as usize;
+        if first == 1 {
+            coeffs[0] = 0;
+        }
+        let ctx0 = rng.below(3) as usize;
+        let expected = oracle::residual_cost(ctx0, first, &coeffs, &prob, &costs);
+        for (t, table) in tables().into_iter().enumerate() {
+            let last = (table.last_non_zero)(&coeffs);
+            let residual = Vp8Residual {
+                first,
+                last,
+                coeffs: &coeffs,
+                coeff_type: 0,
+                prob: &prob,
+                costs: &costs,
+            };
+            let cost = (table.get_residual_cost)(ctx0, &residual);
+            assert_eq!((last, cost), expected, "{t} {round} {coeffs:?}");
+        }
+    }
+}
+
+#[test]
+fn inner_filters_match_libwebp() {
+    let mut rng = Rng::new(6);
+    for round in 0..4 * ROUNDS {
+        let (_, p) = pair(&mut rng, round);
+        let thresh = rng.below(64) as i32;
+        let ithresh = 1 + rng.below(63) as i32;
+        let hev = rng.below(4) as i32;
+        for filter in [
+            InnerFilter::SimpleV16,
+            InnerFilter::SimpleH16,
+            InnerFilter::V16,
+            InnerFilter::H16,
+            InnerFilter::V8,
+            InnerFilter::H8,
+        ] {
+            let mut a = p;
+            let mut b = p;
+            oracle::inner_filter(filter, &mut b, thresh, ithresh, hev);
+            match filter {
+                InnerFilter::SimpleV16 => filter::simple_vfilter16i(&mut a, thresh),
+                InnerFilter::SimpleH16 => filter::simple_hfilter16i(&mut a, thresh),
+                InnerFilter::V16 => filter::vfilter16i(&mut a, thresh, ithresh, hev),
+                InnerFilter::H16 => filter::hfilter16i(&mut a, thresh, ithresh, hev),
+                InnerFilter::V8 => {
+                    filter::vfilter8i(&mut a, thresh, ithresh, hev);
+                    filter::vfilter8i(&mut a[8..], thresh, ithresh, hev);
+                }
+                InnerFilter::H8 => {
+                    filter::hfilter8i(&mut a, thresh, ithresh, hev);
+                    filter::hfilter8i(&mut a[8..], thresh, ithresh, hev);
+                }
+            }
+            assert!(a == b, "{filter:?} {round}");
+        }
+    }
+}
