@@ -1040,7 +1040,10 @@ impl Pixel for u32 {
         // An image with a colour cache has no pixel tables.
         if let Some(table) = &group.pixel_table {
             let first = Pairs { codes, table };
-            return if opaque && (table.has_blue() || group.is_trivial_literal) {
+            return if group.is_trivial_literal {
+                let literals = Green(OnlyPairs(first), group.literal_arb);
+                run.decode_with(&mut NoCache, group, tables, ahead, literals)
+            } else if opaque && table.has_blue() {
                 let literals = Whole(first, only_alpha);
                 run.decode_with(&mut NoCache, group, tables, ahead, literals)
             } else if opaque {
@@ -1367,6 +1370,28 @@ impl First for Pairs<'_> {
     }
 }
 
+/// Green from one entry of a table that has only that.
+#[derive(Clone, Copy)]
+struct OnlyPairs<'a>(Pairs<'a>);
+
+impl First for OnlyPairs<'_> {
+    #[inline(always)]
+    fn green(&self, ahead: &mut Lookahead<'_>) -> Result<u32, usize> {
+        let entry = self.0.table.get_green(ahead.bits());
+        if entry.is_literal() {
+            ahead.refill();
+            ahead.skip_bits(entry.bits());
+            return Ok(entry.pixel());
+        }
+        self.0.other(entry, ahead)
+    }
+
+    #[inline(always)]
+    fn green_and_red(&self, ahead: &mut Lookahead<'_>) -> Result<u32, usize> {
+        self.green(ahead)
+    }
+}
+
 impl Pairs<'_> {
     /// Reads what an entry that is not a literal stands for.
     #[inline(always)]
@@ -1479,7 +1504,7 @@ impl Pixel for u8 {
         let codes = Codes::new(group, tables).ok_or(DecodingError::HuffmanError)?;
         match &group.pixel_table {
             Some(table) => {
-                let literals = OnlyGreen(Pairs { codes, table });
+                let literals = OnlyGreen(OnlyPairs(Pairs { codes, table }));
                 run.decode_with(&mut NoCache, group, tables, ahead, literals)
             }
             None => run.decode_with(&mut NoCache, group, tables, ahead, OnlyGreen(codes)),

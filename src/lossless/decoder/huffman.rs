@@ -467,6 +467,9 @@ pub(super) enum PackedSymbol {
 /// after a pixel.
 const PIXEL_TABLE_BITS: u32 = 12;
 const PIXEL_TABLE_SIZE: usize = 1 << PIXEL_TABLE_BITS;
+/// The same for a table of green only, whose codes are shorter.
+const GREEN_TABLE_BITS: u32 = 11;
+const GREEN_TABLE_SIZE: usize = 1 << GREEN_TABLE_BITS;
 /// How many of 16 literals have to be whole pixels for a table with blue. A
 /// wrong guess that a pixel is in it costs more than a second lookup.
 const MIN_WHOLE: usize = 12;
@@ -547,12 +550,22 @@ impl PixelTable {
             entries: [PixelEntry::UNKNOWN; PIXEL_TABLE_SIZE],
             has_blue: false,
         });
+        // Those past the table's size are not looked at with green only.
+        let only_green = [red, blue]
+            .iter()
+            .all(|&t| tables.get(t as usize).bits() == 0)
+            && opaque;
+        let table_bits = if only_green {
+            GREEN_TABLE_BITS
+        } else {
+            PIXEL_TABLE_BITS
+        };
         let mut num_known = 0;
         let mut num_literals = 0;
         let mut num_whole = 0;
         for (bits, entry) in table.entries.iter_mut().enumerate() {
             let (green_bits, green) = symbol(green, bits);
-            if green_bits > PIXEL_TABLE_BITS {
+            if green_bits > table_bits {
                 continue;
             }
             if green >= NUM_LITERAL_CODES as u32 {
@@ -574,7 +587,7 @@ impl PixelTable {
         if num_known < PIXEL_TABLE_SIZE * 3 / 4 {
             return None;
         }
-        if opaque && num_whole * 16 >= num_literals * MIN_WHOLE {
+        if opaque && !only_green && num_whole * 16 >= num_literals * MIN_WHOLE {
             table.has_blue = true;
             for (bits, entry) in table.entries.iter_mut().enumerate() {
                 if entry.is_literal() {
@@ -591,6 +604,13 @@ impl PixelTable {
     /// Whether most entries have blue. Otherwise none has.
     pub(super) fn has_blue(&self) -> bool {
         self.has_blue
+    }
+
+    /// The entry for the next bits, `bits`, where only green takes any. It is one
+    /// of the first few, so that more of them stay in the cache.
+    #[inline(always)]
+    pub(super) fn get_green(&self, bits: u64) -> PixelEntry {
+        self.entries[bits as usize % GREEN_TABLE_SIZE]
     }
 
     /// The entry for the next bits, `bits`.
