@@ -6,14 +6,18 @@
 
 pub(crate) mod alpha;
 mod config;
+mod encode;
 mod error;
 mod pic;
 pub(crate) mod picture;
+#[cfg(test)]
+pub(crate) mod test_util;
 pub(crate) mod vp8;
 pub(crate) mod vp8l;
 
 pub(crate) use config::{
     AlphaFiltering, Config, ConfigField, FilterType, ImageHint, InvalidConfig, Preset,
 };
+pub(crate) use encode::{encode, encode_owned};
 pub(crate) use error::EncodeError;
 pub(crate) use pic::Picture;
