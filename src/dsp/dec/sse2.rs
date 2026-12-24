@@ -13,9 +13,9 @@
 
 //! The lossy decoder's kernels for x86 SSE2.
 //!
-//! The transform works on 16-bit values and wraps where the portable one
-//! carries 32 bits. The two agree for every coefficient a valid stream can
-//! hold, which is within [-2048, 2047].
+//! The full transform works on 16-bit values and wraps where the portable one
+//! carries 32 bits. The two agree for coefficients within
+//! [`MAX_COEFF_16`](super::MAX_COEFF_16), and [`DecDsp`] gives it no others.
 
 #[cfg(target_arch = "x86")]
 use std::arch::x86::*;

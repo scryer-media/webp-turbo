@@ -87,9 +87,9 @@ fn transpose(v01: __m256i, v23: __m256i) -> (__m256i, __m256i) {
     )
 }
 
-/// Equal to the portable transform for the coefficients a valid stream holds,
-/// -2048 to 2047, as the SSE2 kernel is. Others give some pixels: the sums wrap
-/// at 16 bits here.
+/// Equal to the portable transform for coefficients within
+/// [`MAX_COEFF_16`](super::MAX_COEFF_16), as the SSE2 kernel is. [`DecDsp`]
+/// gives it no others: the sums wrap at 16 bits here.
 #[target_feature(enable = "avx2")]
 unsafe fn transform_two(coeffs: &[i16; 32], dst: &mut [u8], off: usize) {
     // SAFETY: the two loads cover the 32 coefficients.

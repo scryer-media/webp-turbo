@@ -7,13 +7,13 @@
 //
 // Changes from the original: translated to Rust, from the intrinsics and the
 // AArch64 branches only; 32-bit lanes are loaded and stored through unaligned
-// scalar accesses.
+// scalar accesses; the transform of three coefficients carries 32 bits.
 
 //! The lossy decoder's kernels for AArch64 NEON.
 //!
-//! The transforms work on 16-bit values and saturate where the portable ones
-//! carry 32 bits. The two agree for every coefficient a valid stream can hold,
-//! which is within [-2048, 2047].
+//! The full transform works on 16-bit values and saturates where the portable
+//! one carries 32 bits. The two agree for coefficients within
+//! [`MAX_COEFF_16`](super::MAX_COEFF_16), and [`DecDsp`] gives it no others.
 
 use std::arch::aarch64::*;
 
@@ -1072,6 +1072,8 @@ const C1: i16 = 20091;
 const C2: i16 = (35468 / 2) as i16;
 
 /// One pass of the transform over the four rows held in two registers.
+/// Exact within [`MAX_COEFF_16`](super::MAX_COEFF_16); beyond it the sums
+/// saturate.
 #[inline]
 #[target_feature(enable = "neon")]
 fn transform_pass(rows: int16x8x2_t) -> int16x8x2_t {
@@ -1143,20 +1145,23 @@ unsafe fn transform_dc(coeffs: &[i16; 16], dst: &mut [u8], off: usize) {
     unsafe { add_4x4(dc, dc, dst.as_mut_ptr().add(off)) }
 }
 
+/// The transform when only coefficients 0, 1 and 4 are non-zero. Equal to the
+/// portable one for every coefficient: the sums have 32 bits, and one that
+/// saturates when narrowed is far outside a pixel's range either way.
 #[target_feature(enable = "neon")]
 unsafe fn transform_ac3(coeffs: &[i16; 16], dst: &mut [u8], off: usize) {
-    let a = vdup_n_s16(coeffs[0]);
-    let c4 = vdup_n_s16(transform_ac3_mul2(i32::from(coeffs[4])) as i16);
-    let d4 = vdup_n_s16(transform_ac3_mul1(i32::from(coeffs[4])) as i16);
+    // Without the rounder, which `add_4x4` adds.
+    let a = i32::from(coeffs[0]);
+    let c4 = transform_ac3_mul2(i32::from(coeffs[4]));
+    let d4 = transform_ac3_mul1(i32::from(coeffs[4]));
     let c1 = transform_ac3_mul2(i32::from(coeffs[1]));
     let d1 = transform_ac3_mul1(i32::from(coeffs[1]));
-    let cd = u64::from(d1 as u16)
-        | u64::from(c1 as u16) << 16
-        | u64::from((-c1) as u16) << 32
-        | u64::from((-d1) as u16) << 48;
-    let b = vqadd_s16(a, vcreate_s16(cd));
-    let m0_m1 = vcombine_s16(vqadd_s16(b, d4), vqadd_s16(b, c4));
-    let m2_m3 = vcombine_s16(vqsub_s16(b, c4), vqsub_s16(b, d4));
+    let cd = [d1, c1, -c1, -d1];
+    // SAFETY: `cd` is the four values loaded.
+    let cd = unsafe { vld1q_s32(cd.as_ptr()) };
+    let row = |dc: i32| vqmovn_s32(vaddq_s32(vdupq_n_s32(dc), cd));
+    let m0_m1 = vcombine_s16(row(a + d4), row(a + c4));
+    let m2_m3 = vcombine_s16(row(a - c4), row(a - d4));
     // SAFETY: `TransformFn` promises the four rows of four bytes at `off`.
     unsafe { add_4x4(m0_m1, m2_m3, dst.as_mut_ptr().add(off)) }
 }

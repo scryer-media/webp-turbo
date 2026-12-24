@@ -1131,6 +1131,8 @@ fn random(file: &[u8], rng: &mut Rng, each: &mut impl FnMut(&str, Vec<u8>)) {
 
 /// Compares every mutant of the seeds, `random_mutants` of them random.
 fn run(seeds: &[Seed], structure: bool, random_mutants: usize) {
+    // Without these, libwebp's pixels for some damage depend on the CPU.
+    libwebp_oracle::lossy_dec::use_c_transforms();
     let scale = std::env::var("WEBP_TURBO_ROBUST_SCALE")
         .ok()
         .map_or(1, |scale| scale.parse().expect("a number"));

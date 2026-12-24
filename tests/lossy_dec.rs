@@ -4,7 +4,8 @@
 use std::io::Cursor;
 use std::path::Path;
 
-use libwebp_oracle::{Rgba, Source, lossy_dec::decode_rgba_point_sampled};
+use libwebp_oracle::lossy_dec::{decode_rgba_point_sampled, use_c_transforms};
+use libwebp_oracle::{Rgba, Source};
 use webp_turbo::vp8::Vp8Decoder;
 use webp_turbo::{DecodingError, UpsamplingMethod, WebPDecoder};
 
@@ -301,6 +302,9 @@ fn shortened_files_are_refused_or_whole() {
 
 #[test]
 fn damaged_files_give_what_libwebp_gives() {
+    // Damage can give coefficients for which libwebp's result depends on the
+    // CPU. The reference is its C code.
+    use_c_transforms();
     let mut rng = Rng(0x0bad_cafe);
     let mut decoded = 0;
     for n in 0..12 {

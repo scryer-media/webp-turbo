@@ -7,7 +7,8 @@
 //
 // Changes from the original: translated to Rust; the global function pointers
 // are a table built once; the kernels are reached through bounds-checking
-// functions.
+// functions; coefficients the vector transforms cannot hold go to the portable
+// one.
 
 //! Kernels of the lossy decoder: inverse transforms, intra predictors, loop
 //! filters, and the YUV to RGB upsamplers.
@@ -40,7 +41,28 @@ pub(crate) const BPS: usize = 32;
 /// image is 16384 bytes wide.
 const MAX_STRIDE: usize = 1 << 16;
 
+/// The largest coefficient, either way, that the 16-bit transforms take.
+///
+/// A pass gives at most `3 + (20091 + 35468) / 65536`, about 3.85, times its
+/// largest input. From 2200 that is 8466 after the first pass and 32580 after
+/// the second, rounding included, so nothing passes 16 bits on the way. A block
+/// of pixels gives coefficients up to about 2040, and quantisation can round
+/// them up a little.
+const MAX_COEFF_16: u16 = 2200;
+
+/// Whether the 16-bit transforms are exact for these coefficients. Only a
+/// damaged stream, or one made for it, has others.
+#[inline(always)]
+fn fits_16_bit_transform(coeffs: &[i16]) -> bool {
+    let largest = coeffs.iter().fold(0, |m: u16, c| m.max(c.unsigned_abs()));
+    largest <= MAX_COEFF_16
+}
+
 /// Adds the inverse transform of a 4x4 block to the prediction at the offset.
+///
+/// The vector kernels for `transform_one` and `transform_two` work in 16 bits
+/// and equal the portable ones for coefficients within [`MAX_COEFF_16`] only.
+/// Every other kernel does for all coefficients.
 ///
 /// # Safety
 ///
@@ -315,7 +337,8 @@ impl DecDsp {
         dsp
     }
 
-    /// Adds the inverse transform of `coeffs` to the 4x4 block at `off`.
+    /// Adds the inverse transform of `coeffs` to the 4x4 block at `off`. As
+    /// libwebp's C code does, for any coefficients.
     ///
     /// # Panics
     ///
@@ -324,6 +347,9 @@ impl DecDsp {
     #[inline]
     pub(crate) fn transform_one(&self, coeffs: &[i16; 16], dst: &mut [u8], off: usize) {
         check_span(dst, off, 0, 3 * BPS + 4);
+        if !fits_16_bit_transform(coeffs) {
+            return portable::transform_one(coeffs, dst, off);
+        }
         // SAFETY: the table was built for this CPU's features, and the check
         // above is the space the kernel asks for.
         unsafe { (self.transform_one)(coeffs, dst, off) }
@@ -352,6 +378,10 @@ impl DecDsp {
     pub(crate) fn transform_uv(&self, coeffs: &[i16; 64], dst: &mut [u8], off: usize) {
         check_span(dst, off, 0, 7 * BPS + 8);
         let (pairs, _) = coeffs.as_chunks::<32>();
+        if !fits_16_bit_transform(coeffs) {
+            portable::transform_two(&pairs[0], dst, off);
+            return portable::transform_two(&pairs[1], dst, off + 4 * BPS);
+        }
         // SAFETY: the table was built for this CPU's features, and the check
         // above leaves three rows and eight bytes after both offsets.
         unsafe {

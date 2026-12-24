@@ -48,6 +48,20 @@ impl Numbers {
             _ => 0,
         })
     }
+
+    /// Coefficients from all of 16 bits, which a damaged stream can hold: in
+    /// one block of four all of them, in the others about one in eight among
+    /// small ones.
+    fn wide_coeffs<const N: usize>(&mut self, round: usize) -> [i16; N] {
+        std::array::from_fn(|_| {
+            let value = self.next();
+            if !round.is_multiple_of(4) && (value >> 16) & 7 != 0 {
+                (value & 63) as i16 - 32
+            } else {
+                value as i16
+            }
+        })
+    }
 }
 
 const ROUNDS: usize = 400;
@@ -142,20 +156,114 @@ fn transforms_match_libwebp() {
     });
 }
 
+/// Every transform of `dsp` gives what the portable one gives. Beyond 16 bits
+/// libwebp's own vector kernels do not agree with its C code, so they are not
+/// what this compares with.
+fn check_transforms(name: &str, dsp: &DecDsp, coeffs: &[i16; 64], area: &[u8; AREA]) {
+    type Call = (&'static str, fn(&DecDsp, &[i16; 64], &mut [u8]));
+    fn first(coeffs: &[i16; 64]) -> &[i16; 16] {
+        &coeffs.as_chunks::<16>().0[0]
+    }
+    let calls: [Call; 5] = [
+        ("one", |d, c, b| d.transform_one(first(c), b, OFF)),
+        ("ac3", |d, c, b| d.transform_ac3(first(c), b, OFF)),
+        ("dc", |d, c, b| d.transform_dc(first(c), b, OFF)),
+        ("uv", |d, c, b| d.transform_uv(c, b, OFF)),
+        ("dc uv", |d, c, b| d.transform_dc_uv(c, b, OFF)),
+    ];
+    let portable = portable_table();
+    for (kernel, call) in calls {
+        let (mut ours, mut expected) = (*area, *area);
+        call(dsp, coeffs, &mut ours);
+        call(&portable, coeffs, &mut expected);
+        assert_eq!(ours, expected, "{name} {kernel}, {coeffs:?}");
+    }
+    let (mut ours, mut expected) = ([7; 256], [7; 256]);
+    dsp.transform_wht(first(coeffs), &mut ours);
+    portable.transform_wht(first(coeffs), &mut expected);
+    assert_eq!(ours, expected, "{name} wht, {coeffs:?}");
+}
+
 #[test]
-fn transforms_accept_any_coefficients() {
+fn transforms_agree_for_any_coefficients() {
     let extremes = [i16::MIN, i16::MAX, -1, 1];
-    for_all_tables(|_, dsp| {
+    for_all_tables(|name, dsp| {
         let mut numbers = Numbers(0x5eed_0002);
-        for _ in 0..ROUNDS {
-            let coeffs: [i16; 64] = std::array::from_fn(|_| extremes[numbers.below(4) as usize]);
-            let (blocks, _) = coeffs.as_chunks::<16>();
-            let mut area = [128; AREA];
-            dsp.transform_one(&blocks[0], &mut area, OFF);
-            dsp.transform_ac3(&blocks[0], &mut area, OFF);
-            dsp.transform_dc(&blocks[0], &mut area, OFF);
-            dsp.transform_uv(&coeffs, &mut area, OFF);
-            dsp.transform_wht(&blocks[0], &mut [0; 256]);
+        for round in 0..4 * ROUNDS {
+            let area = numbers.pixels::<AREA>();
+            check_transforms(name, dsp, &numbers.wide_coeffs(round), &area);
+            let coeffs = std::array::from_fn(|_| extremes[numbers.below(4) as usize]);
+            check_transforms(name, dsp, &coeffs, &area);
+        }
+    });
+}
+
+/// The blocks whose sums come closest to the limits of 16 bits, on both sides
+/// of the largest coefficient the vector kernels are given.
+#[test]
+fn transforms_agree_at_the_limit_of_16_bits() {
+    let limit = MAX_COEFF_16 as i16;
+    for_all_tables(|name, dsp| {
+        let mut numbers = Numbers(0x5eed_0008);
+        for size in [limit - 1, limit, limit + 1] {
+            // Every choice of signs for a block; the other three are noise.
+            for signs in 0..1u32 << 16 {
+                // Debug builds take a fixed part of them, and the uniform ones.
+                if cfg!(debug_assertions) && !signs.is_multiple_of(97) {
+                    continue;
+                }
+                let noise = numbers.next();
+                let coeffs = std::array::from_fn(|i| {
+                    let negative = match i / 16 {
+                        0 => signs >> i & 1,
+                        _ => noise.rotate_left(i as u32) & 1,
+                    };
+                    if negative == 1 { -size } else { size }
+                });
+                check_transforms(name, dsp, &coeffs, &[128; AREA]);
+            }
+        }
+    });
+}
+
+/// Digests of what the functions of libwebp's `src/dsp/dec.c` give for
+/// coefficients from all of 16 bits. A build of libwebp for AArch64 leaves
+/// these functions out, so that they cannot be called here.
+#[test]
+fn transforms_of_any_coefficients_are_those_of_libwebps_c_code() {
+    let expected = [
+        ("TransformOne_C", 0x3343_8c54_99f4_3357),
+        ("TransformAC3_C", 0x6691_d0a8_f3dd_2d97),
+        ("TransformDC_C", 0xdf68_3756_0bfb_51c5),
+        ("TransformWHT_C", 0x2a5b_f40f_1a0b_4644),
+    ];
+    for_all_tables(|name, dsp| {
+        // FNV-1a.
+        let mut digests = [0xcbf2_9ce4_8422_2325_u64; 4];
+        let mut add = |kernel: usize, byte: u8| {
+            let digest = &mut digests[kernel];
+            *digest = (*digest ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3);
+        };
+        let mut numbers = Numbers(0x5eed_0007);
+        for round in 0..2000 {
+            let coeffs = numbers.wide_coeffs::<16>(round);
+            let mut areas = [[round as u8; AREA]; 3];
+            dsp.transform_one(&coeffs, &mut areas[0], OFF);
+            dsp.transform_ac3(&coeffs, &mut areas[1], OFF);
+            dsp.transform_dc(&coeffs, &mut areas[2], OFF);
+            for (kernel, area) in areas.iter().enumerate() {
+                for row in area[OFF..].chunks(BPS).take(4) {
+                    row[..4].iter().for_each(|&p| add(kernel, p));
+                }
+            }
+            let mut out = [0; 256];
+            dsp.transform_wht(&coeffs, &mut out);
+            for value in out.iter().step_by(16) {
+                value.to_le_bytes().into_iter().for_each(|b| add(3, b));
+            }
+        }
+        for ((function, expected), digest) in expected.into_iter().zip(digests) {
+            assert_eq!(digest, expected, "{name}, {function}");
         }
     });
 }

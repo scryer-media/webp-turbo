@@ -125,10 +125,15 @@ CPU. Its `unsafe` calls the kernels it has selected, after the length checks.
 
 | Kernel file | Instruction set | Implements | Equals | Test |
 | --- | --- | --- | --- | --- |
-| `neon.rs` | NEON | All transforms and loop filters; 16x16 and chroma prediction; 4x4 prediction modes 0, 1, 2, 4 and 6 | `portable.rs` | `vector_kernels_match_the_portable_ones`, `transforms_match_libwebp`, `predictors_match_libwebp`, `loop_filters_match_libwebp`, `kernels_stay_within_the_smallest_buffers` |
+| `neon.rs` | NEON | All transforms and loop filters; 16x16 and chroma prediction; 4x4 prediction modes 0, 1, 2, 4 and 6 | `portable.rs` | `vector_kernels_match_the_portable_ones`, `transforms_match_libwebp`, `transforms_agree_for_any_coefficients`, `transforms_agree_at_the_limit_of_16_bits`, `transforms_of_any_coefficients_are_those_of_libwebps_c_code`, `predictors_match_libwebp`, `loop_filters_match_libwebp`, `kernels_stay_within_the_smallest_buffers` |
 | `sse2.rs` | SSE2 | All transforms (`transform_one`, `transform_two`, `transform_ac3`, `transform_dc`, `transform_wht`) and loop filters; 16x16 and chroma prediction, `he8uv` included; 4x4 prediction modes 0 (`dc4`) to 2 and 4 to 7 | `portable.rs` | As above |
 | `sse41.rs` | SSE4.1 | 16x16 prediction mode 3 (`he16`) | `portable.rs` | `vector_kernels_match_the_portable_ones`, `predictors_match_libwebp`, `kernels_stay_within_the_smallest_buffers` |
 | `avx2.rs` | AVX2 | `transform_two`; 16x16 prediction modes 1 and 3. `transform_one`, all loop filters and prediction mode 1 for 4x4 and chroma are the kernels of `sse2.rs` compiled for AVX2 | `portable.rs` | As for `sse2.rs` |
+
+The kernels for `transform_one` and `transform_two` work in 16 bits and equal
+the portable ones for coefficients up to `MAX_COEFF_16`, 2200, either way.
+`DecDsp` checks the coefficients and gives blocks with larger ones, which only a
+damaged stream has, to the portable kernel.
 
 ### `src/dsp/dec/yuv`
 

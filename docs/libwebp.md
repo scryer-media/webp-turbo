@@ -45,6 +45,10 @@ Decoding:
   `DecodingError::ColorSpaceInvalid`. libwebp ignores the bit.
 - A file that is shorter than its RIFF header says is decoded if the bytes
   that are missing are ones nothing depends on. libwebp refuses it.
+- A damaged lossy file can hold coefficients far outside the range an encoder
+  writes. libwebp's result for them depends on the CPU: the inverse transforms of
+  its C code carry 32 bits, those for NEON saturate at 16 and those for SSE2 wrap
+  at 16. This crate gives the pixels of the C code on every CPU.
 - `WebPDecoder::set_background_color` puts a colour under an animation. Without
   it the canvas starts out transparent, as in libwebp.
 
