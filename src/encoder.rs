@@ -151,7 +151,7 @@ fn encode_with_config(
 /// Whether [`enc::encode`] can encode losslessly. While it cannot,
 /// [`EncoderParams`] encode losslessly with the older encoder in
 /// `src/lossless/encoder/`, and store the alpha of a lossy image as it is.
-const HAS_LOSSLESS_ENCODER: bool = false;
+const HAS_LOSSLESS_ENCODER: bool = true;
 
 /// The configuration that does what `params` ask for.
 fn config_for(params: &EncoderParams) -> Config {
@@ -359,7 +359,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs the lossless encoder"]
     fn default_and_lossless_configurations_give_the_file_of_libwebp() {
         let lossless = Config {
             lossless: true,

@@ -238,7 +238,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs the lossless encoder"]
     fn compressed_alpha_matches_libwebp() {
         for exact in [false, true] {
             for alpha_filtering in [
@@ -264,7 +263,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs the lossless encoder"]
     fn lossless_matches_libwebp() {
         for level in 0..=9 {
             for (exact, near_lossless) in [(false, 100), (true, 100), (false, 60)] {
@@ -282,7 +280,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs the lossless encoder"]
     fn lossless_from_planes_matches_libwebp() {
         let config = Config {
             lossless: true,
