@@ -432,7 +432,8 @@ fn reference_trellis(
     for n in (first..=last).rev() {
         let j = usize::from(ZIGZAG[n]);
         let (_, level, p) = nodes[n][m];
-        out[n] = level as i16 * original[j].signum();
+        let level = level as i16;
+        out[n] = if original[j] < 0 { -level } else { level };
         input[j] = (i32::from(out[n]) * i32::from(mtx.q[j])) as i16;
         m = p;
     }
@@ -443,14 +444,24 @@ fn trellis_quantisation_matches_the_reference() {
     let mut rng = Rng::new(9);
     let mut coded = 0;
     for round in 0..32 * ROUNDS {
-        let (m, _) = matrix(&mut rng);
+        let (mut m, _) = matrix(&mut rng);
+        // Now and then the smallest quantiser and the largest coefficients, whose
+        // levels are cut off.
+        let largest = round % 16 == 15;
+        if largest {
+            m.q = [4; 16];
+            m.iq = [((1u32 << QFIX) / 4) as u16; 16];
+            m.sharpen = [0; 16];
+        }
         // From few levels, most of them small, to levels of any size.
         let range = [2, 4, 12, 4 * 2048 / u32::from(m.q[1])][round as usize % 4];
         let range = (u32::from(m.q[1]) * range.max(1)).min(16384);
         let density = 1 + rng.below(8);
         let input: [i16; 16] = std::array::from_fn(|_| {
             let value = rng.below(range) as i32 - range as i32 / 2;
-            if rng.below(8) < density {
+            if largest {
+                (8192 - rng.below(16) as i16) * value.signum() as i16
+            } else if rng.below(8) < density {
                 value as i16
             } else {
                 0
