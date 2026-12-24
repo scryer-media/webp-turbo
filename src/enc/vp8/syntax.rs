@@ -182,13 +182,17 @@ pub(super) fn write(enc: &mut Encoder) -> Result<Vec<u8>, EncodeError> {
         put_vp8x_header(&mut out, enc);
         put_alpha_chunk(&mut out, alpha_data);
     }
+    // Each part is freed once it is in the file, which only takes up memory as
+    // it is written.
+    enc.alpha_data = None;
     put_chunk_header(&mut out, b"VP8 ", vp8_size);
     put_vp8_frame_header(&mut out, enc, size0)?;
     out.extend_from_slice(enc.bw.as_bytes());
+    enc.bw = BitWriter::new(0);
     emit_partitions_size(&mut out, enc)?;
 
     // Token partitions
-    for part in &enc.parts {
+    for part in std::mem::take(&mut enc.parts) {
         out.extend_from_slice(part.as_bytes());
     }
 

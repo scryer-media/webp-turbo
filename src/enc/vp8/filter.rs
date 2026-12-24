@@ -120,7 +120,7 @@ pub(super) fn store_filter_stats(it: &mut Iterator, enc: &mut Encoder) {
     // the left and top macro blocks. That will be hard to restore
     // 2. Macro Blocks on the bottom and right are not yet compressed. So we
     // cannot apply filter on the right and bottom macro block edges.
-    if !(mb.i16 && mb.skip) {
+    if !(mb.i16 && mb.skip()) {
         let stats = &mut lf_stats[segment];
         // Always try filter level  zero
         stats[0] += get_mb_ssim(&it.yuv_in, &it.yuv_out);

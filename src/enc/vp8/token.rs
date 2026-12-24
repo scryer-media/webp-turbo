@@ -28,7 +28,10 @@ pub(super) const CAT6: [u8; 11] = [254, 254, 243, 230, 196, 177, 153, 140, 133, 
 const FIXED_PROBA: usize = 2048;
 const NUM_SLOTS: usize = 4096;
 
-const PAGE_SIZE: usize = 8192; // number of tokens per page
+const MIN_PAGE_SIZE: usize = 8192; // number of tokens in the first page
+/// How often the size of the next page doubles. Less than one block's room is
+/// lost at the end of a page, so large pages lose little.
+const PAGE_DOUBLINGS: usize = 2;
 // More than what one block takes: 16 coefficients of up to 20 tokens, and one
 // for the end of the block.
 const MAX_BLOCK_TOKENS: usize = 512;
@@ -36,14 +39,15 @@ const MAX_BLOCK_TOKENS: usize = 512;
 /// Some tokens in coding order.
 struct Page {
     len: usize,
-    tokens: Box<[u16; PAGE_SIZE]>,
+    tokens: Vec<u16>,
 }
 
 impl Page {
-    fn new() -> Self {
+    /// The page after `count` others.
+    fn new(count: usize) -> Self {
         Page {
             len: 0,
-            tokens: vec![0; PAGE_SIZE].try_into().unwrap(),
+            tokens: vec![0; MIN_PAGE_SIZE << count.min(PAGE_DOUBLINGS)],
         }
     }
 
@@ -107,10 +111,10 @@ impl TokenBuffer {
 
     /// Records the coding of coefficients without knowing the probabilities yet.
     pub(super) fn record_coeffs(&mut self, ctx: u32, res: &Levels, stats: &mut StatsArray) -> bool {
-        let room = |page: &Page| PAGE_SIZE - page.len >= MAX_BLOCK_TOKENS;
+        let room = |page: &Page| page.tokens.len() - page.len >= MAX_BLOCK_TOKENS;
         if self.used == 0 || !room(&self.pages[self.used - 1]) {
             if self.used == self.pages.len() {
-                self.pages.push(Page::new());
+                self.pages.push(Page::new(self.pages.len()));
             }
             self.pages[self.used].len = 0;
             self.used += 1;

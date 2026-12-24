@@ -1082,7 +1082,7 @@ fn simple_quantize(it: &mut Iterator, enc: &Encoder, rd: &mut ModeScore) {
         }
     }
 
-    nz |= reconstruct_uv(it, enc, rd, Target::YuvOut, mb.uv_mode);
+    nz |= reconstruct_uv(it, enc, rd, Target::YuvOut, mb.uv_mode());
     rd.rd.nz = nz;
 }
 
@@ -1197,7 +1197,7 @@ fn refine_using_distortion(
         }
         it.set_intra_uv_mode(enc, best_mode);
     }
-    let uv_mode = enc.mb_info[it.mb].uv_mode;
+    let uv_mode = enc.mb_info[it.mb].uv_mode();
     nz |= reconstruct_uv(it, enc, rd, Target::YuvOut, uv_mode);
 
     rd.rd.nz = nz;
