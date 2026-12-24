@@ -37,6 +37,7 @@ pub(super) static KERNELS: SharpYuvKernels = SharpYuvKernels {
     average: |rows, out| unsafe { average(rows, out) },
     // SAFETY: as above.
     subtract_gray: |rgb, dst| unsafe { subtract_gray(rgb, dst) },
+    interpolate: avx2::KERNELS.interpolate,
     import_bytes: avx2::KERNELS.import_bytes,
     luma_bytes: avx2::KERNELS.luma_bytes,
     chroma_bytes: avx2::KERNELS.chroma_bytes,

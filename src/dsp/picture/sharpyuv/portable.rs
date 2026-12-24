@@ -17,6 +17,7 @@ pub(super) static KERNELS: SharpYuvKernels = SharpYuvKernels {
     gray,
     average,
     subtract_gray,
+    interpolate,
     import_bytes,
     luma_bytes,
     chroma_bytes,
@@ -110,6 +111,14 @@ pub(super) fn average([row0, row1]: [&[u16]; 2], out: &mut [u16]) {
     for (out, (a, b)) in out.iter_mut().zip(pairs) {
         let sum = u32::from(a[0]) + u32::from(a[1]) + u32::from(b[0]) + u32::from(b[1]);
         *out = ((sum + 2) >> 2) as u16;
+    }
+}
+
+pub(super) fn interpolate(table: &[u32; 512], values: &mut [u16]) {
+    for v in values {
+        let entry = table[usize::from(*v >> 7)];
+        let x = u32::from(*v) % (1 << 7);
+        *v = (((entry >> 8) + (entry & 0xFF) * x) >> 7) as u16;
     }
 }
 

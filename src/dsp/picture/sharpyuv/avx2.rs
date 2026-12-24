@@ -35,6 +35,7 @@ pub(super) static KERNELS: SharpYuvKernels = SharpYuvKernels {
     // SAFETY: as above.
     subtract_gray: |rgb, dst| unsafe { subtract_gray(rgb, dst) },
     // SAFETY: as above.
+    interpolate: portable::interpolate,
     import_bytes: |src, step, dst, shift| unsafe { import_bytes(src, step, dst, shift) },
     // SAFETY: as above.
     luma_bytes: |luma, chroma, coeffs, descale, dst| unsafe {

@@ -281,15 +281,11 @@ impl RowUpdater {
         for (linear, luma) in self.linear.chunks_exact(row).zip(luma.chunks_exact_mut(w)) {
             (self.kernels.gray)(linear, luma);
         }
-        for v in luma {
-            *v = direct.from_linear(*v);
-        }
+        (self.kernels.interpolate)(direct.from_linear_table(), luma);
 
         let (linear1, linear2) = self.linear.split_at(row);
         (self.kernels.average)([linear1, linear2], &mut self.average);
-        for v in &mut self.average {
-            *v = direct.from_linear(*v);
-        }
+        (self.kernels.interpolate)(direct.from_linear_table(), &mut self.average);
         // The values have too few bits for the differences to wrap.
         (self.kernels.subtract_gray)(&self.average, chroma);
     }

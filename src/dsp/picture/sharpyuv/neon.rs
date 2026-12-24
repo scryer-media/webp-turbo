@@ -30,6 +30,7 @@ pub(super) static KERNELS: SharpYuvKernels = SharpYuvKernels {
     gray: portable::gray,
     average: portable::average,
     subtract_gray: portable::subtract_gray,
+    interpolate: portable::interpolate,
     import_bytes: portable::import_bytes,
     luma_bytes: portable::luma_bytes,
     chroma_bytes: portable::chroma_bytes,
