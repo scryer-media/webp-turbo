@@ -356,7 +356,7 @@ impl<'a> Image<'a> {
     /// them to `take` from the top down and each once.
     ///
     /// Nothing is converted, and no plane is held as a whole. Alpha comes with the colours
-    /// of the same rows.
+    /// of the same rows, in the same [`CodedRows`].
     ///
     /// ```
     /// use webp_turbo::{Channel, DecodeError, DecodeLimits, read};

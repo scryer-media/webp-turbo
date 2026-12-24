@@ -122,9 +122,9 @@ Decoding:
    that the pixels are never held as a whole. `decode_pixel_rows_from` does so from a
    reader, without holding the file either.
  - Added `Image::decode_rows`, which hands out rows of the YUV 4:2:0 planes and alpha
-   of a lossy image as they are in the file (`CodedRows`, `PlaneRows`), and
-   `Image::decode_planes`, which gives them whole (`PlanarPicture`), for `encode_planes`
-   too.
+   of a lossy image as they are in the file (`CodedRows`, `PlaneRows`), the alpha
+   always together with the colours of the same rows, and `Image::decode_planes`,
+   which gives them whole (`PlanarPicture`), for `encode_planes` too.
  - Added `write_pixels_from`, which decodes from a reader to a buffer of the caller.
  - The blocks of a lossy macroblock are reconstructed together, and its
    vertical edges are filtered together.

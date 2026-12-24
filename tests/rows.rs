@@ -319,6 +319,9 @@ fn planes_are_those_of_libwebp() {
         let mut end = 0;
         let result = image.decode_rows(|rows| {
             assert_eq!((rows.width(), rows.height()), (actual.width, actual.height));
+            assert_eq!(rows.bit_depth(), 8);
+            assert!(!rows.is_full_range() && !rows.is_alpha());
+            assert_eq!(rows.plane(Channel::Alpha).is_some(), image.has_alpha());
             let range = rows.rows();
             assert_eq!(range.start, end);
             assert!(!range.is_empty() && range.start % 2 == 0);

@@ -124,7 +124,13 @@ pub(super) fn until_stopped<T, E, F: From<E>>(
 /// [`Image::decode_rows`](crate::Image::decode_rows) hands them out.
 ///
 /// The samples are those of BT.601 in limited range, where luma goes from 16 to 235.
-/// Cb and Cr have one for each two by two pixels.
+/// Cb and Cr have one for each two by two pixels. Alpha goes from 0 to 255.
+///
+/// A decoder may hand out the colours first and alpha after them, or both together, and
+/// says which. This one always has alpha in the same `CodedRows` as the colours of its
+/// rows. What needs pixels with their alpha, from a decoder of either kind, uses the rows
+/// in a pixel format, which here is
+/// [`Image::decode_pixel_rows`](crate::Image::decode_pixel_rows).
 #[derive(Clone, Copy)]
 pub struct CodedRows<'a> {
     width: u32,
@@ -199,12 +205,32 @@ impl<'a> CodedRows<'a> {
         self.height
     }
 
-    /// Which rows of the picture these are, and so of luma and alpha. There is at least
+    /// Which rows of the picture these are, and so of luma and alpha. They are counted in
+    /// the picture as it is in the file, before any [crop](crate::Crop). There is at least
     /// one. The first is even, and the end is even or the height of the picture, so that
     /// no row of chroma is shared with the next ones.
     #[must_use]
     pub const fn rows(&self) -> Range<u32> {
         self.rows.0..self.rows.1
+    }
+
+    /// The number of bits of a sample, which is 8 in every WebP file.
+    #[must_use]
+    pub const fn bit_depth(&self) -> u8 {
+        8
+    }
+
+    /// Whether the colours have the full range of their bits. They never do in WebP.
+    #[must_use]
+    pub const fn is_full_range(&self) -> bool {
+        false
+    }
+
+    /// Whether these are rows of alpha alone. They never are, because alpha comes with
+    /// the colours.
+    #[must_use]
+    pub const fn is_alpha(&self) -> bool {
+        false
     }
 
     /// The rows of one plane. `None` for alpha if the file has none.
