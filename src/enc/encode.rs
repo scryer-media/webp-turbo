@@ -99,6 +99,8 @@ impl Config {
 
 #[cfg(test)]
 mod tests {
+    use std::ops::RangeInclusive;
+
     use libwebp_oracle::{Source, Yuva, mux::encode_argb, sys};
 
     use super::*;
@@ -116,27 +118,29 @@ mod tests {
         );
     }
 
-    /// Encodes the pixels as `cwebp` would without conversion settings, and
-    /// again from ARGB, where those settings apply. Both on one thread and
-    /// with threads, in this crate and in libwebp. Lossless methods below 5
-    /// leave nothing to a second thread, so only small images try them.
-    fn check(config: &Config, size: (u32, u32), pixels: &[u8], layout: PixelLayout, name: &str) {
-        if config.lossless && config.method < 5 && size.0 * size.1 > 300 {
-            check_as_is(config, size, pixels, layout, name);
-            return;
-        }
+    /// Encodes the pixels with a second thread allowed and without, in this
+    /// crate and in libwebp. All four files must be the same.
+    fn check_threads(
+        config: &Config,
+        size: (u32, u32),
+        pixels: &[u8],
+        layout: PixelLayout,
+        name: &str,
+    ) {
         let [single, threaded] = [false, true].map(|thread_level| {
             let config = Config {
                 thread_level,
                 ..config.clone()
             };
             let name = format!("{name}, threads {thread_level}");
-            check_as_is(&config, size, pixels, layout, &name)
+            check(&config, size, pixels, layout, &name)
         });
         assert!(single == threaded, "{name} {size:?}: threads change it");
     }
 
-    fn check_as_is(
+    /// Encodes the pixels as `cwebp` would without conversion settings, and
+    /// again from ARGB, where those settings apply.
+    fn check(
         config: &Config,
         size: (u32, u32),
         pixels: &[u8],
@@ -313,21 +317,52 @@ mod tests {
         }
     }
 
+    /// The levels with one setting of `exact` and `near_lossless`.
+    fn check_lossless(levels: RangeInclusive<u8>, exact: bool, near_lossless: u8) {
+        for level in levels {
+            let mut config = Config {
+                exact,
+                near_lossless,
+                ..Config::default()
+            };
+            config.lossless_preset(level).unwrap();
+            let name = format!("level {level} exact {exact} near {near_lossless}");
+            check_opaque(&config, &name);
+            check_transparent(&config, &name);
+        }
+    }
+
+    // Level 9 takes the longest by far, so it has tests of its own that can
+    // run at the same time.
+
     #[test]
     fn lossless_matches_libwebp() {
-        for level in 0..=9 {
-            for (exact, near_lossless) in [(false, 100), (true, 100), (false, 60)] {
-                let mut config = Config {
-                    exact,
-                    near_lossless,
-                    ..Config::default()
-                };
-                config.lossless_preset(level).unwrap();
-                let name = format!("level {level} exact {exact} near {near_lossless}");
-                check_opaque(&config, &name);
-                check_transparent(&config, &name);
-            }
-        }
+        check_lossless(0..=8, false, 100);
+    }
+
+    #[test]
+    fn lossless_exact_matches_libwebp() {
+        check_lossless(0..=8, true, 100);
+    }
+
+    #[test]
+    fn near_lossless_matches_libwebp() {
+        check_lossless(0..=8, false, 60);
+    }
+
+    #[test]
+    fn lossless_level_9_matches_libwebp() {
+        check_lossless(9..=9, false, 100);
+    }
+
+    #[test]
+    fn lossless_level_9_exact_matches_libwebp() {
+        check_lossless(9..=9, true, 100);
+    }
+
+    #[test]
+    fn near_lossless_level_9_matches_libwebp() {
+        check_lossless(9..=9, false, 60);
     }
 
     #[test]
@@ -440,7 +475,36 @@ mod tests {
     fn the_longest_sides_match_libwebp() {
         for size in [(16383, 1), (1, 16383)] {
             let config = Config::default();
-            check(&config, size, &rgb(size), PixelLayout::Rgb, "longest");
+            check_threads(&config, size, &rgb(size), PixelLayout::Rgb, "longest");
+        }
+    }
+
+    /// The work a second thread takes: half of the lossy analysis, the alpha
+    /// plane, and half of the lossless configurations, which are several with
+    /// method 6 at quality 100 and with method 5 for few colours.
+    #[test]
+    fn threads_do_not_change_the_file() {
+        let lossy = [0, 4].map(|method| Config {
+            method,
+            ..Config::default()
+        });
+        for config in &lossy {
+            for size in SIZES {
+                let name = format!("lossy method {}", config.method);
+                check_threads(config, size, &rgb(size), PixelLayout::Rgb, &name);
+            }
+        }
+        let lossless = [8, 9].map(|level| {
+            let mut config = Config::default();
+            config.lossless_preset(level).unwrap();
+            config
+        });
+        for config in lossy.iter().chain(&lossless) {
+            for size in [(1, 1), (15, 17), (25, 49)] {
+                let name = format!("lossless {} method {}", config.lossless, config.method);
+                let pixels = rgba(size, Alpha::Holes);
+                check_threads(config, size, &pixels, PixelLayout::Rgba, &name);
+            }
         }
     }
 }
