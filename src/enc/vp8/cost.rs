@@ -6,7 +6,8 @@
 // the root of this crate.
 //
 // Changes from the original: translated to Rust; the tables are in tables.rs; the
-// statistics are not part of the residual.
+// statistics are not part of the residual; the level costs include the fixed cost of
+// the levels that have an entry of their own.
 
 //! Costs of levels, blocks and modes, and the recording of token statistics.
 
@@ -103,7 +104,12 @@ pub(super) fn calculate_level_costs(proba: &mut Proba) {
                 let cost_base = bit_cost(true, p[1]) + cost0;
                 table[0] = (bit_cost(false, p[1]) + cost0) as u16;
                 for v in 1..=MAX_VARIABLE_LEVEL {
-                    table[v] = (cost_base + variable_level_cost(v, p)) as u16;
+                    let mut cost = cost_base + variable_level_cost(v, p);
+                    if v < MAX_VARIABLE_LEVEL {
+                        cost += i32::from(LEVEL_FIXED_COSTS[v]);
+                    }
+                    debug_assert!(cost <= u16::MAX.into());
+                    table[v] = cost as u16;
                 }
                 // Starting at level 67 and up, the variable part of the cost is
                 // actually constant.

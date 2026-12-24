@@ -13,7 +13,7 @@
 
 use std::hint::select_unpredictable;
 
-use super::cost::bit_cost;
+use super::cost::{bit_cost, unshared_cost};
 use super::*;
 
 /// The scale of the distortion against the rate.
@@ -60,7 +60,7 @@ struct AfterLevel {
     zero: i32,
 }
 
-/// The number of variable costs for one band and context.
+/// The number of level costs for one band and context.
 const TABLE_SIZE: usize = MAX_VARIABLE_LEVEL + 1;
 const MAX_BAND_START: usize = (NUM_BANDS - 1) * NUM_CTX * TABLE_SIZE;
 
@@ -114,7 +114,7 @@ pub(crate) struct Trellis<'a> {
     pub(crate) first: usize,
     /// The number of neighbours with coefficients, at most 2.
     pub(crate) ctx0: usize,
-    /// The variable costs of the levels.
+    /// The costs of the levels.
     pub(crate) level_costs: &'a CostArray,
     pub(crate) costs: &'a TrellisCosts,
     pub(crate) mtx: &'a Vp8Matrix,
@@ -208,7 +208,7 @@ pub(super) fn search(params: &Trellis, block: &TrellisCoeffs, positions: u32) ->
             let score1 = scores[1] + i64::from(cost(ctxs[1])) * lambda;
             let second = score1 < score0;
             let base = i64::from(delta_error) * i64::from(position.weight)
-                + i64::from(LEVEL_FIXED_COSTS[level % LEVEL_FIXED_COSTS.len()]) * lambda;
+                + i64::from(unshared_cost(level)) * lambda;
             let score = select_unpredictable(second, score1, score0) + base;
             let path = select_unpredictable(second, paths[1], paths[0]);
             (score, path)

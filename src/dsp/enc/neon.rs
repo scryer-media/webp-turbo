@@ -10,14 +10,15 @@
 // a time; the transforms of two blocks, the texture distortion of a macroblock
 // and the indices of the level costs are computed 8 values at a time; the
 // predictions of a 4x4 block are tried two at a time, and the source is
-// transformed once for all of them; what is around the trellis search is new;
-// bounds are checked once for a block.
+// transformed once for all of them; the fixed
+// costs of levels are part of the others; only the bins of a histogram that matter are
+// counted; the chroma predictions are new; what is around the trellis search is new; bounds are checked once for a block.
 
 //! The lossy encoder's kernels for AArch64 NEON.
 
 use std::arch::aarch64::*;
 
-use super::cost::{bit_cost, level_cost};
+use super::cost::{BAND_START, CTX_STRIDE, residual_cost_at};
 use super::trellis::{MAX_TWICE_LEVEL, TrellisCoeffs, positions, search};
 use super::*;
 
@@ -1268,80 +1269,31 @@ fn last_non_zero(coeffs: &[i16; 16]) -> i32 {
 
 #[target_feature(enable = "neon")]
 fn get_residual_cost(ctx0: usize, res: &Vp8Residual) -> i32 {
-    const TABLE_SIZE: usize = MAX_VARIABLE_LEVEL + 1;
-    const NUM_COSTS: usize = NUM_BANDS * NUM_CTX * TABLE_SIZE;
-    const { assert!(NUM_COSTS == 7 * 3 * 68 + 2 * 68 + 67 + 1) };
-    const { assert!(LEVEL_FIXED_COSTS.len() == MAX_LEVEL as usize + 1) };
-    const { assert!(LEVEL_FIXED_COSTS.len().is_power_of_two()) };
-    /// Where the costs of the band of each coefficient start.
-    const BAND_START: [u16; 16] = {
-        let mut start = [0; 16];
-        let mut n = 0;
-        while n < 16 {
-            start[n] = ENC_BANDS[n] as u16 * (NUM_CTX * TABLE_SIZE) as u16;
-            n += 1;
-        }
-        start
-    };
-
-    let first = res.first;
-    // should be prob[ENC_BANDS[n]], but it's equivalent for n=0 or 1
-    let p0 = res.prob[first][ctx0][0];
-    if res.last < 0 {
-        return bit_cost(false, p0);
-    }
-    let last = res.last as usize;
-
+    const POSITION: [u16; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
     // The context of a coefficient is the previous level, clamped to [0..2].
-    // The clamped levels and contexts give the index of the cost at once.
+    // The clamped levels and contexts give the place of the cost at once.
     let abs = |n: usize| vreinterpretq_u16_s16(vabsq_s16(load_s16(&res.coeffs[n..])));
     let (e0, e1) = (abs(0), abs(8));
     let two = vdupq_n_u16(2);
     let (c0, c1) = (vminq_u16(e0, two), vminq_u16(e1, two));
-    let index = |e: uint16x8_t, ctx: uint16x8_t, n: usize| {
+    let end = vdupq_n_s16((res.last + 1) as i16);
+    let place = |e: uint16x8_t, ctx: uint16x8_t, n: usize| {
         let level = vminq_u16(e, vdupq_n_u16(MAX_VARIABLE_LEVEL as u16));
         let level = vaddq_u16(level, load_u16(&BAND_START[n..]));
-        vmlaq_n_u16(level, ctx, TABLE_SIZE as u16)
+        let place = vmlaq_n_u16(level, ctx, CTX_STRIDE);
+        let position = vreinterpretq_s16_u16(load_u16(&POSITION[n..]));
+        vandq_u16(place, vcltq_s16(position, end))
     };
-    let mut indices = [0u16; 16];
-    let mut levels = [0u16; 16];
-    let mask = vdupq_n_u16(MAX_LEVEL as u16);
-    store_u16(&mut indices, index(e0, vextq_u16::<7>(c0, c0), 0));
-    store_u16(&mut indices[8..], index(e1, vextq_u16::<7>(c0, c1), 8));
-    store_u16(&mut levels, vandq_u16(e0, mask));
-    store_u16(&mut levels[8..], vandq_u16(e1, mask));
-
-    // bit_cost(1, p0) is already incorporated in the tables, but only if ctx != 0
-    // (as required by the syntax). For ctx0 == 0, we need to add it here or it'll
-    // be missing.
-    let mut cost = if ctx0 == 0 { bit_cost(true, p0) } else { 0 };
-    // The context of the first coefficient is not in the block.
-    let table = &res.costs[usize::from(ENC_BANDS[first])][ctx0];
-    cost += level_cost(table, usize::from(levels[first]));
-
-    let costs = res.costs.as_flattened().as_flattened();
-    let costs: &[u16; NUM_COSTS] = costs.first_chunk().unwrap_or_else(|| unreachable!());
-    for (&index, &level) in indices[..=last]
-        .iter()
-        .zip(&levels[..=last])
-        .skip(first + 1)
-    {
-        // SAFETY: an index is at most 204 * 7 for the band, 68 * 2 for the
-        // context and 67 for the level, which is the last of the `NUM_COSTS`
-        // costs. A level was masked with `MAX_LEVEL`, the last index of
-        // `LEVEL_FIXED_COSTS`, which has a power of two values.
-        unsafe {
-            cost += i32::from(*costs.get_unchecked(usize::from(index)));
-            cost += i32::from(*LEVEL_FIXED_COSTS.get_unchecked(usize::from(level)));
-        }
-    }
-
-    if last < 15 {
-        let ctx = usize::from(res.coeffs[last].unsigned_abs().min(2));
-        let band = usize::from(ENC_BANDS[last + 1]);
-        cost += bit_cost(false, res.prob[band][ctx][0]);
-    }
-    cost
+    let mut places = [0u16; 16];
+    store_u16(
+        &mut places,
+        place(e0, vextq_u16::<7>(vdupq_n_u16(0), c0), 0),
+    );
+    store_u16(&mut places[8..], place(e1, vextq_u16::<7>(c0, c1), 8));
+    let has_shared = vmaxvq_u16(vmaxq_u16(e0, e1)) >= MAX_VARIABLE_LEVEL as u16;
+    // SAFETY: a place is 0 or the sum of the start of a band, a context of at
+    // most 2 and a level of at most `MAX_VARIABLE_LEVEL`, as `CostArray` has them.
+    unsafe { residual_cost_at(ctx0, res, &mut places, has_shared) }
 }
 
 //------------------------------------------------------------------------------

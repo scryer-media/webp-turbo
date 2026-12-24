@@ -11,8 +11,8 @@
 // a block; the 4x4 predictions that have no vector code are the portable ones;
 // squared errors are accumulated 16 bytes a step; the texture distortion of a
 // macroblock takes four blocks at a time; the histogram transforms blocks in
-// pairs and counts on four sets of counters; the residual cost computes the
-// place of each cost with vectors; the source of a 4x4 block is loaded and
+// pairs and only counts the bins that matter; the residual cost computes the
+// place of each cost with vectors, and the fixed costs are part of the others; the source of a 4x4 block is loaded and
 // transformed once for its ten predictions; what is around the trellis search
 // is new.
 
@@ -23,7 +23,7 @@ use std::arch::x86::*;
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
 
-use super::cost::{bit_cost, level_cost};
+use super::cost::{BAND_START, CTX_STRIDE, residual_cost_at};
 use super::ssim::{DistoStats, ssim_from_stats};
 use super::trellis::{MAX_TWICE_LEVEL, TrellisCoeffs, positions, search};
 use super::*;
@@ -1304,95 +1304,42 @@ pub(super) fn last_non_zero(coeffs: &[i16; 16]) -> i32 {
     31 - mask.leading_zeros() as i32
 }
 
-const TABLE_SIZE: usize = MAX_VARIABLE_LEVEL + 1;
-const NUM_COSTS: usize = NUM_BANDS * NUM_CTX * TABLE_SIZE;
-
-/// Where the costs of the band of each coefficient start in a `CostArray` seen
-/// as one row of `NUM_COSTS`.
-const BAND_START: [u16; 16] = {
-    let mut start = [0; 16];
-    let mut n = 0;
-    while n < 16 {
-        start[n] = ENC_BANDS[n] as u16 * (NUM_CTX * TABLE_SIZE) as u16;
-        n += 1;
-    }
-    start
-};
-
 #[inline]
 #[target_feature(enable = "sse2")]
 pub(super) fn get_residual_cost(ctx0: usize, res: &Vp8Residual) -> i32 {
-    const { assert!(NUM_COSTS == 7 * 3 * 68 + 2 * 68 + 67 + 1) };
-    const { assert!(LEVEL_FIXED_COSTS.len() == MAX_LEVEL as usize + 1) };
-    const { assert!(LEVEL_FIXED_COSTS.len().is_power_of_two()) };
-
-    let first = res.first;
-    // should be prob[ENC_BANDS[n]], but it's equivalent for n=0 or 1
-    let p0 = res.prob[first][ctx0][0];
-    if res.last < 0 {
-        return bit_cost(false, p0);
-    }
-    let last = res.last as usize;
-
-    // Levels do not exceed MAX_LEVEL. The mask makes sure of it, and also that
-    // they are positive: the absolute value of -32768 is not. This matters to
-    // the signed comparisons below, and to the unchecked reads.
+    const POSITION: [u16; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+    // Levels do not exceed MAX_LEVEL. The mask makes sure that they are
+    // positive: the absolute value of -32768 is not. This matters to the signed
+    // comparisons below, and to the unchecked reads.
     let mask = _mm_set1_epi16(MAX_LEVEL as i16);
     let e0 = _mm_and_si128(abs16(load_s16(res.coeffs)), mask);
     let e1 = _mm_and_si128(abs16(load_s16(&res.coeffs[8..])), mask);
 
     // The context of a coefficient is the previous level, clamped to [0..2].
-    // The clamped levels and contexts give the index of the cost at once.
+    // The clamped levels and contexts give the place of the cost at once.
     let two = _mm_set1_epi16(2);
     let (c0, c1) = (_mm_min_epi16(e0, two), _mm_min_epi16(e1, two));
     let ctx0to7 = _mm_slli_si128::<2>(c0);
     let ctx8to15 = _mm_or_si128(_mm_slli_si128::<2>(c1), _mm_srli_si128::<14>(c0));
-    let index = |e: __m128i, ctx: __m128i, n: usize| {
+    let end = _mm_set1_epi16((res.last + 1) as i16);
+    let place = |e: __m128i, ctx: __m128i, n: usize| {
         let level = _mm_min_epi16(e, _mm_set1_epi16(MAX_VARIABLE_LEVEL as i16));
         let level = _mm_add_epi16(level, load_u16(&BAND_START[n..]));
-        _mm_add_epi16(
-            level,
-            _mm_mullo_epi16(ctx, _mm_set1_epi16(TABLE_SIZE as i16)),
-        )
+        let ctx = _mm_mullo_epi16(ctx, _mm_set1_epi16(CTX_STRIDE as i16));
+        let is_coded = _mm_cmpgt_epi16(end, load_u16(&POSITION[n..]));
+        _mm_and_si128(_mm_add_epi16(level, ctx), is_coded)
     };
-    let mut indices = [0i16; 16];
-    let mut levels = [0i16; 16];
-    store_s16(&mut indices, index(e0, ctx0to7, 0));
-    store_s16(&mut indices[8..], index(e1, ctx8to15, 8));
-    store_s16(&mut levels, e0);
-    store_s16(&mut levels[8..], e1);
-
-    // bit_cost(1, p0) is already incorporated in the tables, but only if ctx != 0
-    // (as required by the syntax). For ctx0 == 0, we need to add it here or it'll
-    // be missing.
-    let mut cost = if ctx0 == 0 { bit_cost(true, p0) } else { 0 };
-    // The context of the first coefficient is not in the block.
-    let table = &res.costs[usize::from(ENC_BANDS[first])][ctx0];
-    cost += level_cost(table, levels[first] as usize);
-
-    let costs = res.costs.as_flattened().as_flattened();
-    let costs: &[u16; NUM_COSTS] = costs.first_chunk().unwrap_or_else(|| unreachable!());
-    for (&index, &level) in indices[..=last]
-        .iter()
-        .zip(&levels[..=last])
-        .skip(first + 1)
-    {
-        // SAFETY: an index is at least 0 and at most 204 * 7 for the band,
-        // 68 * 2 for the context and 67 for the level, which is the last of the
-        // `NUM_COSTS` costs. A level was masked with `MAX_LEVEL`, the last index
-        // of `LEVEL_FIXED_COSTS`, which has a power of two values.
-        unsafe {
-            cost += i32::from(*costs.get_unchecked(index as usize));
-            cost += i32::from(*LEVEL_FIXED_COSTS.get_unchecked(level as usize));
-        }
-    }
-
-    if last < 15 {
-        let ctx = usize::from(res.coeffs[last].unsigned_abs().min(2));
-        let band = usize::from(ENC_BANDS[last + 1]);
-        cost += bit_cost(false, res.prob[band][ctx][0]);
-    }
-    cost
+    let mut places = [0u16; 16];
+    store_u16(&mut places, place(e0, ctx0to7, 0));
+    store_u16(&mut places[8..], place(e1, ctx8to15, 8));
+    let shared = _mm_cmpgt_epi16(
+        _mm_max_epi16(e0, e1),
+        _mm_set1_epi16(MAX_VARIABLE_LEVEL as i16 - 1),
+    );
+    let has_shared = _mm_movemask_epi8(shared) != 0;
+    // SAFETY: a place is 0 or the sum of the start of a band, a context of at
+    // most 2 and a level of at most `MAX_VARIABLE_LEVEL`, as `CostArray` has them.
+    unsafe { residual_cost_at(ctx0, res, &mut places, has_shared) }
 }
 
 //------------------------------------------------------------------------------

@@ -120,7 +120,8 @@ pub(crate) const NUM_PROBAS: usize = 11;
 
 /// Coefficient probabilities of one block type.
 pub(crate) type ProbaArray = [[[u8; NUM_PROBAS]; NUM_CTX]; NUM_BANDS];
-/// Variable level costs of one block type.
+/// Level costs of one block type, by band, context and level. The last entry is for all the
+/// levels from there on, and lacks what `cost::unshared_cost` gives.
 pub(crate) type CostArray = [[[u16; MAX_VARIABLE_LEVEL + 1]; NUM_CTX]; NUM_BANDS];
 
 /// Coefficient order.

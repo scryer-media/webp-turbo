@@ -790,6 +790,16 @@ fn residual_costs_match_libwebp() {
     for v in costs.as_flattened_mut().as_flattened_mut() {
         *v = rng.below(4000) as u16;
     }
+    // libwebp keeps the fixed costs apart.
+    let variable = costs;
+    for table in costs.as_flattened_mut() {
+        for (cost, fixed) in table[..MAX_VARIABLE_LEVEL]
+            .iter_mut()
+            .zip(LEVEL_FIXED_COSTS)
+        {
+            *cost += fixed;
+        }
+    }
     for round in 0..8 * ROUNDS {
         let range = [3, 9, 200, 4095][round as usize % 4];
         let zeros = rng.below(17);
@@ -805,7 +815,7 @@ fn residual_costs_match_libwebp() {
             coeffs[0] = 0;
         }
         let ctx0 = rng.below(3) as usize;
-        let expected = oracle::residual_cost(ctx0, first, &coeffs, &prob, &costs);
+        let expected = oracle::residual_cost(ctx0, first, &coeffs, &prob, &variable);
         for (t, table) in tables().into_iter().enumerate() {
             let last = (table.last_non_zero)(&coeffs);
             let residual = Vp8Residual {
@@ -961,7 +971,9 @@ fn the_portable_trials_and_costs_agree_with_single_kernels() {
 
     // Probabilities of a half, and levels without a variable cost.
     let probas: ProbaArray = [[[128; NUM_PROBAS]; NUM_CTX]; NUM_BANDS];
-    let level_costs: CostArray = [[[0; MAX_VARIABLE_LEVEL + 1]; NUM_CTX]; NUM_BANDS];
+    let mut table = [0; MAX_VARIABLE_LEVEL + 1];
+    table[..MAX_VARIABLE_LEVEL].copy_from_slice(&LEVEL_FIXED_COSTS[..MAX_VARIABLE_LEVEL]);
+    let level_costs: CostArray = [[table; NUM_CTX]; NUM_BANDS];
     let q = i32::from(m.q[1]);
     for first in 0..2 {
         let costs = TrellisCosts::new(first, &probas, &level_costs);
