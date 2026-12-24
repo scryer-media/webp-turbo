@@ -102,6 +102,12 @@ impl CostModel {
             + i64::from(self.blue[(v & 0xFF) as usize])
     }
 
+    /// Whether a pixel on its own never comes for free.
+    fn singles_have_a_cost(&self) -> bool {
+        // Those of the smallest costs are not rounded to nothing.
+        self.green.iter().chain(&self.cache).all(|&cost| cost > 0)
+    }
+
     #[inline]
     fn cache_cost(&self, idx: usize) -> i64 {
         i64::from(self.cache[idx])
@@ -367,6 +373,20 @@ impl CostManager<'_> {
         self.cost(i)
     }
 
+    /// The pixels after `i`, whose cost is known, that cost the same because
+    /// they are in the same interval: where they end, and the pixel that the
+    /// interval is of. There may be none.
+    #[inline]
+    fn rest_of_interval(&self, i: usize, cost: i64) -> (usize, usize) {
+        if self.head != NO_INTERVAL {
+            let head = self.at(self.head);
+            if head.cost == cost && head.start as usize <= i {
+                return (head.end as usize, head.index as usize);
+            }
+        }
+        (0, 0)
+    }
+
     /// Given a current orphan interval and its previous interval, before
     /// it was orphaned (which can be [`NO_INTERVAL`]), set it at the right
     /// place in the list of intervals using the 'start' ordering and the
@@ -619,7 +639,11 @@ fn find_cheapest_symbols(
     add_single_literal_with_cost_model(argb[0], &mut hashers, cost_model, 0, 0, cost_manager);
     let mut prev_cost = cost_manager.cost(0);
 
-    for (i, (&color, &found)) in argb.iter().zip(matches).enumerate().skip(1) {
+    let singles_have_a_cost = cost_model.singles_have_a_cost();
+    let matches = &matches[..pix_count];
+    let mut i = 1;
+    while i < pix_count {
+        let (color, found) = (argb[i], matches[i]);
         let (offset, len) = (match_offset(found), match_length(found));
 
         // Try adding the pixel as a literal.
@@ -682,6 +706,40 @@ fn find_cheapest_symbols(
         cost_manager.retire_cost(i - 1);
         offset_prev = offset;
         len_prev = len;
+        i += 1;
+
+        // The pixels that follow in the same interval cost as much as this one,
+        // unless a short copy that was found before is cheaper. A pixel on its
+        // own is not, as it costs something on top. As long as they have the
+        // same offset and go no further, they add nothing either.
+        let (end, position) = cost_manager.rest_of_interval(i - 1, prev_cost);
+        if i < end && !first_offset_is_constant && singles_have_a_cost {
+            let first = i;
+            let mut previous = color;
+            for (&color, &found) in argb[i..end].iter().zip(&matches[i..end]) {
+                let len = match_length(found);
+                let slot = &mut cost_manager.costs[i % NUM_COSTS];
+                if match_offset(found) != offset || len < 2 || i + len - 1 > reach || *slot < prev_cost {
+                    break;
+                }
+                if *slot > prev_cost {
+                    cost_manager.dist_array[i] = (i - position) as u16 + 1;
+                }
+                *slot = i64::MAX;
+                if color != previous {
+                    previous = color;
+                    if let Some(hashers) = &mut hashers {
+                        hashers.insert(color);
+                    }
+                }
+                len_prev = len;
+                i += 1;
+            }
+            if i > first {
+                cost_manager.retire_cost(first - 1);
+                cost_manager.costs[(i - 1) % NUM_COSTS] = prev_cost;
+            }
+        }
     }
 }
 
