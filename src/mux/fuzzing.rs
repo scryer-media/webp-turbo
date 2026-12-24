@@ -6,6 +6,7 @@
 
 use std::io::Cursor;
 
+use crate::Rgba;
 use crate::container::{AnimEncoder, AnimEncoderOptions, AnimParams, Mux, encode_still};
 use crate::decoder::WebPDecoder;
 use crate::enc::{self, AlphaFiltering, Config, FilterType, ImageHint, Picture};
@@ -225,7 +226,7 @@ pub fn anim_encode(input: &[u8]) {
     let (width, height) = (bytes.side(32), bytes.side(32));
     let options = AnimEncoderOptions {
         params: AnimParams {
-            bgcolor: bytes.u32(),
+            background: Rgba::from_file(bytes.u32().to_le_bytes()),
             loop_count: bytes.next().into(),
         },
         minimize_size: bytes.flag(),

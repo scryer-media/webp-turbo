@@ -1,4 +1,5 @@
 use super::lossless::AlphaImage;
+use crate::Rgba;
 use crate::decoder::DecodingError;
 use crate::decoder::format::Output;
 use crate::decoder::memory::Budget;
@@ -22,8 +23,8 @@ pub(crate) struct WebPExtendedInfo {
 
     pub(crate) animation: bool,
 
-    pub(crate) background_color: Option<[u8; 4]>,
-    pub(crate) background_color_hint: [u8; 4],
+    pub(crate) background_color: Option<Rgba>,
+    pub(crate) background_color_hint: Rgba,
 }
 
 /// Composites a frame onto a canvas.
@@ -188,7 +189,7 @@ pub(crate) fn read_extended_header<R: Read>(
         animation,
         canvas_width,
         canvas_height,
-        background_color_hint: [0; 4],
+        background_color_hint: Rgba::TRANSPARENT,
         background_color: None,
     };
 

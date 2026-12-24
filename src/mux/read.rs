@@ -20,6 +20,7 @@ use super::internal::{
     RIFF_HEADER_SIZE, TAG_SIZE, VP8L, VP8X, VP8X_CHUNK_SIZE, emit_riff_header, get_le24, get_le32,
     put_le24, size_with_padding,
 };
+use crate::Rgba;
 
 /// `VP8LCheckSignature`.
 pub(super) fn vp8l_check_signature(data: &[u8]) -> bool {
@@ -350,12 +351,12 @@ impl<'a> Mux<'a> {
     /// The background colour and the loop count: `WebPMuxGetAnimationParams`.
     pub fn animation_params(&self) -> Result<AnimParams, MuxError> {
         let data = self.chunk(ANIM)?;
-        match (get_le32(data, 0), data.get(4..ANIM_CHUNK_SIZE)) {
-            (Some(bgcolor), Some(&[lo, hi])) => Ok(AnimParams {
-                bgcolor,
+        match data.first_chunk::<ANIM_CHUNK_SIZE>() {
+            Some(&[b, g, r, a, lo, hi]) => Ok(AnimParams {
+                background: Rgba::from_file([b, g, r, a]),
                 loop_count: u16::from_le_bytes([lo, hi]),
             }),
-            _ => Err(MuxError::BadData),
+            None => Err(MuxError::BadData),
         }
     }
 }

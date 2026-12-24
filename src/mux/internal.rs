@@ -16,6 +16,7 @@
 use std::borrow::Cow;
 
 use super::Mux;
+use crate::Rgba;
 
 /// Bytes in a chunk's tag.
 pub(super) const TAG_SIZE: usize = 4;
@@ -154,9 +155,8 @@ pub struct Frame<'a> {
 /// Settings for the whole animation: `WebPMuxAnimParams`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AnimParams {
-    /// Background colour, `0xAARRGGBB` as a number: the bytes in the file are
-    /// blue, green, red, alpha. Decoders may ignore it.
-    pub bgcolor: u32,
+    /// What is behind the frames. Decoders may ignore it.
+    pub background: Rgba,
     /// How many times to play the animation. 0 is forever.
     pub loop_count: u16,
 }

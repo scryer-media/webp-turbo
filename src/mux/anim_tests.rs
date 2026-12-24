@@ -10,6 +10,7 @@ use libwebp_oracle::mux::AnimPicture;
 use super::anim::refine_rect;
 use super::tests::Rng;
 use super::{AnimEncodeError, AnimEncoder, AnimEncoderOptions, AnimParams, Mux};
+use crate::Rgba;
 use crate::enc::test_util::to_libwebp;
 use crate::enc::{Config, ConfigField, EncodeError, Picture};
 use crate::encoder::EncodingError;
@@ -64,7 +65,7 @@ fn compare(name: &str, animation: &Animation, options: AnimEncoderOptions) -> Ve
     let Animation { width, height, .. } = *animation;
 
     let mut theirs = oracle::anim_options();
-    theirs.anim_params.bgcolor = options.params.bgcolor;
+    theirs.anim_params.bgcolor = u32::from_le_bytes(options.params.background.to_file());
     theirs.anim_params.loop_count = options.params.loop_count.into();
     theirs.minimize_size = options.minimize_size.into();
     theirs.kmin = options.kmin as i32;
@@ -276,7 +277,7 @@ fn key_frames_match_libwebp() {
         ] {
             let options = AnimEncoderOptions {
                 params: AnimParams {
-                    bgcolor: 0x1020_3040,
+                    background: Rgba::new(0x20, 0x30, 0x40, 0x10),
                     loop_count: 3,
                 },
                 kmin,

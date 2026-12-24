@@ -28,6 +28,7 @@ use std::io::Cursor;
 
 use super::internal::{MAX_DURATION, MAX_IMAGE_AREA};
 use super::{AnimParams, Blend, Dispose, Frame, Mux, MuxError};
+use crate::Rgba;
 use crate::contraction::mul_add_f64;
 use crate::decoder::WebPDecoder;
 use crate::enc::picture::replace_transparent_pixels;
@@ -62,7 +63,7 @@ impl Default for AnimEncoderOptions {
     fn default() -> Self {
         AnimEncoderOptions {
             params: AnimParams {
-                bgcolor: 0xffff_ffff,
+                background: Rgba::new(255, 255, 255, 255),
                 loop_count: 0,
             },
             minimize_size: false,

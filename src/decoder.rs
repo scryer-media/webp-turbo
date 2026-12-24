@@ -5,6 +5,7 @@ use std::io::{self, BufRead, Read, Seek};
 use std::num::NonZeroU16;
 use std::ops::Range;
 
+use crate::Rgba;
 use crate::dsp::dec::yuv::{PixelFormat, PixelLayout};
 use crate::dsp::picture::alpha;
 use crate::extended::{self, WebPExtendedInfo, decode_alpha_chunk};
@@ -722,7 +723,9 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
         let range = self.chunks.get(WebPRiffChunk::ANIM);
         let range = range.ok_or(DecodingError::ChunkMissing)?;
         self.r.seek(io::SeekFrom::Start(range.start))?;
-        self.r.read_exact(&mut info.background_color_hint)?;
+        let mut color = [0; 4];
+        self.r.read_exact(&mut color)?;
+        info.background_color_hint = Rgba::from_file(color);
         self.loop_count = match NonZeroU16::new(self.r.read_u16::<LittleEndian>()?) {
             None => LoopCount::Forever,
             Some(n) => LoopCount::Times(n),
@@ -866,19 +869,26 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
         self.memory_limit = limit;
     }
 
-    /// Get the background color specified in the image file if the image is extended and animated webp.
-    pub fn background_color_hint(&self) -> Option<[u8; 4]> {
-        if let ImageKind::Extended(info) = &self.kind {
-            Some(info.background_color_hint)
-        } else {
-            None
+    /// Get the background color specified in the image file. `None` if the image is not animated.
+    ///
+    /// Frames are composed on a transparent canvas whatever it says, unless
+    /// [`set_background_color`](Self::set_background_color) gets it.
+    pub fn background_color_hint(&self) -> Option<Rgba> {
+        match &self.kind {
+            ImageKind::Extended(info) if info.animation => Some(info.background_color_hint),
+            _ => None,
         }
     }
 
-    /// Sets the background color if the image is an extended and animated webp.
-    pub fn set_background_color(&mut self, color: [u8; 4]) -> Result<(), DecodingError> {
+    /// Sets the color of the canvas that the frames of an animation are put on, which is
+    /// transparent by default.
+    ///
+    /// Fails with [`DecodingError::InvalidParameter`] if the image is not animated.
+    pub fn set_background_color(&mut self, color: Rgba) -> Result<(), DecodingError> {
         self.keep_settings();
-        if let ImageKind::Extended(info) = &mut self.kind {
+        if let ImageKind::Extended(info) = &mut self.kind
+            && info.animation
+        {
             info.background_color = Some(color);
             Ok(())
         } else {
@@ -1298,7 +1308,7 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
     fn current_settings(&self) -> FrameSettings {
         FrameSettings {
             canvas_color: match &self.kind {
-                ImageKind::Extended(info) => info.background_color.unwrap_or([0; 4]),
+                ImageKind::Extended(info) => info.background_color.unwrap_or_default().into(),
                 _ => [0; 4],
             },
             upsampling: self.webp_decode_options.lossy_upsampling,

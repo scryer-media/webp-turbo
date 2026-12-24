@@ -69,6 +69,10 @@ Animation:
    frames differ slightly from image-webp, because the blending rounds as
    libwebp's does. On an empty canvas, fully transparent pixels keep the colour
    stored in the file.
+ - Background colours are of the new type `Rgba`, in that order, for decoding and
+   for encoding. `WebPDecoder::background_color_hint` gave the bytes as they are in
+   the file, which is blue first. It and `set_background_color` are for animations
+   only.
  - If a frame is damaged, the buffer given to `read_frame` holds the canvas as it
    was before that frame.
 

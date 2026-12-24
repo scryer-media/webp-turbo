@@ -271,7 +271,7 @@ fn the_layout_of_an_animation_can_change() {
         let mut decoder = new();
         for background in [[0; 4], [200, 100, 50, 128]] {
             decoder.reset_animation();
-            decoder.set_background_color(background).unwrap();
+            decoder.set_background_color(background.into()).unwrap();
             for n in 0..decoder.num_frames() {
                 let format = layouts[n as usize % layouts.len()];
                 decoder.set_output_format(format).unwrap();
@@ -279,7 +279,7 @@ fn the_layout_of_an_animation_can_change() {
                 decoder.read_frame(&mut canvas).unwrap();
 
                 let mut fresh = new();
-                fresh.set_background_color(background).unwrap();
+                fresh.set_background_color(background.into()).unwrap();
                 fresh.set_output_format(format).unwrap();
                 let mut expected = vec![0; canvas.len()];
                 for _ in 0..=n {

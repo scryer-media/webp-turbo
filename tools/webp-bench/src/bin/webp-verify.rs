@@ -39,8 +39,8 @@ use libwebp_oracle::{Source, lossy_dec, mux as oracle, sys};
 use webp_turbo::mux::{AnimEncoder, AnimEncoderOptions, AnimParams};
 use webp_turbo::vp8::Vp8Decoder;
 use webp_turbo::{
-    AlphaFiltering, ColorType, EncoderConfig, FilterType, ImageHint, Preset, UpsamplingMethod,
-    WebPDecodeOptions, WebPDecoder, WebPEncoder,
+    AlphaFiltering, ColorType, EncoderConfig, FilterType, ImageHint, Preset, Rgba,
+    UpsamplingMethod, WebPDecodeOptions, WebPDecoder, WebPEncoder,
 };
 
 const USAGE: &str = "\
@@ -1481,7 +1481,10 @@ impl Movie {
     fn encode_theirs(&self) -> Result<Vec<u8>, String> {
         let int = |value: u32| i32::try_from(value).expect("a number that fits a C int");
         let mut options = oracle::anim_options();
-        options.anim_params.bgcolor = self.options.params.bgcolor;
+        options.anim_params.bgcolor = {
+            let Rgba { r, g, b, a } = self.options.params.background;
+            u32::from_be_bytes([a, r, g, b])
+        };
         options.anim_params.loop_count = self.options.params.loop_count.into();
         options.minimize_size = self.options.minimize_size.into();
         options.kmin = int(self.options.kmin);
@@ -1671,7 +1674,12 @@ impl Cases<'_> {
         let options =
             |rng: &mut Rng, minimize_size, (kmin, kmax), allow_mixed| AnimEncoderOptions {
                 params: AnimParams {
-                    bgcolor: rng.pick(&[default.params.bgcolor, 0, 0xff00_0000, 0x8010_20f0]),
+                    background: rng.pick(&[
+                        default.params.background,
+                        Rgba::TRANSPARENT,
+                        Rgba::new(0, 0, 0, 0xff),
+                        Rgba::new(0x10, 0x20, 0xf0, 0x80),
+                    ]),
                     loop_count: rng.pick(&[0, 1, 3, u16::MAX]),
                 },
                 minimize_size,

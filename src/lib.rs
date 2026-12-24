@@ -15,6 +15,7 @@ pub use enc::{
     Preset,
 };
 pub use encoder::{ColorType, EncoderParams, EncodingError, WebPEncoder};
+pub use pixel::Rgba;
 // The module itself keeps its internal animation encoder under the names of
 // the public one.
 pub use container::api as mux;
@@ -30,6 +31,7 @@ mod encoder;
 mod extended;
 mod lossless;
 mod lossy;
+mod pixel;
 mod sharpyuv;
 
 /// What the targets in `fuzz/` run.

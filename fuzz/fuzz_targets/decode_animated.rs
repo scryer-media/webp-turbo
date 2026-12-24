@@ -53,7 +53,7 @@ fuzz_target!(|input: &[u8]| {
     }
     decoder.set_lossy_upsampling(UpsamplingMethod::Simple);
     decoder
-        .set_background_color([10, 20, 30, 128])
+        .set_background_color([10, 20, 30, 128].into())
         .expect("an animation has a background");
     decode(&mut decoder, max_pixels);
     decoder.reset_animation();

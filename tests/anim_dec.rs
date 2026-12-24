@@ -4,7 +4,7 @@
 use std::io::Cursor;
 
 use libwebp_oracle::mux::{self as oracle, AnimDecoder, Frame, Parts};
-use webp_turbo::{DecodingError, WebPDecoder};
+use webp_turbo::{DecodingError, Rgba, WebPDecoder};
 
 /// Numbers with a fixed seed.
 struct Rng(u32);
@@ -421,11 +421,10 @@ fn a_background_color_that_is_set_shows() {
     spot.dispose_background = true;
     let file = animation((3, 1), vec![spot, frame(lossless(1, 1, &[0xFF01_0203]))]);
     let mut decoder = WebPDecoder::new(Cursor::new(&file[..])).unwrap();
-    // As the file has it: blue, green, red and alpha.
     let hint = decoder.background_color_hint();
-    assert_eq!(hint, Some([0x56, 0x34, 0x12, 0xA0]));
+    assert_eq!(hint, Some(Rgba::new(0x12, 0x34, 0x56, 0xA0)));
     let color = [9, 8, 7, 255];
-    decoder.set_background_color(color).unwrap();
+    decoder.set_background_color(color.into()).unwrap();
     let mut canvas = [0; 12];
     decoder.read_frame(&mut canvas).unwrap();
     assert_eq!(canvas, *[color; 3].as_flattened());
@@ -488,7 +487,7 @@ fn a_background_color_that_changes_is_under_later_frames() {
                 if rng.one_in(3) {
                     color = [0; 4];
                 }
-                decoder.set_background_color(color).unwrap();
+                decoder.set_background_color(color.into()).unwrap();
             }
             let [r, g, b, _] = color;
             if n == 0 {

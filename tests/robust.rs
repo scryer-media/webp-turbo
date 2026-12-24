@@ -17,7 +17,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use libwebp_oracle::alloc::{Counting, peak};
 use libwebp_oracle::mux as oracle;
 use webp_turbo::mux::{AnimEncoder, AnimEncoderOptions, Blend, Dispose, Mux};
-use webp_turbo::{ColorType, DecodingError, EncoderConfig, WebPDecoder, WebPEncoder};
+use webp_turbo::{ColorType, DecodingError, EncoderConfig, Rgba, WebPDecoder, WebPEncoder};
 
 #[global_allocator]
 static ALLOCATOR: Counting = Counting;
@@ -679,7 +679,10 @@ fn compare_mux(file: &[u8]) -> Result<(), String> {
             canvas: (width as i32, height as i32),
             flags: flags.iter().filter(|f| f.0).map(|f| f.1).sum(),
             frames,
-            anim_params: params.map(|p| (p.bgcolor, i32::from(p.loop_count))),
+            anim_params: params.map(|p| {
+                let Rgba { r, g, b, a } = p.background;
+                (u32::from_be_bytes([a, r, g, b]), i32::from(p.loop_count))
+            }),
         })
     };
     let ours = catch_unwind(AssertUnwindSafe(read)).map_err(|_| "Mux::read: panic".to_owned())?;

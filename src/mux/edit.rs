@@ -225,7 +225,7 @@ impl<'a> Mux<'a> {
     /// `WebPMuxSetAnimationParams`.
     pub fn set_animation_params(&mut self, params: AnimParams) {
         let mut data = Vec::with_capacity(ANIM_CHUNK_SIZE);
-        data.extend_from_slice(&params.bgcolor.to_le_bytes());
+        data.extend_from_slice(&params.background.to_file());
         data.extend_from_slice(&params.loop_count.to_le_bytes());
         self.anim.clear();
         self.anim.push(Chunk {
