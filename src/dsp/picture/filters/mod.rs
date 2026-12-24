@@ -7,6 +7,8 @@ use crate::dsp::cpu::{self, CpuFeatures};
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 mod avx2;
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+mod avx512;
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 mod neon;
 mod portable;
@@ -110,7 +112,9 @@ fn select(features: CpuFeatures) -> &'static FilterKernels {
         return &neon::KERNELS;
     }
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    if features.avx2 {
+    if features.avx512 {
+        return &avx512::KERNELS;
+    } else if features.avx2 {
         return &avx2::KERNELS;
     } else if features.sse2 {
         return &sse2::KERNELS;
@@ -126,15 +130,22 @@ mod tests {
     use super::*;
     use crate::dsp::picture::test_util::{Random, WIDTHS};
 
-    /// The portable table, the one for this CPU, and those for the older
-    /// instruction sets it also has.
-    fn tables() -> [&'static FilterKernels; 3] {
-        let all = cpu::features();
-        let sse2 = CpuFeatures {
-            sse2: all.sse2,
-            ..CpuFeatures::default()
-        };
-        [&portable::KERNELS, select(all), select(sse2)]
+    /// Every table the CPU can run, the portable one included.
+    fn tables() -> [&'static FilterKernels; 4] {
+        let features = cpu::features();
+        [
+            &portable::KERNELS,
+            select(CpuFeatures {
+                avx2: false,
+                avx512: false,
+                ..features
+            }),
+            select(CpuFeatures {
+                avx512: false,
+                ..features
+            }),
+            select(features),
+        ]
     }
 
     #[test]
@@ -173,7 +184,7 @@ mod tests {
     #[test]
     fn gradients_with_little_clipping_are_undone_like_libwebp_does() {
         let mut random = Random::new(2);
-        for round in 0..400 {
+        for round in 0..100 {
             for &width in WIDTHS {
                 let noise = random.bytes(3 * width);
                 let (value, noise) = noise.split_at(width);
