@@ -129,6 +129,216 @@ fn vector_mismatch_neon(array1: &[u32], array2: &[u32]) -> usize {
     len + portable::vector_mismatch(&array1[len..], &array2[len..])
 }
 
+#[cfg_attr(
+    not(target_feature = "neon"),
+    allow(dead_code, reason = "only called where all CPUs have NEON")
+)]
+#[inline]
+pub(crate) fn prefetch(values: &[u32], index: usize) {
+    let address = values.as_ptr().wrapping_add(index);
+    // SAFETY: the instruction is a hint, which any address may be given to. It
+    // changes neither memory nor registers.
+    unsafe {
+        std::arch::asm!(
+            "prfm pldl1keep, [{address}]",
+            address = in(reg) address,
+            options(nostack, preserves_flags, readonly),
+        );
+    }
+}
+
+#[cfg_attr(
+    not(target_feature = "neon"),
+    allow(dead_code, reason = "only called where all CPUs have NEON")
+)]
+#[inline]
+pub(crate) fn closest_tag(tags: &[u32], positions: &[u32], tag: u32, min_position: u32) -> u32 {
+    // SAFETY: called in builds for CPUs that all have NEON only.
+    unsafe { closest_tag_neon(tags, positions, tag, min_position) }
+}
+
+#[inline]
+#[target_feature(enable = "neon")]
+fn closest_tag_neon(tags: &[u32], positions: &[u32], tag: u32, min_position: u32) -> u32 {
+    let len = tags.len().min(positions.len());
+    if len < 4 {
+        return portable::closest_tag(tags, positions, tag, min_position);
+    }
+    let tag = vdupq_n_u32(tag);
+    let min_position = vdupq_n_u32(min_position);
+    let equal_bytes = vdupq_n_u32(!7);
+    let mut closest = vdupq_n_u32(0);
+    let mut i = 0;
+    loop {
+        // SAFETY: `i + 4 <= len`, the length of the shorter slice.
+        let (tags, positions) = unsafe {
+            (
+                vld1q_u32(tags.as_ptr().add(i)),
+                vld1q_u32(positions.as_ptr().add(i)),
+            )
+        };
+        let equal = vandq_u32(vclzq_u32(veorq_u32(tags, tag)), equal_bytes);
+        let value = vshlq_n_u32::<25>(equal);
+        let value = vorrq_u32(value, positions);
+        let value = vandq_u32(value, vcgeq_u32(positions, min_position));
+        closest = vmaxq_u32(closest, value);
+        if i + 4 == len {
+            break;
+        }
+        // The last block may overlap the one before.
+        i = (i + 4).min(len - 4);
+    }
+    vmaxvq_u32(closest)
+}
+
+#[cfg_attr(
+    not(target_feature = "neon"),
+    allow(dead_code, reason = "only called where all CPUs have NEON")
+)]
+#[inline]
+pub(crate) fn find_last_tag(tags: &[u32], tag: u32, limit: u32) -> Option<usize> {
+    // SAFETY: called in builds for CPUs that all have NEON only.
+    unsafe { find_last_tag_neon(tags, tag, limit) }
+}
+
+#[inline]
+#[target_feature(enable = "neon")]
+fn find_last_tag_neon(tags: &[u32], tag: u32, limit: u32) -> Option<usize> {
+    let tag_v = vdupq_n_u32(tag);
+    let limit_v = vdupq_n_u32(limit);
+    let mut end = tags.len();
+    while end >= 4 {
+        // SAFETY: the four values end at `end`, which is not past the slice.
+        let values = unsafe { vld1q_u32(tags.as_ptr().add(end - 4)) };
+        // 16 bits for each value.
+        let close = vmovn_u32(vcleq_u32(veorq_u32(values, tag_v), limit_v));
+        let close = vget_lane_u64::<0>(vreinterpret_u64_u16(close));
+        if close != 0 {
+            return Some(end - 1 - (close.leading_zeros() / 16) as usize);
+        }
+        end -= 4;
+    }
+    tags[..end].iter().rposition(|&value| value ^ tag <= limit)
+}
+
+#[cfg_attr(
+    not(target_feature = "neon"),
+    allow(dead_code, reason = "only called where all CPUs have NEON")
+)]
+#[inline]
+pub(crate) fn combined_streaks(x: &[u32], y: &[u32]) -> Streaks {
+    // SAFETY: called in builds for CPUs that all have NEON only.
+    unsafe { combined_streaks_neon(x, y) }
+}
+
+#[target_feature(enable = "neon")]
+fn combined_streaks_neon(x: &[u32], y: &[u32]) -> Streaks {
+    let len = x.len().min(y.len());
+    let (x, y) = (&x[..len], &y[..len]);
+    let mut runs = RunCounter::default();
+    let mut last = vdupq_n_u32(0);
+    let (blocks_x, rest_x) = x.as_chunks::<64>();
+    let (blocks_y, rest_y) = y.as_chunks::<64>();
+    for (i, (x, y)) in blocks_x.iter().zip(blocks_y).enumerate() {
+        let (same, nonzero) = compare_sums(x, y, &mut last);
+        // The first one has none before it.
+        runs.add(if i == 0 { same & !1 } else { same }, nonzero);
+    }
+    if !rest_x.is_empty() {
+        let (mut x, mut y) = ([0; 64], [0; 64]);
+        x[..rest_x.len()].copy_from_slice(rest_x);
+        y[..rest_y.len()].copy_from_slice(rest_y);
+        let (same, nonzero) = compare_sums(&x, &y, &mut last);
+        let first = u64::from(blocks_x.is_empty());
+        let same = same & !first & ((1 << rest_x.len()) - 1);
+        runs.add(same, nonzero);
+    }
+    runs.add(0, 0);
+    let nonzeros = (runs.nonzeros + runs.long_nonzeros) as usize;
+    let zeros = len - nonzeros - runs.long_zeros as usize;
+    Streaks {
+        counts: runs.counts.map(|count| count as i32),
+        streaks: [
+            [zeros as i32, runs.long_zeros as i32],
+            [runs.nonzeros as i32, runs.long_nonzeros as i32],
+        ],
+    }
+}
+
+/// Which of 64 sums are the same as the one before them, and which are not
+/// zero. `last` has the last sums of the block before.
+#[inline]
+#[target_feature(enable = "neon")]
+fn compare_sums(x: &[u32; 64], y: &[u32; 64], last: &mut uint32x4_t) -> (u64, u64) {
+    let mut same = [vdupq_n_u8(0); 4];
+    let mut nonzero = [vdupq_n_u8(0); 4];
+    for i in 0..4 {
+        let x = x.as_chunks::<16>().0[i].as_chunks::<4>().0;
+        let y = y.as_chunks::<16>().0[i].as_chunks::<4>().0;
+        let a = vaddq_u32(load(&x[0]), load(&y[0]));
+        let b = vaddq_u32(load(&x[1]), load(&y[1]));
+        let c = vaddq_u32(load(&x[2]), load(&y[2]));
+        let d = vaddq_u32(load(&x[3]), load(&y[3]));
+        same[i] = narrow([
+            vceqq_u32(a, vextq_u32::<3>(*last, a)),
+            vceqq_u32(b, vextq_u32::<3>(a, b)),
+            vceqq_u32(c, vextq_u32::<3>(b, c)),
+            vceqq_u32(d, vextq_u32::<3>(c, d)),
+        ]);
+        nonzero[i] = narrow([
+            vtstq_u32(a, a),
+            vtstq_u32(b, b),
+            vtstq_u32(c, c),
+            vtstq_u32(d, d),
+        ]);
+        *last = d;
+    }
+    (to_bits(same), to_bits(nonzero))
+}
+
+/// Counts runs of the same value and the values in them, from bits that tell
+/// which values are the same as the one before them. The runs of more than three
+/// are the long ones.
+#[derive(Default)]
+struct RunCounter {
+    /// The last block, which is counted with the next one.
+    same: u64,
+    nonzero: u64,
+    /// Where four of the same value start, in the block before that, one place
+    /// on.
+    long: u64,
+    /// The number of long runs of zeros, and of others.
+    counts: [u32; 2],
+    long_zeros: u32,
+    nonzeros: u32,
+    long_nonzeros: u32,
+}
+
+impl RunCounter {
+    #[inline]
+    fn add(&mut self, next_same: u64, next_nonzero: u64) {
+        let same = self.same;
+        let at = |n: u32| same >> n | next_same << (64 - n);
+        let long = same & at(1) & at(2);
+        let next_long = next_same & next_same >> 1 & next_same >> 2;
+        // Each of those bits stands for the value before it, itself, and the two
+        // after it.
+        let in_long = (long >> 1 | next_long << 63)
+            | long
+            | (long << 1 | self.long >> 63)
+            | (long << 2 | self.long >> 62);
+        let first_of_long = !same & at(1) & at(2) & at(3);
+        self.counts[0] += (first_of_long & !self.nonzero).count_ones();
+        self.counts[1] += (first_of_long & self.nonzero).count_ones();
+        self.long_zeros += (in_long & !self.nonzero).count_ones();
+        self.long_nonzeros += (in_long & self.nonzero).count_ones();
+        self.nonzeros += (self.nonzero & !in_long).count_ones();
+        self.same = next_same;
+        self.nonzero = next_nonzero;
+        self.long = long;
+    }
+}
+
 fn collect_color_blue(
     argb: &[u32],
     stride: usize,

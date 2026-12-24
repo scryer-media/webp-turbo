@@ -299,6 +299,27 @@ fn counts_above_the_small_log_range_match_libwebp() {
 }
 
 #[test]
+fn large_images_match_libwebp_on_both_sides_of_each_window_size() {
+    // Over 65536 pixels, from where on the matches are found in buckets above
+    // quality 50.
+    for content in [Content::Photo, Content::Palette(2), Content::Translucent] {
+        let image = Image::new(content, 40, 1650);
+        for quality in [50.0, 51.0, 75.0, 76.0, 100.0] {
+            image.check(&lossless(1, quality));
+        }
+        image.check(&lossless(0, 100.0));
+    }
+}
+
+#[test]
+fn matches_across_segments_of_buckets_match_libwebp() {
+    // A segment has at least 1 << 18 pixels.
+    for content in [Content::Photo, Content::Palette(16)] {
+        Image::new(content, 60, 4500).check(&lossless(1, 60.0));
+    }
+}
+
+#[test]
 fn a_stream_is_a_file_without_its_headers() {
     let image = Image::new(Content::Translucent, 33, 21);
     let config = Config {

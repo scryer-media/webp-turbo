@@ -59,7 +59,7 @@ pub(super) const PREDICTORS_SUB: [super::PredictorSub; 16] = [
 const APPROX_LOG_WITH_CORRECTION_MAX: u32 = 65536;
 const APPROX_LOG_MAX: u32 = 4096;
 /// `1 / ln(2)` in fixed point.
-const LOG_2_RECIPROCAL_FIXED: u64 = 12_102_203;
+pub(super) const LOG_2_RECIPROCAL_FIXED: u64 = 12_102_203;
 const LOG_2_RECIPROCAL_FIXED_DOUBLE: f64 = 12_102_203.161_561_486;
 
 /// `a * b + 0.5`, rounded once or twice as the C compiler for this target
@@ -223,6 +223,19 @@ fn get_combined_entropy_unrefined(
     );
 }
 
+/// The runs of the sums of two populations, as
+/// [`get_combined_entropy_unrefined`] counts them.
+#[inline]
+#[cfg_attr(
+    all(target_arch = "aarch64", target_endian = "little", not(test)),
+    allow(dead_code, reason = "the twin of the NEON kernel")
+)]
+pub(crate) fn combined_streaks(x: &[u32], y: &[u32]) -> Streaks {
+    let mut stats = Streaks::default();
+    get_combined_entropy_unrefined(x, y, &mut BitEntropy::default(), &mut stats);
+    stats
+}
+
 //------------------------------------------------------------------------------
 // Colour transforms
 
@@ -300,6 +313,58 @@ pub(super) fn collect_color_blue(
 }
 
 //------------------------------------------------------------------------------
+
+/// The position from `min_position` on whose tag has the most bytes in common
+/// with `tag`, counted from the highest one on to the first that is different,
+/// and that number in the four highest bits. It is the largest such position,
+/// and zero if there is none.
+///
+/// There are as many positions as tags, and they are below `1 << 28`.
+#[inline]
+#[cfg_attr(
+    all(target_arch = "aarch64", target_endian = "little", not(test)),
+    allow(dead_code, reason = "the twin of the NEON kernel")
+)]
+pub(crate) fn closest_tag(tags: &[u32], positions: &[u32], tag: u32, min_position: u32) -> u32 {
+    let mut closest = 0;
+    for (&value, &position) in tags.iter().zip(positions) {
+        let difference = value ^ tag;
+        let equal = u32::from(difference <= 0xFF_FFFF)
+            + u32::from(difference <= 0xFFFF)
+            + u32::from(difference <= 0xFF)
+            + u32::from(difference == 0);
+        let value = equal << 28 | position;
+        closest = closest.max(if position < min_position { 0 } else { value });
+    }
+    closest
+}
+
+/// The index of the last value for which `value ^ tag` is not above `limit`.
+#[inline]
+#[cfg_attr(
+    all(target_arch = "aarch64", target_endian = "little", not(test)),
+    allow(dead_code, reason = "the twin of the NEON kernel")
+)]
+pub(crate) fn find_last_tag(tags: &[u32], tag: u32, limit: u32) -> Option<usize> {
+    let close = |&value: &u32| value ^ tag <= limit;
+    let (rest, blocks) = tags.as_rchunks::<16>();
+    for (i, block) in blocks.iter().enumerate().rev() {
+        if block.iter().fold(false, |any, value| any | close(value)) {
+            let last = block.iter().rposition(close)?;
+            return Some(rest.len() + 16 * i + last);
+        }
+    }
+    rest.iter().rposition(close)
+}
+
+/// Says that the value at an index is about to be read. The index may be past
+/// the end. This one does nothing.
+#[inline]
+#[cfg_attr(
+    all(target_arch = "aarch64", target_endian = "little", not(test)),
+    allow(dead_code, reason = "the twin of the NEON kernel")
+)]
+pub(crate) fn prefetch(_values: &[u32], _index: usize) {}
 
 pub(super) fn vector_mismatch(array1: &[u32], array2: &[u32]) -> usize {
     array1
