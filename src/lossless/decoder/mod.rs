@@ -6,10 +6,10 @@
 // the root of this crate.
 //
 // Changes from the original: translated to Rust; scaling and YUV output are left
-// out; failures are errors at the
-// point they are found instead of a status; groups of codes that the data is too
-// short for are refused before they are read; storage for the codes grows if it
-// has to; alpha comes out unfiltered; the pixels are decoded in a window
+// out; failures are errors at the point they are found instead of a status;
+// groups of codes that the data is too short for are refused before they are
+// read; storage for the codes grows if it has to; alpha comes out unfiltered; the
+// pixels are decoded in a window
 // sized by the longest distance that the image has a code for, not a whole
 // image, or right where the RGBA output goes; an image with only a palette is
 // decoded to indices at the end of the output, and those to RGB or RGBA; the
@@ -1428,6 +1428,17 @@ impl Run<'_, u32> {
     }
 }
 
+/// The part that is wanted of a copy that goes over the end of that, which has
+/// to end in the image.
+#[cold]
+#[inline(never)]
+const fn clip_copy(length: usize, wanted: usize, rest: usize) -> Result<usize, DecodingError> {
+    if rest < length {
+        return Err(DecodingError::BitStreamError);
+    }
+    Ok(wanted)
+}
+
 impl<P: Pixel> Run<'_, P> {
     /// Decodes literals, and what is between them. Gives the place after the
     /// last pixel, which is past the end of the run if a copy goes over it, and
@@ -1523,10 +1534,13 @@ impl<P: Pixel> Run<'_, P> {
             ahead.refill();
             let dist_code = get_copy_distance_ahead(dist_symbol, ahead);
             let dist = plane_code_to_distance(width, dist_code);
-            if pos < dist || image_end - pos < length {
+            if pos < dist {
                 return Err(DecodingError::BitStreamError);
             }
-            let length = length.min(end - pos);
+            let mut length = length;
+            if end - pos < length {
+                length = clip_copy(length, end - pos, image_end - pos)?;
+            }
             copy_block(data, pos, dist, length);
             pos += length;
         }
@@ -1874,8 +1888,8 @@ impl Progress {
 /// `process_rows` gets the number of the first of up to
 /// [`NUM_ARGB_CACHE_ROWS`] rows and their pixels, from the first row to the
 /// last. It may change them, and gets them once no copy can reach them if `keep`
-/// is [`Metadata::longest_distance`]. That needs room for the whole image. With 0 it gets them
-/// as soon as they are there.
+/// is [`Metadata::longest_distance`]. That needs room for the whole image. With 0
+/// it gets them as soon as they are there.
 fn decode_image_data<P: Pixel>(
     br: &mut BitReader<'_>,
     hdr: &mut Metadata,
