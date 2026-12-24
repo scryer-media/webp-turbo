@@ -227,18 +227,6 @@ fn dispatch_alpha_to_green(
     }
 }
 
-/// Packs 32 values of 32 bits, none of them over 0xff, to bytes.
-#[inline]
-#[target_feature(enable = "avx2")]
-fn pack_32([a, b, c, d]: [__m256i; 4]) -> __m256i {
-    let ab = _mm256_packs_epi32(a, b);
-    let cd = _mm256_packs_epi32(c, d);
-    // Packing works within each lane, which leaves the low halves of a, b, c
-    // and d in the low lane and the high halves in the high one, 4 bytes each.
-    let abcd = _mm256_packus_epi16(ab, cd);
-    _mm256_permutevar8x32_epi32(abcd, _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7))
-}
-
 /// Packs 8 values of 32 bits, none of them over 0xff, to the low 8 bytes.
 #[inline]
 #[target_feature(enable = "avx2")]

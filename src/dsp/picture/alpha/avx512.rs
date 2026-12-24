@@ -252,19 +252,6 @@ fn dispatch_alpha_to_green(
     }
 }
 
-/// Packs 64 values of 32 bits, none of them over 0xff, to bytes.
-#[inline]
-#[target_feature(enable = "avx512f,avx512bw")]
-fn pack_64([a, b, c, d]: [__m512i; 4]) -> __m512i {
-    let ab = _mm512_packs_epi32(a, b);
-    let cd = _mm512_packs_epi32(c, d);
-    // Packing works within each lane, which leaves in lane `i` the quarters
-    // `i` of a, b, c and d, 4 bytes each.
-    let abcd = _mm512_packus_epi16(ab, cd);
-    let order = _mm512_setr_epi32(0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15);
-    _mm512_permutexvar_epi32(order, abcd)
-}
-
 #[target_feature(enable = "avx512f,avx512bw")]
 fn extract_alpha(
     argb: &[u8],

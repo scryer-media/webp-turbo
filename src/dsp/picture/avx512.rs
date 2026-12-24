@@ -1,6 +1,7 @@
-//! 512-bit loads and stores the AVX-512 kernels share. Each takes a slice and
-//! an offset and checks the range before touching memory. The `first` forms
-//! touch only the first `n` elements, for the end of a row.
+//! What the AVX-512 kernels share: 512-bit loads and stores, and packing. A load or
+//! a store takes a slice and an offset and checks the range before touching
+//! memory. The `first` forms touch only the first `n` elements, for the end
+//! of a row.
 
 #[cfg(target_arch = "x86")]
 use std::arch::x86::*;
@@ -97,4 +98,17 @@ pub(super) fn store_first_u32(dst: &mut [u32], at: usize, n: usize, value: __m51
     let dst = &mut dst[at..at + n.min(16)];
     // SAFETY: as in `store_masked_u8`; the cast drops the bits past lane 15.
     unsafe { _mm512_mask_storeu_epi32(dst.as_mut_ptr().cast(), first(n) as __mmask16, value) }
+}
+
+/// Packs 64 values of 32 bits, none of them over 0xff, to bytes.
+#[inline]
+#[target_feature(enable = "avx512f,avx512bw")]
+pub(super) fn pack_64([a, b, c, d]: [__m512i; 4]) -> __m512i {
+    let ab = _mm512_packs_epi32(a, b);
+    let cd = _mm512_packs_epi32(c, d);
+    // Packing works within each lane, which leaves in lane `i` the quarters
+    // `i` of a, b, c and d, 4 bytes each.
+    let abcd = _mm512_packus_epi16(ab, cd);
+    let order = _mm512_setr_epi32(0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15);
+    _mm512_permutexvar_epi32(order, abcd)
 }
