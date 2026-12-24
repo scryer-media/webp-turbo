@@ -116,15 +116,15 @@ impl Gamma {
     #[inline]
     #[target_feature(enable = "neon")]
     fn new(gamma: &GammaTables) -> Self {
-        let excess = [0, 64, 128, 192].map(|at| {
+        let quarter = |at: usize| {
             let part = |i: usize| load_u8x16(&gamma.linear_excess, at + 16 * i);
             uint8x16x4_t(part(0), part(1), part(2), part(3))
-        });
+        };
         let pair = |table: &[u8; GAMMA_TAB_SIZE]| {
             uint8x16x2_t(load_u8x16(table, 0), load_u8x16(table, 16))
         };
         Gamma {
-            excess,
+            excess: [quarter(0), quarter(64), quarter(128), quarter(192)],
             start: pair(&gamma.gamma_start),
             step: pair(&gamma.gamma_step),
         }
@@ -192,26 +192,34 @@ fn accumulate_rgba(rows: [&[u8]; 2], channels: [usize; 4], gamma: &GammaTables, 
     let (steps, rest) = sums.as_chunks_mut::<32>();
     let done = steps.len();
     for (i, sums) in steps.iter_mut().enumerate() {
-        let rows = rows.map(|row| {
+        // No `map` of arrays: the closures would stay calls.
+        let load = |row: &[u8]| {
             let p = load_u8x16x4(row, 64 * i);
             let p = [p.0, p.1, p.2, p.3];
-            channels.map(|c| p[c % 4])
-        });
-        let alpha = rows.map(|[.., a]| [vmovl_u8(vget_low_u8(a)), vmovl_high_u8(a)]);
-        let total = vpadalq_u8(vpaddlq_u8(rows[0][3]), rows[1][3]);
+            let [r, g, b, a] = channels;
+            [p[r % 4], p[g % 4], p[b % 4], p[a % 4]]
+        };
+        let (row0, row1) = (load(rows[0]), load(rows[1]));
+        let widen = |a: uint8x16_t| [vmovl_u8(vget_low_u8(a)), vmovl_high_u8(a)];
+        let (alpha0, alpha1) = (widen(row0[3]), widen(row1[3]));
+        let total = vpadalq_u8(vpaddlq_u8(row0[3]), row1[3]);
         // This is INV_ALPHA: a quotient that is not whole is further below the
         // next whole number than the rounding to 24 bits can take it.
-        let inverse = [vmovl_u16(vget_low_u16(total)), vmovl_high_u16(total)].map(|total| {
+        let invert = |total: uint32x4_t| {
             let scale = vdupq_n_f32((1 << ALPHA_FIX) as f32);
             vcvtq_u32_f32(vdivq_f32(scale, vcvtq_f32_u32(total)))
-        });
+        };
+        let inverse = [
+            invert(vmovl_u16(vget_low_u16(total))),
+            invert(vmovl_high_u16(total)),
+        ];
         // Without a weight, and also where the division was by zero.
         let plain = vorrq_u16(vceqzq_u16(total), vceqq_u16(total, vdupq_n_u16(4 * 0xFF)));
         let channel = |c: usize| {
-            let linear = rows.map(|row| tables.to_linear(row[c]));
+            let linear = [tables.to_linear(row0[c]), tables.to_linear(row1[c])];
             let weighted = |half: usize| {
-                let [v0, v1] = linear.map(|row| row[half]);
-                let [a0, a1] = alpha.map(|row| row[half]);
+                let (v0, v1) = (linear[0][half], linear[1][half]);
+                let (a0, a1) = (alpha0[half], alpha1[half]);
                 let low = vmull_u16(vget_low_u16(v0), vget_low_u16(a0));
                 let low = vmlal_u16(low, vget_low_u16(v1), vget_low_u16(a1));
                 let high = vmlal_high_u16(vmull_high_u16(v0, a0), v1, a1);
