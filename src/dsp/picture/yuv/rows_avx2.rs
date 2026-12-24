@@ -8,6 +8,10 @@
 //! The lookups to linear light use shuffles and not gathers. A gather makes
 //! one load for each value, as scalar code does, while a lookup of 32 bytes
 //! in all sixteen parts of the table takes about 46 cheap instructions.
+//!
+//! Closures over registers are called directly and not given to `map` of an
+//! array: that is compiled without AVX2, so it cannot inline them, and every
+//! register then goes through memory.
 
 #[cfg(target_arch = "x86")]
 use std::arch::x86::*;
@@ -68,8 +72,11 @@ fn convert<const STEP: usize, const BGR: bool>(
         let rgb1 = planes::<STEP, BGR>(row1, STEP * at);
         store_u8x32(y0, at, luma(rgb0));
         store_u8x32(y1, at, luma(rgb1));
-        let sums = [0, 1, 2].map(|c| tables.sum_4(rgb0[c], rgb1[c]));
-        let uv = chroma(sums);
+        let uv = chroma([
+            tables.sum_4(rgb0[0], rgb1[0]),
+            tables.sum_4(rgb0[1], rgb1[1]),
+            tables.sum_4(rgb0[2], rgb1[2]),
+        ]);
         store_u8x16(u, at / 2, _mm256_castsi256_si128(uv));
         store_u8x16(v, at / 2, _mm256_extracti128_si256::<1>(uv));
         i += STEP_PIXELS;
@@ -89,16 +96,17 @@ fn planes<const STEP: usize, const BGR: bool>(row: &[u8], at: usize) -> [__m256i
     };
     let channels = if STEP == 3 {
         let parts = [part(0), part(1), part(2)];
-        THREE_BYTE_ORDER.map(|orders| {
-            let [a, b, c] = [0, 1, 2].map(|j| {
-                let order = _mm256_broadcastsi128_si256(load_u8x16(&orders[j], 0));
-                _mm256_shuffle_epi8(parts[j], order)
-            });
-            _mm256_or_si256(_mm256_or_si256(a, b), c)
-        })
+        [
+            gather(&parts, &THREE_BYTE_ORDER[0]),
+            gather(&parts, &THREE_BYTE_ORDER[1]),
+            gather(&parts, &THREE_BYTE_ORDER[2]),
+        ]
     } else {
         let order = _mm256_broadcastsi128_si256(load_u8x16(&FOUR_BYTE_ORDER, 0));
-        let [a, b, c, d] = [0, 1, 2, 3].map(|j| _mm256_shuffle_epi8(part(j), order));
+        let a = _mm256_shuffle_epi8(part(0), order);
+        let b = _mm256_shuffle_epi8(part(1), order);
+        let c = _mm256_shuffle_epi8(part(2), order);
+        let d = _mm256_shuffle_epi8(part(3), order);
         let ab = _mm256_unpacklo_epi32(a, b); // c0 of a and b, c1 of a and b
         let cd = _mm256_unpacklo_epi32(c, d);
         [
@@ -109,6 +117,17 @@ fn planes<const STEP: usize, const BGR: bool>(row: &[u8], at: usize) -> [__m256i
     };
     let [c0, c1, c2] = channels;
     if BGR { [c2, c1, c0] } else { [c0, c1, c2] }
+}
+
+/// A channel of 16 packed 3-byte pixels in each lane.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn gather(parts: &[__m256i; 3], orders: &[[u8; 16]; 3]) -> __m256i {
+    let order = |j: usize| _mm256_broadcastsi128_si256(load_u8x16(&orders[j], 0));
+    let a = _mm256_shuffle_epi8(parts[0], order(0));
+    let b = _mm256_shuffle_epi8(parts[1], order(1));
+    let c = _mm256_shuffle_epi8(parts[2], order(2));
+    _mm256_or_si256(_mm256_or_si256(a, b), c)
 }
 
 /// An index for which a shuffle gives zero.
@@ -144,18 +163,18 @@ fn luma([r, g, b]: [__m256i; 3]) -> __m256i {
     let zero = _mm256_setzero_si256();
     let rb = [_mm256_unpacklo_epi8(r, b), _mm256_unpackhi_epi8(r, b)];
     let gg = [_mm256_unpacklo_epi8(g, g), _mm256_unpackhi_epi8(g, g)];
-    let [lo, hi] = [0, 1].map(|j| {
+    let half = |rb: __m256i, gg: __m256i| {
         let first = luma_8::<false>(
-            _mm256_unpacklo_epi8(rb[j], zero),
-            _mm256_unpacklo_epi8(gg[j], zero),
+            _mm256_unpacklo_epi8(rb, zero),
+            _mm256_unpacklo_epi8(gg, zero),
         );
         let second = luma_8::<false>(
-            _mm256_unpackhi_epi8(rb[j], zero),
-            _mm256_unpackhi_epi8(gg[j], zero),
+            _mm256_unpackhi_epi8(rb, zero),
+            _mm256_unpackhi_epi8(gg, zero),
         );
         _mm256_packs_epi32(first, second)
-    });
-    _mm256_packus_epi16(lo, hi)
+    };
+    _mm256_packus_epi16(half(rb[0], gg[0]), half(rb[1], gg[1]))
 }
 
 /// The chroma of 16 samples given as sums of four values, 8 in each lane: U
@@ -166,16 +185,19 @@ fn chroma([r, g, b]: [__m256i; 3]) -> __m256i {
     let rg = [_mm256_unpacklo_epi16(r, g), _mm256_unpackhi_epi16(r, g)];
     let gb = [_mm256_unpacklo_epi16(g, b), _mm256_unpackhi_epi16(g, b)];
     let rounder = _mm256_set1_epi32(UV_ROUNDER);
-    let [u, v] = [U_FACTORS, V_FACTORS].map(|[rg_factors, gb_factors]| {
-        let [lo, hi] = [0, 1].map(|j| {
+    let plane = |[rg_factors, gb_factors]: [[i16; 2]; 2]| {
+        let rg_factors = _mm256_set1_epi32(pair(rg_factors));
+        let gb_factors = _mm256_set1_epi32(pair(gb_factors));
+        let half = |rg: __m256i, gb: __m256i| {
             let sum = _mm256_add_epi32(
-                _mm256_madd_epi16(rg[j], _mm256_set1_epi32(pair(rg_factors))),
-                _mm256_madd_epi16(gb[j], _mm256_set1_epi32(pair(gb_factors))),
+                _mm256_madd_epi16(rg, rg_factors),
+                _mm256_madd_epi16(gb, gb_factors),
             );
             _mm256_srai_epi32::<18>(_mm256_add_epi32(sum, rounder))
-        });
-        _mm256_packs_epi32(lo, hi)
-    });
+        };
+        _mm256_packs_epi32(half(rg[0], gb[0]), half(rg[1], gb[1]))
+    };
+    let (u, v) = (plane(U_FACTORS), plane(V_FACTORS));
     // Each lane now gets 8 bytes of U and 8 of V.
     _mm256_permute4x64_epi64::<0b11_01_10_00>(_mm256_packus_epi16(u, v))
 }
@@ -267,12 +289,13 @@ impl Tables {
         // subtraction.
         let index = _mm256_or_si256(_mm256_srli_epi16::<9>(linear), _mm256_set1_epi16(i16::MIN));
         let second = _mm256_subs_epi8(index, _mm256_set1_epi8(16));
-        let [start, step] = [self.start, self.step].map(|[first, change]| {
+        let look_up = |[first, change]: [__m256i; 2]| {
             _mm256_xor_si256(
                 _mm256_shuffle_epi8(first, index),
                 _mm256_shuffle_epi8(change, second),
             )
-        });
+        };
+        let (start, step) = (look_up(self.start), look_up(self.step));
         let x = _mm256_and_si256(linear, _mm256_set1_epi16(0x1FF));
         // The product of a step and `x` is far under 65536.
         let scaled = _mm256_add_epi16(_mm256_mullo_epi16(step, x), _mm256_set1_epi16(64));
