@@ -134,6 +134,24 @@ fn vector_mismatch_neon(array1: &[u32], array2: &[u32]) -> usize {
     allow(dead_code, reason = "only called where all CPUs have NEON")
 )]
 #[inline]
+pub(crate) fn prefetch(values: &[u32], index: usize) {
+    let address = values.as_ptr().wrapping_add(index);
+    // SAFETY: the instruction is a hint, which any address may be given to. It
+    // changes neither memory nor registers.
+    unsafe {
+        std::arch::asm!(
+            "prfm pldl1keep, [{address}]",
+            address = in(reg) address,
+            options(nostack, preserves_flags, readonly),
+        );
+    }
+}
+
+#[cfg_attr(
+    not(target_feature = "neon"),
+    allow(dead_code, reason = "only called where all CPUs have NEON")
+)]
+#[inline]
 pub(crate) fn closest_tag(tags: &[u32], positions: &[u32], tag: u32, min_position: u32) -> u32 {
     // SAFETY: called in builds for CPUs that all have NEON only.
     unsafe { closest_tag_neon(tags, positions, tag, min_position) }

@@ -23,7 +23,9 @@ use super::{
     try_vec,
 };
 use crate::{
-    dsp::lossless_enc::{closest_tag, find_last_tag, prefix_encode_bits, vector_mismatch},
+    dsp::lossless_enc::{
+        closest_tag, find_last_tag, prefetch, prefix_encode_bits, vector_mismatch,
+    },
     enc::EncodeError,
 };
 
@@ -661,6 +663,31 @@ impl Finder for Buckets {
     fn reach(&mut self, argb: &[u32], chain: &mut [u32], position: usize) {
         if position < self.current.start {
             self.advance(argb, chain);
+        }
+        // What the search will read for the positions that follow, first that in
+        // this segment, and once that is there, that in the one before.
+        let place = |ahead: usize| {
+            let position = position.saturating_sub(ahead);
+            let place = chain.get(position)?;
+            (position >= self.current.start).then(|| unpack_place(*place))
+        };
+        if let Some((index, rank)) = place(32) {
+            for first in [index, index.saturating_sub(rank.min(64) + 1)] {
+                prefetch(&self.current.tags, first);
+                prefetch(&self.current.positions, first);
+            }
+        }
+        if let Some((index, rank)) = place(16)
+            && index != 0
+            && rank < 64
+        {
+            let header = index - rank - 1;
+            let len = self.current.positions[header];
+            let last = (self.current.tags[header] + len) as usize;
+            for last in [last, last.saturating_sub(24)] {
+                prefetch(&self.before.tags, last);
+                prefetch(&self.before.positions, last);
+            }
         }
     }
 }

@@ -357,6 +357,15 @@ pub(crate) fn find_last_tag(tags: &[u32], tag: u32, limit: u32) -> Option<usize>
     rest.iter().rposition(close)
 }
 
+/// Says that the value at an index is about to be read. The index may be past
+/// the end. This one does nothing.
+#[inline]
+#[cfg_attr(
+    all(target_arch = "aarch64", target_endian = "little", not(test)),
+    allow(dead_code, reason = "the twin of the NEON kernel")
+)]
+pub(crate) fn prefetch(_values: &[u32], _index: usize) {}
+
 pub(super) fn vector_mismatch(array1: &[u32], array2: &[u32]) -> usize {
     array1
         .iter()
