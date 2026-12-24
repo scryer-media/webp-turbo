@@ -355,7 +355,9 @@ fn nonzero_mask(counts: &[u32; 32]) -> u32 {
     // back in order.
     let order = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
     let ordered = _mm256_permutevar8x32_epi32(packed, order);
-    _mm256_movemask_epi8(_mm256_cmpgt_epi8(ordered, _mm256_setzero_si256())) as u32
+    // Saturated, a count that is not zero stays so. One of 1 << 31 or more
+    // turns negative, so compare with zero for equality.
+    !(_mm256_movemask_epi8(_mm256_cmpeq_epi8(ordered, _mm256_setzero_si256())) as u32)
 }
 
 #[target_feature(enable = "avx2")]

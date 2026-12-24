@@ -373,7 +373,9 @@ fn nonzero_mask(counts: &[u32; 16]) -> u32 {
     let lo = _mm_packs_epi32(load(&counts[0]), load(&counts[1]));
     let hi = _mm_packs_epi32(load(&counts[2]), load(&counts[3]));
     let packed = _mm_packs_epi16(lo, hi);
-    _mm_movemask_epi8(_mm_cmpgt_epi8(packed, _mm_setzero_si128())) as u32
+    // Saturated, a count that is not zero stays so. One of 1 << 31 or more
+    // turns negative, so compare with zero for equality.
+    !(_mm_movemask_epi8(_mm_cmpeq_epi8(packed, _mm_setzero_si128())) as u32) & 0xFFFF
 }
 
 #[target_feature(enable = "sse2")]
