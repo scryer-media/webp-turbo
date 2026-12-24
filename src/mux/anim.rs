@@ -6,10 +6,12 @@
 // the root of this crate.
 //
 // Changes from the original: translated to Rust; the still encoder is a
-// parameter; a frame's rectangle is moved together or copied out for the
-// encoder, where the original encodes a view of the canvas, and the change the
-// encoder makes to the canvas through that view is made here; the previous
-// canvas with its frame disposed of is not a third canvas, as the two take
+// parameter; there is no copy of the current canvas for changes that help it
+// compress: each candidate gets a copy of its rectangle, which the encoder can
+// free once it has converted it, or the canvas itself if it changes nothing;
+// the change that the encoder makes to the original's copy is made here, in a
+// copy that only exists once it makes a difference; the previous canvas with
+// its frame disposed of is not a canvas of its own either, as the two take
 // turns in one; what changed is looked for by row, several pixels at a time;
 // errors are values where the original formats a string, and there are no
 // warnings to print; assembling consumes the encoder; cached frames are in a
@@ -26,7 +28,7 @@ use super::internal::{MAX_DURATION, MAX_IMAGE_AREA};
 use super::{AnimParams, Blend, Dispose, Frame, Mux, MuxError};
 use crate::decoder::WebPDecoder;
 use crate::enc::picture::replace_transparent_pixels;
-use crate::enc::{Config, EncodeError, Picture};
+use crate::enc::{self, Config, EncodeError, Picture};
 use crate::encoder::EncodingError;
 
 /// How an animation is encoded: libwebp's `WebPAnimEncoderOptions`.
@@ -244,8 +246,10 @@ const TRANSPARENT_COLOR: u32 = 0;
 /// Builds an animation from full-canvas pictures: `WebPAnimEncoder`.
 ///
 /// `E` encodes one still picture, always given as ARGB, and returns the
-/// complete WebP file. It is called with several settings and rectangles for
-/// each frame, and the smallest result is kept.
+/// complete WebP file, like [`encode_still`]. A picture that is given away is
+/// not needed again, so that its memory can go early. `E` is called with
+/// several settings and rectangles for each frame, and the smallest result is
+/// kept.
 pub(crate) struct AnimEncoder<E> {
     encode: E,
     options: AnimEncoderOptions,
@@ -256,10 +260,10 @@ pub(crate) struct AnimEncoder<E> {
     /// The same with lossy and lossless exchanged.
     last_config_reversed: Config,
 
-    /// The current canvas, with changes that help it compress.
-    curr_canvas_copy: Picture,
-    /// Whether the copy has changes that the next candidate must not see.
-    curr_canvas_copy_modified: bool,
+    /// The current canvas once lossless encoding has made transparent pixels
+    /// of it black, if that changed any: the next candidate is made from this,
+    /// unless the last one was made with changes of its own.
+    cleared_canvas: Option<Picture>,
     /// The previous canvas. While a frame is tried on top of the canvas after
     /// the previous frame is disposed of, it is that one. Before the first
     /// frame it is a single transparent row, with a stride of 0.
@@ -293,7 +297,7 @@ pub(crate) struct AnimEncoder<E> {
 
 impl<E> AnimEncoder<E>
 where
-    E: FnMut(&Config, &Picture) -> Result<Vec<u8>, EncodeError>,
+    E: FnMut(&Config, Cow<'_, Picture>) -> Result<Vec<u8>, EncodeError>,
 {
     /// Starts an animation on a canvas of this size: `WebPAnimEncoderNew`.
     pub(crate) fn new(
@@ -303,28 +307,27 @@ where
         encode: E,
     ) -> Result<Self, AnimEncodeError> {
         let area = (width as u64).checked_mul(height as u64);
-        let len = match (area, width.checked_mul(height)) {
-            (Some(area), Some(len)) if area != 0 && area < MAX_IMAGE_AREA => len,
-            _ => return Err(AnimEncodeError::BadCanvas),
-        };
+        if area.is_none_or(|area| area == 0 || area >= MAX_IMAGE_AREA)
+            || width.checked_mul(height).is_none()
+        {
+            return Err(AnimEncodeError::BadCanvas);
+        }
         let options = options.sanitized();
-        let canvas = |len, argb_stride| Picture {
-            use_argb: true,
-            width,
-            height,
-            argb: vec![TRANSPARENT_COLOR; len],
-            argb_stride,
-            ..Picture::default()
-        };
         Ok(AnimEncoder {
             encode,
             options,
             prev_rect: Rect::default(),
             last_config: Config::default(),
             last_config_reversed: Config::default(),
-            curr_canvas_copy: canvas(len, width),
-            curr_canvas_copy_modified: true,
-            prev_canvas: canvas(width, 0),
+            cleared_canvas: None,
+            prev_canvas: Picture {
+                use_argb: true,
+                width,
+                height,
+                argb: vec![TRANSPARENT_COLOR; width],
+                argb_stride: 0,
+                ..Picture::default()
+            },
             encoded_frames: VecDeque::new(),
             // One more than the frames between key frames, for the previous
             // frame, and room for at least two.
@@ -358,9 +361,7 @@ where
     ) -> Result<(), AnimEncodeError> {
         self.advance(timestamp)?;
 
-        if (picture.width, picture.height)
-            != (self.curr_canvas_copy.width, self.curr_canvas_copy.height)
-        {
+        if (picture.width, picture.height) != (self.prev_canvas.width, self.prev_canvas.height) {
             return Err(AnimEncodeError::BadPicture);
         }
         let converted;
@@ -390,9 +391,8 @@ where
             },
         };
 
-        self.copy_current_canvas(picture);
         let result = self.cache_frame(picture, &config);
-        self.curr_canvas_copy_modified = true;
+        self.cleared_canvas = None;
         result?;
         self.flush_frames()?;
         self.prev_timestamp = timestamp;
@@ -444,12 +444,9 @@ where
         self.mux.set_animation_params(self.options.params);
         // Writing the file takes as much memory again as the frames do.
         self.prev_canvas = Picture::default();
-        if self.out_frame_count != 1 {
-            self.curr_canvas_copy = Picture::default();
-        }
         let file = self.mux.assemble()?;
         if self.out_frame_count == 1 {
-            return self.optimize_single_frame(file);
+            return self.optimize_single_frame(file, (width, height));
         }
         Ok(file)
     }
@@ -474,17 +471,10 @@ where
         Ok(())
     }
 
-    /// `CopyCurrentCanvas`.
-    fn copy_current_canvas(&mut self, picture: &Picture) {
-        if self.curr_canvas_copy_modified {
-            copy_pixels(picture, &mut self.curr_canvas_copy);
-            self.curr_canvas_copy_modified = false;
-        }
-    }
-
-    /// `EncodeCandidate`: encodes a rectangle of the canvas copy.
+    /// `EncodeCandidate`: encodes the pixels of a rectangle of the canvas.
     fn encode_candidate(
         &mut self,
+        pixels: Cow<'_, Picture>,
         rect: Rect,
         config: &Config,
         use_blending: bool,
@@ -501,34 +491,8 @@ where
         } else {
             config
         };
-
-        // The original marks the copy as modified by every lossy encoding.
-        self.curr_canvas_copy_modified |= !config.lossless;
-        let bitstream = if self.curr_canvas_copy_modified {
-            // The next candidate gets a new copy, so this one can be broken up.
-            let pixels = std::mem::take(&mut self.curr_canvas_copy.argb);
-            let len = pixels.len();
-            let mut picture = take_rect(pixels, self.curr_canvas_copy.argb_stride, &rect);
-            let result = (self.encode)(config, &picture);
-            picture.argb.resize(len, TRANSPARENT_COLOR);
-            self.curr_canvas_copy.argb = picture.argb;
-            result?
-        } else {
-            let copy = &self.curr_canvas_copy;
-            let bitstream = if rect == Rect::of(copy) {
-                (self.encode)(config, copy)?
-            } else {
-                (self.encode)(config, &copy_rect(copy, &rect))?
-            };
-            if !config.exact {
-                // The lossless encoder does this to its input.
-                let pixels = rows_mut(&mut self.curr_canvas_copy, &rect);
-                replace_transparent_pixels(pixels, TRANSPARENT_COLOR);
-            }
-            bitstream
-        };
         Ok(Candidate {
-            bitstream,
+            bitstream: (self.encode)(config, pixels)?,
             rect,
             blend: if use_blending {
                 Blend::Over
@@ -557,7 +521,9 @@ where
         const MIN_COLORS_LOSSY: usize = 31;
         const MAX_COLORS_LOSSLESS: usize = 194;
 
-        self.copy_current_canvas(picture);
+        let mut cleared = self.cleared_canvas.take();
+        let curr = cleared.as_ref().unwrap_or(picture);
+        let prev = &self.prev_canvas;
         let index = match dispose {
             Dispose::None => 0,
             Dispose::Background => 1,
@@ -567,7 +533,7 @@ where
         } else if self.options.minimize_size {
             (true, true)
         } else {
-            let num_colors = count_colors(&self.curr_canvas_copy, &rects.lossless);
+            let num_colors = count_colors(curr, &rects.lossless);
             (
                 num_colors < MAX_COLORS_LOSSLESS,
                 num_colors >= MIN_COLORS_LOSSY,
@@ -575,8 +541,7 @@ where
         };
 
         let max_diff = quality_to_max_diff(config_lossy.quality);
-        // Both before the lossless encoder changes the copy.
-        let (prev, curr) = (&self.prev_canvas, &self.curr_canvas_copy);
+        // Both before transparent pixels are cleared.
         let use_blending_ll = evaluate_ll
             && !is_key_frame
             && is_blending_possible(prev, curr, &rects.lossless, |a, b| a == b);
@@ -587,30 +552,42 @@ where
             });
 
         if evaluate_ll {
-            self.copy_current_canvas(picture);
-            if use_blending_ll {
-                self.curr_canvas_copy_modified = increase_transparency(
-                    &self.prev_canvas,
-                    &rects.lossless,
-                    &mut self.curr_canvas_copy,
-                );
-            }
+            let rect = rects.lossless;
+            let mut changed = false;
+            let pixels = if use_blending_ll {
+                let mut pixels = copy_rect(curr, &rect)?;
+                changed = increase_transparency(prev, &rect, &mut pixels);
+                Cow::Owned(pixels)
+            } else if rect == Rect::of(curr) && curr.argb_stride == curr.width {
+                Cow::Borrowed(curr)
+            } else {
+                Cow::Owned(copy_rect(curr, &rect)?)
+            };
             candidates[index] =
-                Some(self.encode_candidate(rects.lossless, config_ll, use_blending_ll)?);
+                Some(self.encode_candidate(pixels, rect, config_ll, use_blending_ll)?);
+            if changed {
+                cleared = None;
+            } else if !config_ll.exact && has_colored_transparency(curr, &rect) {
+                let mut canvas = match cleared {
+                    Some(canvas) => canvas,
+                    None => copy_rect(picture, &Rect::of(picture))?,
+                };
+                replace_transparent_pixels(rows_mut(&mut canvas, &rect), TRANSPARENT_COLOR);
+                cleared = Some(canvas);
+            }
         }
         if evaluate_lossy {
-            self.copy_current_canvas(picture);
+            let rect = rects.lossy;
+            let mut pixels = copy_rect(cleared.as_ref().unwrap_or(picture), &rect)?;
+            cleared = None;
             if use_blending_lossy {
-                self.curr_canvas_copy_modified = flatten_similar_blocks(
-                    &self.prev_canvas,
-                    &rects.lossy,
-                    &mut self.curr_canvas_copy,
-                    max_diff,
-                );
+                flatten_similar_blocks(&self.prev_canvas, &rect, &mut pixels, max_diff);
             }
+            let pixels = Cow::Owned(pixels);
             candidates[2 + index] =
-                Some(self.encode_candidate(rects.lossy, config_lossy, use_blending_lossy)?);
+                Some(self.encode_candidate(pixels, rect, config_lossy, use_blending_lossy)?);
         }
+        self.cleared_canvas = cleared;
         Ok(())
     }
 
@@ -749,7 +726,7 @@ where
         // written even when it is empty.
         let none_rects = get_sub_rects(
             &self.prev_canvas,
-            &self.curr_canvas_copy,
+            picture,
             is_key_frame,
             is_first_frame,
             !is_first_frame,
@@ -773,7 +750,7 @@ where
             // so an empty rectangle does not mean the frame can be skipped.
             let bg_rects = get_sub_rects(
                 &self.prev_canvas,
-                &self.curr_canvas_copy,
+                picture,
                 is_key_frame,
                 is_first_frame,
                 false,
@@ -884,7 +861,7 @@ where
 
         self.encoded_frames.push_back(encoded_frame);
         if self.is_first_frame {
-            self.prev_canvas = copy_rect(picture, &Rect::of(picture));
+            self.prev_canvas = copy_rect(picture, &Rect::of(picture))?;
         } else {
             copy_pixels(picture, &mut self.prev_canvas);
         }
@@ -914,13 +891,17 @@ where
 
     /// `OptimizeSingleFrame`: when the only frame does not cover the canvas,
     /// encodes the whole canvas as a still image and keeps the smaller file.
-    fn optimize_single_frame(mut self, file: Vec<u8>) -> Result<Vec<u8>, AnimEncodeError> {
+    fn optimize_single_frame(
+        mut self,
+        file: Vec<u8>,
+        canvas_size: (usize, usize),
+    ) -> Result<Vec<u8>, AnimEncodeError> {
         let mut mux = Mux::read(&file)?;
         if mux.num_frames() == 0 {
             return Ok(file);
         }
         let frame = mux.frame(0)?;
-        let full_image = self.frame_to_full_canvas(&frame)?;
+        let full_image = self.frame_to_full_canvas(&frame, canvas_size)?;
         mux.set_image(full_image)?;
         let still = mux.assemble()?;
         Ok(if still.len() < file.len() {
@@ -931,22 +912,37 @@ where
     }
 
     /// `FrameToFullCanvas`.
-    fn frame_to_full_canvas(&mut self, frame: &Frame<'_>) -> Result<Vec<u8>, AnimEncodeError> {
-        let mut canvas = std::mem::take(&mut self.curr_canvas_copy);
-        decode_frame_onto_canvas(frame, &mut canvas).ok_or(AnimEncodeError::Decode)?;
-        let first = (self.encode)(&self.last_config, &canvas)?;
+    fn frame_to_full_canvas(
+        &mut self,
+        frame: &Frame<'_>,
+        (width, height): (usize, usize),
+    ) -> Result<Vec<u8>, AnimEncodeError> {
+        let mut canvas =
+            decode_frame_onto_canvas(frame, width, height).ok_or(AnimEncodeError::Decode)?;
         if !self.options.allow_mixed {
-            return Ok(first);
+            return Ok((self.encode)(&self.last_config, Cow::Owned(canvas))?);
         }
+        let first = (self.encode)(&self.last_config, Cow::Borrowed(&canvas))?;
         if self.last_config.lossless && !self.last_config.exact {
             canvas.replace_transparent_pixels(TRANSPARENT_COLOR);
         }
-        let second = (self.encode)(&self.last_config_reversed, &canvas)?;
+        let second = (self.encode)(&self.last_config_reversed, Cow::Owned(canvas))?;
         Ok(if second.len() < first.len() {
             second
         } else {
             first
         })
+    }
+}
+
+/// The still encoder of an [`AnimEncoder`].
+pub(crate) fn encode_still(
+    config: &Config,
+    picture: Cow<'_, Picture>,
+) -> Result<Vec<u8>, EncodeError> {
+    match picture {
+        Cow::Borrowed(picture) => enc::encode(config, picture),
+        Cow::Owned(picture) => enc::encode_owned(config, picture),
     }
 }
 
@@ -979,38 +975,30 @@ fn copy_pixels(src: &Picture, dst: &mut Picture) {
 }
 
 /// `WebPPictureView`, as a copy.
-fn copy_rect(picture: &Picture, rect: &Rect) -> Picture {
-    let mut argb = Vec::with_capacity(rect.width * rect.height);
+fn copy_rect(picture: &Picture, rect: &Rect) -> Result<Picture, EncodeError> {
+    let mut argb = Vec::new();
+    argb.try_reserve_exact(rect.width * rect.height)
+        .map_err(|_| EncodeError::OutOfMemory)?;
     for row in rows(picture, rect) {
         argb.extend_from_slice(row);
     }
-    rect_picture(argb, rect)
-}
-
-/// The same, made out of the picture's own pixels, in rows of `stride`.
-fn take_rect(mut argb: Vec<u32>, stride: usize, rect: &Rect) -> Picture {
-    for row in 0..rect.height {
-        // Never to further on than where it comes from.
-        let start = (rect.y + row) * stride + rect.x;
-        let to = row * rect.width;
-        if start != to {
-            argb.copy_within(start..start + rect.width, to);
-        }
-    }
-    argb.truncate(rect.width * rect.height);
-    rect_picture(argb, rect)
-}
-
-/// A picture of the size of `rect`.
-fn rect_picture(argb: Vec<u32>, rect: &Rect) -> Picture {
-    Picture {
+    Ok(Picture {
         use_argb: true,
         width: rect.width,
         height: rect.height,
         argb,
         argb_stride: rect.width,
         ..Picture::default()
-    }
+    })
+}
+
+/// Whether making the transparent pixels of a rectangle black changes any.
+fn has_colored_transparency(picture: &Picture, rect: &Rect) -> bool {
+    let is_colored = |pixel: u32| (pixel >> 24 == 0) & (pixel != TRANSPARENT_COLOR);
+    rows(picture, rect).any(|row| {
+        let any = |any, &pixel| any | is_colored(pixel);
+        row.iter().fold(false, any)
+    })
 }
 
 /// Exchanges the pixels of `rect` with others. Those are transparent to start
@@ -1295,11 +1283,11 @@ fn is_blending_possible(
     rows.all(|(src, dst)| row_is_same(src, dst, is_reached))
 }
 
-/// `IncreaseTransparency`: makes the pixels of `dst` that are already in
-/// `src` transparent. True when any changed.
+/// `IncreaseTransparency`: makes the pixels of `dst`, which is only the
+/// rectangle, that are already in `src` transparent. True when any changed.
 fn increase_transparency(src: &Picture, rect: &Rect, dst: &mut Picture) -> bool {
     let mut changed = 0;
-    for (src, dst) in rows(src, rect).zip(rows_mut(dst, rect)) {
+    for (src, dst) in rows(src, rect).zip(rows_mut(dst, &Rect::of(dst))) {
         for (&src, dst) in src.iter().zip(dst) {
             let new = if src == *dst { TRANSPARENT_COLOR } else { *dst };
             changed |= new ^ *dst;
@@ -1309,18 +1297,12 @@ fn increase_transparency(src: &Picture, rect: &Rect, dst: &mut Picture) -> bool 
     changed != 0
 }
 
-/// `FlattenSimilarBlocks`: gives each 8x8 block of `dst` that is close to
-/// `src` one transparent colour, its average, which compresses well when
-/// lossy. True when any changed.
-fn flatten_similar_blocks(
-    src: &Picture,
-    rect: &Rect,
-    dst: &mut Picture,
-    max_allowed_diff: u32,
-) -> bool {
+/// `FlattenSimilarBlocks`: gives each 8x8 block of `dst`, which is only the
+/// rectangle, that is close to `src` one transparent colour, its average,
+/// which compresses well when lossy. The blocks are those of the canvas.
+fn flatten_similar_blocks(src: &Picture, rect: &Rect, dst: &mut Picture, max_allowed_diff: u32) {
     const BLOCK_SIZE: usize = 8;
     const MASK: usize = !(BLOCK_SIZE - 1);
-    let mut modified = false;
     let (x_start, x_end) = ((rect.x + BLOCK_SIZE) & MASK, (rect.x + rect.width) & MASK);
     let (y_start, y_end) = ((rect.y + BLOCK_SIZE) & MASK, (rect.y + rect.height) & MASK);
     for y in (y_start..y_end).step_by(BLOCK_SIZE) {
@@ -1331,36 +1313,48 @@ fn flatten_similar_blocks(
                 width: BLOCK_SIZE,
                 height: BLOCK_SIZE,
             };
+            let block_in_rect = Rect {
+                x: x - rect.x,
+                y: y - rect.y,
+                ..block
+            };
             let mut sum = [0u32; 3];
-            let similar = rows(src, &block).zip(rows(dst, &block)).all(|(src, dst)| {
-                let (Some(src), Some(dst)) = (src.first_chunk(), dst.first_chunk()) else {
-                    return false;
-                };
-                for &pixel in src {
-                    for (sum, shift) in sum.iter_mut().zip([0, 8, 16]) {
-                        *sum += (pixel >> shift) & 0xff;
+            let similar = rows(src, &block)
+                .zip(rows(dst, &block_in_rect))
+                .all(|(src, dst)| {
+                    let (Some(src), Some(dst)) = (src.first_chunk(), dst.first_chunk()) else {
+                        return false;
+                    };
+                    for &pixel in src {
+                        for (sum, shift) in sum.iter_mut().zip([0, 8, 16]) {
+                            *sum += (pixel >> shift) & 0xff;
+                        }
                     }
-                }
-                all_same::<BLOCK_SIZE>(src, dst, |src, dst| {
-                    (src >> 24 == 0xff) & pixels_are_similar(src, dst, max_allowed_diff)
-                })
-            });
+                    all_same::<BLOCK_SIZE>(src, dst, |src, dst| {
+                        (src >> 24 == 0xff) & pixels_are_similar(src, dst, max_allowed_diff)
+                    })
+                });
             if similar {
                 let [b, g, r] = sum.map(|sum| sum / (BLOCK_SIZE * BLOCK_SIZE) as u32);
-                for row in rows_mut(dst, &block) {
+                for row in rows_mut(dst, &block_in_rect) {
                     row.fill(r << 16 | g << 8 | b);
                 }
-                modified = true;
             }
         }
     }
-    modified
 }
 
 /// `DecodeFrameOntoCanvas`: a frame's pixels in place on a transparent
 /// canvas.
-fn decode_frame_onto_canvas(frame: &Frame<'_>, canvas: &mut Picture) -> Option<()> {
-    canvas.argb.fill(TRANSPARENT_COLOR);
+fn decode_frame_onto_canvas(frame: &Frame<'_>, width: usize, height: usize) -> Option<Picture> {
+    let mut canvas = Picture {
+        use_argb: true,
+        width,
+        height,
+        argb: vec![TRANSPARENT_COLOR; width * height],
+        argb_stride: width,
+        ..Picture::default()
+    };
     let mut decoder = WebPDecoder::new(Cursor::new(&*frame.bitstream)).ok()?;
     let (width, height) = decoder.dimensions();
     let rect = Rect {
@@ -1378,13 +1372,13 @@ fn decode_frame_onto_canvas(frame: &Frame<'_>, canvas: &mut Picture) -> Option<(
     let mut pixels = vec![0; decoder.output_buffer_size()?];
     decoder.read_image(&mut pixels).ok()?;
     let channels = if decoder.has_alpha() { 4 } else { 3 };
-    for (dst, src) in rows_mut(canvas, &rect).zip(pixels.chunks_exact(rect.width * channels)) {
+    for (dst, src) in rows_mut(&mut canvas, &rect).zip(pixels.chunks_exact(rect.width * channels)) {
         for (dst, src) in dst.iter_mut().zip(src.chunks_exact(channels)) {
             let alpha = src.get(3).copied().unwrap_or(0xff);
             *dst = u32::from_be_bytes([alpha, src[0], src[1], src[2]]);
         }
     }
-    Some(())
+    Some(canvas)
 }
 
 #[cfg(test)]
@@ -1392,13 +1386,14 @@ mod rect_tests {
     use super::*;
 
     fn picture(width: usize, height: usize, argb: Vec<u32>) -> Picture {
-        let all = Rect {
-            x: 0,
-            y: 0,
+        Picture {
+            use_argb: true,
             width,
             height,
-        };
-        rect_picture(argb, &all)
+            argb,
+            argb_stride: width,
+            ..Picture::default()
+        }
     }
 
     /// The smallest rectangle around the changes is found wherever they are,
@@ -1434,32 +1429,6 @@ mod rect_tests {
             let mut rect = Rect::of(&before);
             minimize_change_rectangle(&before, &before, &mut rect, true, 75.0);
             assert!(rect.is_empty());
-        }
-    }
-
-    /// Moving a rectangle together gives what copying it out does.
-    #[test]
-    fn a_rectangle_is_taken_as_it_is_copied() {
-        let (width, height) = (9, 7);
-        let canvas = picture(width, height, (0..63).collect());
-        for x in 0..width {
-            for y in 0..height {
-                for (w, h) in [
-                    (1, 1),
-                    (width - x, 1),
-                    (1, height - y),
-                    (width - x, height - y),
-                ] {
-                    let rect = Rect {
-                        x,
-                        y,
-                        width: w,
-                        height: h,
-                    };
-                    let taken = take_rect(canvas.argb.clone(), width, &rect);
-                    assert_eq!(taken.argb, copy_rect(&canvas, &rect).argb);
-                }
-            }
         }
     }
 

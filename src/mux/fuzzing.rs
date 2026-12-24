@@ -6,7 +6,7 @@
 
 use std::io::Cursor;
 
-use crate::container::{AnimEncoder, AnimEncoderOptions, AnimParams, Mux};
+use crate::container::{AnimEncoder, AnimEncoderOptions, AnimParams, Mux, encode_still};
 use crate::decoder::WebPDecoder;
 use crate::enc::{self, AlphaFiltering, Config, FilterType, ImageHint, Picture};
 
@@ -218,7 +218,7 @@ pub fn anim_encode(input: &[u8]) {
         allow_mixed: bytes.flag(),
     };
     let mut encoder =
-        AnimEncoder::new(width, height, options, enc::encode).expect("a small canvas");
+        AnimEncoder::new(width, height, options, encode_still).expect("a small canvas");
     let mut timestamp = bytes.u32();
     for _ in 0..bytes.side(8) {
         let lossless = bytes.flag();

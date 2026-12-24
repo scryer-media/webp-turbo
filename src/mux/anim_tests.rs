@@ -1,6 +1,8 @@
 //! The animation encoder against libwebp's, with libwebp's still encoder in
 //! both, so that every difference is in the choice of frames.
 
+use std::borrow::Cow;
+
 use libwebp_oracle::Yuva;
 use libwebp_oracle::mux as oracle;
 use libwebp_oracle::mux::AnimPicture;
@@ -12,7 +14,7 @@ use crate::enc::test_util::to_libwebp;
 use crate::enc::{Config, ConfigField, EncodeError, Picture};
 use crate::encoder::EncodingError;
 
-fn encode(config: &Config, picture: &Picture) -> Result<Vec<u8>, EncodeError> {
+fn encode(config: &Config, picture: Cow<'_, Picture>) -> Result<Vec<u8>, EncodeError> {
     assert_eq!(picture.argb_stride, picture.width);
     let (width, height) = (picture.width as u32, picture.height as u32);
     Ok(oracle::encode_argb(&to_libwebp(config), width, height, &picture.argb).unwrap())
@@ -530,13 +532,14 @@ fn a_picture_the_still_encoder_refuses_leaves_the_rest() {
     let run = |refuse: bool| {
         let failing = std::cell::Cell::new(false);
         let options = AnimEncoderOptions::default();
-        let mut encoder = AnimEncoder::new(6, 6, options, |config: &Config, p: &Picture| {
-            if failing.get() {
-                return Err(EncodeError::OutOfMemory);
-            }
-            encode(config, p)
-        })
-        .unwrap();
+        let mut encoder =
+            AnimEncoder::new(6, 6, options, |config: &Config, p: Cow<'_, Picture>| {
+                if failing.get() {
+                    return Err(EncodeError::OutOfMemory);
+                }
+                encode(config, p)
+            })
+            .unwrap();
         encoder.add(&blue, 0, None).unwrap();
         if refuse {
             failing.set(true);
