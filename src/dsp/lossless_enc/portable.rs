@@ -16,6 +16,7 @@ use super::{
     ARGB_BLACK, BitEntropy, LOG_2_PRECISION_BITS, LosslessEncDsp, Multipliers, Streaks,
     bits_log2_floor, div_round, fast_slog2, sub_pixels, tables::LOG2_TABLE,
 };
+use crate::contraction::mul_add_f64;
 use crate::dsp::lossless::{
     average2, average3, average4, clamped_add_subtract_full, clamped_add_subtract_half, select,
 };
@@ -68,17 +69,10 @@ const APPROX_LOG_MAX: u32 = 4096;
 pub(super) const LOG_2_RECIPROCAL_FIXED: u64 = 12_102_203;
 const LOG_2_RECIPROCAL_FIXED_DOUBLE: f64 = 12_102_203.161_561_486;
 
-/// `a * b + 0.5`, rounded once or twice as in an optimised build of libwebp for
-/// this target. C permits fusing the two operations, and GCC (from `-O2`) and
-/// Clang do where the baseline CPU has the instruction. MSVC does not unless
-/// asked to with `/fp:contract` or `/fp:fast`.
+/// `a * b + 0.5`, rounded as in libwebp.
 #[inline]
 fn mul_add_half(a: f64, b: f64) -> f64 {
-    if cfg!(all(target_arch = "aarch64", not(target_env = "msvc"))) {
-        a.mul_add(b, 0.5)
-    } else {
-        a * b + 0.5
-    }
+    mul_add_f64(a, b, 0.5)
 }
 
 /// `v * log2(v)` in fixed point, for `v` of 256 or more.

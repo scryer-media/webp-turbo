@@ -19,6 +19,7 @@ pub use container::api as mux;
 mod alpha_blending;
 #[path = "mux/mod.rs"]
 mod container;
+mod contraction;
 mod decoder;
 mod dsp;
 mod enc;
