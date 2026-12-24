@@ -424,7 +424,15 @@ fn known_combined_cost(
         && h1.trivial_symbol[index] == h2.trivial_symbol[index];
     if !h1.is_used[index] {
         Some(h2.costs[index])
-    } else if is_trivial || !h2.is_used[index] {
+    } else if is_trivial {
+        // The entropy is zero for any count of the symbol, but what it is
+        // lowered by goes with the count.
+        let (cost1, cost2) = (h1.costs[index], h2.costs[index]);
+        Some(PopulationCost {
+            bits: cost1.bits,
+            min_entropy: cost1.min_entropy + cost2.min_entropy,
+        })
+    } else if !h2.is_used[index] {
         Some(h1.costs[index])
     } else {
         None
@@ -1201,6 +1209,34 @@ mod tests {
                 assert!(get_combined_histogram_entropy(&a, &b, threshold as i64).is_none());
             }
             assert!(get_combined_histogram_entropy(&a, &b, cost as i64 + 1).is_some());
+        }
+    }
+
+    #[test]
+    fn many_counts_of_one_symbol_do_not_raise_the_bound() {
+        let red = |counts: &dyn Fn(usize) -> u32| {
+            let mut histo = Histogram::new(0).unwrap();
+            let population = histo.population_mut(RED).iter_mut().enumerate();
+            population.for_each(|(i, n)| *n = counts(i));
+            histo.compute_cost();
+            histo
+        };
+        // The logarithms of these are far from their approximations.
+        for (few, many, others) in [(16, 2_226_513, 839), (16, 150_418, 93)] {
+            let few = red(&|i| if i == 0 { few } else { 0 });
+            let many = red(&|i| if i == 0 { many } else { 0 });
+            let others = red(&|_| others);
+            for (a, b) in [(&few, &many), (&many, &few)] {
+                let mut merged = Histogram::new(0).unwrap();
+                assert!(histogram_add_eval(a, b, &mut merged, i64::MAX).unwrap());
+                let mut sum = Histogram::new(0).unwrap();
+                histogram_add(&merged, &others, &mut sum);
+                sum.compute_cost();
+                let entropy = bits_entropy_unrefined(sum.population(RED)).entropy;
+                assert!(min_combined_entropy(&merged, &others, RED) <= entropy as i64);
+                let threshold = sum.bit_cost as i64 + 1;
+                assert!(get_combined_histogram_entropy(&merged, &others, threshold).is_some());
+            }
         }
     }
 }
