@@ -1,11 +1,12 @@
 //! Calls into libwebp for comparing the container writer and the animation encoder.
 
 use std::ffi::{c_char, c_int, c_void};
+use std::marker::PhantomData;
 use std::{ptr, slice};
 
 use crate::sys::{
-    self, WebPAnimEncoder, WebPAnimEncoderOptions, WebPChunkId, WebPConfig, WebPData,
-    WebPEncodingError, WebPMemoryWriter, WebPMux, WebPMuxAnimBlend, WebPMuxAnimDispose,
+    self, WebPAnimDecoder, WebPAnimEncoder, WebPAnimEncoderOptions, WebPChunkId, WebPConfig,
+    WebPData, WebPEncodingError, WebPMemoryWriter, WebPMux, WebPMuxAnimBlend, WebPMuxAnimDispose,
     WebPMuxAnimParams, WebPMuxError, WebPMuxFrameInfo, WebPPicture,
 };
 use crate::{Picture, Source, Yuva};
@@ -345,6 +346,108 @@ pub fn anim_options() -> WebPAnimEncoderOptions {
     options
 }
 
+/// Encodes an animation one picture at a time: `WebPAnimEncoder`.
+pub struct AnimEncoder {
+    encoder: *mut WebPAnimEncoder,
+    width: u32,
+    height: u32,
+}
+
+impl Drop for AnimEncoder {
+    fn drop(&mut self) {
+        // SAFETY: the object came from libwebp and is not used again.
+        unsafe { sys::WebPAnimEncoderDelete(self.encoder) };
+    }
+}
+
+impl AnimEncoder {
+    /// `WebPAnimEncoderNew`.
+    pub fn new(width: u32, height: u32, options: &WebPAnimEncoderOptions) -> Option<AnimEncoder> {
+        // SAFETY: valid options.
+        let encoder = unsafe {
+            sys::WebPAnimEncoderNewInternal(
+                width as c_int,
+                height as c_int,
+                options,
+                sys::WebPGetMuxABIVersion(),
+            )
+        };
+        (!encoder.is_null()).then_some(AnimEncoder {
+            encoder,
+            width,
+            height,
+        })
+    }
+
+    fn add_picture(
+        &mut self,
+        mut picture: Picture,
+        timestamp: i32,
+        config: Option<&WebPConfig>,
+    ) -> Option<()> {
+        let config = config.map_or(ptr::null(), ptr::from_ref);
+        // SAFETY: valid pointers, or null where that means the default; the
+        // encoder keeps no reference to the picture.
+        let ok =
+            unsafe { sys::WebPAnimEncoderAdd(self.encoder, &mut picture.0, timestamp, config) };
+        (ok != 0).then_some(())
+    }
+
+    /// `WebPAnimEncoderAdd`. `None` when libwebp refuses the picture.
+    pub fn add(
+        &mut self,
+        picture: AnimPicture<'_>,
+        timestamp: i32,
+        config: Option<&WebPConfig>,
+    ) -> Option<()> {
+        let (width, height) = (self.width, self.height);
+        let picture = match picture {
+            AnimPicture::Argb(argb) => argb_picture(width, height, argb),
+            AnimPicture::Yuva(yuva) => Picture::import(width, height, Source::Yuva(yuva), false)?,
+        };
+        self.add_picture(picture, timestamp, config)
+    }
+
+    /// `WebPPictureImportRGBA` and `WebPAnimEncoderAdd`.
+    pub fn add_rgba(
+        &mut self,
+        rgba: &[u8],
+        timestamp: i32,
+        config: Option<&WebPConfig>,
+    ) -> Option<()> {
+        let picture = Picture::import(self.width, self.height, Source::Rgba(rgba), true)?;
+        self.add_picture(picture, timestamp, config)
+    }
+
+    /// The final `WebPAnimEncoderAdd`, with no picture.
+    pub fn end(&mut self, timestamp: i32) -> Option<()> {
+        // SAFETY: a null picture ends the animation.
+        let ok = unsafe {
+            sys::WebPAnimEncoderAdd(self.encoder, ptr::null_mut(), timestamp, ptr::null())
+        };
+        (ok != 0).then_some(())
+    }
+
+    /// `WebPAnimEncoderSetChunk`.
+    pub fn set_chunk(&mut self, fourcc: [u8; 4], bytes: &[u8]) -> Option<()> {
+        // SAFETY: valid pointers; the data is copied.
+        let result = unsafe {
+            sys::WebPAnimEncoderSetChunk(self.encoder, fourcc.as_ptr().cast(), &data(bytes), 1)
+        };
+        check(result).ok()
+    }
+
+    /// `WebPAnimEncoderAssemble`.
+    pub fn assemble(self) -> Option<Vec<u8>> {
+        let mut out = EMPTY;
+        // SAFETY: the object and the out-pointer are valid.
+        let ok = unsafe { sys::WebPAnimEncoderAssemble(self.encoder, &mut out) };
+        // SAFETY: the call hands over the file, or leaves the data empty.
+        let file = unsafe { take(out) };
+        (ok != 0).then_some(file)
+    }
+}
+
 /// Encodes an animation with `WebPAnimEncoder`. Each picture comes with its
 /// timestamp and configuration; `end` is the timestamp of the final call with
 /// no frame, if there is to be one. `None` when any call fails.
@@ -356,59 +459,86 @@ pub fn anim_encode(
     end: Option<i32>,
     chunks: &[([u8; 4], &[u8])],
 ) -> Option<Vec<u8>> {
-    struct Encoder(*mut WebPAnimEncoder);
-    impl Drop for Encoder {
-        fn drop(&mut self) {
-            // SAFETY: the object came from libwebp and is not used again.
-            unsafe { sys::WebPAnimEncoderDelete(self.0) };
-        }
-    }
-
-    // SAFETY: valid options.
-    let encoder = Encoder(unsafe {
-        sys::WebPAnimEncoderNewInternal(
-            width as c_int,
-            height as c_int,
-            options,
-            sys::WebPGetMuxABIVersion(),
-        )
-    });
-    if encoder.0.is_null() {
-        return None;
-    }
+    let mut encoder = AnimEncoder::new(width, height, options)?;
     for (picture, timestamp, config) in pictures {
-        let mut picture = match picture {
-            AnimPicture::Argb(argb) => argb_picture(width, height, argb),
-            AnimPicture::Yuva(yuva) => Picture::import(width, height, Source::Yuva(yuva), false)?,
-        };
-        let config = config.as_ref().map_or(ptr::null(), ptr::from_ref);
-        // SAFETY: valid pointers, or null where that means the default; the
-        // encoder keeps no reference to the picture.
-        let ok = unsafe { sys::WebPAnimEncoderAdd(encoder.0, &mut picture.0, *timestamp, config) };
-        if ok == 0 {
-            return None;
-        }
+        encoder.add(*picture, *timestamp, config.as_ref())?;
     }
     if let Some(end) = end {
-        // SAFETY: a null picture ends the animation.
-        let ok = unsafe { sys::WebPAnimEncoderAdd(encoder.0, ptr::null_mut(), end, ptr::null()) };
+        encoder.end(end)?;
+    }
+    for (fourcc, bytes) in chunks {
+        encoder.set_chunk(*fourcc, bytes)?;
+    }
+    encoder.assemble()
+}
+
+/// Decodes the frames of an animation to full RGBA canvases on one thread:
+/// `WebPAnimDecoder` with its default options.
+pub struct AnimDecoder<'a> {
+    decoder: *mut WebPAnimDecoder,
+    info: sys::WebPAnimInfo,
+    /// libwebp reads the file as it decodes.
+    file: PhantomData<&'a [u8]>,
+}
+
+impl Drop for AnimDecoder<'_> {
+    fn drop(&mut self) {
+        // SAFETY: the object came from libwebp and is not used again.
+        unsafe { sys::WebPAnimDecoderDelete(self.decoder) };
+    }
+}
+
+impl<'a> AnimDecoder<'a> {
+    /// `WebPAnimDecoderNew`. `None` when libwebp refuses the file.
+    pub fn new(file: &'a [u8]) -> Option<AnimDecoder<'a>> {
+        // SAFETY: null options stand for the defaults, and `file` outlives the
+        // decoder, which keeps a pointer to it.
+        let decoder = unsafe { sys::WebPAnimDecoderNew(&data(file), ptr::null()) };
+        if decoder.is_null() {
+            return None;
+        }
+        let info = sys::WebPAnimInfo {
+            canvas_width: 0,
+            canvas_height: 0,
+            loop_count: 0,
+            bgcolor: 0,
+            frame_count: 0,
+            pad: [0; 4],
+        };
+        let mut decoder = AnimDecoder {
+            decoder,
+            info,
+            file: PhantomData,
+        };
+        // SAFETY: the object and the out-pointer are valid.
+        let ok = unsafe { sys::WebPAnimDecoderGetInfo(decoder.decoder, &mut decoder.info) };
+        (ok != 0).then_some(decoder)
+    }
+
+    /// The width and height of the canvas.
+    pub fn dimensions(&self) -> (u32, u32) {
+        (self.info.canvas_width, self.info.canvas_height)
+    }
+
+    pub fn num_frames(&self) -> u32 {
+        self.info.frame_count
+    }
+
+    /// The canvas with the next frame on it, in libwebp's own memory, and the
+    /// time in milliseconds at which the frame ends: `WebPAnimDecoderGetNext`.
+    /// `None` after the last frame and when the frame cannot be decoded.
+    pub fn next_frame(&mut self) -> Option<(&[u8], i32)> {
+        let (mut canvas, mut timestamp) = (ptr::null_mut(), 0);
+        // SAFETY: the object and the out-pointers are valid.
+        let ok = unsafe { sys::WebPAnimDecoderGetNext(self.decoder, &mut canvas, &mut timestamp) };
         if ok == 0 {
             return None;
         }
+        let len = self.info.canvas_width as usize * self.info.canvas_height as usize * 4;
+        // SAFETY: the canvas has `len` bytes, and stays as it is until the
+        // next call, which the borrow of `self` puts off.
+        Some((unsafe { slice::from_raw_parts(canvas, len) }, timestamp))
     }
-    for (fourcc, bytes) in chunks {
-        // SAFETY: valid pointers; the data is copied.
-        let result = unsafe {
-            sys::WebPAnimEncoderSetChunk(encoder.0, fourcc.as_ptr().cast(), &data(bytes), 1)
-        };
-        check(result).ok()?;
-    }
-    let mut out = EMPTY;
-    // SAFETY: the object and the out-pointer are valid.
-    let ok = unsafe { sys::WebPAnimEncoderAssemble(encoder.0, &mut out) };
-    // SAFETY: the call hands over the file, or leaves the data empty.
-    let file = unsafe { take(out) };
-    (ok != 0).then_some(file)
 }
 
 /// Shrinks a rectangle, given as `(x, y, width, height)`, to what changed

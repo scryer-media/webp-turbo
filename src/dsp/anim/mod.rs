@@ -1,0 +1,129 @@
+//! Kernels for putting the frames of an animation on its canvas.
+//!
+//! Only NEON has versions of its own. Other CPUs use the portable ones.
+
+use std::sync::OnceLock;
+
+use crate::dsp::cpu::{self, CpuFeatures};
+
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+mod neon;
+mod portable;
+
+/// The kernels for one instruction set. The two arguments of each hold the same
+/// number of pixels.
+pub(crate) struct AnimKernels {
+    /// Blends RGBA pixels over others, neither multiplied by alpha.
+    pub(crate) blend_row: fn(frame: &[u8], canvas: &mut [u8]),
+    /// Copies RGB pixels, making them opaque.
+    pub(crate) rgb_to_rgba: fn(rgb: &[u8], rgba: &mut [u8]),
+    /// Copies RGBA pixels without their alpha.
+    pub(crate) rgba_to_rgb: fn(rgba: &[u8], rgb: &mut [u8]),
+}
+
+/// The kernels for the running CPU.
+pub(crate) fn kernels() -> &'static AnimKernels {
+    static KERNELS: OnceLock<&'static AnimKernels> = OnceLock::new();
+    KERNELS.get_or_init(|| select(cpu::features()))
+}
+
+fn select(features: CpuFeatures) -> &'static AnimKernels {
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    if features.neon {
+        return &neon::KERNELS;
+    }
+    let _ = features;
+    &portable::KERNELS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::alpha_blending::do_alpha_blending;
+    use crate::dsp::picture::test_util::{Random, WIDTHS};
+
+    /// The portable kernels and those that the CPU gets.
+    fn tables() -> [&'static AnimKernels; 2] {
+        [&portable::KERNELS, kernels()]
+    }
+
+    /// Every pair of alphas, with colours that change from pair to pair.
+    #[test]
+    fn every_pair_of_alphas_blends_as_single_pixels_do() {
+        let mut random = Random::new(4);
+        for alpha in 0..=255 {
+            let (mut frame, mut canvas) = (random.bytes(4 * 256), random.bytes(4 * 256));
+            let pixels = frame.as_chunks_mut::<4>().0.iter_mut();
+            for (i, (input, output)) in pixels.zip(canvas.as_chunks_mut::<4>().0).enumerate() {
+                input[3] = alpha;
+                output[3] = i as u8;
+            }
+            let expected: Vec<u8> = (frame.as_chunks().0.iter())
+                .zip(canvas.as_chunks().0)
+                .flat_map(|(&input, &output)| do_alpha_blending(input, output))
+                .collect();
+            for kernels in tables() {
+                let mut canvas = canvas.clone();
+                (kernels.blend_row)(&frame, &mut canvas);
+                assert!(canvas == expected, "alpha {alpha}");
+            }
+        }
+    }
+
+    /// The blocks of a row, whatever they hold, against single pixels.
+    #[test]
+    fn a_row_is_blended_as_its_pixels() {
+        let mut random = Random::new(3);
+        for width in (0..70).chain([200]) {
+            for kind in 0..16 {
+                // Fully transparent, fully opaque, or anything.
+                let mut pixels = |kind| -> Vec<u8> {
+                    let mut bytes = random.bytes(4 * width);
+                    for alpha in bytes.iter_mut().skip(3).step_by(4) {
+                        *alpha = match kind {
+                            0 => 0,
+                            1 => 255,
+                            2 => *alpha | 1,
+                            _ => *alpha,
+                        };
+                    }
+                    bytes
+                };
+                let (frame, mut canvas) = (pixels(kind / 4), pixels(kind % 4));
+                let expected: Vec<u8> = (frame.as_chunks().0.iter())
+                    .zip(canvas.as_chunks().0)
+                    .flat_map(|(&input, &output)| do_alpha_blending(input, output))
+                    .collect();
+                let before = canvas.clone();
+                for kernels in tables() {
+                    canvas.copy_from_slice(&before);
+                    (kernels.blend_row)(&frame, &mut canvas);
+                    assert!(canvas == expected, "width {width}, kind {kind}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn alpha_is_added_and_dropped() {
+        let mut random = Random::new(5);
+        for &width in WIDTHS {
+            let rgb = random.bytes(3 * width);
+            let expected: Vec<u8> = (rgb.as_chunks().0.iter())
+                .flat_map(|&[r, g, b]| [r, g, b, 255])
+                .collect();
+            for kernels in tables() {
+                let mut rgba = vec![7; 4 * width];
+                (kernels.rgb_to_rgba)(&rgb, &mut rgba);
+                assert!(rgba == expected, "width {width}");
+
+                for alpha in rgba.iter_mut().skip(3).step_by(4) {
+                    *alpha = random.below(256) as u8;
+                }
+                let mut back = vec![7; 3 * width];
+                (kernels.rgba_to_rgb)(&rgba, &mut back);
+                assert!(back == rgb, "width {width}");
+            }
+        }
+    }
+}
