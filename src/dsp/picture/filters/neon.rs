@@ -6,8 +6,8 @@
 // the root of this crate.
 //
 // Changes from the original: translated to Rust, on slices; rows are restored
-// in place. The gradient's inverse stays scalar, as in the original, where the
-// vector version is slower.
+// in place. The gradient's inverse is written new: the original goes through the
+// samples one after the other.
 
 use std::arch::aarch64::*;
 
@@ -63,7 +63,8 @@ pub(super) static KERNELS: FilterKernels = FilterKernels {
     horizontal_unfilter: |prev, row| unsafe { horizontal_unfilter(prev, row) },
     // SAFETY: as above.
     vertical_unfilter: |prev, row| unsafe { vertical_unfilter(prev, row) },
-    gradient_unfilter: portable::gradient_unfilter,
+    // SAFETY: as above.
+    gradient_unfilter: |prev, row| unsafe { gradient_unfilter(prev, row) },
 };
 
 #[target_feature(enable = "neon")]
@@ -99,6 +100,18 @@ fn gradient_predict_direct(row: &[u8], top: &[u8], out: &mut [u8]) {
     }
 }
 
+/// Each byte plus all those before it.
+#[inline]
+#[target_feature(enable = "neon")]
+fn running_sum(a: uint8x16_t) -> uint8x16_t {
+    let zero = vdupq_n_u8(0);
+    // By adding ever longer shifts.
+    let a = vaddq_u8(a, vextq_u8::<15>(zero, a));
+    let a = vaddq_u8(a, vextq_u8::<14>(zero, a));
+    let a = vaddq_u8(a, vextq_u8::<12>(zero, a));
+    vaddq_u8(a, vextq_u8::<8>(zero, a))
+}
+
 #[target_feature(enable = "neon")]
 fn horizontal_unfilter(prev: Option<&[u8]>, row: &mut [u8]) {
     let zero = vdupq_n_u8(0);
@@ -106,12 +119,7 @@ fn horizontal_unfilter(prev: Option<&[u8]>, row: &mut [u8]) {
     let mut last = vsetq_lane_u8::<0>(row[0], zero);
     let mut i = 1;
     while i + 16 <= row.len() {
-        // The running sum of the bytes, by adding ever longer shifts.
-        let a = vaddq_u8(load_u8x16(row, i), last);
-        let a = vaddq_u8(a, vextq_u8::<15>(zero, a));
-        let a = vaddq_u8(a, vextq_u8::<14>(zero, a));
-        let a = vaddq_u8(a, vextq_u8::<12>(zero, a));
-        let a = vaddq_u8(a, vextq_u8::<8>(zero, a));
+        let a = running_sum(vaddq_u8(load_u8x16(row, i), last));
         store_u8x16(row, i, a);
         last = vextq_u8::<15>(a, zero);
         i += 16;
@@ -134,4 +142,44 @@ fn vertical_unfilter(prev: Option<&[u8]>, row: &mut [u8]) {
         i += 16;
     }
     portable::vertical_unfilter(Some(&prev[i..]), &mut row[i..]);
+}
+
+/// Without clipping, a sample is the one above plus a term that grows by the
+/// error of each sample, and is a running sum. Sixteen samples are restored
+/// that way, and then the predictions that follow from them are looked at. If
+/// none is out of range, there was nothing to clip. Otherwise the first one
+/// that is follows from samples that are right, so that it always shows.
+#[target_feature(enable = "neon")]
+fn gradient_unfilter(prev: Option<&[u8]>, row: &mut [u8]) {
+    let Some(prev) = prev else {
+        return horizontal_unfilter(None, row);
+    };
+    row[0] = row[0].wrapping_add(prev[0]);
+    // The last sample restored minus the one above it.
+    let mut diff = vdupq_n_u8(row[0].wrapping_sub(prev[0]));
+    // The last samples restored.
+    let mut last = vdupq_n_u8(row[0]);
+    let mut i = 1;
+    while i + 16 <= row.len() {
+        let top = load_u8x16(prev, i);
+        let top_left = load_u8x16(prev, i - 1);
+        let sum = running_sum(load_u8x16(row, i));
+        let a = vaddq_u8(top, vaddq_u8(diff, sum));
+        let left = vextq_u8::<15>(last, a);
+        let low = vsubl_u8(vget_low_u8(top), vget_low_u8(top_left));
+        let low = vaddw_u8(low, vget_low_u8(left));
+        let high = vsubl_high_u8(top, top_left);
+        let high = vaddw_high_u8(high, left);
+        if vmaxvq_u16(vorrq_u16(low, high)) <= 0xff {
+            store_u8x16(row, i, a);
+            diff = vaddq_u8(diff, vdupq_laneq_u8::<15>(sum));
+            last = a;
+        } else {
+            portable::gradient_unfilter_from(prev, row, i..i + 16);
+            diff = vdupq_n_u8(row[i + 15].wrapping_sub(prev[i + 15]));
+            last = vdupq_n_u8(row[i + 15]);
+        }
+        i += 16;
+    }
+    portable::gradient_unfilter_from(prev, row, i..row.len());
 }

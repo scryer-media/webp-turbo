@@ -8,6 +8,8 @@
 // Changes from the original: translated to Rust, on slices; rows are restored
 // in place.
 
+use std::ops::Range;
+
 use super::FilterKernels;
 
 pub(super) static KERNELS: FilterKernels = FilterKernels {
@@ -123,9 +125,17 @@ pub(super) fn gradient_unfilter(prev: Option<&[u8]>, row: &mut [u8]) {
     let Some(prev) = prev else {
         return horizontal_unfilter(None, row);
     };
-    let mut left = prev[0];
-    let mut top_left = prev[0];
-    for (x, &top) in row.iter_mut().zip(prev) {
+    row[0] = row[0].wrapping_add(prev[0]);
+    gradient_unfilter_from(prev, row, 1..row.len());
+}
+
+/// Restores the samples in `range`, which does not start with the first one,
+/// after those before it.
+#[inline]
+pub(super) fn gradient_unfilter_from(prev: &[u8], row: &mut [u8], range: Range<usize>) {
+    let mut left = row[range.start - 1];
+    let mut top_left = prev[range.start - 1];
+    for (x, &top) in row[range.clone()].iter_mut().zip(&prev[range]) {
         *x = x.wrapping_add(gradient_predictor(left, top, top_left));
         left = *x;
         top_left = top;
