@@ -136,6 +136,8 @@ Encoding, which still writes the files libwebp writes:
    and predictions that are the same are tried once.
  - The lossless encoder rejects candidates for a match earlier, and chooses how
    to look for them by the content of the image.
+ - The lossless encoder chooses its transforms faster where many pixels are the
+   same as the one to the left or above.
  - The portable lossy encoder and RGB to YUV kernels, which run where a CPU
    has no kernels of its own, work on many blocks at once and without
    branches.
@@ -174,6 +176,9 @@ Memory:
  - The lossless encoder stores only the copies among its matches, sizes its
    tables by what the image needs, and transforms a picture in place when it
    can. At method 0 images with a palette take less.
+ - The match search of the lossless encoder uses one table where a second one
+   would hold only a few pixels, and buffers of one size for all the ways it
+   tries to code an image, so that the allocator can reuse them.
  - An alpha plane that is stored uncompressed is kept in memory only once.
  - A lossless animation is encoded with one canvas less.
 

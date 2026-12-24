@@ -361,6 +361,7 @@ damaged stream has, to the portable kernel.
 | `gray_sse2.rs` | SSE2 | `gray`, `average`, `subtract_gray` | `portable.rs` | `linear_rows_match_the_formulas` |
 | `avx2.rs` | AVX2 | What `sse2.rs` and `gray_sse2.rs` have, with `import_bytes`, `luma_bytes` and `chroma_bytes` | `portable.rs` | `kernels_match_libwebp`, `linear_rows_match_the_formulas`, `bytes_are_read_and_written_as_the_formulas_say` |
 | `avx512.rs` | AVX-512 | What `sse2.rs` and `gray_sse2.rs` have | `portable.rs` | `kernels_match_libwebp`, `linear_rows_match_the_formulas` |
+| `wasm.rs` | WebAssembly `simd128` | `update_y`, `gray`, `average`, `subtract_gray`, `interpolate`, `import_bytes` for pixels of three and four bytes | `portable.rs` | `kernels_match_libwebp`, `linear_rows_match_the_formulas`, `values_are_interpolated_as_the_formula_says`, `bytes_are_read_and_written_as_the_formulas_say` |
 
 ### `src/dsp/picture/yuv`
 

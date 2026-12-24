@@ -124,15 +124,10 @@ impl DirectTables {
         self.to_linear[usize::from(v) % (1 << DIRECT_BITS)]
     }
 
-    #[inline]
-    #[allow(
-        clippy::wrong_self_convention,
-        reason = "the counterpart of `to_linear`: the value is linear, `self` holds the tables"
-    )]
-    pub(super) fn from_linear(&self, v: u16) -> u16 {
-        let entry = self.from_linear[usize::from(v >> STEP_BITS)];
-        let x = u32::from(v) % (1 << STEP_BITS);
-        (((entry >> 8) + (entry & 0xFF) * x) >> STEP_BITS) as u16
+    /// The table for the kernel `interpolate`, which goes from linear values to
+    /// stored ones with it.
+    pub(super) fn from_linear_table(&self) -> &[u32; LINEAR_TO_GAMMA_TAB_SIZE] {
+        &self.from_linear
     }
 }
 
@@ -490,6 +485,7 @@ mod tests {
     use libwebp_oracle::picture as oracle;
 
     use super::*;
+    use crate::dsp::picture::sharpyuv::kernels;
 
     #[test]
     fn direct_tables_interpolate_the_same() {
@@ -498,8 +494,10 @@ mod tests {
         for v in 0..1 << DIRECT_BITS {
             assert_eq!(u32::from(direct.to_linear(v)), gamma.to_linear(v), "{v}");
         }
-        for v in 0..=u16::MAX {
-            assert_eq!(direct.from_linear(v), gamma.from_linear(v.into()), "{v}");
+        let mut values: Vec<u16> = (0..=u16::MAX).collect();
+        (kernels().interpolate)(direct.from_linear_table(), &mut values);
+        for (v, actual) in (0..).zip(values) {
+            assert_eq!(actual, gamma.from_linear(v), "{v}");
         }
         assert!(Gamma::new(TransferFunction::Srgb, 12).direct().is_none());
     }

@@ -33,6 +33,7 @@ pub(super) static KERNELS: SharpYuvKernels = SharpYuvKernels {
     average: |rows, out| unsafe { gray_sse2::average(rows, out) },
     // SAFETY: as above.
     subtract_gray: |rgb, dst| unsafe { gray_sse2::subtract_gray(rgb, dst) },
+    interpolate: portable::interpolate,
     import_bytes: portable::import_bytes,
     luma_bytes: portable::luma_bytes,
     chroma_bytes: portable::chroma_bytes,

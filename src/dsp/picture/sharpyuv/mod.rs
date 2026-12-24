@@ -23,6 +23,8 @@ mod portable;
     all(target_arch = "wasm32", target_feature = "simd128")
 ))]
 mod sse2;
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+mod wasm;
 
 pub(crate) use portable::{chroma_row, import_row, luma_row};
 
@@ -52,6 +54,11 @@ pub(crate) struct SharpYuvKernels {
     /// Each channel less the luma, modulo 2^16. The channels follow each other
     /// in both `rgb` and `dst`.
     pub(crate) subtract_gray: fn(rgb: &[u16], dst: &mut [i16]),
+    /// Replaces each value with one between two entries of a table: the upper 9
+    /// of its 16 bits choose an entry, whose lower 8 bits times the lower 7 of
+    /// the value are added to the entry's upper 24, all shifted down by 7. No
+    /// result has more than 15 bits.
+    pub(crate) interpolate: fn(table: &[u32; 512], values: &mut [u16]),
     /// Shifts samples up by `shift` that are `step` apart, one for each value
     /// of `dst`, which has at least one. The last one ends `src`.
     pub(crate) import_bytes: fn(src: &[u8], step: usize, dst: &mut [u16], shift: u32),
@@ -99,7 +106,7 @@ fn select(features: CpuFeatures) -> &'static SharpYuvKernels {
     }
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     if features.simd128 {
-        return &sse2::KERNELS;
+        return &wasm::KERNELS;
     }
     let _ = features;
     &portable::KERNELS
@@ -243,6 +250,32 @@ mod tests {
                     (table.average)([&row0, &row1], &mut out);
                     assert_eq!(out, expected, "width {width}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn values_are_interpolated_as_the_formula_says() {
+        let mut random = Random::new(4);
+        // The first bits of an entry, less those that a result has no room for.
+        let table: [u32; 512] = std::array::from_fn(|i| match i {
+            0 => 0,
+            511 => ((1 << 22) - 1 - 255 * 127) << 8 | 255,
+            _ => random.next() as u32 >> 3,
+        });
+        for &width in WIDTHS {
+            let noise = values(&mut random, width);
+            let expected: Vec<u16> = noise
+                .iter()
+                .map(|&v| {
+                    let entry = table[usize::from(v / 128)];
+                    ((entry / 256 + entry % 256 * u32::from(v % 128)) / 128) as u16
+                })
+                .collect();
+            for kernels in tables() {
+                let mut out = noise.clone();
+                (kernels.interpolate)(&table, &mut out);
+                assert_eq!(out, expected, "width {width}");
             }
         }
     }
