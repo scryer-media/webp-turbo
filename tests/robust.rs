@@ -246,13 +246,31 @@ fn ours(file: &[u8]) -> Result<Decoded, String> {
     let (result, memory) = peak(|| decoder.read_image(&mut image));
     assert!(memory <= allowed, "{memory} bytes for {width}x{height}");
 
-    // A reader that never has a whole chunk in its buffer, and a limit.
+    // A reader that never has a whole chunk in its buffer.
     let mut other = WebPDecoder::new(BufReader::with_capacity(16, Cursor::new(file))).unwrap();
-    other.set_memory_limit(64);
     let mut other_image = vec![0; image.len()];
     let other_result = other.read_image(&mut other_image);
     assert_eq!(result.is_ok(), other_result.is_ok());
     assert!(result.is_err() || image == other_image, "another reader");
+
+    // A limit holds for whatever the file has, and changes nothing else. This
+    // one is enough for some of the files.
+    const LIMIT: usize = 1 << 20;
+    other.set_memory_limit(LIMIT);
+    other_image.fill(1);
+    let (limited, memory) = peak(|| other.read_image(&mut other_image));
+    assert!(memory <= LIMIT, "{memory} bytes under a limit");
+    if let Err(DecodingError::MemoryLimitExceeded) = limited {
+        // Alpha comes after the colors, and a frame is decoded in place.
+        let is_unchanged = other_image.iter().all(|&v| v == 1);
+        assert!(
+            is_unchanged || decoder.is_animated() || has_alpha,
+            "refused"
+        );
+    } else {
+        assert_eq!(result.is_ok(), limited.is_ok());
+        assert!(result.is_err() || image == other_image, "with a limit");
+    }
 
     if !decoder.is_animated() {
         result.map_err(text)?;

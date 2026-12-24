@@ -10,6 +10,9 @@ use crate::extended::{self, WebPExtendedInfo, decode_alpha_chunk};
 
 use super::lossless::LosslessDecoder;
 use super::lossy::{decode_pixels, decode_pixels_into};
+use memory::Budget;
+
+pub(crate) mod memory;
 
 quick_error! {
     /// Errors that can occur when attempting to decode a WebP image
@@ -765,9 +768,22 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
         }
     }
 
-    /// Sets the maximum amount of memory that the decoder is allowed to allocate at once.
+    /// Sets the maximum amount of memory, in bytes, that the decoder is allowed to allocate at
+    /// once. There is no limit by default.
     ///
-    /// TODO: Some allocations currently ignore this limit.
+    /// An image or frame that takes more is refused with [`DecodingError::MemoryLimitExceeded`],
+    /// and can be read after the limit is raised. So is a metadata chunk that is larger. The limit
+    /// never changes what is decoded.
+    ///
+    /// Lossy images are refused from their headers, by an estimate that is never too low and
+    /// usually close. For lossless images and compressed alpha, what is allocated is counted, and
+    /// one that turns out to take too much is refused at that point. Data that the reader does not
+    /// have in its buffer as a whole is copied, which is counted as twice its size.
+    ///
+    /// The buffers that the caller provides are not counted. Their size is
+    /// [`output_buffer_size`](Self::output_buffer_size), which is to be checked before one is
+    /// allocated. The canvas that is kept between the frames of an animation is counted, and
+    /// metadata that was read before is not.
     pub fn set_memory_limit(&mut self, limit: usize) {
         self.memory_limit = limit;
     }
@@ -884,9 +900,57 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
             .checked_mul(bytes_per_pixel)
     }
 
+    /// What the memory limit leaves for decoding the data in `range`, beside
+    /// `held` that is in use and a copy of the data, if the reader does not have
+    /// it all in its buffer. Fails if that is less than `least`.
+    ///
+    /// Where the reader is after that is not specified.
+    fn budget_for(
+        &mut self,
+        range: Range<u64>,
+        held: u64,
+        least: u64,
+    ) -> Result<Budget, DecodingError> {
+        if self.memory_limit == usize::MAX {
+            return Ok(Budget::UNLIMITED);
+        }
+        let end = self.r.seek(io::SeekFrom::End(0))?;
+        let len = range.end.min(end).saturating_sub(range.start);
+        self.r.seek(io::SeekFrom::Start(range.start))?;
+        let buffered = matches!(self.r.fill_buf(), Ok(data) if data.len() as u64 >= len);
+        // Data that is cut short is always copied.
+        let copy = if buffered && range.end <= end {
+            0
+        } else {
+            memory::copied_chunk(len)
+        };
+        memory::budget(self.memory_limit, held + copy, least)
+    }
+
+    /// [`Self::budget_for`] the ALPH chunk whose data is in `range`, if there is
+    /// one.
+    fn budget_for_alpha(
+        &mut self,
+        range: Option<Range<u64>>,
+        held: u64,
+        width: u32,
+        height: u32,
+    ) -> Result<Budget, DecodingError> {
+        let Some(range) = range.filter(|_| self.memory_limit != usize::MAX) else {
+            return Ok(Budget::UNLIMITED);
+        };
+        self.r.seek(io::SeekFrom::Start(range.start))?;
+        // Without it nothing is decoded.
+        let info = self.r.read_u8().unwrap_or(0);
+        self.budget_for(range, held, memory::alpha(width, height, info))
+    }
+
     /// Returns the raw bytes of the image. For animated images, this is the first frame.
     ///
-    /// Fails with `ImageTooLarge` if `buf` has length different than `output_buffer_size()`
+    /// Fails with `ImageTooLarge` if `buf` has length different than `output_buffer_size()`, and
+    /// with `MemoryLimitExceeded` if the image takes more memory than
+    /// [`set_memory_limit`](Self::set_memory_limit) allows. `buf` is unchanged then, except that a
+    /// lossy image whose alpha is refused, or an animation, can leave something else in it.
     pub fn read_image(&mut self, buf: &mut [u8]) -> Result<(), DecodingError> {
         if Some(buf.len()) != self.output_buffer_size() {
             return Err(DecodingError::ImageTooLarge);
@@ -895,13 +959,16 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
         if self.is_animated() {
             let first = self.first_frame();
             let saved = std::mem::replace(&mut self.animation, first);
-            let result = self.read_next_frame(buf, false);
+            let canvas = saved.canvas.as_ref().map_or(0, Vec::len);
+            let result = self.read_next_frame(buf, false, canvas);
             self.animation = saved;
             result?;
         } else if let Some(range) = self.chunks.get(WebPRiffChunk::VP8L) {
             let (width, height, has_alpha) = (self.width, self.height, self.has_alpha);
+            let least = memory::lossless(width, height);
+            let memory = self.budget_for(range.clone(), 0, least)?;
             with_range(&mut self.r, range, |data| {
-                let mut decoder = LosslessDecoder::new(data);
+                let mut decoder = LosslessDecoder::new(data, memory);
                 if has_alpha {
                     decoder.decode_frame(width, height, false, buf)
                 } else {
@@ -915,6 +982,10 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
                 .ok_or(DecodingError::ChunkMissing)?;
             let method = self.webp_decode_options.lossy_upsampling;
             let (width, height) = (self.width, self.height);
+            let alpha = self.chunks.get(WebPRiffChunk::ALPH);
+            // The two are decoded in turn.
+            self.budget_for(range.clone(), 0, memory::lossy(width))?;
+            let memory = self.budget_for_alpha(alpha.clone(), 0, width, height)?;
             let format = if self.has_alpha {
                 PixelFormat::Rgba
             } else {
@@ -926,9 +997,9 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
 
             // The file can say that there is alpha and have none. The image is
             // opaque then.
-            if let Some(range) = self.chunks.get(WebPRiffChunk::ALPH) {
+            if let Some(range) = alpha {
                 with_range(&mut self.r, range, |data| {
-                    decode_alpha_chunk(data, width, height, buf)
+                    decode_alpha_chunk(data, width, height, buf, memory)
                 })?;
             }
         }
@@ -943,7 +1014,10 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
     /// `DecodingError::NoMoreFrames` and `buf` is left unchanged. If the frame is damaged, `buf`
     /// holds the canvas as it was before the frame.
     ///
-    /// Fails with `ImageTooLarge` if `buf` has length different than `output_buffer_size()`
+    /// Fails with `ImageTooLarge` if `buf` has length different than `output_buffer_size()`, and
+    /// with `MemoryLimitExceeded` if the frame takes more memory than
+    /// [`set_memory_limit`](Self::set_memory_limit) allows. `buf` is unchanged then or holds the
+    /// canvas as it was before the frame, and the frame can be read after the limit is raised.
     ///
     /// # Panics
     ///
@@ -953,12 +1027,18 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
         if Some(buf.len()) != self.output_buffer_size() {
             return Err(DecodingError::ImageTooLarge);
         }
-        self.read_next_frame(buf, true)
+        self.read_next_frame(buf, true, 0)
     }
 
     /// Reads the next frame. The one after it can be read only if
-    /// `more_follow`, for which the canvas has to be kept.
-    fn read_next_frame(&mut self, buf: &mut [u8], more_follow: bool) -> Result<u32, DecodingError> {
+    /// `more_follow`, for which the canvas has to be kept. `held` is memory that
+    /// is in use besides, which counts towards the limit.
+    fn read_next_frame(
+        &mut self,
+        buf: &mut [u8],
+        more_follow: bool,
+        held: usize,
+    ) -> Result<u32, DecodingError> {
         if self.animation.next_frame == self.num_frames {
             return Err(DecodingError::NoMoreFrames);
         }
@@ -990,6 +1070,7 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
         let ImageKind::Extended(info) = &self.kind else {
             unreachable!()
         };
+        let canvas_color = info.background_color;
 
         // The frame is decoded to where the canvas goes in the end, if it fits
         // there. It does unless it has alpha and the file says it has none.
@@ -1000,6 +1081,37 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
         };
         let frame_len = frame_width as usize * frame_height as usize * frame_bytes_per_pixel;
         let mut separate = (frame_len > buf.len()).then(Vec::new);
+
+        let (mut color_memory, mut alpha_memory) = (Budget::UNLIMITED, Budget::UNLIMITED);
+        if self.memory_limit != usize::MAX {
+            let canvas_len = u64::from(self.width) * u64::from(self.height) * 4;
+            let separate_len = separate.as_ref().map_or(0, |_| frame_len as u64);
+            let has_canvas = self.animation.canvas.is_some();
+            // While the frame is decoded, and when it is put on the canvas. There
+            // is no canvas for a last frame that replaces it.
+            let replaces_canvas = (frame_width, frame_height) == (self.width, self.height)
+                && frame_bytes_per_pixel == bytes_per_pixel
+                && !(frame_bytes_per_pixel == 4 && use_alpha_blending);
+            let needs_canvas = has_canvas || more_follow || !replaces_canvas;
+            let held = held as u64 + separate_len;
+            let decoding = held + if has_canvas { canvas_len } else { 0 };
+            memory::budget(
+                self.memory_limit,
+                held + if needs_canvas { canvas_len } else { 0 },
+                0,
+            )?;
+
+            // Where the data of the image is, and where the reader has to stay.
+            let start = self.r.stream_position()?;
+            let least = match chunk {
+                WebPRiffChunk::VP8L => memory::lossless(frame_width, frame_height),
+                _ => memory::lossy(frame_width),
+            };
+            color_memory = self.budget_for(start..start + chunk_size, decoding, least)?;
+            let alpha = frame.alpha.clone();
+            alpha_memory = self.budget_for_alpha(alpha, decoding, frame_width, frame_height)?;
+            self.r.seek(io::SeekFrom::Start(start))?;
+        }
 
         let method = self.webp_decode_options.lossy_upsampling;
         let r = &mut self.r;
@@ -1022,7 +1134,8 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
                     }
                     None => &mut buf[..frame_len],
                 };
-                LosslessDecoder::new(data).decode_frame(frame_width, frame_height, false, frame)?;
+                let mut decoder = LosslessDecoder::new(data, color_memory);
+                decoder.decode_frame(frame_width, frame_height, false, frame)?;
                 // The bit of the header that says whether alpha is used. It
                 // does not change the pixels.
                 Ok((true, data.get(4).is_some_and(|bits| bits & 0x10 != 0)))
@@ -1042,7 +1155,7 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
                             Some(frame) => &mut frame[..],
                             None => &mut buf[..frame_len],
                         };
-                        decode_alpha_chunk(data, width, height, frame)
+                        decode_alpha_chunk(data, width, height, frame, alpha_memory)
                     }
                 }
             })
@@ -1078,7 +1191,7 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
 
         // A frame is not blended with an empty canvas. Its transparent pixels
         // keep their colors then. A canvas with a background color is not empty.
-        let background_color = info.background_color.unwrap_or([0; 4]);
+        let background_color = canvas_color.unwrap_or([0; 4]);
         let on_empty_canvas = is_key && background_color == [0; 4];
         let blend = frame_has_alpha && use_alpha_blending && !on_empty_canvas;
         // A frame that replaces the canvas is what comes out.
@@ -1092,7 +1205,7 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
             // fill starting canvas with clear color
             let canvas = self.animation.canvas.get_or_insert_with(|| {
                 let mut canvas = vec![0; self.width as usize * self.height as usize * 4];
-                if let Some(color) = info.background_color {
+                if let Some(color) = canvas_color {
                     canvas.as_chunks_mut().0.fill(color);
                 }
                 canvas

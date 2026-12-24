@@ -1,5 +1,6 @@
 use super::lossless::LosslessDecoder;
 use crate::decoder::DecodingError;
+use crate::decoder::memory::Budget;
 use byteorder_lite::ReadBytesExt;
 use std::io::{self, Read};
 
@@ -214,12 +215,14 @@ impl AlphaSink<'_> {
 
 /// Decodes an ALPH chunk into the alpha channel of `width` by `height` RGBA
 /// pixels. The other channels are left alone. The first rows can have been
-/// written when a later error is found.
+/// written when a later error is found, but not when it takes more than
+/// `memory`.
 pub(crate) fn decode_alpha_chunk(
     data: &[u8],
     width: u32,
     height: u32,
     rgba: &mut [u8],
+    mut memory: Budget,
 ) -> Result<(), DecodingError> {
     let (&info_byte, data) = data
         .split_first()
@@ -250,14 +253,19 @@ pub(crate) fn decode_alpha_chunk(
         return Err(DecodingError::ImageTooLarge);
     }
     let width = width as usize;
+    let mut previous = Vec::new();
+    if filter != FilterType::None {
+        memory.reserve(&mut previous, width)?;
+    }
     let mut sink = AlphaSink {
         filter,
         width,
         rgba,
-        previous: Vec::new(),
+        previous,
     };
     if compression == 1 {
-        LosslessDecoder::new(data).decode_alpha(width as u32, height, &mut |first_row, rows| {
+        let mut decoder = LosslessDecoder::new(data, memory);
+        decoder.decode_alpha(width as u32, height, &mut |first_row, rows| {
             sink.put(first_row, rows);
         })
     } else {
@@ -266,7 +274,8 @@ pub(crate) fn decode_alpha_chunk(
             .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))?;
         // The filter is undone in a copy of a few rows.
         const ROWS: usize = 16;
-        let mut rows = Vec::with_capacity(width * ROWS.min(height as usize));
+        let mut rows = Vec::new();
+        memory.reserve(&mut rows, width * ROWS.min(height as usize))?;
         for (i, filtered) in data.chunks(width * ROWS).enumerate() {
             rows.clear();
             rows.extend_from_slice(filtered);
@@ -310,7 +319,14 @@ mod tests {
                 let mut file = vec![filter << 2];
                 file.extend_from_slice(&data);
                 let mut rgba = vec![200; 4 * data.len()];
-                decode_alpha_chunk(&file, width as u32, height as u32, &mut rgba).unwrap();
+                decode_alpha_chunk(
+                    &file,
+                    width as u32,
+                    height as u32,
+                    &mut rgba,
+                    Budget::UNLIMITED,
+                )
+                .unwrap();
                 let expected = unfilter_reference(filter, width, &data);
                 for (i, (pixel, &alpha)) in rgba.chunks_exact(4).zip(&expected).enumerate() {
                     let expected = [200, 200, 200, alpha];
@@ -320,9 +336,14 @@ mod tests {
                 // Neither a short chunk nor a short buffer will do.
                 let (width, height) = (width as u32, height as u32);
                 let short = &file[..file.len() - 1];
-                assert!(decode_alpha_chunk(short, width, height, &mut rgba).is_err());
+                assert!(
+                    decode_alpha_chunk(short, width, height, &mut rgba, Budget::UNLIMITED).is_err()
+                );
                 let len = rgba.len() - 4;
-                assert!(decode_alpha_chunk(&file, width, height, &mut rgba[..len]).is_err());
+                assert!(
+                    decode_alpha_chunk(&file, width, height, &mut rgba[..len], Budget::UNLIMITED)
+                        .is_err()
+                );
             }
         }
     }
@@ -331,9 +352,9 @@ mod tests {
     fn a_bad_alpha_header_is_an_error() {
         let mut rgba = [200; 4];
         for info in [2, 3, 2 << 4, 3 << 4] {
-            assert!(decode_alpha_chunk(&[info, 1], 1, 1, &mut rgba).is_err());
+            assert!(decode_alpha_chunk(&[info, 1], 1, 1, &mut rgba, Budget::UNLIMITED).is_err());
         }
-        assert!(decode_alpha_chunk(&[], 1, 1, &mut rgba).is_err());
+        assert!(decode_alpha_chunk(&[], 1, 1, &mut rgba, Budget::UNLIMITED).is_err());
         assert_eq!(rgba, [200; 4]);
     }
 
@@ -341,7 +362,7 @@ mod tests {
     fn an_empty_alpha_plane_is_not_a_panic() {
         let file = [3 << 2, 1, 2, 3];
         for (width, height) in [(0, 3), (3, 0)] {
-            decode_alpha_chunk(&file, width, height, &mut []).unwrap();
+            decode_alpha_chunk(&file, width, height, &mut [], Budget::UNLIMITED).unwrap();
         }
     }
 

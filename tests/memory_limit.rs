@@ -1,0 +1,225 @@
+//! The memory limit of the decoder: it holds, it only refuses, and it lets an
+//! image through that takes about as much.
+
+use std::io::{BufRead, BufReader, Cursor, Seek};
+
+use libwebp_oracle::alloc::{Counting, peak};
+use webp_turbo::mux::{AnimEncoder, AnimEncoderOptions};
+use webp_turbo::{ColorType, DecodingError, EncoderConfig, WebPDecoder, WebPEncoder};
+
+#[global_allocator]
+static ALLOCATOR: Counting = Counting;
+
+/// Every frame of a file, or its image, and the most memory that took.
+fn decode<R: BufRead + Seek>(
+    reader: R,
+    limit: Option<usize>,
+) -> (Result<Vec<Vec<u8>>, DecodingError>, usize) {
+    let mut decoder = WebPDecoder::new(reader).unwrap();
+    if let Some(limit) = limit {
+        decoder.set_memory_limit(limit);
+    }
+    let count = decoder.num_frames().max(1) as usize;
+    let mut frames = vec![vec![1; decoder.output_buffer_size().unwrap()]; count];
+    let (result, memory) = peak(|| {
+        for frame in &mut frames {
+            if decoder.is_animated() {
+                decoder.read_frame(frame)?;
+            } else {
+                decoder.read_image(frame)?;
+            }
+        }
+        // The first frame again, while the canvas may be in use.
+        if decoder.is_animated() {
+            decoder.reset_animation();
+            decoder.read_frame(&mut frames[0])?;
+            decoder.read_image(&mut frames[0])?;
+        }
+        Ok(())
+    });
+    (result.map(|()| frames), memory)
+}
+
+fn is_refused(result: &Result<Vec<Vec<u8>>, DecodingError>) -> bool {
+    matches!(result, Err(DecodingError::MemoryLimitExceeded))
+}
+
+/// Checks the limit on a file. Gives the memory it took, and the smallest limit
+/// that lets it through, up to 1%.
+fn check(name: &str, file: &[u8]) -> (usize, usize) {
+    let (expected, memory) = decode(Cursor::new(file), None);
+    let expected = expected.unwrap();
+    assert!(memory > 0, "{name}: nothing was counted");
+
+    // Less than what is taken is not enough.
+    let (result, _) = decode(Cursor::new(file), Some(memory - 1));
+    assert!(is_refused(&result), "{name}: takes {memory} bytes");
+
+    // Also if the data has to be copied out of the reader.
+    let reader = || BufReader::with_capacity(16, Cursor::new(file));
+    let (result, copied) = decode(reader(), None);
+    assert!(result.unwrap() == expected, "{name}");
+    // A tiny chunk may be in the buffer after all when there is a limit.
+    let (result, limited) = decode(reader(), Some(copied - 1));
+    assert!(limited < copied, "{name}: takes {limited} bytes, copied");
+    assert!(is_refused(&result) || result.unwrap() == expected, "{name}");
+
+    let (mut low, mut high) = (memory - 1, 1 << 40);
+    while high as f64 / low as f64 > 1.01 {
+        let limit = (low as f64 * high as f64).sqrt() as usize;
+        let (result, memory) = decode(Cursor::new(file), Some(limit));
+        assert!(memory <= limit, "{name}: {memory} bytes, limit {limit}");
+        if is_refused(&result) {
+            low = limit;
+        } else {
+            assert!(result.unwrap() == expected, "{name}: with a limit");
+            high = limit;
+        }
+    }
+    println!(
+        "{name}: {} KiB taken, {} KiB needed, {:.2}x",
+        memory / 1024,
+        high / 1024,
+        high as f64 / memory as f64
+    );
+    (memory, high)
+}
+
+fn images(directory: &str) -> Vec<(String, Vec<u8>)> {
+    let mut files: Vec<_> = std::fs::read_dir(format!("tests/images/{directory}"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    files.sort();
+    files
+        .into_iter()
+        .map(|path| (path.display().to_string(), std::fs::read(&path).unwrap()))
+        .collect()
+}
+
+/// A gradient with some texture, as RGBA.
+fn pixels(width: u32, height: u32, step: u32, opaque: bool) -> Vec<u8> {
+    let position = (0..height).flat_map(|y| (0..width).map(move |x| (x + step * 8, y)));
+    position
+        .flat_map(|(x, y)| {
+            let texture = (x.wrapping_mul(y) >> 3) as u8 & 15;
+            let alpha = if opaque { 255 } else { (x / 4 + y) as u8 };
+            [(x / 5) as u8, (y / 3) as u8 ^ texture, texture * 9, alpha]
+        })
+        .collect()
+}
+
+fn encoded(width: u32, height: u32, lossless: bool, opaque: bool) -> Vec<u8> {
+    let config = EncoderConfig {
+        lossless,
+        method: 0,
+        ..EncoderConfig::default()
+    };
+    let mut file = Vec::new();
+    let mut encoder = WebPEncoder::new(&mut file);
+    encoder.set_config(config);
+    let data = pixels(width, height, 0, opaque);
+    encoder
+        .encode(&data, width, height, ColorType::Rgba8)
+        .unwrap();
+    file
+}
+
+fn animated(width: u32, height: u32, lossless: bool, opaque: bool) -> Vec<u8> {
+    let config = EncoderConfig {
+        lossless,
+        method: 0,
+        ..EncoderConfig::default()
+    };
+    let mut encoder = AnimEncoder::new(width, height, AnimEncoderOptions::default()).unwrap();
+    for step in 0..3 {
+        let data = pixels(width, height, step, opaque);
+        encoder
+            .add(&data, ColorType::Rgba8, step * 40, Some(&config))
+            .unwrap();
+    }
+    encoder.end(120).unwrap();
+    encoder.assemble().unwrap()
+}
+
+/// Checks that a limit a little over what each file takes is enough.
+fn check_all(files: Vec<(String, Vec<u8>)>, ratio: f64) {
+    for (name, file) in files {
+        let (memory, needed) = check(&name, &file);
+        assert!(
+            needed as f64 <= ratio * memory as f64,
+            "{name}: needs a limit of {needed} bytes for {memory}"
+        );
+    }
+}
+
+/// What the colors of a lossy image take is estimated from its width.
+#[test]
+fn lossy_images_need_a_limit_close_to_what_they_take() {
+    let mut files = images("gallery1");
+    for (width, height) in [(1600, 1200), (4000, 40)] {
+        let name = format!("lossy {width}x{height}");
+        files.push((name, encoded(width, height, false, true)));
+    }
+    files.push(("lossy animation".into(), animated(640, 480, false, true)));
+    check_all(files, 1.25);
+}
+
+/// What lossless data takes is counted.
+#[test]
+fn lossless_images_and_alpha_need_a_limit_close_to_what_they_take() {
+    let mut files = images("gallery2");
+    files.extend(images("animated"));
+    files.extend(images("regression"));
+    files.push(("lossless 1600x1200".into(), encoded(1600, 1200, true, true)));
+    files.push(("alpha 1600x1200".into(), encoded(1600, 1200, false, false)));
+    files.push(("lossless animation".into(), animated(320, 240, true, false)));
+    files.push(("alpha animation".into(), animated(320, 240, false, false)));
+    check_all(files, 1.25);
+}
+
+/// An image that was refused, from its headers or while it was read, can be read
+/// with the same decoder.
+#[test]
+fn an_image_can_be_read_after_the_limit_is_raised() {
+    for lossless in [true, false] {
+        let file = encoded(300, 200, lossless, false);
+        let (expected, memory) = decode(Cursor::new(&file), None);
+        let mut decoder = WebPDecoder::new(Cursor::new(&file)).unwrap();
+        let mut image = vec![1; decoder.output_buffer_size().unwrap()];
+        for limit in [0, 1000, memory / 4, memory / 2, memory - 1] {
+            decoder.set_memory_limit(limit);
+            let result = decoder.read_image(&mut image);
+            assert!(matches!(result, Err(DecodingError::MemoryLimitExceeded)));
+            assert!(!lossless || image.iter().all(|&v| v == 1));
+        }
+        decoder.set_memory_limit(usize::MAX);
+        decoder.read_image(&mut image).unwrap();
+        assert!(image == expected.unwrap()[0]);
+    }
+}
+
+/// A refusal leaves the canvas and the animation as they were.
+#[test]
+fn an_animation_goes_on_after_the_limit_is_raised() {
+    let file = std::fs::read("tests/images/animated/random_lossy.webp").unwrap();
+    let expected = decode(Cursor::new(&file), None).0.unwrap();
+    let mut decoder = WebPDecoder::new(Cursor::new(&file)).unwrap();
+    let mut frame = vec![0; decoder.output_buffer_size().unwrap()];
+    let canvas = 4 * decoder.dimensions().0 as usize * decoder.dimensions().1 as usize;
+    for (i, expected) in expected[..3].iter().enumerate() {
+        let before = frame.clone();
+        // Too little for the canvas, and for a frame beside it, once it is kept.
+        let limits = [1000, canvas + 100];
+        for &limit in &limits[..1 + usize::from(i > 0)] {
+            decoder.set_memory_limit(limit);
+            let result = decoder.read_frame(&mut frame);
+            assert!(matches!(result, Err(DecodingError::MemoryLimitExceeded)));
+            assert!(frame == before);
+        }
+        decoder.set_memory_limit(usize::MAX);
+        decoder.read_frame(&mut frame).unwrap();
+        // The first was read again last, as a still image, which is the same.
+        assert!(&frame == expected);
+    }
+}

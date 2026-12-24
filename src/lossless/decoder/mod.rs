@@ -12,7 +12,8 @@
 // as long as the longest copy distance instead of a whole image; the loop over
 // them is split into runs of literals and what ends them; all but the end of the
 // data is read with a `Lookahead`, a tile's row at a time, where a table gives
-// green and red together; pixels wait for the colour cache only after a copy.
+// green and red together; pixels wait for the colour cache only after a copy;
+// what is allocated is counted.
 
 //! Decoding of lossless WebP images
 //!
@@ -28,6 +29,7 @@ use std::hint::select_unpredictable;
 
 use super::{CODE_LENGTH_CODE_ORDER, CODE_LENGTH_CODES};
 use crate::decoder::DecodingError;
+use crate::decoder::memory::Budget;
 use crate::dsp::lossless::{self as dsp, Kernels, Source, Transform, TransformType};
 use crate::dsp::picture::alpha;
 use bit_reader::{BitReader, Lookahead};
@@ -99,12 +101,16 @@ const CODE_TO_PLANE: [u8; 120] = [
 #[derive(Debug)]
 pub(crate) struct LosslessDecoder<'a> {
     data: &'a [u8],
+    memory: Budget,
 }
 
 impl<'a> LosslessDecoder<'a> {
     /// Creates a decoder for the contents of a chunk.
-    pub(crate) const fn new(data: &'a [u8]) -> Self {
-        Self { data }
+    ///
+    /// It fails with [`DecodingError::MemoryLimitExceeded`] instead of
+    /// allocating more than `memory`. That happens before any pixels are written.
+    pub(crate) const fn new(data: &'a [u8], memory: Budget) -> Self {
+        Self { data, memory }
     }
 
     /// Decodes a frame to RGBA.
@@ -158,9 +164,9 @@ impl<'a> LosslessDecoder<'a> {
         num_pixels(width, height)?;
         let (width, height) = (width as usize, height as usize);
 
-        let mut dec = Decoder::new(self.data);
+        let mut dec = Decoder::new(self.data, self.memory);
         dec.read_header(width, height)?;
-        let mut alpha = vec![0; width * NUM_ARGB_CACHE_ROWS.min(height)];
+        let mut alpha = dec.memory.zeros(width * NUM_ARGB_CACHE_ROWS.min(height))?;
         // Paletted alpha with no colour cache, a frequent case, needs only the
         // green symbols and one byte per pixel: `DecodeAlphaData` with
         // `ExtractPalettedAlphaRows`.
@@ -169,7 +175,7 @@ impl<'a> LosslessDecoder<'a> {
             && dec.hdr.is_8b_optimizable()
         {
             let num_pixels = dec.width * height;
-            let mut pixels = vec![0u8; window_len(num_pixels)];
+            let mut pixels = dec.memory.zeros::<u8>(window_len(num_pixels))?;
             decode_image_data(
                 &mut dec.br,
                 &mut dec.hdr,
@@ -207,7 +213,7 @@ impl<'a> LosslessDecoder<'a> {
         if self.data.len() < FRAME_HEADER_SIZE {
             return Err(DecodingError::BitStreamError);
         }
-        let mut dec = Decoder::new(self.data);
+        let mut dec = Decoder::new(self.data, self.memory);
         dec.read_image_info(width, height)?;
         let (width, height) = (width as usize, height as usize);
         dec.read_header(width, height)?;
@@ -301,15 +307,18 @@ struct Decoder<'a> {
     /// indexing packs pixels together.
     width: usize,
     hdr: Metadata,
+    /// What is left of it.
+    memory: Budget,
 }
 
 impl<'a> Decoder<'a> {
-    fn new(data: &'a [u8]) -> Self {
+    fn new(data: &'a [u8], memory: Budget) -> Self {
         Self {
             br: BitReader::new(data),
             transforms: Vec::new(),
             width: 0,
             hdr: Metadata::EMPTY,
+            memory,
         }
     }
 
@@ -338,13 +347,13 @@ impl<'a> Decoder<'a> {
         while self.br.read_flag() {
             self.read_transform(height)?;
         }
-        self.hdr = read_metadata(&mut self.br, self.width, height, true)?;
+        self.hdr = read_metadata(&mut self.br, &mut self.memory, self.width, height, true)?;
         Ok(())
     }
 
     /// `ReadTransform`.
     fn read_transform(&mut self, ysize: usize) -> Result<(), DecodingError> {
-        let br = &mut self.br;
+        let (br, memory) = (&mut self.br, &mut self.memory);
         let kind = match br.read_bits(2) {
             0 => TransformType::Predictor,
             1 => TransformType::CrossColor,
@@ -361,6 +370,7 @@ impl<'a> Decoder<'a> {
                 let bits = MIN_TRANSFORM_BITS + br.read_bits(NUM_TRANSFORM_BITS);
                 let data = decode_sub_image(
                     br,
+                    memory,
                     dsp::sub_sample_size(xsize, bits),
                     dsp::sub_sample_size(ysize, bits),
                 )?;
@@ -375,11 +385,12 @@ impl<'a> Decoder<'a> {
                     _ => 3,
                 };
                 self.width = dsp::sub_sample_size(xsize, bits);
-                let colors = decode_sub_image(br, num_colors, 1)?;
-                (bits, expand_color_map(colors, bits))
+                let colors = decode_sub_image(br, memory, num_colors, 1)?;
+                (bits, expand_color_map(colors, bits, memory)?)
             }
             TransformType::SubtractGreen => (0, Vec::new()),
         };
+        memory.reserve(&mut self.transforms, 1)?;
         self.transforms.push(Transform {
             kind,
             bits,
@@ -399,13 +410,14 @@ impl<'a> Decoder<'a> {
         emit: &mut dyn FnMut(usize, &[u32]),
     ) -> Result<(), DecodingError> {
         let width = self.width;
-        let mut pixels = vec![0u32; window_len(width * height)];
+        let mut pixels = self.memory.zeros::<u32>(window_len(width * height))?;
         // The rows being transformed, after one that holds the last of the
         // batch before them for the predictor transform.
         let mut argb_cache = if self.transforms.is_empty() {
             Vec::new()
         } else {
-            vec![0u32; final_width * (1 + NUM_ARGB_CACHE_ROWS.min(height))]
+            self.memory
+                .zeros::<u32>(final_width * (1 + NUM_ARGB_CACHE_ROWS.min(height)))?
         };
         let kernels = dsp::kernels();
         let transforms = &self.transforms;
@@ -444,7 +456,12 @@ impl<'a> Decoder<'a> {
 /// Undoes the difference coding of a colour map and extends it with
 /// transparent black to every value a packed index can have:
 /// `ExpandColorMap`.
-fn expand_color_map(mut colors: Vec<u32>, bits: u32) -> Vec<u32> {
+fn expand_color_map(
+    mut colors: Vec<u32>,
+    bits: u32,
+    memory: &mut Budget,
+) -> Result<Vec<u32>, DecodingError> {
+    let num_colors = colors.len();
     let mut previous = [0u8; 4];
     for color in &mut colors {
         let delta = color.to_le_bytes();
@@ -453,21 +470,28 @@ fn expand_color_map(mut colors: Vec<u32>, bits: u32) -> Vec<u32> {
         }
         *color = u32::from_le_bytes(previous);
     }
-    colors.resize(1 << (8 >> bits), 0);
-    colors
+    // There can be no more colours than that already.
+    let len = 1usize << (8 >> bits);
+    memory.reserve(&mut colors, len.saturating_sub(num_colors))?;
+    colors.resize(len, 0);
+    Ok(colors)
 }
 
 /// Reads an image that has no transforms or groups of codes of its own:
 /// `DecodeImageStream` below level 0.
 fn decode_sub_image(
     br: &mut BitReader<'_>,
+    memory: &mut Budget,
     xsize: usize,
     ysize: usize,
 ) -> Result<Vec<u32>, DecodingError> {
-    let mut hdr = read_metadata(br, xsize, ysize, false)?;
+    // All but the pixels is freed at the end.
+    let mut inner = *memory;
+    let mut hdr = read_metadata(br, &mut inner, xsize, ysize, false)?;
     let num_pixels = xsize * ysize;
-    let mut data = vec![0u32; num_pixels];
+    let mut data = inner.zeros::<u32>(num_pixels)?;
     decode_image_data(br, &mut hdr, &mut data, xsize, num_pixels, &mut |_, _| {})?;
+    memory.take::<u32>(num_pixels)?;
     Ok(data)
 }
 
@@ -475,6 +499,7 @@ fn decode_sub_image(
 /// image can have more than one group of codes.
 fn read_metadata(
     br: &mut BitReader<'_>,
+    memory: &mut Budget,
     xsize: usize,
     ysize: usize,
     is_level0: bool,
@@ -485,13 +510,13 @@ fn read_metadata(
         if !(1..=MAX_CACHE_BITS).contains(&bits) {
             return Err(DecodingError::InvalidColorCacheBits(bits as u8));
         }
-        color_cache = Some(ColorCache::new(bits));
+        color_cache = Some(ColorCache::new(bits, memory)?);
     }
     let mut hdr = Metadata {
         color_cache,
         ..Metadata::EMPTY
     };
-    read_huffman_codes(br, &mut hdr, xsize, ysize, is_level0)?;
+    read_huffman_codes(br, memory, &mut hdr, xsize, ysize, is_level0)?;
     // Only for tables that are used often and stay in the first-level cache.
     // With a colour cache, most pixels are in that and have no red to read.
     let num_groups = hdr.htree_groups.len();
@@ -500,7 +525,7 @@ fn read_metadata(
         && xsize * ysize >= num_groups * MIN_PIXELS_PER_PAIR_TABLE
     {
         for group in &mut hdr.htree_groups {
-            group.build_pair_table(&hdr.huffman_tables);
+            group.build_pair_table(&hdr.huffman_tables, memory)?;
         }
     }
     Ok(hdr)
@@ -512,6 +537,7 @@ const UNMAPPED: u32 = u32::MAX;
 /// `ReadHuffmanCodes`.
 fn read_huffman_codes(
     br: &mut BitReader<'_>,
+    memory: &mut Budget,
     hdr: &mut Metadata,
     xsize: usize,
     ysize: usize,
@@ -526,8 +552,12 @@ fn read_huffman_codes(
         hdr.huffman_subsample_bits = bits;
         hdr.huffman_mask = (1 << bits) - 1;
         hdr.huffman_xsize = dsp::sub_sample_size(xsize, bits);
-        let mut huffman_image =
-            decode_sub_image(br, hdr.huffman_xsize, dsp::sub_sample_size(ysize, bits))?;
+        let mut huffman_image = decode_sub_image(
+            br,
+            memory,
+            hdr.huffman_xsize,
+            dsp::sub_sample_size(ysize, bits),
+        )?;
         for group in &mut huffman_image {
             // The group is in the red and green bytes.
             *group = (*group >> 8) & 0xffff;
@@ -536,6 +566,7 @@ fn read_huffman_codes(
         // With more groups than seems right, store only those in use, so that
         // a few high numbers do not take much memory.
         if num_htree_groups_max > 1000 || num_htree_groups_max > xsize * ysize {
+            memory.take::<u32>(num_htree_groups_max)?;
             let mut places = vec![UNMAPPED; num_htree_groups_max];
             let mut num_htree_groups = 0;
             for group in &mut huffman_image {
@@ -546,6 +577,7 @@ fn read_huffman_codes(
                 }
                 *group = *place;
             }
+            memory.take::<HTreeGroup>(num_htree_groups as usize)?;
             hdr.htree_groups = vec![HTreeGroup::EMPTY; num_htree_groups as usize];
             mapping = Some(places);
         }
@@ -557,15 +589,16 @@ fn read_huffman_codes(
     }
 
     let color_cache_size = hdr.color_cache.as_ref().map_or(0, ColorCache::size);
-    let mut code = CodeReader::new(ALPHABET_SIZE[GREEN] + color_cache_size);
+    let mut code = CodeReader::new(ALPHABET_SIZE[GREEN] + color_cache_size, memory)?;
     for i in 0..num_htree_groups_max {
         match &mapping {
             None => {
-                let group = read_htree_group(br, &mut hdr.huffman_tables, &mut code)?;
+                let group = read_htree_group(br, memory, &mut hdr.huffman_tables, &mut code)?;
+                memory.reserve(&mut hdr.htree_groups, 1)?;
                 hdr.htree_groups.push(group);
             }
             Some(places) if places[i] != UNMAPPED => {
-                let group = read_htree_group(br, &mut hdr.huffman_tables, &mut code)?;
+                let group = read_htree_group(br, memory, &mut hdr.huffman_tables, &mut code)?;
                 hdr.htree_groups[places[i] as usize] = group;
             }
             Some(_) => {
@@ -576,12 +609,17 @@ fn read_huffman_codes(
             }
         }
     }
+    code.free(memory);
+    if let Some(places) = mapping {
+        memory.give_back::<u32>(places.len());
+    }
     Ok(())
 }
 
 /// Reads the five codes of a group and builds their tables.
 fn read_htree_group(
     br: &mut BitReader<'_>,
+    memory: &mut Budget,
     tables: &mut HuffmanTables,
     code: &mut CodeReader,
 ) -> Result<HTreeGroup, DecodingError> {
@@ -589,7 +627,7 @@ fn read_htree_group(
     let mut max_bits = 0;
     for (j, htree) in group.htrees.iter_mut().enumerate() {
         read_huffman_code(br, j, code)?;
-        *htree = tables.build(code).ok_or(DecodingError::HuffmanError)?;
+        *htree = tables.build(code, memory)?;
         if j <= ALPHA {
             max_bits += code.max_length();
         }

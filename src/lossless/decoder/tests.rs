@@ -82,7 +82,8 @@ fn check(payload: &[u8], width: u32, height: u32, what: &str) -> bool {
     let expected: Option<Rgba> = libwebp::decode_rgba(&riff(payload));
     let num_pixels = (width * height) as usize;
     let mut rgba = vec![0; 4 * num_pixels];
-    let result = LosslessDecoder::new(payload).decode_frame(width, height, false, &mut rgba);
+    let result = LosslessDecoder::new(payload, Budget::UNLIMITED)
+        .decode_frame(width, height, false, &mut rgba);
     assert_eq!(result.is_ok(), expected.is_some(), "{what}: {result:?}");
     let Some(expected) = expected else {
         return false;
@@ -91,7 +92,7 @@ fn check(payload: &[u8], width: u32, height: u32, what: &str) -> bool {
     assert!(rgba == expected.data, "{what}: pixels differ");
 
     let mut rgb = vec![0; 3 * num_pixels];
-    LosslessDecoder::new(payload)
+    LosslessDecoder::new(payload, Budget::UNLIMITED)
         .decode_frame_rgb(width, height, &mut rgb)
         .unwrap();
     assert!(
@@ -101,7 +102,7 @@ fn check(payload: &[u8], width: u32, height: u32, what: &str) -> bool {
 
     // The same stream without its header is that of an alpha chunk.
     let mut alpha = vec![0; num_pixels];
-    LosslessDecoder::new(&payload[FRAME_HEADER_SIZE..])
+    LosslessDecoder::new(&payload[FRAME_HEADER_SIZE..], Budget::UNLIMITED)
         .decode_alpha(width, height, &mut |first_row, rows| {
             alpha[first_row * width as usize..][..rows.len()].copy_from_slice(rows);
         })
@@ -285,7 +286,12 @@ fn groups_of_codes_not_in_use_are_read_but_not_kept() {
 fn a_short_buffer_or_a_wrong_size_is_an_error() {
     let payload = vp8l_payload(&encode(0, 17, 9, 0, 0.));
     let decode = |width, height, len| {
-        LosslessDecoder::new(&payload[..]).decode_frame(width, height, false, &mut vec![0; len])
+        LosslessDecoder::new(&payload[..], Budget::UNLIMITED).decode_frame(
+            width,
+            height,
+            false,
+            &mut vec![0; len],
+        )
     };
     assert!(decode(17, 9, 17 * 9 * 4).is_ok());
     assert!(matches!(
@@ -298,7 +304,12 @@ fn a_short_buffer_or_a_wrong_size_is_an_error() {
     ));
     let data = &payload[..4];
     assert!(matches!(
-        LosslessDecoder::new(data).decode_frame(17, 9, false, &mut [0; 17 * 9 * 4]),
+        LosslessDecoder::new(data, Budget::UNLIMITED).decode_frame(
+            17,
+            9,
+            false,
+            &mut [0; 17 * 9 * 4]
+        ),
         Err(DecodingError::BitStreamError)
     ));
 }
@@ -685,7 +696,7 @@ fn an_index_past_the_palette_is_transparent_black() {
         let what = format!("{num_colors} colours");
         assert!(check(&bytes, width, height, &what), "{what}");
         let mut rgba = vec![0; 4 * 13 * 6];
-        LosslessDecoder::new(&bytes)
+        LosslessDecoder::new(&bytes, Budget::UNLIMITED)
             .decode_frame(width, height, false, &mut rgba)
             .unwrap();
         // The first colour is not black, so black is from past the end.
@@ -708,7 +719,7 @@ fn a_short_alpha_plane_is_refused() {
         chunk.extend(&payload[FRAME_HEADER_SIZE..]);
         let decode = |data: &[u8], height: u32| {
             let mut rgba = vec![0; (4 * width * height) as usize];
-            crate::extended::decode_alpha_chunk(data, width, height, &mut rgba)
+            crate::extended::decode_alpha_chunk(data, width, height, &mut rgba, Budget::UNLIMITED)
         };
         decode(&chunk, height).unwrap();
         // More rows than the data has.

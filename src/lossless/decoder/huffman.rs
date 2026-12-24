@@ -9,7 +9,8 @@
 //
 // Changes from the original: translated to Rust; all tables are in one vector
 // that grows as codes are read, instead of a chain of segments sized from the
-// number of groups the header asks for, and a table is known by its index; a
+// number of groups the header asks for, and a table is known by its index; what
+// is allocated is counted; a
 // code is checked from the number of codes of each length, and its table filled
 // in one pass that doubles the part done with each length; reading with a
 // `Lookahead` and `PairTable` are new.
@@ -17,6 +18,8 @@
 //! Huffman codes, decoded through two-level lookup tables.
 
 use super::bit_reader::{BitReader, Lookahead};
+use crate::decoder::DecodingError;
+use crate::decoder::memory::Budget;
 
 /// Longest code the format allows.
 pub(super) const MAX_ALLOWED_CODE_LENGTH: usize = 15;
@@ -94,16 +97,22 @@ struct SortedCode {
 
 impl CodeReader {
     /// For alphabets of up to `max_symbols`.
-    pub(super) fn new(max_symbols: usize) -> Self {
-        Self {
-            lengths: vec![0; max_symbols],
-            symbols: vec![0; max_symbols],
+    pub(super) fn new(max_symbols: usize, memory: &mut Budget) -> Result<Self, DecodingError> {
+        Ok(Self {
+            lengths: memory.zeros(max_symbols)?,
+            symbols: memory.zeros(max_symbols)?,
             code: SortedCode {
                 count: [0; MAX_ALLOWED_CODE_LENGTH + 1],
                 num_codes: 0,
-                sorted: vec![0; max_symbols.max(2)],
+                sorted: memory.zeros(max_symbols.max(2))?,
             },
-        }
+        })
+    }
+
+    /// Frees it.
+    pub(super) fn free(self, memory: &mut Budget) {
+        memory.give_back::<u8>(self.lengths.len());
+        memory.give_back::<u16>(self.symbols.len() + self.code.sorted.len());
     }
 
     /// The size of the largest alphabet.
@@ -273,12 +282,17 @@ impl HuffmanTables {
     /// Adds the table for a code, with [`HUFFMAN_TABLE_BITS`] bits in the
     /// first level: `VP8LBuildHuffmanTable`. Gives the index of its first
     /// entry.
-    pub(super) fn build(&mut self, code: &CodeReader) -> Option<u32> {
+    pub(super) fn build(
+        &mut self,
+        code: &CodeReader,
+        memory: &mut Budget,
+    ) -> Result<u32, DecodingError> {
         const ROOT_SIZE: usize = 1 << HUFFMAN_TABLE_BITS;
         const ROOT_BITS: usize = HUFFMAN_TABLE_BITS as usize;
 
         let start = self.0.len();
-        let index = u32::try_from(start).ok()?;
+        let index = u32::try_from(start).map_err(|_| DecodingError::HuffmanError)?;
+        memory.reserve(&mut self.0, ROOT_SIZE)?;
         self.0.resize(start + ROOT_SIZE, HuffmanCode::default());
         let SortedCode {
             count,
@@ -288,7 +302,7 @@ impl HuffmanTables {
         let sorted = &sorted[..*num_codes];
         let (mut key, done) = fill_root_table(&mut self.0[start..], ROOT_BITS, count, sorted);
         if done == sorted.len() {
-            return Some(index);
+            return Ok(index);
         }
 
         // Fill in the second-level tables and lead to them from the root table.
@@ -303,6 +317,7 @@ impl HuffmanTables {
                     low = key % ROOT_SIZE;
                     table = self.0.len() - start;
                     let table_bits = next_table_bit_size(&count, len, ROOT_BITS);
+                    memory.reserve(&mut self.0, 1 << table_bits)?;
                     let end = self.0.len() + (1 << table_bits);
                     self.0.resize(end, HuffmanCode::default());
                     self.0[start + low] =
@@ -319,7 +334,7 @@ impl HuffmanTables {
                 count[len] -= 1;
             }
         }
-        Some(index)
+        Ok(index)
     }
 }
 
@@ -582,11 +597,20 @@ impl HTreeGroup {
 
     /// Builds the table that gives green and red in one step, unless another
     /// way is as fast or most pixels would not be in it.
-    pub(super) fn build_pair_table(&mut self, tables: &HuffmanTables) {
+    pub(super) fn build_pair_table(
+        &mut self,
+        tables: &HuffmanTables,
+        memory: &mut Budget,
+    ) -> Result<(), DecodingError> {
         if !self.is_trivial_code && !self.use_packed_table {
             let [green, red, ..] = self.htrees;
+            memory.take::<PairTable>(1)?;
             self.pair_table = PairTable::new(tables, green, red);
+            if self.pair_table.is_none() {
+                memory.give_back::<PairTable>(1);
+            }
         }
+        Ok(())
     }
 
     /// `BuildPackedTable`. Every literal's codes add up to fewer than
@@ -627,9 +651,9 @@ mod tests {
     fn build(code_lengths: &[u8]) -> Option<Vec<HuffmanCode>> {
         let mut tables = HuffmanTables::new();
         // Leftovers of another code do not matter.
-        let mut code = CodeReader::new(code_lengths.len());
+        let mut code = CodeReader::new(code_lengths.len(), &mut { Budget::UNLIMITED }).unwrap();
         code.set_symbols(Some(1), Some(0)).unwrap();
-        tables.build(&code).unwrap();
+        tables.build(&code, &mut { Budget::UNLIMITED }).unwrap();
         code.set_lengths(code_lengths.len(), |lengths| {
             assert!(lengths.iter().all(|&len| len == 0));
             lengths.copy_from_slice(code_lengths);
@@ -638,7 +662,7 @@ mod tests {
         .unwrap()?;
         let longest = code_lengths.iter().max().unwrap();
         assert_eq!(code.max_length(), u32::from(*longest));
-        let start = tables.build(&code).unwrap();
+        let start = tables.build(&code, &mut { Budget::UNLIMITED }).unwrap();
         Some(tables.0[start as usize..].to_vec())
     }
 
@@ -698,16 +722,16 @@ mod tests {
     #[test]
     fn codes_given_by_symbol_are_those_given_by_length() {
         for (first, second) in [(3, None), (3, Some(3)), (7, Some(200)), (200, Some(7))] {
-            let mut code = CodeReader::new(256);
+            let mut code = CodeReader::new(256, &mut { Budget::UNLIMITED }).unwrap();
             code.set_symbols(Some(first), second).unwrap();
             let mut tables = HuffmanTables::new();
-            tables.build(&code).unwrap();
+            tables.build(&code, &mut { Budget::UNLIMITED }).unwrap();
             let mut lengths = [0; 256];
             lengths[usize::from(first)] = 1;
             lengths[usize::from(second.unwrap_or(first))] = 1;
             assert_eq!(build(&lengths).unwrap(), tables.0, "{first} {second:?}");
         }
-        let mut code = CodeReader::new(40);
+        let mut code = CodeReader::new(40, &mut { Budget::UNLIMITED }).unwrap();
         assert!(code.set_symbols(None, None).is_none());
         code.set_symbols(None, Some(5)).unwrap();
         assert_eq!((code.code.num_codes, code.code.sorted[0]), (1, 5));
