@@ -7,9 +7,10 @@
 //
 // Changes from the original: translated to Rust; the RGB to YUV half only,
 // with row widths taken from the slices; `accumulate_rgba` is
-// `AccumulateRGBA` of src/enc/picture_csp_enc.c.
+// `AccumulateRGBA` of src/enc/picture_csp_enc.c, and `convert_rows` makes luma
+// and chroma of opaque pixels without sums in between.
 
-use super::{GammaTables, YUV_FIX, YUV_HALF, YuvKernels};
+use super::{GammaTables, PixelBytes, YUV_FIX, YUV_HALF, YuvKernels};
 
 pub(super) static KERNELS: YuvKernels = YuvKernels {
     rgb24_to_y,
@@ -18,7 +19,7 @@ pub(super) static KERNELS: YuvKernels = YuvKernels {
     argb_to_uv,
     rgba32_to_uv,
     accumulate_rgba,
-    convert_rows: |_, _, _, _, _, _| 0,
+    convert_rows,
 };
 
 #[inline]
@@ -107,6 +108,49 @@ pub(super) fn rgba32_to_uv(rgba: &[u16], u: &mut [u8], v: &mut [u8]) {
     }
 }
 
+fn convert_rows(
+    rows: [&[u8]; 2],
+    bytes: PixelBytes,
+    gamma: &GammaTables,
+    y: [&mut [u8]; 2],
+    u: &mut [u8],
+    v: &mut [u8],
+) -> usize {
+    match bytes {
+        PixelBytes::Rgb => convert_pixels::<3, 0, 2>(rows, gamma, y, u, v),
+        PixelBytes::Bgr => convert_pixels::<3, 2, 0>(rows, gamma, y, u, v),
+        PixelBytes::Rgbx => convert_pixels::<4, 0, 2>(rows, gamma, y, u, v),
+        PixelBytes::Bgrx => convert_pixels::<4, 2, 0>(rows, gamma, y, u, v),
+    }
+}
+
+/// `convert_rows` for pixels of `STEP` bytes with red at `R` and blue at `B`.
+fn convert_pixels<const STEP: usize, const R: usize, const B: usize>(
+    rows: [&[u8]; 2],
+    gamma: &GammaTables,
+    y: [&mut [u8]; 2],
+    u: &mut [u8],
+    v: &mut [u8],
+) -> usize {
+    let width = y[0].len() / 16 * 16;
+    let [row0, row1] = rows.map(|row| &row[..width * STEP]);
+    for (row, y) in [row0, row1].into_iter().zip(y) {
+        for (p, y) in row.as_chunks::<STEP>().0.iter().zip(&mut y[..width]) {
+            *y = rgb_to_y(p[R].into(), p[1].into(), p[B].into(), YUV_HALF);
+        }
+    }
+    let pairs = |row| <[u8]>::as_chunks::<STEP>(row).0.as_chunks::<2>().0;
+    let blocks = pairs(row0).iter().zip(pairs(row1));
+    let chroma = u[..width / 2].iter_mut().zip(&mut v[..width / 2]);
+    for (([a, b], [c, d]), (u, v)) in blocks.zip(chroma) {
+        let sum = |at: usize| i32::from(gamma.sum_4([a[at], b[at], c[at], d[at]]));
+        let (r, g, b) = (sum(R), sum(1), sum(B));
+        *u = rgb_to_u(r, g, b, YUV_HALF << 2);
+        *v = rgb_to_v(r, g, b, YUV_HALF << 2);
+    }
+    width
+}
+
 pub(super) fn accumulate_rgba(
     [row0, row1]: [&[u8]; 2],
     [r, g, b, a]: [usize; 4],
@@ -118,13 +162,11 @@ pub(super) fn accumulate_rgba(
         let channel = |c: usize| [row0[c], row0[4 + c], row1[c], row1[4 + c]];
         let alpha = channel(a);
         let total: u32 = alpha.iter().map(|&a| u32::from(a)).sum();
-        let sum = |c: usize| {
-            if total == 4 * 0xFF || total == 0 {
-                gamma.sum_4(channel(c))
-            } else {
-                gamma.sum_4_weighted(channel(c), alpha, total)
-            }
+        let [r, g, b] = if total == 4 * 0xFF || total == 0 {
+            [r, g, b].map(|c| gamma.sum_4(channel(c)))
+        } else {
+            [r, g, b].map(|c| gamma.sum_4_weighted(channel(c), alpha, total))
         };
-        *sums = [sum(r), sum(g), sum(b), total as u16];
+        *sums = [r, g, b, total as u16];
     }
 }

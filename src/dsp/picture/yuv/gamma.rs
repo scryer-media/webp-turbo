@@ -74,7 +74,9 @@ impl GammaTables {
         reason = "the counterpart of `to_linear`: the value is linear, `self` holds the tables"
     )]
     pub(super) fn from_linear(&self, v: u32) -> u16 {
-        let position = (v >> (GAMMA_TAB_FIX + 2)) as usize;
+        // The remainder changes nothing, as the sum is at most 4 * 4095, but the
+        // compiler does not know that.
+        let position = (v >> (GAMMA_TAB_FIX + 2)) as usize % GAMMA_TAB_SIZE;
         let x = v & ((GAMMA_TAB_SCALE << 2) - 1);
         let v0 = self.linear_to_gamma[position];
         let v1 = self.linear_to_gamma[position + 1];
