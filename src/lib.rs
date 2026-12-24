@@ -6,7 +6,9 @@
 // Increase recursion limit for the `quick_error!` macro.
 #![recursion_limit = "256"]
 
-pub use decoder::{DecodingError, LoopCount, UpsamplingMethod, WebPDecodeOptions, WebPDecoder};
+pub use decoder::{
+    DecodingError, LoopCount, OutputFormat, UpsamplingMethod, WebPDecodeOptions, WebPDecoder,
+};
 pub use enc::{
     AlphaFiltering, Config as EncoderConfig, ConfigField, FilterType, ImageHint, InvalidConfig,
     Preset,

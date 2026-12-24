@@ -276,13 +276,19 @@ pub enum Layout {
     Rgb = 0,
     /// `MODE_RGBA`.
     Rgba = 1,
+    /// `MODE_BGR`.
+    Bgr = 2,
+    /// `MODE_BGRA`.
+    Bgra = 3,
+    /// `MODE_ARGB`.
+    Argb = 4,
 }
 
 impl Layout {
     fn bytes(self) -> usize {
         match self {
-            Layout::Rgb => 3,
-            Layout::Rgba => 4,
+            Layout::Rgb | Layout::Bgr => 3,
+            Layout::Rgba | Layout::Bgra | Layout::Argb => 4,
         }
     }
 }

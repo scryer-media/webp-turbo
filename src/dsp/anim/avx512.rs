@@ -10,9 +10,11 @@ use super::AnimKernels;
 
 /// Only for CPUs with AVX-512: `select` hands this out after checking.
 pub(super) static KERNELS: AnimKernels = AnimKernels {
-    // SAFETY: (all three) this table is private to `anim` and only returned
+    // SAFETY: (all four) this table is private to `anim` and only returned
     // when the CPU has AVX-512 F and BW, the features these functions need.
     blend_row: |frame, canvas| unsafe { blend_row(frame, canvas) },
+    // SAFETY: as above.
+    blend_row_premultiplied: |frame, canvas| unsafe { blend_row_premultiplied(frame, canvas) },
     // SAFETY: as above.
     rgb_to_rgba: |rgb, rgba| unsafe { rgb_to_rgba(rgb, rgba) },
     // SAFETY: as above.
@@ -173,6 +175,12 @@ fn blend_row(frame: &[u8], canvas: &mut [u8]) {
     let src = load_part(frame_rest);
     let blended = blend(src, load_part(canvas_rest), classify(src));
     store_part(canvas_rest, blended);
+}
+
+/// The portable loop, compiled for this level.
+#[target_feature(enable = "avx512f,avx512bw")]
+fn blend_row_premultiplied(frame: &[u8], canvas: &mut [u8]) {
+    portable::blend_row_premultiplied(frame, canvas);
 }
 
 #[target_feature(enable = "avx512f,avx512bw")]

@@ -166,6 +166,47 @@ impl<'a> BitReader<'a> {
     }
 }
 
+/// Where a [`BitReader`] is in its data, to go on when there is more of it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct BitPosition(u64);
+
+impl BitPosition {
+    /// The position of a reader that was made for `data`. After its end is one
+    /// that has read past it.
+    pub(super) fn of(br: &BitReader<'_>, data: &[u8]) -> Self {
+        if br.is_end_of_stream() {
+            return Self(8 * data.len() as u64 + 1);
+        }
+        let num_taken = (data.len() - br.rest.len()) as u64;
+        Self(8 * num_taken.saturating_sub(8) + u64::from(br.bit_pos))
+    }
+
+    /// A position in what is after the first byte still needed for `start`.
+    pub(super) fn after(self, start: &Self) -> Self {
+        Self(8 * start.first_byte() as u64 + self.0)
+    }
+
+    /// The first byte that is still needed.
+    ///
+    /// It leaves 1 to 8 bits used, so that a [`Lookahead`] can start there.
+    pub(super) fn first_byte(&self) -> usize {
+        (self.0.saturating_sub(1) / 8) as usize
+    }
+
+    /// The data that is still needed.
+    pub(super) fn rest_of<'a>(&self, data: &'a [u8]) -> &'a [u8] {
+        data.get(self.first_byte()..).unwrap_or_default()
+    }
+
+    /// A reader of the same data, or of more of it, that goes on from here.
+    pub(super) fn reader<'a>(&self, data: &'a [u8]) -> BitReader<'a> {
+        let mut br = BitReader::new(self.rest_of(data));
+        br.bit_pos = (self.0 - 8 * self.first_byte() as u64) as u32;
+        br.eos = self.0 > 8 * data.len() as u64;
+        br
+    }
+}
+
 /// Bytes a [`Lookahead`] needs to have left for its next refills.
 const LOOKAHEAD_BYTES: usize = 24;
 

@@ -2,10 +2,11 @@
 //! compiler can vectorise most of the work.
 
 use super::AnimKernels;
-use crate::alpha_blending::do_alpha_blending;
+use crate::alpha_blending::{do_alpha_blending, do_alpha_blending_premultiplied};
 
 pub(super) static KERNELS: AnimKernels = AnimKernels {
     blend_row,
+    blend_row_premultiplied,
     rgb_to_rgba,
     rgba_to_rgb,
 };
@@ -54,6 +55,16 @@ fn blend_row(frame: &[u8], canvas: &mut [u8]) {
         }
     }
     blend_pixels(frame_rest, canvas_rest);
+}
+
+/// Blends a row of pixels over another of the same length, both multiplied by
+/// alpha. Other levels compile this for themselves.
+#[inline(always)]
+pub(super) fn blend_row_premultiplied(frame: &[u8], canvas: &mut [u8]) {
+    let (frame, canvas) = (frame.as_chunks::<4>().0, canvas.as_chunks_mut::<4>().0);
+    for (input, output) in frame.iter().zip(canvas) {
+        *output = do_alpha_blending_premultiplied(*input, *output);
+    }
 }
 
 fn blend_pixels(frame: &[[u8; 4]], canvas: &mut [[u8; 4]]) {

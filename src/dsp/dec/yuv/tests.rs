@@ -51,21 +51,14 @@ fn row(len: usize, seed: &mut u32) -> Vec<u8> {
         .collect()
 }
 
-/// Each format with the one to ask libwebp for. BGRA is compared with RGBA
-/// after [`reorder`].
-const FORMATS: [(PixelFormat, oracle::Layout); 3] = [
+/// Each format with libwebp's name for it.
+const FORMATS: [(PixelFormat, oracle::Layout); 5] = [
     (PixelFormat::Rgb, oracle::Layout::Rgb),
     (PixelFormat::Rgba, oracle::Layout::Rgba),
-    (PixelFormat::Bgra, oracle::Layout::Rgba),
+    (PixelFormat::Bgr, oracle::Layout::Bgr),
+    (PixelFormat::Bgra, oracle::Layout::Bgra),
+    (PixelFormat::Argb, oracle::Layout::Argb),
 ];
-
-/// Turns libwebp's pixels into `format`: swaps red and blue for BGRA.
-fn reorder(format: PixelFormat, mut pixels: Vec<u8>) -> Vec<u8> {
-    if format == PixelFormat::Bgra {
-        pixels.chunks_exact_mut(4).for_each(|p| p.swap(0, 2));
-    }
-    pixels
-}
 
 #[test]
 fn rows_of_every_length_match_libwebp() {
@@ -109,8 +102,8 @@ fn rows_of_every_length_match_libwebp() {
                     &cur_u,
                     &cur_v,
                 );
-                assert_eq!(top, reorder(format, expected.0), "{case}, a pair");
-                assert_eq!(bottom, reorder(format, expected.1), "{case}, a pair");
+                assert_eq!(top, expected.0, "{case}, a pair");
+                assert_eq!(bottom, expected.1, "{case}, a pair");
 
                 let mut single = vec![1; size];
                 dsp.upsample_line_pair(
@@ -126,12 +119,12 @@ fn rows_of_every_length_match_libwebp() {
                 let expected = oracle::upsample_line_pair(
                     layout, &top_y, None, &top_u, &top_v, &cur_u, &cur_v,
                 );
-                assert_eq!(single, reorder(format, expected.0), "{case}, one row");
+                assert_eq!(single, expected.0, "{case}, one row");
 
                 let mut sampled = vec![1; size];
                 dsp.sample_row(format, &top_y, &top_u, &top_v, &mut sampled, len);
                 let expected = oracle::sample_row(layout, &top_y, &top_u, &top_v);
-                assert_eq!(sampled, reorder(format, expected), "{case}, sampled");
+                assert_eq!(sampled, expected, "{case}, sampled");
             }
         }
     }
@@ -187,7 +180,9 @@ fn the_portable_kernels_give_known_colours() {
             for (format, pixel) in [
                 (PixelFormat::Rgb, vec![r, g, b]),
                 (PixelFormat::Rgba, vec![r, g, b, 255]),
+                (PixelFormat::Bgr, vec![b, g, r]),
                 (PixelFormat::Bgra, vec![b, g, r, 255]),
+                (PixelFormat::Argb, vec![255, r, g, b]),
             ] {
                 let expected = pixel.repeat(len);
                 let mut rows = [vec![1; expected.len()], vec![1; expected.len()]];

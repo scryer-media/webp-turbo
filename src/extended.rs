@@ -1,5 +1,6 @@
-use super::lossless::LosslessDecoder;
+use super::lossless::AlphaImage;
 use crate::decoder::DecodingError;
+use crate::decoder::format::Output;
 use crate::decoder::memory::Budget;
 use byteorder_lite::ReadBytesExt;
 use std::io::{self, Read};
@@ -34,13 +35,16 @@ pub(crate) struct WebPExtendedInfo {
 /// black: the pixels of the frame are taken as they are there.
 ///
 /// The canvas has `canvas_bytes` per pixel, 4, or 3 if everything is opaque. So
-/// has the frame, which can be RGB on an RGBA canvas too.
+/// has the frame, which can have 3 on a canvas with 4, too. The colors are in the
+/// same order. In both, or in neither, they are `premultiplied` by alpha, which
+/// is the last byte. `clear_color` is a pixel of the canvas.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn composite_frame(
     canvas: &mut [u8],
     canvas_width: u32,
     canvas_height: u32,
     canvas_bytes: usize,
+    premultiplied: bool,
     clear_color: Option<[u8; 4]>,
     frame: &[u8],
     frame_offset_x: u32,
@@ -55,6 +59,11 @@ pub(crate) fn composite_frame(
     previous_frame_offset_y: u32,
 ) {
     let kernels = anim::kernels();
+    let blend_row = if premultiplied {
+        kernels.blend_row_premultiplied
+    } else {
+        kernels.blend_row
+    };
     let frame_is_full_size = frame_offset_x == 0
         && frame_offset_y == 0
         && frame_width == canvas_width
@@ -106,11 +115,11 @@ pub(crate) fn composite_frame(
 
             if cleared_rows.contains(&(canvas_y as u32)) {
                 let (start, end) = (cleared_columns.start * 4, cleared_columns.end * 4);
-                (kernels.blend_row)(&frame[..start], &mut canvas[..start]);
+                blend_row(&frame[..start], &mut canvas[..start]);
                 canvas[start..end].copy_from_slice(&frame[start..end]);
-                (kernels.blend_row)(&frame[end..], &mut canvas[end..]);
+                blend_row(&frame[end..], &mut canvas[end..]);
             } else {
-                (kernels.blend_row)(frame, canvas);
+                blend_row(frame, canvas);
             }
         }
     } else if frame_bytes == canvas_bytes {
@@ -135,18 +144,18 @@ pub(crate) fn composite_frame(
     }
 }
 
-/// Fills pixels of `bytes_per_pixel`, 4 or 3, with an RGBA color.
+/// Fills pixels of `bytes_per_pixel`, 4 or 3, with a color, which has 4.
 pub(crate) fn fill(pixels: &mut [u8], bytes_per_pixel: usize, color: [u8; 4]) {
     if bytes_per_pixel == 4 {
         pixels.as_chunks_mut().0.fill(color);
     } else {
-        let [r, g, b, _] = color;
-        pixels.as_chunks_mut().0.fill([r, g, b]);
+        let [first, second, third, _] = color;
+        pixels.as_chunks_mut().0.fill([first, second, third]);
     }
 }
 
-/// Copies the pixels of a canvas to as many of the same format, or RGBA ones to
-/// RGB without the alpha.
+/// Copies the pixels of a canvas to as many of the same format, or without the
+/// alpha, which is the last of 4 bytes.
 pub(crate) fn copy_canvas(canvas: &[u8], buf: &mut [u8]) {
     if buf.len() == canvas.len() {
         buf.copy_from_slice(canvas);
@@ -194,14 +203,38 @@ pub(crate) fn read_3_bytes<R: Read>(reader: &mut R) -> Result<u32, DecodingError
     Ok(value)
 }
 
-/// Undoes the filter of an alpha plane and stores it in the alpha channel of
-/// RGBA pixels, a few rows at a time.
+/// How many rows of alpha that is not compressed are decoded at a time.
+const RAW_ROWS: usize = 16;
+
+/// Decodes an ALPH chunk into the alpha channel of pixels, a few rows at a time.
+///
+/// The filter of all rows down to the window's last is undone, as each is
+/// predicted from the one before.
+pub(crate) struct AlphaDecoder {
+    filter: FilterType,
+    width: usize,
+    output: Output,
+    /// The last row, which predicts the next one.
+    previous: Vec<u8>,
+    source: AlphaSource,
+}
+
+enum AlphaSource {
+    Raw {
+        next_row: usize,
+        /// The filter is undone in a copy of a few rows.
+        rows: Vec<u8>,
+    },
+    Compressed(Box<AlphaImage>),
+}
+
+/// What an [`AlphaDecoder`] is made of beside the source of its rows.
 struct AlphaSink<'a> {
     filter: FilterType,
     width: usize,
-    rgba: &'a mut [u8],
-    /// The last row, which predicts the next one.
-    previous: Vec<u8>,
+    output: &'a Output,
+    previous: &'a mut Vec<u8>,
+    pixels: &'a mut [u8],
 }
 
 impl AlphaSink<'_> {
@@ -221,87 +254,160 @@ impl AlphaSink<'_> {
                 self.previous.extend_from_slice(last);
             }
         }
-        let dispatch = alpha::kernels().dispatch_alpha;
-        let rgba = &mut self.rgba[4 * width * first_row + 3..];
-        dispatch(rows, width, width, rows.len() / width, rgba, 4 * width);
+        let Output { layout, window } = self.output;
+        let (above, height) = window.clip_rows(first_row, rows.len() / width);
+        if height == 0 {
+            return;
+        }
+        let kernels = alpha::kernels();
+        let stride = self.output.stride();
+        let rows = &rows[above * width + window.left..];
+        let pixels = &mut self.pixels[(first_row + above - window.top) * stride..];
+        let alpha = &mut pixels[layout.alpha_offset()..];
+        let is_transparent =
+            (kernels.dispatch_alpha)(rows, width, window.width, height, alpha, stride);
+        if is_transparent && layout.premultiplied {
+            let alpha_first = layout.alpha_first();
+            (kernels.apply_alpha_multiply)(pixels, alpha_first, window.width, height, stride);
+        }
     }
 }
 
-/// Decodes an ALPH chunk into the alpha channel of `width` by `height` RGBA
-/// pixels. The other channels are left alone. The first rows can have been
-/// written when a later error is found, but not when it takes more than
-/// `memory`.
+impl AlphaDecoder {
+    /// Reads the headers of a chunk with this `data`, for an image of `width` by
+    /// `height` pixels, neither of them 0.
+    pub(crate) fn new(
+        data: &[u8],
+        width: u32,
+        height: u32,
+        output: Output,
+        mut memory: Budget,
+    ) -> Result<Self, DecodingError> {
+        let (&info_byte, data) = data
+            .split_first()
+            .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))?;
+
+        let preprocessing = (info_byte & 0b00110000) >> 4;
+        let filtering = (info_byte & 0b00001100) >> 2;
+        let compression = info_byte & 0b00000011;
+
+        if preprocessing > 1 {
+            return Err(DecodingError::InvalidAlphaPreprocessing);
+        }
+        let filter = match filtering {
+            1 => FilterType::Horizontal,
+            2 => FilterType::Vertical,
+            3 => FilterType::Gradient,
+            _ => FilterType::None,
+        };
+        if compression > 1 {
+            return Err(DecodingError::InvalidCompressionMethod);
+        }
+
+        let mut previous = Vec::new();
+        if filter != FilterType::None {
+            memory.reserve(&mut previous, width as usize)?;
+        }
+        let bottom = output.window.bottom();
+        let source = if compression == 1 {
+            memory.take::<AlphaImage>(1)?;
+            let image = AlphaImage::new(data, width, height, bottom, memory)?;
+            AlphaSource::Compressed(Box::new(image))
+        } else {
+            if data.len() < width as usize * height as usize {
+                return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
+            }
+            let mut rows = Vec::new();
+            memory.reserve(&mut rows, width as usize * RAW_ROWS.min(bottom))?;
+            AlphaSource::Raw { next_row: 0, rows }
+        };
+        Ok(Self {
+            filter,
+            width: width as usize,
+            output,
+            previous,
+            source,
+        })
+    }
+
+    /// Decodes the rows before `stop_row` of the image that were not yet,
+    /// from the same `data`. `pixels` are all those of the output, of which these
+    /// rows have their colors, and no alpha yet.
+    pub(crate) fn decode(
+        &mut self,
+        data: &[u8],
+        stop_row: usize,
+        pixels: &mut [u8],
+    ) -> Result<(), DecodingError> {
+        let data = data.get(1..).unwrap_or_default();
+        let width = self.width;
+        let mut sink = AlphaSink {
+            filter: self.filter,
+            width,
+            output: &self.output,
+            previous: &mut self.previous,
+            pixels,
+        };
+        match &mut self.source {
+            AlphaSource::Raw { next_row, rows } => {
+                while *next_row < stop_row {
+                    let end = (*next_row + RAW_ROWS).min(stop_row);
+                    rows.clear();
+                    rows.extend_from_slice(&data[*next_row * width..end * width]);
+                    sink.put(*next_row, rows);
+                    *next_row = end;
+                }
+                Ok(())
+            }
+            AlphaSource::Compressed(image) => {
+                image.decode(data, stop_row, &mut |first_row, rows| {
+                    sink.put(first_row, rows);
+                })
+            }
+        }
+    }
+}
+
+/// Decodes an ALPH chunk into the alpha channel of the pixels of `output`, which
+/// are opaque so far. The colors are left alone, or are multiplied if the layout
+/// says so. The first rows can have been written when a later error is found, but
+/// not when it takes more than `memory`.
 pub(crate) fn decode_alpha_chunk(
     data: &[u8],
     width: u32,
     height: u32,
-    rgba: &mut [u8],
-    mut memory: Budget,
+    output: Output,
+    pixels: &mut [u8],
+    memory: Budget,
 ) -> Result<(), DecodingError> {
-    let (&info_byte, data) = data
-        .split_first()
-        .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))?;
-
-    let preprocessing = (info_byte & 0b00110000) >> 4;
-    let filtering = (info_byte & 0b00001100) >> 2;
-    let compression = info_byte & 0b00000011;
-
-    if preprocessing > 1 {
-        return Err(DecodingError::InvalidAlphaPreprocessing);
-    }
-    let filter = match filtering {
-        1 => FilterType::Horizontal,
-        2 => FilterType::Vertical,
-        3 => FilterType::Gradient,
-        _ => FilterType::None,
-    };
-    if compression > 1 {
-        return Err(DecodingError::InvalidCompressionMethod);
-    }
-
-    let num_pixels = width as usize * height as usize;
-    if num_pixels == 0 {
-        return Ok(());
-    }
-    if rgba.len() / 4 < num_pixels {
+    if output.len().is_none_or(|len| pixels.len() < len) {
         return Err(DecodingError::ImageTooLarge);
     }
-    let width = width as usize;
-    let mut previous = Vec::new();
-    if filter != FilterType::None {
-        memory.reserve(&mut previous, width)?;
+    if width == 0 || height == 0 {
+        return Ok(());
     }
-    let mut sink = AlphaSink {
-        filter,
-        width,
-        rgba,
-        previous,
-    };
-    if compression == 1 {
-        let mut decoder = LosslessDecoder::new(data, memory);
-        decoder.decode_alpha(width as u32, height, &mut |first_row, rows| {
-            sink.put(first_row, rows);
-        })
-    } else {
-        let data = data
-            .get(..num_pixels)
-            .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))?;
-        // The filter is undone in a copy of a few rows.
-        const ROWS: usize = 16;
-        let mut rows = Vec::new();
-        memory.reserve(&mut rows, width * ROWS.min(height as usize))?;
-        for (i, filtered) in data.chunks(width * ROWS).enumerate() {
-            rows.clear();
-            rows.extend_from_slice(filtered);
-            sink.put(i * ROWS, &mut rows);
-        }
-        Ok(())
-    }
+    AlphaDecoder::new(data, width, height, output, memory)?.decode(
+        data,
+        output.window.bottom(),
+        pixels,
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::decoder::format::Window;
+    use crate::dsp::dec::yuv::PixelLayout;
+
+    fn decode_alpha(
+        data: &[u8],
+        width: u32,
+        height: u32,
+        rgba: &mut [u8],
+    ) -> Result<(), DecodingError> {
+        let output = Output::new(PixelLayout::RGBA, Window::full(width, height));
+        decode_alpha_chunk(data, width, height, output, rgba, Budget::UNLIMITED)
+    }
 
     /// The prediction written out from the format's description, one value at
     /// a time.
@@ -333,14 +439,7 @@ mod tests {
                 let mut file = vec![filter << 2];
                 file.extend_from_slice(&data);
                 let mut rgba = vec![200; 4 * data.len()];
-                decode_alpha_chunk(
-                    &file,
-                    width as u32,
-                    height as u32,
-                    &mut rgba,
-                    Budget::UNLIMITED,
-                )
-                .unwrap();
+                decode_alpha(&file, width as u32, height as u32, &mut rgba).unwrap();
                 let expected = unfilter_reference(filter, width, &data);
                 for (i, (pixel, &alpha)) in rgba.chunks_exact(4).zip(&expected).enumerate() {
                     let expected = [200, 200, 200, alpha];
@@ -350,14 +449,9 @@ mod tests {
                 // Neither a short chunk nor a short buffer will do.
                 let (width, height) = (width as u32, height as u32);
                 let short = &file[..file.len() - 1];
-                assert!(
-                    decode_alpha_chunk(short, width, height, &mut rgba, Budget::UNLIMITED).is_err()
-                );
+                assert!(decode_alpha(short, width, height, &mut rgba).is_err());
                 let len = rgba.len() - 4;
-                assert!(
-                    decode_alpha_chunk(&file, width, height, &mut rgba[..len], Budget::UNLIMITED)
-                        .is_err()
-                );
+                assert!(decode_alpha(&file, width, height, &mut rgba[..len]).is_err());
             }
         }
     }
@@ -366,9 +460,9 @@ mod tests {
     fn a_bad_alpha_header_is_an_error() {
         let mut rgba = [200; 4];
         for info in [2, 3, 2 << 4, 3 << 4] {
-            assert!(decode_alpha_chunk(&[info, 1], 1, 1, &mut rgba, Budget::UNLIMITED).is_err());
+            assert!(decode_alpha(&[info, 1], 1, 1, &mut rgba).is_err());
         }
-        assert!(decode_alpha_chunk(&[], 1, 1, &mut rgba, Budget::UNLIMITED).is_err());
+        assert!(decode_alpha(&[], 1, 1, &mut rgba).is_err());
         assert_eq!(rgba, [200; 4]);
     }
 
@@ -376,7 +470,7 @@ mod tests {
     fn an_empty_alpha_plane_is_not_a_panic() {
         let file = [3 << 2, 1, 2, 3];
         for (width, height) in [(0, 3), (3, 0)] {
-            decode_alpha_chunk(&file, width, height, &mut [], Budget::UNLIMITED).unwrap();
+            decode_alpha(&file, width, height, &mut []).unwrap();
         }
     }
 
@@ -391,6 +485,7 @@ mod tests {
             4,
             3,
             4,
+            false,
             Some([0; 4]),
             &frame,
             0,
@@ -424,6 +519,7 @@ mod tests {
             w,
             h,
             4,
+            false,
             Some([0, 0, 0, 0]),
             &frame,
             0,
@@ -468,6 +564,7 @@ mod tests {
             canvas_w,
             canvas_h,
             4,
+            false,
             Some([0, 0, 0, 0]),
             &frame,
             0,

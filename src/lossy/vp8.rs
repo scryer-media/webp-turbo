@@ -6,7 +6,7 @@
 // the root of this crate.
 //
 // Changes from the original: translated to Rust; the header is parsed
-// before the decoder is made; only whole keyframes are decoded, on one thread;
+// before the decoder is made; only keyframes are decoded, on one thread;
 // a colour space other than 0 is refused; a macroblock is reconstructed as soon
 // as its coefficients are read, instead of a row at a time; the parsing is
 // compiled twice, for `DecDsp::run_scalar`.
@@ -16,6 +16,7 @@
 use std::io;
 
 use crate::decoder::DecodingError;
+use crate::decoder::format::Window;
 use crate::dsp::dec::DecDsp;
 use crate::dsp::dec::scalar::ScalarWork;
 
@@ -80,15 +81,20 @@ impl FilterHeader {
     }
 }
 
-/// Everything that precedes the macroblocks, and where to read these.
-pub(super) struct Headers<'a> {
+/// What the headers say of the macroblocks.
+pub(super) struct Params {
     pub(super) clamp_type: bool,
     pub(super) width: u16,
     pub(super) height: u16,
-    pub(super) segment_hdr: SegmentHeader,
-    pub(super) filter_hdr: FilterHeader,
+    segment_hdr: SegmentHeader,
+    filter_hdr: FilterHeader,
     dqm: [QuantMatrix; MAX_SEGMENTS],
     proba: Proba,
+}
+
+/// Everything that precedes the macroblocks, and where to read these.
+pub(super) struct Headers<'a> {
+    pub(super) params: Params,
     br: BitReader<'a>,
     parts: [BitReader<'a>; MAX_NUM_PARTITIONS],
     num_parts_minus_one: usize,
@@ -239,13 +245,15 @@ pub(super) fn get_headers(data: &[u8]) -> Result<Headers<'_>, DecodingError> {
     }
 
     Ok(Headers {
-        clamp_type,
-        width,
-        height,
-        segment_hdr,
-        filter_hdr,
-        dqm,
-        proba,
+        params: Params {
+            clamp_type,
+            width,
+            height,
+            segment_hdr,
+            filter_hdr,
+            dqm,
+            proba,
+        },
         br,
         parts,
         num_parts_minus_one,
@@ -502,7 +510,7 @@ fn parse_residuals(
 /// none.
 struct DecodeMb<'a, 'data> {
     dsp: &'a DecDsp,
-    headers: &'a Headers<'data>,
+    params: &'a Params,
     mb: &'a mut Mb,
     left: &'a mut Mb,
     block: &'a mut MbData,
@@ -517,7 +525,7 @@ impl ScalarWork for DecodeMb<'_, '_> {
     fn run(self) -> bool {
         let DecodeMb {
             dsp,
-            headers,
+            params,
             mb,
             left,
             block,
@@ -526,8 +534,8 @@ impl ScalarWork for DecodeMb<'_, '_> {
         } = self;
         if !block.skip {
             // The segment number is made of two bits.
-            let q = &headers.dqm[usize::from(block.segment & 3)];
-            parse_residuals(dsp, &headers.proba, q, mb, left, block, coeffs, token_br)
+            let q = &params.dqm[usize::from(block.segment & 3)];
+            parse_residuals(dsp, &params.proba, q, mb, left, block, coeffs, token_br)
         } else {
             left.nz = 0;
             mb.nz = 0;
@@ -542,65 +550,110 @@ impl ScalarWork for DecodeMb<'_, '_> {
     }
 }
 
-/// Decodes the macroblocks and hands the rows to `sink` as they are finished.
-pub(super) fn parse_frame(
-    headers: Headers<'_>,
-    sink: &mut impl RowSink,
-) -> Result<(), DecodingError> {
-    let dsp = DecDsp::get();
-    let mb_w = usize::from(headers.width).div_ceil(16);
-    let mb_h = usize::from(headers.height).div_ceil(16);
-    // Partition 0 and the token partitions are read in turn.
-    let (mut br, mut parts) = (headers.br, headers.parts);
+/// Decodes the macroblocks, a row at a time.
+pub(super) struct FrameDecoder {
+    dsp: &'static DecDsp,
+    params: Params,
+    context: IntraContext,
+    mb_info: Vec<Mb>,
+    mb_data: Vec<MbData>,
+    coeffs: Coeffs,
+    buffers: FrameBuffers,
+    mb_y: usize,
+}
 
-    let segments = &headers.segment_hdr;
-    let mut context = IntraContext {
-        segments: segments.update_map.then_some(segments.probas),
-        intra_t: vec![[B_DC_PRED; 4]; mb_w],
-        intra_l: [B_DC_PRED; 4],
-    };
-    let mut mb_info = vec![Mb::default(); mb_w];
-    let mut mb_data = vec![MbData::EMPTY; mb_w];
-    let mut coeffs = Coeffs {
-        y: [0; 256],
-        uv: [[0; 64]; 2],
-    };
-    let mut buffers = FrameBuffers::new(segments, &headers.filter_hdr, mb_w, mb_h);
+impl FrameDecoder {
+    /// Everything allocated here is a few rows of macroblocks. No row below
+    /// `window` will be decoded, except those that change what is in it.
+    pub(super) fn new(params: Params, window: &Window) -> Self {
+        let mb_w = usize::from(params.width).div_ceil(16);
+        let mb_h = usize::from(params.height).div_ceil(16);
+        let segments = &params.segment_hdr;
+        Self {
+            dsp: DecDsp::get(),
+            context: IntraContext {
+                segments: segments.update_map.then_some(segments.probas),
+                intra_t: vec![[B_DC_PRED; 4]; mb_w],
+                intra_l: [B_DC_PRED; 4],
+            },
+            mb_info: vec![Mb::default(); mb_w],
+            mb_data: vec![MbData::EMPTY; mb_w],
+            coeffs: Coeffs {
+                y: [0; 256],
+                uv: [[0; 64]; 2],
+            },
+            buffers: FrameBuffers::new(segments, &params.filter_hdr, window, mb_w, mb_h),
+            params,
+            mb_y: 0,
+        }
+    }
 
-    for mb_y in 0..mb_h {
+    /// Whether there are no more rows to decode.
+    pub(super) const fn is_done(&self) -> bool {
+        self.mb_y >= self.buffers.end_mb_y()
+    }
+
+    /// Decodes the next row of macroblocks, with the modes from `br` and the
+    /// coefficients from `token_br`, and hands the rows of samples that are
+    /// finished to `sink`.
+    pub(super) fn decode_row(
+        &mut self,
+        br: &mut BitReader<'_>,
+        token_br: &mut BitReader<'_>,
+        sink: &mut impl RowSink,
+    ) -> Result<(), DecodingError> {
+        let (dsp, mb_y) = (self.dsp, self.mb_y);
         // Parse bitstream for this row.
-        context.intra_l = [B_DC_PRED; 4];
+        self.context.intra_l = [B_DC_PRED; 4];
         let modes = ParseIntraModeRow {
-            br: &mut br,
-            proba: &headers.proba,
-            context: &mut context,
-            mb_data: &mut mb_data,
+            br,
+            proba: &self.params.proba,
+            context: &mut self.context,
+            mb_data: &mut self.mb_data,
         };
         if !dsp.run_scalar(modes) {
             return Err(DecodingError::BitStreamError);
         }
-        let token_br = &mut parts[mb_y & headers.num_parts_minus_one];
         let mut left = Mb::default();
-        buffers.start_row(mb_y);
-        for (mb_x, (block, mb)) in mb_data.iter_mut().zip(&mut mb_info).enumerate() {
+        self.buffers.start_row(mb_y);
+        for (mb_x, (block, mb)) in self.mb_data.iter_mut().zip(&mut self.mb_info).enumerate() {
             let skip = dsp.run_scalar(DecodeMb {
                 dsp,
-                headers: &headers,
+                params: &self.params,
                 mb,
                 left: &mut left,
                 block,
-                coeffs: &mut coeffs,
+                coeffs: &mut self.coeffs,
                 token_br,
             });
             if token_br.eof() {
                 return Err(DecodingError::BitStreamError);
             }
-            buffers.store_filter_info(mb_x, block, skip);
-            buffers.reconstruct(dsp, mb_x, mb_y, block, &coeffs);
+            self.buffers.store_filter_info(mb_x, block, skip);
+            self.buffers
+                .reconstruct(dsp, mb_x, mb_y, block, &self.coeffs);
         }
 
         // Filter and emit the row.
-        buffers.finish_row(dsp, mb_y, sink);
+        self.buffers.finish_row(dsp, mb_y, sink);
+        self.mb_y += 1;
+        Ok(())
+    }
+}
+
+/// Decodes the macroblocks that `window` takes and hands the rows to `sink` as
+/// they are finished.
+pub(super) fn parse_frame(
+    headers: Headers<'_>,
+    window: &Window,
+    sink: &mut impl RowSink,
+) -> Result<(), DecodingError> {
+    // Partition 0 and the token partitions are read in turn.
+    let (mut br, mut parts) = (headers.br, headers.parts);
+    let mut decoder = FrameDecoder::new(headers.params, window);
+    while !decoder.is_done() {
+        let token_br = &mut parts[decoder.mb_y & headers.num_parts_minus_one];
+        decoder.decode_row(&mut br, token_br, sink)?;
     }
     Ok(())
 }

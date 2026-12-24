@@ -9,6 +9,8 @@ pub(super) static KERNELS: AnimKernels = AnimKernels {
     // SAFETY: (all three) this table is private to `anim` and only returned
     // when the CPU has NEON, the one feature these functions need.
     blend_row: |frame, canvas| unsafe { blend_row(frame, canvas) },
+    // The compiler vectorises this one.
+    blend_row_premultiplied: portable::blend_row_premultiplied,
     // SAFETY: as above.
     rgb_to_rgba: |rgb, rgba| unsafe { rgb_to_rgba(rgb, rgba) },
     // SAFETY: as above.

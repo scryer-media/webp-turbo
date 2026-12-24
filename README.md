@@ -45,6 +45,25 @@ fn decode(file: &[u8]) -> Result<(u32, u32, Vec<u8>), DecodingError> {
 }
 ```
 
+`set_output_format` chooses another order of the bytes: BGR, BGRA or ARGB, and
+RGBA, BGRA or ARGB with the colours multiplied by alpha.
+The pixels are written that way as they are decoded:
+
+```rust
+use std::io::Cursor;
+use webp_turbo::{DecodingError, OutputFormat, WebPDecoder};
+
+/// The image, as a browser's or toolkit's surface needs it.
+fn decode_for_surface(file: &[u8]) -> Result<Vec<u8>, DecodingError> {
+    let mut decoder = WebPDecoder::new(Cursor::new(file))?;
+    decoder.set_output_format(Some(OutputFormat::BgraPremultiplied))?;
+    let size = decoder.output_buffer_size().ok_or(DecodingError::ImageTooLarge)?;
+    let mut pixels = vec![0; size];
+    decoder.read_image(&mut pixels)?;
+    Ok(pixels)
+}
+```
+
 The reader is anything that is `BufRead` and `Seek`. If
 `decoder.is_animated()`, each call of `read_frame` gives the next canvas and
 how long to show it, in milliseconds.

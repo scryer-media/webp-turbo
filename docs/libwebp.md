@@ -57,6 +57,9 @@ Decoding:
   data, and in an animation frame into the chunk's padding byte.
 - An animation frame whose `ANMF` chunk gives another size than the image in it
   is refused. libwebp takes the image's size.
+- The alpha chunk of a lossy image is not read if the output format has no
+  alpha, so damage in it is not found. libwebp decodes it for a still image and
+  leaves it out afterwards.
 - `WebPDecoder::set_background_color` puts a colour under an animation. Without
   it the canvas starts out transparent, as in libwebp.
 

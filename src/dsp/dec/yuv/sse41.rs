@@ -6,11 +6,11 @@
 // The licence is in LICENSE-BSD-3-Clause and the patent grant in PATENTS, at
 // the root of this crate.
 //
-// Changes from the original: translated to Rust; only the packing of RGB is
-// here, the loops being those of the SSE2 kernels.
+// Changes from the original: translated to Rust; only the packing of RGB
+// and BGR is here, the loops being those of the SSE2 kernels.
 
-//! The upsampler and the sampler to RGB for x86 SSE4.1. RGBA and BGRA stay
-//! with SSE2, as in libwebp.
+//! The upsampler and the sampler to RGB and BGR for x86 SSE4.1. Formats of four
+//! bytes stay with SSE2, as in libwebp.
 
 #[cfg(target_arch = "x86")]
 use std::arch::x86::*;
@@ -18,14 +18,8 @@ use std::arch::x86::*;
 use std::arch::x86_64::*;
 
 use super::portable::{self, Format};
-use super::sse2::{self, Store};
+use super::sse2::{Store, pack_planar, sample_row, store_24b, upsample_line_pair};
 use super::{ChromaRows, RowPair, YuvDsp};
-
-/// Puts every kernel of this file into `dsp`.
-pub(super) fn init(dsp: &mut YuvDsp) {
-    dsp.upsample_rgb = upsample_rgb;
-    dsp.sample_rgb = sample_rgb;
-}
 
 /// RGB, stored with byte shuffles.
 struct Rgb;
@@ -44,7 +38,28 @@ impl Store for Rgb {
     #[target_feature(enable = "sse4.1")]
     unsafe fn store_32(r: [__m128i; 4], g: [__m128i; 4], b: [__m128i; 4], dst: *mut u8) {
         // SAFETY: the caller guarantees the 96 bytes.
-        unsafe { sse2::store_24b(planar_to_24b(sse2::pack_planar(r, g, b)), dst) }
+        unsafe { store_24b(planar_to_24b(pack_planar(r, g, b)), dst) }
+    }
+}
+
+/// BGR, stored with byte shuffles.
+struct Bgr;
+
+impl Format for Bgr {
+    const STEP: usize = <portable::Bgr as Format>::STEP;
+
+    #[inline(always)]
+    fn put(y: u8, u: u8, v: u8, dst: &mut [u8]) {
+        portable::Bgr::put(y, u, v, dst);
+    }
+}
+
+impl Store for Bgr {
+    #[inline]
+    #[target_feature(enable = "sse4.1")]
+    unsafe fn store_32(r: [__m128i; 4], g: [__m128i; 4], b: [__m128i; 4], dst: *mut u8) {
+        // SAFETY: the caller guarantees the 96 bytes.
+        unsafe { store_24b(planar_to_24b(pack_planar(b, g, r)), dst) }
     }
 }
 
@@ -93,21 +108,8 @@ fn planar_to_24b(planar: [__m128i; 6]) -> [__m128i; 6] {
     out
 }
 
-#[target_feature(enable = "sse4.1")]
-unsafe fn upsample_rgb(
-    top: RowPair<'_>,
-    bottom: Option<RowPair<'_>>,
-    uv: ChromaRows<'_>,
-    len: usize,
-) {
-    // SAFETY: the promise of `UpsampleFn`; this function needs the SSE4.1 that
-    // the store does.
-    unsafe { sse2::upsample_line_pair::<Rgb>(top, bottom, uv, len) }
-}
-
-#[target_feature(enable = "sse4.1")]
-unsafe fn sample_rgb(y: &[u8], u: &[u8], v: &[u8], dst: &mut [u8], len: usize) {
-    // SAFETY: the promise of `SampleFn`; this function needs the SSE4.1 that
-    // the store does.
-    unsafe { sse2::sample_row::<Rgb>(y, u, v, dst, len) }
+kernels! {
+    "sse4.1";
+    upsample_rgb, sample_rgb: Rgb;
+    upsample_bgr, sample_bgr: Bgr;
 }

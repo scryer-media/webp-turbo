@@ -5,7 +5,7 @@ use std::io::{BufRead, BufReader, Cursor, Seek};
 
 use libwebp_oracle::alloc::{Counting, peak};
 use webp_turbo::mux::{AnimEncoder, AnimEncoderOptions};
-use webp_turbo::{ColorType, DecodingError, EncoderConfig, WebPDecoder, WebPEncoder};
+use webp_turbo::{ColorType, DecodingError, EncoderConfig, OutputFormat, WebPDecoder, WebPEncoder};
 
 #[global_allocator]
 static ALLOCATOR: Counting = Counting;
@@ -163,6 +163,46 @@ fn lossy_images_need_a_limit_close_to_what_they_take() {
     }
     files.push(("lossy animation".into(), animated(640, 480, false, true)));
     check_all(files, 1.25);
+}
+
+/// Another layout takes no more memory, and the limit holds for it as well.
+#[test]
+fn another_layout_takes_no_more_memory() {
+    let mut files = images("gallery1");
+    files.truncate(2);
+    files.extend(images("gallery2").into_iter().take(4));
+    files.extend(images("regression"));
+    for (name, file) in files {
+        let decode = |format, limit| {
+            let mut decoder = WebPDecoder::new(Cursor::new(&file)).unwrap();
+            decoder.set_output_format(format).unwrap();
+            decoder.set_memory_limit(limit);
+            let mut image = vec![1; decoder.output_buffer_size().unwrap()];
+            let (result, memory) = peak(|| decoder.read_image(&mut image));
+            (result.map(|()| image), memory)
+        };
+        let (width, _) = WebPDecoder::new(Cursor::new(&file)).unwrap().dimensions();
+        let (_, default) = decode(None, usize::MAX);
+        for format in [
+            OutputFormat::Bgr,
+            OutputFormat::Bgra,
+            OutputFormat::RgbaPremultiplied,
+        ] {
+            let what = format!("{name}, {format:?}");
+            let (expected, memory) = decode(Some(format), usize::MAX);
+            let expected = expected.unwrap();
+            // Only a palette is used in the pixels themselves, or a buffer
+            // of four bytes for each, if it has all of them.
+            let is_in_place = !WebPDecoder::new(Cursor::new(&file)).unwrap().is_lossy();
+            let window = 2 * 4 * (width as usize * 17 + (1 << 15));
+            let allowed = default + if is_in_place { window } else { 0 };
+            assert!(memory <= allowed, "{what}: {memory} bytes, not {default}");
+            let (result, _) = decode(Some(format), memory - 1);
+            assert!(matches!(result, Err(DecodingError::MemoryLimitExceeded)));
+            let (result, _) = decode(Some(format), memory + memory / 4);
+            assert!(result.unwrap() == expected, "{what}");
+        }
+    }
 }
 
 /// What lossless data takes is counted.
