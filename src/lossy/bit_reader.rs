@@ -8,7 +8,8 @@
 //
 // Changes from the original: translated to Rust; bytes come from a slice that is
 // shortened as they are read; only the variant with 56 bits at a time is here;
-// the range is held shifted to the top of its integer.
+// the range is held shifted to the top of its integer, and what follows it is
+// worked out from it by one multiply-add for either bit.
 
 //! The boolean decoder (Section 7 of RFC 6386).
 
@@ -92,7 +93,49 @@ impl<'a> BitReader<'a> {
         self
     }
 
+    /// What `get_bit` compares and keeps: the split between the two halves of
+    /// the range, and the range that follows if the bit is zero, with 32 more
+    /// bits below it.
+    ///
+    /// The split is `1 + (((range - 1) * prob) >> 8)`. That is the high part of
+    /// `range * prob + (256 - prob)`, one multiply-add on the range.
+    #[inline(always)]
+    fn split(&self, prob: u8) -> (u32, u64) {
+        // In eight bits: written as a difference of wider integers, the
+        // compiler folds it into the factor of the multiplication, and the range
+        // has further to go.
+        let complement = u64::from(prob.wrapping_neg()) << RANGE_SHIFT;
+        let below = u64::from(self.range) * u64::from(prob) + complement;
+        ((below >> 32) as u32, below)
+    }
+
+    /// The range that follows if the bit is one, `range - split`, in the same
+    /// form. Worked out from the range alone, so that the next bit does not wait
+    /// for the split: `range - split` is the high part of
+    /// `range * (256 - prob) + prob - 1`.
+    #[inline(always)]
+    fn above(&self, prob: u8) -> u64 {
+        let rest = u64::from(prob.wrapping_sub(1)) << RANGE_SHIFT;
+        u64::from(self.range) * u64::from(prob.wrapping_neg()) + rest
+    }
+
+    /// Makes the range the high part of `range`, which is in [1, 255], moved to
+    /// the top.
+    #[inline(always)]
+    fn normalize(&mut self, range: u64) {
+        // At least 24 as the high part is below 256, and at most 31.
+        let zeros = range.leading_zeros();
+        self.range = ((range >> 32) as u32) << (zeros & 31);
+        self.bits = self.bits + RANGE_SHIFT as i32 - zeros as i32;
+    }
+
     /// Read a bit with proba 'prob'. Speed-critical function!
+    ///
+    /// `prob` is not zero. A probability read from a file goes through
+    /// [`BitReader::get_proba`].
+    ///
+    /// For a bit that decides what is read next: the reader's state follows from
+    /// the branch the processor predicts.
     #[inline(always)]
     pub(super) fn get_bit(&mut self, prob: u8) -> bool {
         if self.bits < 0 {
@@ -100,24 +143,34 @@ impl<'a> BitReader<'a> {
         }
         // `bits` is in [0, BITS] here, so the shifts are in range.
         let pos = self.bits as u32;
-        // 1 + (((range - 1) * prob) >> 8)
-        let below = u64::from(self.range - (1 << RANGE_SHIFT)) * u64::from(prob);
-        let split = (below >> (8 + RANGE_SHIFT)) + 1;
+        let (split, below) = self.split(prob);
         // A partition that starts with a byte of 255 has more in `value` than the
         // range allows. What is read then depends on the low 32 bits alone, as
         // in the original.
-        let bit = (self.value >> pos) as u32 >= split as u32;
-        let range = if bit {
-            self.value = self.value.wrapping_sub(split << pos);
-            (self.range >> RANGE_SHIFT).wrapping_sub(split as u32)
+        if (self.value >> pos) as u32 >= split {
+            self.value = self.value.wrapping_sub(u64::from(split) << pos);
+            self.normalize(self.above(prob));
+            true
         } else {
-            split as u32
-        };
-        // `range` is in [1, 255].
-        let shift = range.leading_zeros();
-        self.range = range << (shift & 31);
-        self.bits -= shift as i32 - RANGE_SHIFT as i32;
-        bit
+            self.normalize(below);
+            false
+        }
+    }
+
+    /// As `get_bit`, without a branch, giving 0 or 1. For a bit that only goes
+    /// into a value: a wrong prediction would cost more than the wait.
+    #[inline(always)]
+    pub(super) fn get_bit_value(&mut self, prob: u8) -> u8 {
+        if self.bits < 0 {
+            self.load_new_bytes();
+        }
+        let pos = self.bits as u32;
+        let (split, below) = self.split(prob);
+        let bit = (self.value >> pos) as u32 >= split;
+        let rest = self.value.wrapping_sub(u64::from(split) << pos);
+        self.value = select_unpredictable(bit, rest, self.value);
+        self.normalize(select_unpredictable(bit, self.above(prob), below));
+        u8::from(bit)
     }
 
     /// Simplified version of `get_bit()` for prob=0x80, giving `v` or `-v`.
@@ -146,6 +199,12 @@ impl<'a> BitReader<'a> {
     /// A bit as likely to be set as not.
     pub(super) fn get(&mut self) -> bool {
         self.get_bit(0x80)
+    }
+
+    /// A probability. Zero gives the same split as one for every range, and is
+    /// read as one.
+    pub(super) fn get_proba(&mut self) -> u8 {
+        (self.get_value(8) as u8).max(1)
     }
 
     /// An unsigned value of `bits` bits, at most 31.
@@ -200,7 +259,11 @@ mod tests {
 
             let mut br = BitReader::new(&data);
             for (n, &prob) in probs.iter().enumerate() {
-                let bit = br.get_bit(prob.max(1));
+                let bit = if n % 3 == 0 {
+                    br.get_bit_value(prob.max(1)) == 1
+                } else {
+                    br.get_bit(prob.max(1))
+                };
                 if br.eof() {
                     break;
                 }
@@ -218,11 +281,40 @@ mod tests {
     }
 
     #[test]
+    fn the_range_follows_the_definition() {
+        for range in 128..=255_u32 {
+            for prob in 1..=255_u8 {
+                let br = BitReader {
+                    value: 0,
+                    range: range << RANGE_SHIFT,
+                    bits: 0,
+                    eof: false,
+                    buf: &[],
+                };
+                let expected = 1 + (((range - 1) * u32::from(prob)) >> 8);
+                let (split, below) = br.split(prob);
+                assert_eq!(split, expected);
+                if prob == 1 {
+                    // What a probability of zero gives by the definition.
+                    assert_eq!(split, 1);
+                }
+                for (kept, wide) in [(split, below), (range - split, br.above(prob))] {
+                    let mut next = br;
+                    next.normalize(wide);
+                    let shift = kept.leading_zeros() - 24;
+                    assert_eq!(next.range, kept << (shift + RANGE_SHIFT));
+                    assert_eq!(next.bits, -(shift as i32));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn the_end_of_the_data_is_noticed() {
         let mut br = BitReader::new(&[]);
         assert!(br.eof());
         // Reading on is harmless.
-        for prob in 0..=255 {
+        for prob in 1..=255 {
             br.get_bit(prob);
             br.get_signed(3);
         }

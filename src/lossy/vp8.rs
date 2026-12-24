@@ -121,7 +121,7 @@ fn parse_segment_header(br: &mut BitReader<'_>) -> SegmentHeader {
         }
         if hdr.update_map {
             for proba in &mut hdr.probas {
-                *proba = if br.get() { br.get_value(8) as u8 } else { 255 };
+                *proba = if br.get() { br.get_proba() } else { 255 };
             }
         }
     }
@@ -318,14 +318,14 @@ fn get_large_value(br: &mut BitReader<'_>, p: &TokenProbas) -> i32 {
         if !br.get_bit(p[4]) {
             2
         } else {
-            3 + i32::from(br.get_bit(p[5]))
+            3 + i32::from(br.get_bit_value(p[5]))
         }
     } else if !br.get_bit(p[6]) {
         if !br.get_bit(p[7]) {
-            5 + i32::from(br.get_bit(159))
+            5 + i32::from(br.get_bit_value(159))
         } else {
-            let v = 7 + 2 * i32::from(br.get_bit(165));
-            v + i32::from(br.get_bit(145))
+            let v = 7 + 2 * i32::from(br.get_bit_value(165));
+            v + i32::from(br.get_bit_value(145))
         }
     } else {
         let bit1 = usize::from(br.get_bit(p[8]));
@@ -337,7 +337,7 @@ fn get_large_value(br: &mut BitReader<'_>, p: &TokenProbas) -> i32 {
             reason = "the value is doubled, then the bit is added, as libwebp writes it"
         )]
         for &proba in CAT3456[cat] {
-            v += v + i32::from(br.get_bit(proba));
+            v += v + i32::from(br.get_bit_value(proba));
         }
         v + 3 + (8 << cat)
     }

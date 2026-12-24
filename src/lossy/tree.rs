@@ -22,11 +22,9 @@ const B_TM_PRED: u8 = 1;
 const B_VE_PRED: u8 = 2;
 const B_HE_PRED: u8 = 3;
 const B_RD_PRED: u8 = 4;
-const B_VR_PRED: u8 = 5;
 const B_LD_PRED: u8 = 6;
 const B_VL_PRED: u8 = 7;
 const B_HD_PRED: u8 = 8;
-const B_HU_PRED: u8 = 9;
 
 pub(super) const DC_PRED: u8 = B_DC_PRED;
 const TM_PRED: u8 = B_TM_PRED;
@@ -70,7 +68,7 @@ pub(super) fn parse_proba(br: &mut BitReader<'_>) -> Proba {
     {
         if reader.get_bit(update) {
             *br = reader;
-            *proba = br.get_value(8) as u8;
+            *proba = br.get_proba();
             reader = *br;
         }
     }
@@ -85,7 +83,7 @@ pub(super) fn parse_proba(br: &mut BitReader<'_>) -> Proba {
         })
     });
     let bands = padded.map(|by_band| BANDS.map(|band| by_band[band]));
-    let skip_p = br.get().then(|| br.get_value(8) as u8);
+    let skip_p = br.get().then(|| br.get_proba());
     Proba { bands, skip_p }
 }
 
@@ -112,9 +110,9 @@ fn parse_intra_mode(
         // Hardcoded tree parsing
         Some(probas) => {
             if !br.get_bit(probas[0]) {
-                u8::from(br.get_bit(probas[1]))
+                br.get_bit_value(probas[1])
             } else {
-                u8::from(br.get_bit(probas[2])) + 2
+                br.get_bit_value(probas[2]) + 2
             }
         }
         None => 0, // default for intra
@@ -149,19 +147,17 @@ fn parse_intra_mode(
                 } else if !br.get_bit(prob[3]) {
                     if !br.get_bit(prob[4]) {
                         B_HE_PRED
-                    } else if !br.get_bit(prob[5]) {
-                        B_RD_PRED
                     } else {
-                        B_VR_PRED
+                        // B_RD_PRED or B_VR_PRED
+                        B_RD_PRED + br.get_bit_value(prob[5])
                     }
                 } else if !br.get_bit(prob[6]) {
                     B_LD_PRED
                 } else if !br.get_bit(prob[7]) {
                     B_VL_PRED
-                } else if !br.get_bit(prob[8]) {
-                    B_HD_PRED
                 } else {
-                    B_HU_PRED
+                    // B_HD_PRED or B_HU_PRED
+                    B_HD_PRED + br.get_bit_value(prob[8])
                 };
                 *top = ymode;
                 *mode = ymode;
