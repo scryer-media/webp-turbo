@@ -7,7 +7,8 @@
 //
 // Changes from the original: translated to Rust, from the intrinsics and the
 // AArch64 branches only; 32-bit lanes are loaded and stored through unaligned
-// scalar accesses; the transform of three coefficients carries 32 bits.
+// scalar accesses; the transform of three coefficients carries 32 bits; the
+// filters of all vertical edges in one are new.
 
 //! The lossy decoder's kernels for AArch64 NEON.
 //!
@@ -36,6 +37,8 @@ pub(super) fn init(dsp: &mut DecDsp) {
     dsp.v_filter8i = v_filter8i;
     dsp.h_filter8 = h_filter8;
     dsp.h_filter8i = h_filter8i;
+    dsp.h_filters16 = Some(h_filters16);
+    dsp.h_filters8 = Some(h_filters8);
     dsp.simple_v_filter16 = simple_v_filter16;
     dsp.simple_h_filter16 = simple_h_filter16;
     dsp.simple_v_filter16i = simple_v_filter16i;
@@ -246,6 +249,13 @@ unsafe fn load_8x8x2t(u: *const u8, v: *const u8, stride: isize) -> [uint8x16_t;
         // edge each, which the caller guarantees.
         *row = unsafe { vcombine_u8(vld1_u8(u.offset(delta)), vld1_u8(v.offset(delta))) };
     }
+    transpose_8x8x2(rows)
+}
+
+/// Transposes the 8x8 pixels in each half.
+#[inline]
+#[target_feature(enable = "neon")]
+fn transpose_8x8x2(rows: [uint8x16_t; 8]) -> [uint8x16_t; 8] {
     let [row0, row1, row2, row3, row4, row5, row6, row7] = rows;
     // Perform two side-by-side 8x8 transposes
     // u00 u01 u02 u03 u04 u05 u06 u07 | v00 v01 v02 v03 v04 v05 v06 v07
@@ -910,6 +920,156 @@ unsafe fn h_filter16i(
             [_, _, p3, p2] = out;
             p1 = q2;
             p0 = q3;
+        }
+    }
+}
+
+// on the macroblock edge and the three inner ones
+//
+// Loading and storing single columns costs more than filtering them. The
+// macroblock is transposed as a whole instead, and written in whole rows, which
+// is how the filters of the horizontal edges read it next.
+
+/// Transposes 16x16 pixels.
+#[inline]
+#[target_feature(enable = "neon")]
+fn transpose_16x16(mut rows: [uint8x16_t; 16]) -> [uint8x16_t; 16] {
+    // The numbers of a pixel's row and column are four bits each. Each pass
+    // moves the first bit of the eight to the end, and four swap the numbers.
+    for _ in 0..4 {
+        let mut next = rows;
+        for i in 0..8 {
+            next[2 * i] = vzip1q_u8(rows[i], rows[i + 8]);
+            next[2 * i + 1] = vzip2q_u8(rows[i], rows[i + 8]);
+        }
+        rows = next;
+    }
+    rows
+}
+
+/// Stores four columns of sixteen pixels: rows 0 to 7 from `r0`, then 8 to 15
+/// from `r8`.
+///
+/// # Safety
+///
+/// Four bytes are writable in each of the eight rows from `r0` and from `r8`.
+#[inline]
+#[target_feature(enable = "neon")]
+unsafe fn store_columns(columns: [uint8x16_t; 4], r0: *mut u8, r8: *mut u8, stride: isize) {
+    let [c0, c1, c2, c3] = columns;
+    let (even, odd) = (vzipq_u8(c0, c2), vzipq_u8(c1, c3));
+    let (first, last) = (vzipq_u8(even.0, odd.0), vzipq_u8(even.1, odd.1));
+    for (p, four) in [
+        (r0, first.0),
+        (r0.wrapping_offset(4 * stride), first.1),
+        (r8, last.0),
+        (r8.wrapping_offset(4 * stride), last.1),
+    ] {
+        let four = vreinterpretq_u32_u8(four);
+        // SAFETY: rows 0 to 3 and 4 to 7 of what the caller guarantees at `r0`
+        // and at `r8`.
+        unsafe {
+            vst1q_lane_u32::<0>(p.cast(), four);
+            vst1q_lane_u32::<1>(p.offset(stride).cast(), four);
+            vst1q_lane_u32::<2>(p.offset(2 * stride).cast(), four);
+            vst1q_lane_u32::<3>(p.offset(3 * stride).cast(), four);
+        }
+    }
+}
+
+#[target_feature(enable = "neon")]
+unsafe fn h_filters16(
+    buf: &mut [u8],
+    off: usize,
+    stride: usize,
+    thresh: i32,
+    ithresh: i32,
+    hev_thresh: i32,
+) {
+    let limits = Limits {
+        thresh,
+        ithresh,
+        hev_thresh,
+    };
+    let stride = stride as isize;
+    // SAFETY: `LumaFilterFn` promises four bytes before `off` and sixteen rows
+    // of sixteen bytes from it. These are read and written, columns -4, 14 and 15
+    // as they were.
+    unsafe {
+        let p = buf.as_mut_ptr().add(off);
+        let mut columns = [vdupq_n_u8(0); 16];
+        for (y, row) in columns.iter_mut().enumerate() {
+            *row = vld1q_u8(p.offset(y as isize * stride));
+        }
+        columns = transpose_16x16(columns);
+        let [p3, p2, p1, p0] = load_4x16(p.sub(2), stride);
+
+        let [c0, c1, c2, c3, ..] = columns;
+        let outer = Limits {
+            thresh: thresh + 4,
+            ..limits
+        };
+        let [p2, p1, p0, c0, c1, c2] = do_filter6([p3, p2, p1, p0, c0, c1, c2, c3], outer);
+        [columns[0], columns[1], columns[2]] = [c0, c1, c2];
+        for x in [4, 8, 12] {
+            let [c0, c1, c2, c3, c4, c5, c6, c7] = *columns[x - 4..].first_chunk().unwrap();
+            let out = do_filter4([c0, c1, c2, c3, c4, c5, c6, c7], limits);
+            columns[x - 2..x + 2].copy_from_slice(&out);
+        }
+
+        store_columns(
+            [p3, p2, p1, p0],
+            p.sub(4),
+            p.sub(4).offset(8 * stride),
+            stride,
+        );
+        for (y, row) in transpose_16x16(columns).into_iter().enumerate() {
+            vst1q_u8(p.offset(y as isize * stride), row);
+        }
+    }
+}
+
+#[target_feature(enable = "neon")]
+unsafe fn h_filters8(
+    u: &mut [u8],
+    v: &mut [u8],
+    off: usize,
+    stride: usize,
+    thresh: i32,
+    ithresh: i32,
+    hev_thresh: i32,
+) {
+    let limits = Limits {
+        thresh,
+        ithresh,
+        hev_thresh,
+    };
+    let stride = stride as isize;
+    // SAFETY: `ChromaFilterFn` promises, in each plane, four bytes before `off`
+    // and eight rows of eight bytes from it. These are read and written, columns
+    // -4, 6 and 7 as they were.
+    unsafe {
+        let u = u.as_mut_ptr().add(off);
+        let v = v.as_mut_ptr().add(off);
+        // Four columns before the edge and eight after it.
+        let [before @ .., _, _, _, _] = load_8x8x2t(u, v, stride);
+        let after = load_8x8x2t(u.add(4), v.add(4), stride);
+
+        let [p3, p2, p1, p0] = before;
+        let [c0, c1, c2, c3, c4, c5, c6, c7] = after;
+        let outer = Limits {
+            thresh: thresh + 4,
+            ..limits
+        };
+        let [p2, p1, p0, c0, c1, c2] = do_filter6([p3, p2, p1, p0, c0, c1, c2, c3], outer);
+        let [c2, c3, c4, c5] = do_filter4([c0, c1, c2, c3, c4, c5, c6, c7], limits);
+
+        store_columns([p3, p2, p1, p0], u.sub(4), v.sub(4), stride);
+        let rows = transpose_8x8x2([c0, c1, c2, c3, c4, c5, c6, c7]);
+        for (y, row) in rows.into_iter().enumerate() {
+            let delta = y as isize * stride;
+            vst1_u8(u.offset(delta), vget_low_u8(row));
+            vst1_u8(v.offset(delta), vget_high_u8(row));
         }
     }
 }

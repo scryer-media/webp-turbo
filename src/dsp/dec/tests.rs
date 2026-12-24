@@ -480,6 +480,40 @@ fn kernels_stay_within_the_smallest_buffers() {
     }
 }
 
+/// The filters of all vertical edges in one against those for each, on buffers of
+/// just the bytes they ask for.
+#[test]
+fn filters_of_all_vertical_edges_match_those_of_each() {
+    const LUMA: usize = 4 + 15 * BPS + 16;
+    const CHROMA: usize = 4 + 7 * BPS + 8;
+    let portable = portable_table();
+    for (name, dsp) in vector_tables() {
+        let mut numbers = Numbers(0x5eed_0007);
+        for round in 0..2 * ROUNDS {
+            let y = numbers.pixels::<AREA>()[..LUMA].to_vec();
+            let u = numbers.pixels::<AREA>()[..CHROMA].to_vec();
+            let v = numbers.pixels::<AREA>()[..CHROMA].to_vec();
+            let thresh = numbers.below(190) as i32;
+            let ithresh = numbers.below(64) as i32;
+            let hev = numbers.below(3) as i32;
+
+            let (mut ours, mut expected) = (y.clone(), y);
+            dsp.h_filters16(&mut ours, 4, BPS, thresh, ithresh, hev);
+            portable.h_filter16(&mut expected, 4, BPS, thresh + 4, ithresh, hev);
+            portable.h_filter16i(&mut expected, 4, BPS, thresh, ithresh, hev);
+            assert_eq!(ours, expected, "{name} luma, round {round}");
+
+            let (mut ours, mut expected) = ((u.clone(), v.clone()), (u, v));
+            let (a, b) = (&mut ours.0, &mut ours.1);
+            dsp.h_filters8(a, b, 4, BPS, thresh, ithresh, hev);
+            let (a, b) = (&mut expected.0, &mut expected.1);
+            portable.h_filter8(a, b, 4, BPS, thresh + 4, ithresh, hev);
+            portable.h_filter8i(a, b, 4, BPS, thresh, ithresh, hev);
+            assert_eq!(ours, expected, "{name} chroma, round {round}");
+        }
+    }
+}
+
 #[test]
 #[should_panic(expected = "assertion failed")]
 fn a_filter_needs_the_rows_it_reads() {

@@ -27,6 +27,8 @@ pub(super) fn init(dsp: &mut DecDsp) {
     dsp.h_filter16i = h_filter16i;
     dsp.v_filter8i = v_filter8i;
     dsp.h_filter8i = h_filter8i;
+    dsp.h_filters16 = Some(h_filters16);
+    dsp.h_filters8 = Some(h_filters8);
     dsp.simple_v_filter16 = simple_v_filter16;
     dsp.simple_h_filter16 = simple_h_filter16;
     dsp.simple_v_filter16i = simple_v_filter16i;
@@ -215,6 +217,10 @@ compile_again! {
         u: &mut [u8], v: &mut [u8], off: usize, stride: usize, thresh: i32, ithresh: i32, hev: i32
     );
     h_filter8i(
+        u: &mut [u8], v: &mut [u8], off: usize, stride: usize, thresh: i32, ithresh: i32, hev: i32
+    );
+    h_filters16(buf: &mut [u8], off: usize, stride: usize, thresh: i32, ithresh: i32, hev: i32);
+    h_filters8(
         u: &mut [u8], v: &mut [u8], off: usize, stride: usize, thresh: i32, ithresh: i32, hev: i32
     );
 

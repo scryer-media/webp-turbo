@@ -8,7 +8,7 @@
 // Changes from the original: translated to Rust; one macroblock row of cache, for a
 // single thread; no cropping, dithering or alpha; the cache of each plane is
 // an allocation of its own; the blocks of a macroblock are reconstructed in one
-// call, where there are kernels for it.
+// call, and its vertical edges filtered in one, where there are kernels for it.
 
 //! Frame-reconstruction functions: prediction and transforms, one macroblock at
 //! a time, and the loop filter, one row of them at a time.
@@ -458,11 +458,13 @@ impl FrameBuffers {
             let u = &mut self.cache_u.data[..];
             let v = &mut self.cache_v.data[..];
             let hev_thresh = i32::from(f_info.hev_thresh);
-            if mb_x > 0 {
+            if mb_x > 0 && f_info.inner {
+                dsp.h_filters16(y, y_dst, y_bps, limit, ilevel, hev_thresh);
+                dsp.h_filters8(u, v, uv_dst, uv_bps, limit, ilevel, hev_thresh);
+            } else if mb_x > 0 {
                 dsp.h_filter16(y, y_dst, y_bps, limit + 4, ilevel, hev_thresh);
                 dsp.h_filter8(u, v, uv_dst, uv_bps, limit + 4, ilevel, hev_thresh);
-            }
-            if f_info.inner {
+            } else if f_info.inner {
                 dsp.h_filter16i(y, y_dst, y_bps, limit, ilevel, hev_thresh);
                 dsp.h_filter8i(u, v, uv_dst, uv_bps, limit, ilevel, hev_thresh);
             }

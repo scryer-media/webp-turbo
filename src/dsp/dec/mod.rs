@@ -155,6 +155,11 @@ pub(crate) struct DecDsp {
     simple_v_filter16i: SimpleFilterFn,
     simple_h_filter16i: SimpleFilterFn,
 
+    /// `h_filter16` and `h_filter16i` in one, where there is such a kernel.
+    h_filters16: Option<LumaFilterFn>,
+    /// `h_filter8` and `h_filter8i` in one, likewise.
+    h_filters8: Option<ChromaFilterFn>,
+
     /// The kernels for whole macroblocks, where there are any.
     blocks: Option<blocks::Kernels>,
 }
@@ -320,6 +325,8 @@ impl DecDsp {
             simple_h_filter16: portable::simple_h_filter16,
             simple_v_filter16i: portable::simple_v_filter16i,
             simple_h_filter16i: portable::simple_h_filter16i,
+            h_filters16: None,
+            h_filters8: None,
             blocks: None,
         };
         #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
@@ -468,6 +475,61 @@ impl DecDsp {
         v_filter8i, nothing;
         /// Filters the vertical edge inside both chroma blocks.
         h_filter8i, nothing;
+    }
+
+    /// Filters the left edge of a luma macroblock, with a limit that is higher by
+    /// four, and then the vertical edges inside it.
+    ///
+    /// # Panics
+    ///
+    /// As [`DecDsp::h_filter16`].
+    #[inline]
+    pub(crate) fn h_filters16(
+        &self,
+        buf: &mut [u8],
+        off: usize,
+        stride: usize,
+        thresh: i32,
+        ithresh: i32,
+        hev_thresh: i32,
+    ) {
+        if let Some(kernel) = self.h_filters16 {
+            check_edge(buf, off, stride, 4, 16, 16);
+            // SAFETY: the table was built for this CPU's features, and the check
+            // above covers the rows and columns of both filters.
+            unsafe { kernel(buf, off, stride, thresh, ithresh, hev_thresh) }
+        } else {
+            self.h_filter16(buf, off, stride, thresh + 4, ithresh, hev_thresh);
+            self.h_filter16i(buf, off, stride, thresh, ithresh, hev_thresh);
+        }
+    }
+
+    /// As [`DecDsp::h_filters16`], for both chroma blocks.
+    ///
+    /// # Panics
+    ///
+    /// As [`DecDsp::h_filter8`].
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub(crate) fn h_filters8(
+        &self,
+        u: &mut [u8],
+        v: &mut [u8],
+        off: usize,
+        stride: usize,
+        thresh: i32,
+        ithresh: i32,
+        hev_thresh: i32,
+    ) {
+        if let Some(kernel) = self.h_filters8 {
+            check_edge(u, off, stride, 4, 8, 8);
+            check_edge(v, off, stride, 4, 8, 8);
+            // SAFETY: as in `h_filters16`, for both planes.
+            unsafe { kernel(u, v, off, stride, thresh, ithresh, hev_thresh) }
+        } else {
+            self.h_filter8(u, v, off, stride, thresh + 4, ithresh, hev_thresh);
+            self.h_filter8i(u, v, off, stride, thresh, ithresh, hev_thresh);
+        }
     }
 
     simple_filters! {

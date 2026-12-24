@@ -9,7 +9,8 @@
 // Changes from the original: translated to Rust; pixels move through
 // functions by value instead of through macros and pointers; the transform of
 // three coefficients carries 32 bits; the transform of one, that of the
-// second-order block, `dc4` and `he8uv` are new.
+// second-order block, `dc4`, `he8uv` and the filters of all vertical edges in
+// one are new.
 
 //! The lossy decoder's kernels for x86 SSE2.
 //!
@@ -41,6 +42,8 @@ pub(super) fn init(dsp: &mut DecDsp) {
     dsp.h_filter16i = h_filter16i;
     dsp.v_filter8i = v_filter8i;
     dsp.h_filter8i = h_filter8i;
+    dsp.h_filters16 = Some(h_filters16);
+    dsp.h_filters8 = Some(h_filters8);
     dsp.simple_v_filter16 = simple_v_filter16;
     dsp.simple_h_filter16 = simple_h_filter16;
     dsp.simple_v_filter16i = simple_v_filter16i;
@@ -947,6 +950,155 @@ pub(super) unsafe fn h_filter16i(
             // What was just filtered lies before the next edge.
             before = [q0, q1, q2, q3];
         }
+    }
+}
+
+// on the macroblock edge and the three inner ones
+//
+// The macroblock is transposed as a whole and written in whole rows, which is
+// how the filters of the horizontal edges read it next. A load of sixteen bytes
+// that were just stored in parts would have to wait for them.
+
+/// Transposes 16x16 pixels.
+#[inline]
+#[target_feature(enable = "sse2")]
+fn transpose_16x16(mut rows: [__m128i; 16]) -> [__m128i; 16] {
+    // The numbers of a pixel's row and column are four bits each. Each pass
+    // moves the first bit of the eight to the end, and four swap the numbers.
+    for _ in 0..4 {
+        let mut next = rows;
+        for i in 0..8 {
+            next[2 * i] = _mm_unpacklo_epi8(rows[i], rows[i + 8]);
+            next[2 * i + 1] = _mm_unpackhi_epi8(rows[i], rows[i + 8]);
+        }
+        rows = next;
+    }
+    rows
+}
+
+/// Transposes the 8x8 pixels in each half.
+#[inline]
+#[target_feature(enable = "sse2")]
+fn transpose_8x8x2(rows: [__m128i; 8]) -> [__m128i; 8] {
+    let [r0, r1, r2, r3, r4, r5, r6, r7] = rows;
+    // Two of the result's rows for a half in each register.
+    let pairs = |r01, r23, r45, r67| {
+        let lo03 = _mm_unpacklo_epi16(r01, r23);
+        let hi03 = _mm_unpackhi_epi16(r01, r23);
+        let lo47 = _mm_unpacklo_epi16(r45, r67);
+        let hi47 = _mm_unpackhi_epi16(r45, r67);
+        [
+            _mm_unpacklo_epi32(lo03, lo47),
+            _mm_unpackhi_epi32(lo03, lo47),
+            _mm_unpacklo_epi32(hi03, hi47),
+            _mm_unpackhi_epi32(hi03, hi47),
+        ]
+    };
+    let [a01, a23, a45, a67] = pairs(
+        _mm_unpacklo_epi8(r0, r1),
+        _mm_unpacklo_epi8(r2, r3),
+        _mm_unpacklo_epi8(r4, r5),
+        _mm_unpacklo_epi8(r6, r7),
+    );
+    let [b01, b23, b45, b67] = pairs(
+        _mm_unpackhi_epi8(r0, r1),
+        _mm_unpackhi_epi8(r2, r3),
+        _mm_unpackhi_epi8(r4, r5),
+        _mm_unpackhi_epi8(r6, r7),
+    );
+    [
+        _mm_unpacklo_epi64(a01, b01),
+        _mm_unpackhi_epi64(a01, b01),
+        _mm_unpacklo_epi64(a23, b23),
+        _mm_unpackhi_epi64(a23, b23),
+        _mm_unpacklo_epi64(a45, b45),
+        _mm_unpackhi_epi64(a45, b45),
+        _mm_unpacklo_epi64(a67, b67),
+        _mm_unpackhi_epi64(a67, b67),
+    ]
+}
+
+#[inline]
+#[target_feature(enable = "sse2")]
+pub(super) unsafe fn h_filters16(
+    buf: &mut [u8],
+    off: usize,
+    stride: usize,
+    thresh: i32,
+    ithresh: i32,
+    hev_thresh: i32,
+) {
+    let stride = stride as isize;
+    // SAFETY: `LumaFilterFn` promises four bytes before `off` and sixteen rows
+    // of sixteen bytes from it. These are read and written, columns -4, 14 and 15
+    // as they were.
+    unsafe {
+        let p = buf.as_mut_ptr().add(off);
+        let (b0, b8) = (p.sub(4), p.sub(4).offset(8 * stride));
+        let mut columns = [_mm_setzero_si128(); 16];
+        for (y, row) in columns.iter_mut().enumerate() {
+            *row = _mm_loadu_si128(p.offset(y as isize * stride).cast());
+        }
+        columns = transpose_16x16(columns);
+        let before = load_16x4(b0, b8, stride);
+
+        let [c0, c1, c2, c3, ..] = columns;
+        let mask = complex_mask(before, [c0, c1, c2, c3], thresh + 4, ithresh);
+        let [p3, p2, p1, p0] = before;
+        let [p2, p1, p0, c0, c1, c2] = do_filter6([p2, p1, p0, c0, c1, c2], mask, hev_thresh);
+        [columns[0], columns[1], columns[2]] = [c0, c1, c2];
+        for x in [4, 8, 12] {
+            let before = [
+                columns[x - 4],
+                columns[x - 3],
+                columns[x - 2],
+                columns[x - 1],
+            ];
+            let after = [columns[x], columns[x + 1], columns[x + 2], columns[x + 3]];
+            let mask = complex_mask(before, after, thresh, ithresh);
+            let ([_, _, p1, p0], [q0, q1, _, _]) = (before, after);
+            let out = do_filter4([p1, p0, q0, q1], mask, hev_thresh);
+            columns[x - 2..x + 2].copy_from_slice(&out);
+        }
+
+        store_16x4([p3, p2, p1, p0], b0, b8, stride);
+        store_rows(transpose_16x16(columns), p, stride);
+    }
+}
+
+#[inline]
+#[target_feature(enable = "sse2")]
+pub(super) unsafe fn h_filters8(
+    u: &mut [u8],
+    v: &mut [u8],
+    off: usize,
+    stride: usize,
+    thresh: i32,
+    ithresh: i32,
+    hev_thresh: i32,
+) {
+    let stride = stride as isize;
+    // SAFETY: `ChromaFilterFn` promises, in each plane, four bytes before `off`
+    // and eight rows of eight bytes from it. These are read and written, columns
+    // -4, 6 and 7 as they were.
+    unsafe {
+        let u = u.as_mut_ptr().add(off);
+        let v = v.as_mut_ptr().add(off);
+        let before = load_16x4(u.sub(4), v.sub(4), stride);
+        let [r0, r1, r2, r3] = load_uv_rows(u, v, stride);
+        let [r4, r5, r6, r7] = load_uv_rows(u.offset(4 * stride), v.offset(4 * stride), stride);
+        let columns = transpose_8x8x2([r0, r1, r2, r3, r4, r5, r6, r7]);
+
+        let [c0, c1, c2, c3, c4, c5, c6, c7] = columns;
+        let mask = complex_mask(before, [c0, c1, c2, c3], thresh + 4, ithresh);
+        let [p3, p2, p1, p0] = before;
+        let [p2, p1, p0, c0, c1, c2] = do_filter6([p2, p1, p0, c0, c1, c2], mask, hev_thresh);
+        let mask = complex_mask([c0, c1, c2, c3], [c4, c5, c6, c7], thresh, ithresh);
+        let [c2, c3, c4, c5] = do_filter4([c2, c3, c4, c5], mask, hev_thresh);
+
+        store_16x4([p3, p2, p1, p0], u.sub(4), v.sub(4), stride);
+        let rows = transpose_8x8x2([c0, c1, c2, c3, c4, c5, c6, c7]);
+        store_uv_rows(rows, u, v, stride);
     }
 }
 
