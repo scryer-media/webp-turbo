@@ -11,8 +11,9 @@
 // of a pixel once, at the smallest size that has it, which one cache and a bit
 // for each slot of the others tell; the matches with the row
 // above and with the previous pixel are extended from one position to the next;
-// at high qualities the positions with the same hash are sorted into buckets, and
-// tags tell which of them has the longest match.
+// at high qualities, where a sample of the image shows many positions with the
+// same hash, they are sorted into buckets, and tags tell which of them has the
+// longest match.
 
 //! Finds the backward references of an image, and the size of its colour
 //! cache.
@@ -451,8 +452,65 @@ trait Finder {
     fn reach(&mut self, argb: &[u32], chain: &mut [u32], position: usize);
 }
 
-/// The size of an image from which on it is worth setting up [`Buckets`].
+/// The size of an image from which on it may be worth setting up [`Buckets`].
 const MIN_SIZE_FOR_BUCKETS: usize = 1 << 16;
+
+/// Whether a hash chain visits so many positions that it is worth setting up
+/// [`Buckets`], judged from the matches within a few parts of the image.
+///
+/// There are few where the pixels are all different, as in a photograph with
+/// noise, and where most of them only extend a match, as in a drawing. The image
+/// is larger than [`MIN_SIZE_FOR_BUCKETS`].
+#[inline(never)]
+fn has_many_candidates(
+    argb: &[u32],
+    xsize: usize,
+    window_size: usize,
+    max_candidates: usize,
+) -> Result<bool, EncodeError> {
+    const PARTS: usize = 4;
+    const MAX_PART: usize = 1 << 13;
+    /// How many visits there are to 16 pixels for it to be worth it.
+    const MIN_VISITS: usize = 72;
+    let size = argb.len();
+    if xsize > size / 2 {
+        return Ok(false);
+    }
+    let len = (size / (16 * PARTS)).min(MAX_PART);
+    // How many more positions there are in the window than in a part.
+    let scale = (window_size.min(size / 2) / len).max(1);
+    let mut numbers = try_vec(HASH_SIZE, 0_u16)?;
+    let mut matches = [0; MAX_PART];
+    let matches = &mut matches[..len];
+    let mut visits = 0;
+    for part in 0..PARTS {
+        let start = xsize + (size - xsize - len) * (2 * part + 1) / (2 * PARTS);
+        let pixels = &argb[start..start + len];
+        let links = Links::new(pixels, matches)?;
+        find_matches(pixels, matches, (xsize, 8, len, false), links);
+        // How many positions have each hash.
+        numbers.fill(0);
+        let hash = |pair: &[u32]| get_pix_pair_hash64(pair[0], pair[1]);
+        for pair in pixels.windows(2) {
+            numbers[hash(pair)] += 1;
+        }
+        let above = &argb[start - xsize..];
+        for (i, pair) in pixels.windows(2).enumerate().skip(1) {
+            // Where a pixel is the one before it or the one above, or the match
+            // of the next position goes on, there is no search.
+            let (this, next) = (matches[i], matches[i + 1]);
+            if pair[0] == pixels[i - 1]
+                || pair[0] == above[i]
+                || (this != 0 && match_offset(this) == match_offset(next))
+            {
+                continue;
+            }
+            let others = usize::from(numbers[hash(pair)]) - 1;
+            visits += (others * scale).min(max_candidates);
+        }
+    }
+    Ok(visits * 16 > MIN_VISITS * PARTS * len)
+}
 
 /// A bucket of a segment.
 #[derive(Clone, Copy, Default)]
@@ -1048,7 +1106,10 @@ impl HashChain {
         }
 
         let settings = (xsize, iter_max, window_size, low_effort);
-        if quality > 50 && size > MIN_SIZE_FOR_BUCKETS {
+        if quality > 50
+            && size > MIN_SIZE_FOR_BUCKETS
+            && has_many_candidates(argb, xsize, window_size, iter_max)?
+        {
             let len = window_size.max(HASH_SIZE).min(size - 1);
             let buckets = Buckets::new(argb, chain, len)?;
             find_matches(argb, chain, settings, buckets);
@@ -1836,6 +1897,26 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_candidates_are_judged_from_parts_of_the_image() {
+        let (xsize, size) = (500, 200_000);
+        let mut state = 1u32;
+        let mut random = |n: u32| {
+            state = state.wrapping_mul(0x915F_77F5).wrapping_add(0x2545_F491);
+            (state >> 8) % n
+        };
+        // Pairs of few colours are everywhere, those of many are not.
+        let few: Vec<u32> = (0..size).map(|_| random(30)).collect();
+        assert!(has_many_candidates(&few, xsize, WINDOW_SIZE, 76).unwrap());
+        let many: Vec<u32> = (0..size).map(|_| random(1 << 24)).collect();
+        assert!(!has_many_candidates(&many, xsize, WINDOW_SIZE, 76).unwrap());
+        // Rows that are all the same only extend matches.
+        let rows: Vec<u32> = (0..size).map(|i| few[i % xsize]).collect();
+        assert!(!has_many_candidates(&rows, xsize, WINDOW_SIZE, 76).unwrap());
+        // The widest image has no parts to look at.
+        assert!(!has_many_candidates(&few, size, WINDOW_SIZE, 76).unwrap());
     }
 
     #[test]
