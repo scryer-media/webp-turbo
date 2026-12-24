@@ -211,6 +211,21 @@ pub(crate) fn vector_mismatch(array1: &[u32], array2: &[u32]) -> usize {
     start + rest_mismatch(&array1[start..], &array2[start..])
 }
 
+#[cfg(all(
+    target_arch = "aarch64",
+    target_endian = "little",
+    target_feature = "neon"
+))]
+pub(crate) use neon_more::{closest_tag, find_last_tag};
+
+/// The compiler makes good vector code of the portable kernels for the others.
+#[cfg(not(all(
+    target_arch = "aarch64",
+    target_endian = "little",
+    target_feature = "neon"
+)))]
+pub(crate) use portable::{closest_tag, find_last_tag};
+
 /// Where every CPU has a good kernel, there is nothing to look up.
 #[cfg(all(
     target_arch = "aarch64",

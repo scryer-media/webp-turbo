@@ -9,7 +9,9 @@
 // Changes from the original: translated to Rust; the
 // references are kept in vectors; the search for a cache size counts the hits
 // of a pixel once, at the smallest size that has it; the matches with the row
-// above and with the previous pixel are extended from one position to the next.
+// above and with the previous pixel are extended from one position to the next;
+// at high qualities the positions with the same hash are sorted into buckets, and
+// tags tell which of them has the longest match.
 
 //! Finds the backward references of an image, and the size of its colour
 //! cache.
@@ -21,7 +23,7 @@ use super::{
     try_vec,
 };
 use crate::{
-    dsp::lossless_enc::{prefix_encode_bits, vector_mismatch},
+    dsp::lossless_enc::{closest_tag, find_last_tag, prefix_encode_bits, vector_mismatch},
     enc::EncodeError,
 };
 
@@ -294,57 +296,389 @@ fn get_window_size_for_hash_chain(quality: i32, xsize: usize) -> usize {
     max_window_size.min(WINDOW_SIZE)
 }
 
-impl HashChain {
-    /// A chain for an image of `size` pixels.
-    pub(super) fn new(size: usize) -> Result<HashChain, EncodeError> {
-        Ok(HashChain {
-            offset_length: try_vec(size, 0)?,
+/// A search ends at a match of this length.
+const GOOD_LENGTH: usize = 256;
+
+/// What to compare a position with.
+struct Search {
+    base_position: usize,
+    /// The start of the window.
+    min_pos: usize,
+    /// The longest a match can be.
+    max_len: usize,
+    /// How many of the nearest positions with the same hash to look at.
+    max_candidates: usize,
+}
+
+/// Finds the best match for a position among those before it that have the same
+/// hash.
+trait Finder {
+    /// Returns the length and the distance of the best match: the one given, or
+    /// the nearest of the longest ones if they are longer than that. `chain`
+    /// has what the finder wrote there up to the position. The positions are to
+    /// be given in descending order.
+    fn find(
+        &self,
+        argb: &[u32],
+        chain: &[u32],
+        search: &Search,
+        best: (usize, usize),
+    ) -> (usize, usize);
+
+    /// To be called for each position, before the match of that position
+    /// replaces what is in `chain`.
+    fn reach(&mut self, argb: &[u32], chain: &mut [u32], position: usize);
+}
+
+/// The size of an image from which on it is worth setting up [`Buckets`].
+const MIN_SIZE_FOR_BUCKETS: usize = 1 << 16;
+
+/// A bucket of a segment.
+#[derive(Clone, Copy, Default)]
+struct Bucket {
+    /// Where its positions start. No bucket starts at zero.
+    first: u32,
+    len: u32,
+}
+
+/// The positions of a part of the image, grouped by their hash and in order
+/// within each group: what a hash chain links, next to each other.
+///
+/// Before the first position and tag of each bucket is where those with the
+/// same hash are in the segment before: their number and their start.
+struct Segment {
+    start: usize,
+    buckets: Vec<Bucket>,
+    positions: Vec<u32>,
+    /// What tells the pixels at each position from others, see [`tag_limit`].
+    tags: Vec<u32>,
+}
+
+/// The place of a position in its segment and the number of those before it in
+/// its bucket, up to [`MAX_RANK`], in one integer of the hash chain. It is zero
+/// for a position in no bucket.
+#[inline]
+fn pack_place(index: usize, rank: usize) -> u32 {
+    (index as u32) << RANK_BITS | rank.min(MAX_RANK) as u32
+}
+
+#[inline]
+fn unpack_place(place: u32) -> (usize, usize) {
+    ((place >> RANK_BITS) as usize, place as usize & MAX_RANK)
+}
+
+// A segment has at most WINDOW_SIZE positions and as many buckets as there are
+// hashes, and each position has fewer candidates than MAX_RANK.
+const RANK_BITS: u32 = 11;
+const MAX_RANK: usize = (1 << RANK_BITS) - 1;
+
+/// The part of a tag that stands for a pixel, in the lowest byte.
+#[inline]
+fn tag_byte(argb: u32) -> u32 {
+    argb.wrapping_mul(0x9E37_79B1) >> 24
+}
+
+/// How much the tags of two positions with the same hash may differ, as an
+/// exclusive or, if their match is longer than `length`.
+///
+/// A tag has a byte for the first pixel, which is the highest, and for the
+/// three after the two of the hash.
+#[inline]
+fn tag_limit(length: usize) -> u32 {
+    const LIMITS: [u32; 5] = [0xFF_FFFF, 0xFF_FFFF, 0xFFFF, 0xFF, 0];
+    LIMITS[length.min(4)]
+}
+
+/// The longest match there can be if this many bytes of the tags are the same,
+/// from the highest one on. If all are, that is no limit.
+const LONGEST_MATCH: [usize; 5] = [0, 2, 3, 4, MAX_LENGTH];
+
+impl Segment {
+    /// A segment of up to `len` positions.
+    fn new(len: usize) -> Result<Segment, EncodeError> {
+        let capacity = len + len.min(HASH_SIZE);
+        Ok(Segment {
+            start: 0,
+            buckets: try_vec(if len == 0 { 0 } else { HASH_SIZE }, Bucket::default())?,
+            positions: try_vec(capacity, 0)?,
+            tags: try_vec(capacity, 0)?,
         })
     }
 
-    #[inline]
-    pub(super) fn find_offset(&self, base_position: usize) -> u32 {
-        match_offset(self.offset_length[base_position])
-    }
-
-    #[inline]
-    pub(super) fn find_length(&self, base_position: usize) -> usize {
-        match_length(self.offset_length[base_position])
-    }
-
-    /// The match of every pixel.
-    #[inline]
-    pub(super) fn matches(&self) -> &[u32] {
-        &self.offset_length
-    }
-
-    /// Finds the matches of the pixels of an image, which may be smaller than
-    /// the one the chain was made for.
-    pub(super) fn fill(
+    /// Fills the segment with the positions from `start` to `end`, whose places
+    /// go to `chain`. `next` is the segment that starts at `end`.
+    ///
+    /// `run` is the number of positions from `end` on whose pixel is the same
+    /// as the next two.
+    fn fill(
         &mut self,
-        quality: i32,
         argb: &[u32],
-        xsize: usize,
-        ysize: usize,
-        low_effort: bool,
-    ) -> Result<(), EncodeError> {
-        /// The chain and the first indices hold positions, or this.
-        const NONE: u32 = u32::MAX;
-
-        let size = xsize * ysize;
-        let argb = &argb[..size];
-        let iter_max = get_max_iters_for_quality(quality);
-        let window_size = get_window_size_for_hash_chain(quality, xsize);
-        // It is a hash chain first. The matches replace it from the end, where
-        // it is no longer needed.
-        let chain = &mut self.offset_length[..size];
-
-        if size <= 2 {
-            chain[0] = 0;
-            chain[size - 1] = 0;
-            return Ok(());
+        chain: &mut [u32],
+        start: usize,
+        end: usize,
+        run: &mut usize,
+        next: &mut Segment,
+    ) {
+        const NO_BUCKET: u32 = u32::MAX;
+        if self.start != 0 {
+            self.buckets.fill(Bucket::default());
         }
+        self.start = start;
+        let chain = &mut chain[start..end];
+        // Count the positions of each bucket.
+        let mut after = argb.get(end + 1).copied();
+        let mut following = argb[end];
+        for (&pixel, code) in argb[start..end].iter().zip(&mut *chain).rev() {
+            // Consecutive pixels with the same color would share the same
+            // hash. We therefore use a different hash: the color and its
+            // repetition length.
+            let second = if pixel == following && after == Some(pixel) {
+                *run += 1;
+                *run as u32
+            } else {
+                *run = 0;
+                following
+            };
+            after = Some(following);
+            following = pixel;
+            if *run > MAX_LENGTH {
+                // They match for distance=1 and length>MAX_LENGTH, which the
+                // search checks anyway.
+                *code = NO_BUCKET;
+                continue;
+            }
+            let hash = get_pix_pair_hash64(pixel, second);
+            *code = hash as u32;
+            self.buckets[hash].len += 1;
+        }
+        // Give out the places. The buckets are in the order in which they are
+        // met. While that is done, their length is that of what they have.
+        let mut unused = 0;
+        let byte = |pos: usize| argb.get(pos).map_or(0, |&pixel| tag_byte(pixel));
+        let mut following = byte(start + 2) << 8 | byte(start + 3);
+        for (pos, code) in (start..end).zip(chain) {
+            following = following << 8 | byte(pos + 4);
+            let tag = tag_byte(argb[pos]) << 24 | following & 0xFF_FFFF;
+            let hash = *code as usize;
+            let Some(bucket) = self.buckets.get_mut(hash) else {
+                *code = 0;
+                continue;
+            };
+            if bucket.first == 0 {
+                self.positions[unused] = 0;
+                self.tags[unused] = 0;
+                bucket.first = unused as u32 + 1;
+                unused += 1 + bucket.len as usize;
+                if let Some(next_bucket) = next.buckets.get(hash)
+                    && next_bucket.first != 0
+                {
+                    let header = next_bucket.first as usize - 1;
+                    next.positions[header] = bucket.len;
+                    next.tags[header] = bucket.first;
+                }
+                bucket.len = 0;
+            }
+            let rank = bucket.len as usize;
+            let index = bucket.first as usize + rank;
+            bucket.len += 1;
+            self.positions[index] = pos as u32;
+            self.tags[index] = tag;
+            *code = pack_place(index, rank);
+        }
+    }
+}
 
+/// The candidates for the matches of the positions of an image, from its end to
+/// its start.
+///
+/// A position is in one segment, and the window before it reaches into the one
+/// before that at most.
+///
+/// All candidates of a position are looked at at once, and only the best of them
+/// is compared pixel by pixel. That makes up for the time it takes to sort them
+/// where there are many, or where the window does not fit in a cache.
+struct Buckets {
+    /// The number of positions of a segment.
+    len: usize,
+    current: Segment,
+    before: Segment,
+    run: usize,
+}
+
+/// Tags and as many positions.
+type Candidates<'a> = (&'a [u32], &'a [u32]);
+
+impl Buckets {
+    /// Writes the places of the last positions to `chain`. The segments have
+    /// `len` positions.
+    fn new(argb: &[u32], chain: &mut [u32], len: usize) -> Result<Buckets, EncodeError> {
+        // The last position has no pair.
+        let end = argb.len() - 1;
+        let start = (end - 1) / len * len;
+        let mut buckets = Buckets {
+            len,
+            current: Segment::new(if start == 0 { 0 } else { len })?,
+            before: Segment::new(len)?,
+            run: 0,
+        };
+        let Buckets {
+            current,
+            before,
+            run,
+            ..
+        } = &mut buckets;
+        before.fill(argb, chain, start, end, run, current);
+        buckets.advance(argb, chain);
+        Ok(buckets)
+    }
+
+    /// Goes to the segment before the current one.
+    #[cold]
+    #[inline(never)]
+    fn advance(&mut self, argb: &[u32], chain: &mut [u32]) {
+        std::mem::swap(&mut self.current, &mut self.before);
+        let end = self.current.start;
+        if end != 0 {
+            let start = end - self.len;
+            self.before
+                .fill(argb, chain, start, end, &mut self.run, &mut self.current);
+        }
+    }
+
+    /// The tag of a position, whose place is given, and up to `max` candidates
+    /// for it, the nearest last: those in its segment, and those in the one
+    /// before if some of that is not before `min_pos`.
+    #[inline]
+    fn candidates(&self, place: u32, max: usize, min_pos: usize) -> (u32, [Candidates<'_>; 2]) {
+        let (index, rank) = unpack_place(place);
+        let mut candidates: [Candidates<'_>; 2] = Default::default();
+        let tag = self.current.tags[index];
+        let number = rank.min(max);
+        let first = index - number;
+        candidates[0] = (
+            &self.current.tags[first..index],
+            &self.current.positions[first..index],
+        );
+        if number < max && place != 0 && min_pos < self.current.start {
+            let len = self.current.positions[first - 1] as usize;
+            let end = self.current.tags[first - 1] as usize + len;
+            let first = end - len.min(max - number);
+            candidates[1] = (
+                &self.before.tags[first..end],
+                &self.before.positions[first..end],
+            );
+        }
+        (tag, candidates)
+    }
+}
+
+impl Finder for Buckets {
+    #[inline]
+    fn find(
+        &self,
+        argb: &[u32],
+        chain: &[u32],
+        &Search {
+            base_position,
+            min_pos,
+            max_len,
+            max_candidates,
+        }: &Search,
+        (mut best_length, mut best_distance): (usize, usize),
+    ) -> (usize, usize) {
+        let length_max = max_len.min(GOOD_LENGTH);
+        let (tag, candidates) = self.candidates(chain[base_position], max_candidates, min_pos);
+        let [closest, closest_before] = &candidates;
+        let closest = closest_tag(closest.0, closest.1, tag, min_pos as u32);
+        let closest = closest.max(closest_tag(
+            closest_before.0,
+            closest_before.1,
+            tag,
+            min_pos as u32,
+        ));
+
+        // The best match is the longest one, and the nearest of those. The
+        // tags tell which it is unless different pixels have the same.
+        let equal = (closest >> 28) as usize;
+        let nearest = closest as usize & ((1 << 28) - 1);
+        let longest = LONGEST_MATCH[equal];
+        let mut found = best_length >= longest;
+        if !found
+            && equal < 4
+            && max_len > longest
+            && (argb[nearest..][..longest].iter()).eq(&argb[base_position..][..longest])
+        {
+            best_length = longest;
+            best_distance = base_position - nearest;
+            found = true;
+        }
+        // Otherwise go through them, first only through those that are the
+        // same in all of the tag.
+        let first_limit = if equal == 4 && length_max > 4 {
+            0
+        } else {
+            u32::MAX
+        };
+        let start = (best_length, best_distance);
+        let mut limits = [first_limit, u32::MAX].into_iter();
+        while !found && let Some(max_limit) = limits.next() {
+            (best_length, best_distance) = start;
+            let mut best_argb = argb[base_position + best_length];
+            'search: for (tags, positions) in candidates {
+                let mut end = tags.len();
+                while let Some(index) =
+                    find_last_tag(&tags[..end], tag, tag_limit(best_length).min(max_limit))
+                {
+                    end = index;
+                    let candidate = positions[index] as usize;
+                    if candidate < min_pos {
+                        break 'search;
+                    }
+                    if argb[candidate + best_length] != best_argb {
+                        continue;
+                    }
+                    let curr_length = vector_mismatch(
+                        &argb[candidate..][..max_len],
+                        &argb[base_position..][..max_len],
+                    );
+                    if best_length < curr_length {
+                        best_length = curr_length;
+                        best_distance = base_position - candidate;
+                        best_argb = argb[base_position + best_length];
+                        // Stop if we have reached a good enough length.
+                        if best_length >= length_max {
+                            break 'search;
+                        }
+                    }
+                }
+            }
+            found = max_limit != 0 || best_length > 4;
+        }
+        (best_length, best_distance)
+    }
+
+    #[inline]
+    fn reach(&mut self, argb: &[u32], chain: &mut [u32], position: usize) {
+        if position < self.current.start {
+            self.advance(argb, chain);
+        }
+    }
+}
+
+/// The hash chain itself: `chain` has the position before each one that has the
+/// same hash, or [`Links::NONE`].
+///
+/// The candidates are read one after another, each from where the one before
+/// says. That is the least work for few of them in a small window.
+struct Links;
+
+impl Links {
+    /// It is above any position.
+    const NONE: u32 = u32::MAX;
+
+    fn new(argb: &[u32], chain: &mut [u32]) -> Result<Links, EncodeError> {
+        const NONE: u32 = Links::NONE;
+        let size = argb.len();
         let mut hash_to_first_index = try_vec(HASH_SIZE, NONE)?;
         let mut link = |chain: &mut [u32], pos: usize, hash_code: usize| {
             chain[pos] = hash_to_first_index[hash_code];
@@ -396,123 +730,230 @@ impl HashChain {
         }
         // Process the penultimate pixel.
         link(chain, pos, get_pix_pair_hash64(argb[pos], argb[pos + 1]));
-        drop(hash_to_first_index);
+        Ok(Links)
+    }
+}
 
-        // Find the best match interval at each pixel, defined by an offset to
-        // the pixel and a length. The right-most pixel cannot match anything to
-        // the right (hence a best length of 0) and the left-most pixel nothing
-        // to the left (hence an offset of 0).
-        chain[0] = 0;
-        chain[size - 1] = 0;
-        let mut above = FixedMatch::new(xsize, size - 1);
-        let mut previous = FixedMatch::new(1, size - 1);
-        let mut base_position = size - 2;
-        while base_position > 0 {
-            let max_len = (size - 1 - base_position).min(MAX_LENGTH);
-            let mut iter = iter_max;
-            let mut best_length = 0;
-            let mut best_distance = 0;
-            let min_pos = base_position.saturating_sub(window_size);
-            let length_max = max_len.min(256);
+impl Finder for Links {
+    #[inline]
+    fn find(
+        &self,
+        argb: &[u32],
+        chain: &[u32],
+        &Search {
+            base_position,
+            min_pos,
+            max_len,
+            max_candidates,
+        }: &Search,
+        (mut best_length, mut best_distance): (usize, usize),
+    ) -> (usize, usize) {
+        let length_max = max_len.min(GOOD_LENGTH);
+        let mut iter = max_candidates + 1;
+        let mut pos = chain[base_position];
+        let mut best_argb = argb[base_position + best_length];
 
-            // NONE is above any position.
-            let mut pos = chain[base_position];
-            if !low_effort {
-                // Heuristic: use the comparison with the above line as an
-                // initialization.
-                if base_position >= xsize {
-                    let curr_length = above.length_at(argb, base_position).min(max_len);
-                    if curr_length > best_length {
-                        best_length = curr_length;
-                        best_distance = xsize;
-                    }
-                    iter -= 1;
-                }
-                // Heuristic: compare to the previous pixel.
-                let curr_length = previous.length_at(argb, base_position).min(max_len);
-                if curr_length > best_length {
-                    best_length = curr_length;
-                    best_distance = 1;
-                }
-                iter -= 1;
-                // Skip the for loop if we already have the maximum.
-                if best_length == MAX_LENGTH {
-                    pos = NONE;
-                }
+        while pos != Links::NONE && pos as usize >= min_pos {
+            iter -= 1;
+            if iter == 0 {
+                break;
             }
-            let mut best_argb = argb[base_position + best_length];
-
-            while pos != NONE && pos as usize >= min_pos {
-                iter -= 1;
-                if iter == 0 {
-                    break;
-                }
-                let candidate = pos as usize;
-                pos = chain[candidate];
-                if argb[candidate + best_length] != best_argb {
-                    continue;
-                }
-                // Most of the others differ just before that.
-                if best_length >= 3
-                    && argb[candidate + best_length - 3..][..3]
-                        != argb[base_position + best_length - 3..][..3]
-                {
-                    continue;
-                }
-
-                let curr_length = vector_mismatch(
-                    &argb[candidate..][..max_len],
-                    &argb[base_position..][..max_len],
-                );
-                if best_length < curr_length {
-                    best_length = curr_length;
-                    best_distance = base_position - candidate;
-                    best_argb = argb[base_position + best_length];
-                    // Stop if we have reached a good enough length.
-                    if best_length >= length_max {
-                        break;
-                    }
-                }
+            let candidate = pos as usize;
+            pos = chain[candidate];
+            if argb[candidate + best_length] != best_argb {
+                continue;
             }
-            // We have the best match but in case the two intervals continue
-            // matching to the left, we have the best matches for the
-            // left-extended pixels.
-            let mut max_base_position = base_position;
-            loop {
-                debug_assert!(best_length <= MAX_LENGTH);
-                debug_assert!(best_distance <= WINDOW_SIZE);
-                chain[base_position] =
-                    (best_distance as u32) << MAX_LENGTH_BITS | best_length as u32;
-                base_position -= 1;
-                // Stop if we don't have a match or if we are out of bounds.
-                if best_distance == 0 || base_position == 0 {
+            // Most of the others differ just before that.
+            if best_length >= 3
+                && argb[candidate + best_length - 3..][..3]
+                    != argb[base_position + best_length - 3..][..3]
+            {
+                continue;
+            }
+
+            let curr_length = vector_mismatch(
+                &argb[candidate..][..max_len],
+                &argb[base_position..][..max_len],
+            );
+            if best_length < curr_length {
+                best_length = curr_length;
+                best_distance = base_position - candidate;
+                best_argb = argb[base_position + best_length];
+                // Stop if we have reached a good enough length.
+                if best_length >= length_max {
                     break;
-                }
-                // Stop if we cannot extend the matching intervals to the left.
-                if base_position < best_distance
-                    || argb[base_position - best_distance] != argb[base_position]
-                {
-                    break;
-                }
-                // Stop if we are matching at its limit because there could be a
-                // closer matching interval with the same maximum length. Then
-                // again, if the matching interval is as close as possible
-                // (best_distance == 1), we will never find anything better so
-                // let's continue.
-                if best_length == MAX_LENGTH
-                    && best_distance != 1
-                    && base_position + MAX_LENGTH < max_base_position
-                {
-                    break;
-                }
-                if best_length < MAX_LENGTH {
-                    best_length += 1;
-                    max_base_position = base_position;
                 }
             }
         }
+        (best_length, best_distance)
+    }
+
+    #[inline]
+    fn reach(&mut self, _: &[u32], _: &mut [u32], _: usize) {}
+}
+
+impl HashChain {
+    /// A chain for an image of `size` pixels.
+    pub(super) fn new(size: usize) -> Result<HashChain, EncodeError> {
+        Ok(HashChain {
+            offset_length: try_vec(size, 0)?,
+        })
+    }
+
+    #[inline]
+    pub(super) fn find_offset(&self, base_position: usize) -> u32 {
+        match_offset(self.offset_length[base_position])
+    }
+
+    #[inline]
+    pub(super) fn find_length(&self, base_position: usize) -> usize {
+        match_length(self.offset_length[base_position])
+    }
+
+    /// The match of every pixel.
+    #[inline]
+    pub(super) fn matches(&self) -> &[u32] {
+        &self.offset_length
+    }
+
+    /// Finds the matches of the pixels of an image, which may be smaller than
+    /// the one the chain was made for.
+    pub(super) fn fill(
+        &mut self,
+        quality: i32,
+        argb: &[u32],
+        xsize: usize,
+        ysize: usize,
+        low_effort: bool,
+    ) -> Result<(), EncodeError> {
+        let size = xsize * ysize;
+        let argb = &argb[..size];
+        let iter_max = get_max_iters_for_quality(quality) as usize;
+        let window_size = get_window_size_for_hash_chain(quality, xsize);
+        // It has what helps to find the candidates first. The matches replace
+        // that from the end, where it is no longer needed.
+        let chain = &mut self.offset_length[..size];
+
+        if size <= 2 {
+            chain[0] = 0;
+            chain[size - 1] = 0;
+            return Ok(());
+        }
+
+        let settings = (xsize, iter_max, window_size, low_effort);
+        if quality > 50 && size > MIN_SIZE_FOR_BUCKETS {
+            let len = window_size.max(HASH_SIZE).min(size - 1);
+            let buckets = Buckets::new(argb, chain, len)?;
+            find_matches(argb, chain, settings, buckets);
+        } else {
+            let links = Links::new(argb, chain)?;
+            find_matches(argb, chain, settings, links);
+        }
         Ok(())
     }
+}
+
+/// Finds the matches of the pixels of an image, which replace what `finder` has
+/// in `chain`. The settings are the width of the image, the number of
+/// candidates, the size of the window, and whether to leave out the matches
+/// next to each pixel.
+fn find_matches(
+    argb: &[u32],
+    chain: &mut [u32],
+    (xsize, iter_max, window_size, low_effort): (usize, usize, usize, bool),
+    mut finder: impl Finder,
+) {
+    let size = argb.len();
+    // Find the best match interval at each pixel, defined by an offset to
+    // the pixel and a length. The right-most pixel cannot match anything to
+    // the right (hence a best length of 0) and the left-most pixel nothing
+    // to the left (hence an offset of 0).
+    let mut above = FixedMatch::new(xsize, size - 1);
+    let mut previous = FixedMatch::new(1, size - 1);
+    let mut base_position = size - 2;
+    while base_position > 0 {
+        let max_len = (size - 1 - base_position).min(MAX_LENGTH);
+        let mut iter = iter_max;
+        let mut best_length = 0;
+        let mut best_distance = 0;
+        let min_pos = base_position.saturating_sub(window_size);
+
+        if !low_effort {
+            // Heuristic: use the comparison with the above line as an
+            // initialization.
+            if base_position >= xsize {
+                let curr_length = above.length_at(argb, base_position).min(max_len);
+                if curr_length > best_length {
+                    best_length = curr_length;
+                    best_distance = xsize;
+                }
+                iter -= 1;
+            }
+            // Heuristic: compare to the previous pixel.
+            let curr_length = previous.length_at(argb, base_position).min(max_len);
+            if curr_length > best_length {
+                best_length = curr_length;
+                best_distance = 1;
+            }
+            iter -= 1;
+        }
+
+        // Skip the search if we already have the maximum.
+        if best_length < MAX_LENGTH {
+            (best_length, best_distance) = finder.find(
+                argb,
+                chain,
+                &Search {
+                    base_position,
+                    min_pos,
+                    max_len,
+                    max_candidates: iter - 1,
+                },
+                (best_length, best_distance),
+            );
+        }
+        // We have the best match but in case the two intervals continue
+        // matching to the left, we have the best matches for the
+        // left-extended pixels.
+        let mut max_base_position = base_position;
+        loop {
+            debug_assert!(best_length <= MAX_LENGTH);
+            debug_assert!(best_distance <= WINDOW_SIZE);
+            chain[base_position] = (best_distance as u32) << MAX_LENGTH_BITS | best_length as u32;
+            base_position -= 1;
+            if base_position == 0 {
+                break;
+            }
+            finder.reach(argb, chain, base_position);
+            // Stop if we don't have a match.
+            if best_distance == 0 {
+                break;
+            }
+            // Stop if we cannot extend the matching intervals to the left.
+            if base_position < best_distance
+                || argb[base_position - best_distance] != argb[base_position]
+            {
+                break;
+            }
+            // Stop if we are matching at its limit because there could be a
+            // closer matching interval with the same maximum length. Then
+            // again, if the matching interval is as close as possible
+            // (best_distance == 1), we will never find anything better so
+            // let's continue.
+            if best_length == MAX_LENGTH
+                && best_distance != 1
+                && base_position + MAX_LENGTH < max_base_position
+            {
+                break;
+            }
+            if best_length < MAX_LENGTH {
+                best_length += 1;
+                max_base_position = base_position;
+            }
+        }
+    }
+    chain[0] = 0;
+    chain[size - 1] = 0;
 }
 
 // -----------------------------------------------------------------------------
@@ -1128,6 +1569,43 @@ mod tests {
             }
         }
         argb
+    }
+
+    #[test]
+    fn buckets_find_what_the_chain_finds() {
+        let size = 12_000;
+        let mut seed = 1u32;
+        let mut random = |n: u32| {
+            seed = (u64::from(seed) * 48271 % 2_147_483_647) as u32;
+            seed % n
+        };
+        // Few colours give long matches, and many of them none.
+        for colors in [2, 60, 1 << 24] {
+            let mut argb: Vec<u32> = (0..size).map(|_| random(colors)).collect();
+            // Rows like others, and runs longer than the longest copy and than
+            // a segment.
+            argb.copy_within(1000..2500, 3500);
+            argb.copy_within(1000..2000, 10_900);
+            argb[5000..10_500].fill(1);
+            argb[300..600].fill(1);
+            for (iter_max, window_size, len) in [
+                (86, 2000, 2000),
+                (30, 1500, 4000),
+                (8, 100_000, size - 1),
+                (86, 300, 500),
+            ] {
+                for low_effort in [false, true] {
+                    let settings = (100, iter_max, window_size, low_effort);
+                    let mut expected = vec![0; size];
+                    let links = Links::new(&argb, &mut expected).unwrap();
+                    find_matches(&argb, &mut expected, settings, links);
+                    let mut chain = vec![0; size];
+                    let buckets = Buckets::new(&argb, &mut chain, len).unwrap();
+                    find_matches(&argb, &mut chain, settings, buckets);
+                    assert!(chain == expected);
+                }
+            }
+        }
     }
 
     #[test]

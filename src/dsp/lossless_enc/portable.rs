@@ -301,6 +301,49 @@ pub(super) fn collect_color_blue(
 
 //------------------------------------------------------------------------------
 
+/// The position from `min_position` on whose tag has the most bytes in common
+/// with `tag`, counted from the highest one on to the first that is different,
+/// and that number in the four highest bits. It is the largest such position,
+/// and zero if there is none.
+///
+/// There are as many positions as tags, and they are below `1 << 28`.
+#[inline]
+#[cfg_attr(
+    all(target_arch = "aarch64", target_endian = "little", not(test)),
+    allow(dead_code, reason = "the twin of the NEON kernel")
+)]
+pub(crate) fn closest_tag(tags: &[u32], positions: &[u32], tag: u32, min_position: u32) -> u32 {
+    let mut closest = 0;
+    for (&value, &position) in tags.iter().zip(positions) {
+        let difference = value ^ tag;
+        let equal = u32::from(difference <= 0xFF_FFFF)
+            + u32::from(difference <= 0xFFFF)
+            + u32::from(difference <= 0xFF)
+            + u32::from(difference == 0);
+        let value = equal << 28 | position;
+        closest = closest.max(if position < min_position { 0 } else { value });
+    }
+    closest
+}
+
+/// The index of the last value for which `value ^ tag` is not above `limit`.
+#[inline]
+#[cfg_attr(
+    all(target_arch = "aarch64", target_endian = "little", not(test)),
+    allow(dead_code, reason = "the twin of the NEON kernel")
+)]
+pub(crate) fn find_last_tag(tags: &[u32], tag: u32, limit: u32) -> Option<usize> {
+    let close = |&value: &u32| value ^ tag <= limit;
+    let (rest, blocks) = tags.as_rchunks::<16>();
+    for (i, block) in blocks.iter().enumerate().rev() {
+        if block.iter().fold(false, |any, value| any | close(value)) {
+            let last = block.iter().rposition(close)?;
+            return Some(rest.len() + 16 * i + last);
+        }
+    }
+    rest.iter().rposition(close)
+}
+
 pub(super) fn vector_mismatch(array1: &[u32], array2: &[u32]) -> usize {
     array1
         .iter()

@@ -129,6 +129,80 @@ fn vector_mismatch_neon(array1: &[u32], array2: &[u32]) -> usize {
     len + portable::vector_mismatch(&array1[len..], &array2[len..])
 }
 
+#[cfg_attr(
+    not(target_feature = "neon"),
+    allow(dead_code, reason = "only called where all CPUs have NEON")
+)]
+#[inline]
+pub(crate) fn closest_tag(tags: &[u32], positions: &[u32], tag: u32, min_position: u32) -> u32 {
+    // SAFETY: called in builds for CPUs that all have NEON only.
+    unsafe { closest_tag_neon(tags, positions, tag, min_position) }
+}
+
+#[inline]
+#[target_feature(enable = "neon")]
+fn closest_tag_neon(tags: &[u32], positions: &[u32], tag: u32, min_position: u32) -> u32 {
+    let len = tags.len().min(positions.len());
+    if len < 4 {
+        return portable::closest_tag(tags, positions, tag, min_position);
+    }
+    let tag = vdupq_n_u32(tag);
+    let min_position = vdupq_n_u32(min_position);
+    let equal_bytes = vdupq_n_u32(!7);
+    let mut closest = vdupq_n_u32(0);
+    let mut i = 0;
+    loop {
+        // SAFETY: `i + 4 <= len`, the length of the shorter slice.
+        let (tags, positions) = unsafe {
+            (
+                vld1q_u32(tags.as_ptr().add(i)),
+                vld1q_u32(positions.as_ptr().add(i)),
+            )
+        };
+        let equal = vandq_u32(vclzq_u32(veorq_u32(tags, tag)), equal_bytes);
+        let value = vshlq_n_u32::<25>(equal);
+        let value = vorrq_u32(value, positions);
+        let value = vandq_u32(value, vcgeq_u32(positions, min_position));
+        closest = vmaxq_u32(closest, value);
+        if i + 4 == len {
+            break;
+        }
+        // The last block may overlap the one before.
+        i = (i + 4).min(len - 4);
+    }
+    vmaxvq_u32(closest)
+}
+
+#[cfg_attr(
+    not(target_feature = "neon"),
+    allow(dead_code, reason = "only called where all CPUs have NEON")
+)]
+#[inline]
+pub(crate) fn find_last_tag(tags: &[u32], tag: u32, limit: u32) -> Option<usize> {
+    // SAFETY: called in builds for CPUs that all have NEON only.
+    unsafe { find_last_tag_neon(tags, tag, limit) }
+}
+
+#[inline]
+#[target_feature(enable = "neon")]
+fn find_last_tag_neon(tags: &[u32], tag: u32, limit: u32) -> Option<usize> {
+    let tag_v = vdupq_n_u32(tag);
+    let limit_v = vdupq_n_u32(limit);
+    let mut end = tags.len();
+    while end >= 4 {
+        // SAFETY: the four values end at `end`, which is not past the slice.
+        let values = unsafe { vld1q_u32(tags.as_ptr().add(end - 4)) };
+        // 16 bits for each value.
+        let close = vmovn_u32(vcleq_u32(veorq_u32(values, tag_v), limit_v));
+        let close = vget_lane_u64::<0>(vreinterpret_u64_u16(close));
+        if close != 0 {
+            return Some(end - 1 - (close.leading_zeros() / 16) as usize);
+        }
+        end -= 4;
+    }
+    tags[..end].iter().rposition(|&value| value ^ tag <= limit)
+}
+
 fn collect_color_blue(
     argb: &[u32],
     stride: usize,

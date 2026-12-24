@@ -595,3 +595,40 @@ fn vector_helpers_match_plain_code() {
         }
     }
 }
+
+#[test]
+fn tags_are_found_where_the_portable_kernels_find_them() {
+    let mut rng = Rng(0x7A65_0001);
+    for round in 0..2000 {
+        let len = round % 90;
+        let tag = rng.next();
+        let mut position = 0;
+        let mut positions = Vec::new();
+        let tags: Vec<u32> = (0..len)
+            .map(|_| {
+                position += 1 + rng.below(9);
+                positions.push(position);
+                let same_bytes = rng.below(6).min(4);
+                let change = 0x0101_0101 | rng.next() & 0x7F7F_7F7F;
+                tag ^ change.checked_shr(8 * same_bytes).unwrap_or(0)
+            })
+            .collect();
+        let min_position = rng.below(position + 2);
+        let expected = tags
+            .iter()
+            .zip(&positions)
+            .filter(|&(_, &position)| position >= min_position)
+            .map(|(value, position)| (value ^ tag).leading_zeros() / 8 << 28 | position)
+            .max()
+            .unwrap_or(0);
+        for closest_tag in [closest_tag, portable::closest_tag] {
+            assert_eq!(closest_tag(&tags, &positions, tag, min_position), expected);
+        }
+        for limit in [0, 0xFF, 0xFFFF, 0xFF_FFFF, u32::MAX] {
+            let expected = tags.iter().rposition(|value| value ^ tag <= limit);
+            for find_last_tag in [find_last_tag, portable::find_last_tag] {
+                assert_eq!(find_last_tag(&tags, tag, limit), expected);
+            }
+        }
+    }
+}
