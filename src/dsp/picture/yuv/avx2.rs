@@ -108,7 +108,7 @@ fn rgb24_luma_8<const BGR: bool>(rgb: &[u8], at: usize) -> __m256i {
 #[inline]
 #[target_feature(enable = "avx2")]
 fn rgb24_luma_32<const BGR: bool>(rgb: &[u8], at: usize) -> __m256i {
-    pack_32([0, 24, 48, 72].map(|offset| rgb24_luma_8::<BGR>(rgb, at + offset)))
+    pack_32(each!(offset in [0, 24, 48, 72] => rgb24_luma_8::<BGR>(rgb, at + offset)))
 }
 
 #[target_feature(enable = "avx2")]
@@ -139,7 +139,7 @@ fn argb_luma_32(argb: &[u32], at: usize) -> __m256i {
         1, -1, 1, -1, 5, -1, 5, -1, 9, -1, 9, -1, 13, -1, 13, -1,
     ));
     let outer = _mm256_set1_epi32(0x00FF_00FF);
-    pack_32([0, 8, 16, 24].map(|offset| {
+    pack_32(each!(offset in [0, 8, 16, 24] => {
         let pixels = load_u32x8(argb, at + offset);
         luma_8::<true>(
             _mm256_and_si256(pixels, outer),
@@ -179,7 +179,8 @@ fn chroma_16(sums: [__m256i; 4], factors: [i16; 4]) -> __m256i {
     let factors = _mm256_set1_epi64x(four(factors));
     let rounder = _mm256_set1_epi32(UV_ROUNDER);
     // `madd` leaves two parts for each sample, and `hadd` adds them.
-    let [a, b, c, d] = sums.map(|sums| _mm256_madd_epi16(sums, factors));
+    let [a, b, c, d] =
+        each!(sums in [sums[0], sums[1], sums[2], sums[3]] => _mm256_madd_epi16(sums, factors));
     let ab = _mm256_add_epi32(_mm256_hadd_epi32(a, b), rounder);
     let cd = _mm256_add_epi32(_mm256_hadd_epi32(c, d), rounder);
     _mm256_packs_epi32(_mm256_srai_epi32::<18>(ab), _mm256_srai_epi32::<18>(cd))
@@ -214,7 +215,7 @@ fn argb_chroma_32(argb: &[u32], u: &mut [u8], v: &mut [u8], at: usize, do_store:
     let pairs = _mm256_broadcastsi128_si256(_mm_setr_epi8(
         0, 4, 1, 5, 2, 6, -1, -1, 8, 12, 9, 13, 10, 14, -1, -1,
     ));
-    let sums = [0, 8, 16, 24].map(|offset| {
+    let sums = each!(offset in [0, 8, 16, 24] => {
         let pixels = _mm256_shuffle_epi8(load_u32x8(argb, at + offset), pairs);
         _mm256_maddubs_epi16(pixels, _mm256_set1_epi8(2))
     });
@@ -259,7 +260,7 @@ fn argb_to_uv(argb: &[u32], u: &mut [u8], v: &mut [u8], do_store: bool) {
 #[inline]
 #[target_feature(enable = "avx2")]
 fn rgba32_chroma_16(rgba: &[u16], at: usize) -> (__m128i, __m128i) {
-    let sums = [0, 16, 32, 48].map(|offset| load_u16x16(rgba, at + offset));
+    let sums = each!(offset in [0, 16, 32, 48] => load_u16x16(rgba, at + offset));
     uv_16(sums, U_RGBX, V_RGBX)
 }
 

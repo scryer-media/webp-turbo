@@ -329,7 +329,7 @@ fn has_alpha_8b(src: &[u8]) -> bool {
     let ones = _mm512_set1_epi8(-1);
     let mut i = 0;
     while i + 256 <= src.len() {
-        let v = and_4([0, 64, 128, 192].map(|at| load_u8x64(src, i + at)));
+        let v = and_4(each!(at in [0, 64, 128, 192] => load_u8x64(src, i + at)));
         if _mm512_cmpneq_epi8_mask(v, ones) != 0 {
             return true;
         }
@@ -353,7 +353,7 @@ fn has_alpha_32b(src: &[u8], length: usize) -> bool {
     // The three bytes after the last alpha value may be past the end of `src`,
     // so the last pixels are left for the masked load.
     while i + 64 < length {
-        let v = and_4([0, 64, 128, 192].map(|at| load_u8x64(src, 4 * i + at)));
+        let v = and_4(each!(at in [0, 64, 128, 192] => load_u8x64(src, 4 * i + at)));
         if _mm512_mask_cmpneq_epi8_mask(FIRST_BYTES, v, ones) != 0 {
             return true;
         }

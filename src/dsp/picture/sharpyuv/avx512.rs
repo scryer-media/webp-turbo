@@ -128,8 +128,8 @@ fn filter_row_16(a: &[i16], b: &[i16], best_y: &[u16], out: &mut [u16], bit_dept
     let mut i = 0;
     while i < len {
         let n = (len - i).min(32);
-        let [a0, a1] = [i, i + 1].map(|at| load_first_s16(a, at, n));
-        let [b0, b1] = [i, i + 1].map(|at| load_first_s16(b, at, n));
+        let [a0, a1] = each!(at in [i, i + 1] => load_first_s16(a, at, n));
+        let [b0, b1] = each!(at in [i, i + 1] => load_first_s16(b, at, n));
         let a0b1 = _mm512_add_epi16(a0, b1);
         let a1b0 = _mm512_add_epi16(a1, b0);
         let all_8 = _mm512_add_epi16(_mm512_add_epi16(a0b1, a1b0), k8);
@@ -152,8 +152,8 @@ fn filter_row_32(a: &[i16], b: &[i16], best_y: &[u16], out: &mut [u16], bit_dept
     let max = max_sample(bit_depth);
     let k8 = _mm512_set1_epi32(8);
     // Two 16-bit weights in each 32-bit lane, the one for `x0` first.
-    let [w9_3, w3_1] = [(3 << 16) | 9, (1 << 16) | 3].map(|w| _mm512_set1_epi32(w));
-    let [w3_9, w1_3] = [(9 << 16) | 3, (3 << 16) | 1].map(|w| _mm512_set1_epi32(w));
+    let [w9_3, w3_1] = each!(w in [(3 << 16) | 9, (1 << 16) | 3] => _mm512_set1_epi32(w));
+    let [w3_9, w1_3] = each!(w in [(9 << 16) | 3, (3 << 16) | 1] => _mm512_set1_epi32(w));
     let weigh = |a, b, a_weights, b_weights| {
         let a = _mm512_madd_epi16(a, a_weights);
         let b = _mm512_madd_epi16(b, b_weights);
@@ -162,8 +162,8 @@ fn filter_row_32(a: &[i16], b: &[i16], best_y: &[u16], out: &mut [u16], bit_dept
     let mut i = 0;
     while i < len {
         let n = (len - i).min(32);
-        let [a0, a1] = [i, i + 1].map(|at| load_first_s16(a, at, n));
-        let [b0, b1] = [i, i + 1].map(|at| load_first_s16(b, at, n));
+        let [a0, a1] = each!(at in [i, i + 1] => load_first_s16(a, at, n));
+        let [b0, b1] = each!(at in [i, i + 1] => load_first_s16(b, at, n));
         let (a_lo, a_hi) = (_mm512_unpacklo_epi16(a0, a1), _mm512_unpackhi_epi16(a0, a1));
         let (b_lo, b_hi) = (_mm512_unpacklo_epi16(b0, b1), _mm512_unpackhi_epi16(b0, b1));
         // Packing undoes the order that unpacking left, lane by lane.
@@ -182,7 +182,7 @@ fn filter_row_32(a: &[i16], b: &[i16], best_y: &[u16], out: &mut [u16], bit_dept
 #[target_feature(enable = "avx512f,avx512bw")]
 fn gray_32(rgb: [__m512i; 3]) -> __m512i {
     let bias = _mm512_set1_epi16(i16::MIN);
-    let [r, g, b] = rgb.map(|v| _mm512_xor_si512(v, bias));
+    let [r, g, b] = each!(v in [rgb[0], rgb[1], rgb[2]] => _mm512_xor_si512(v, bias));
     // The whole sum is within 65536 times -32768..=32767, and adding one half
     // of 65536 keeps it within 32 bits.
     let weigh = |rg, gb| {
@@ -203,7 +203,7 @@ fn gray(rgb: &[u16], y: &mut [u16]) {
     let mut i = 0;
     while i < w {
         let n = (w - i).min(32);
-        let v = gray_32([0, w, 2 * w].map(|channel| load_first_u16(rgb, channel + i, n)));
+        let v = gray_32(each!(channel in [0, w, 2 * w] => load_first_u16(rgb, channel + i, n)));
         store_first_u16(y, i, n, v);
         i += n;
     }
@@ -215,7 +215,7 @@ fn subtract_gray(rgb: &[u16], dst: &mut [i16]) {
     let mut i = 0;
     while i < w {
         let n = (w - i).min(32);
-        let values = [0, w, 2 * w].map(|channel| load_first_u16(rgb, channel + i, n));
+        let values = each!(channel in [0, w, 2 * w] => load_first_u16(rgb, channel + i, n));
         let gray = gray_32(values);
         for (c, v) in values.into_iter().enumerate() {
             store_first_s16(dst, c * w + i, n, _mm512_sub_epi16(v, gray));
@@ -234,9 +234,9 @@ fn average(rows: [&[u16]; 2], out: &mut [u16]) {
     let mut i = 0;
     while i < out.len() {
         let n = (out.len() - i).min(32);
-        let [lo, hi] = [0, 1].map(|j| {
+        let [lo, hi] = each!(j in [0, 1] => {
             let (at, len) = part(2 * i, 2 * n, 32, j);
-            let [a, b] = rows.map(|row| {
+            let [a, b] = each!(row in [rows[0], rows[1]] => {
                 let v = _mm512_xor_si512(load_first_u16(row, at, len), bias);
                 _mm512_madd_epi16(v, one)
             });

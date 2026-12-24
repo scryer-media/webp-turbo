@@ -62,7 +62,7 @@ fn convert<const STEP: usize, const BGR: bool>(
         let rgb1 = planes::<STEP, BGR>(row1, STEP * at);
         store_u8x64(y0, at, luma(rgb0));
         store_u8x64(y1, at, luma(rgb1));
-        let sums = [0, 1, 2].map(|c| tables.sum_4(rgb0[c], rgb1[c]));
+        let sums = each!(c in [0, 1, 2] => tables.sum_4(rgb0[c], rgb1[c]));
         let uv = chroma(sums);
         store_u8x32(u, at / 2, _mm512_castsi512_si256(uv));
         store_u8x32(v, at / 2, _mm512_extracti64x4_epi64::<1>(uv));
@@ -77,14 +77,15 @@ fn convert<const STEP: usize, const BGR: bool>(
 fn planes<const STEP: usize, const BGR: bool>(row: &[u8], at: usize) -> [__m512i; 3] {
     // Register `j` has bytes `16 * j..` of the 16 pixels of its lane.
     let part = |j: usize| {
-        let [a, b, c, d] = [0, 1, 2, 3].map(|lane| load_u8x16(row, at + 16 * (j + lane * STEP)));
+        let [a, b, c, d] =
+            each!(lane in [0, 1, 2, 3] => load_u8x16(row, at + 16 * (j + lane * STEP)));
         let out = _mm512_inserti32x4::<1>(_mm512_castsi128_si512(a), b);
         _mm512_inserti32x4::<3>(_mm512_inserti32x4::<2>(out, c), d)
     };
     let channels = if STEP == 3 {
         let parts = [part(0), part(1), part(2)];
-        THREE_BYTE_ORDER.map(|orders| {
-            let [a, b, c] = [0, 1, 2].map(|j| {
+        each!(orders in [THREE_BYTE_ORDER[0], THREE_BYTE_ORDER[1], THREE_BYTE_ORDER[2]] => {
+            let [a, b, c] = each!(j in [0, 1, 2] => {
                 let order = _mm512_broadcast_i32x4(load_u8x16(&orders[j], 0));
                 _mm512_shuffle_epi8(parts[j], order)
             });
@@ -92,7 +93,7 @@ fn planes<const STEP: usize, const BGR: bool>(row: &[u8], at: usize) -> [__m512i
         })
     } else {
         let order = _mm512_broadcast_i32x4(load_u8x16(&FOUR_BYTE_ORDER, 0));
-        let [a, b, c, d] = [0, 1, 2, 3].map(|j| _mm512_shuffle_epi8(part(j), order));
+        let [a, b, c, d] = each!(j in [0, 1, 2, 3] => _mm512_shuffle_epi8(part(j), order));
         let ab = _mm512_unpacklo_epi32(a, b); // c0 of a and b, c1 of a and b
         let cd = _mm512_unpacklo_epi32(c, d);
         [
@@ -112,7 +113,7 @@ fn luma([r, g, b]: [__m512i; 3]) -> __m512i {
     let zero = _mm512_setzero_si512();
     let rb = [_mm512_unpacklo_epi8(r, b), _mm512_unpackhi_epi8(r, b)];
     let gg = [_mm512_unpacklo_epi8(g, g), _mm512_unpackhi_epi8(g, g)];
-    let [lo, hi] = [0, 1].map(|j| {
+    let [lo, hi] = each!(j in [0, 1] => {
         let first = luma_16::<false>(
             _mm512_unpacklo_epi8(rb[j], zero),
             _mm512_unpacklo_epi8(gg[j], zero),
@@ -134,8 +135,8 @@ fn chroma([r, g, b]: [__m512i; 3]) -> __m512i {
     let rg = [_mm512_unpacklo_epi16(r, g), _mm512_unpackhi_epi16(r, g)];
     let gb = [_mm512_unpacklo_epi16(g, b), _mm512_unpackhi_epi16(g, b)];
     let rounder = _mm512_set1_epi32(UV_ROUNDER);
-    let [u, v] = [U_FACTORS, V_FACTORS].map(|[rg_factors, gb_factors]| {
-        let [lo, hi] = [0, 1].map(|j| {
+    let [u, v] = each!([rg_factors, gb_factors] in [U_FACTORS, V_FACTORS] => {
+        let [lo, hi] = each!(j in [0, 1] => {
             let sum = _mm512_add_epi32(
                 _mm512_madd_epi16(rg[j], _mm512_set1_epi32(pair(rg_factors))),
                 _mm512_madd_epi16(gb[j], _mm512_set1_epi32(pair(gb_factors))),
@@ -236,7 +237,7 @@ impl Tables {
         // subtraction.
         let index = _mm512_or_si512(_mm512_srli_epi16::<9>(linear), _mm512_set1_epi16(i16::MIN));
         let second = _mm512_subs_epi8(index, _mm512_set1_epi8(16));
-        let [start, step] = [self.start, self.step].map(|[first, change]| {
+        let [start, step] = each!([first, change] in [self.start, self.step] => {
             _mm512_xor_si512(
                 _mm512_shuffle_epi8(first, index),
                 _mm512_shuffle_epi8(change, second),

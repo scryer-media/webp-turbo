@@ -73,7 +73,7 @@ fn rgb24_to_y<const BGR: bool>(rgb: &[u8], y: &mut [u8]) {
     let mut i = 0;
     while i < width {
         let n = (width - i).min(64);
-        let out = pack_64([0, 1, 2, 3].map(|j| {
+        let out = pack_64(each!(j in [0, 1, 2, 3] => {
             // 16 pixels are 48 bytes, and no more than those are read.
             let (at, len) = part(3 * i, 3 * n, 48, j);
             let pixels = _mm512_permutexvar_epi32(lanes, load_first_u8(rgb, at, len));
@@ -103,7 +103,7 @@ fn argb_to_y(argb: &[u32], y: &mut [u8]) {
     let mut i = 0;
     while i < width {
         let n = (width - i).min(64);
-        let out = pack_64([0, 1, 2, 3].map(|j| {
+        let out = pack_64(each!(j in [0, 1, 2, 3] => {
             let (at, len) = part(i, n, 16, j);
             let pixels = load_first_u32(argb, at, len);
             luma_16::<true>(
@@ -186,7 +186,7 @@ fn argb_chroma_64(argb: &[u32], u: &mut [u8], v: &mut [u8], at: usize, do_store:
     let pairs = _mm512_broadcast_i32x4(_mm_setr_epi8(
         0, 4, 1, 5, 2, 6, -1, -1, 8, 12, 9, 13, 10, 14, -1, -1,
     ));
-    let sums = [0, 16, 32, 48].map(|offset| {
+    let sums = each!(offset in [0, 16, 32, 48] => {
         let pixels = _mm512_shuffle_epi8(load_u32x16(argb, at + offset), pairs);
         _mm512_maddubs_epi16(pixels, _mm512_set1_epi8(2))
     });
@@ -237,7 +237,7 @@ fn rgba32_to_uv(rgba: &[u16], u: &mut [u8], v: &mut [u8]) {
     let mut i = 0;
     while i < width {
         let n = (width - i).min(32);
-        let sums = [0, 1, 2, 3].map(|j| {
+        let sums = each!(j in [0, 1, 2, 3] => {
             let (at, len) = part(4 * i, 4 * n, 32, j);
             load_first_u16(rgba, at, len)
         });

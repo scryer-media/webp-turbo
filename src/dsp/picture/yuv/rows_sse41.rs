@@ -61,8 +61,9 @@ fn convert<const STEP: usize, const BGR: bool>(
             store_u8x16(y, at + 16, hi);
         }
         let sums = block_sums::<STEP>(rows, at, |block| gamma.linear_sum_4(block));
-        let [c0, c1, c2] =
-            [0, 1, 2].map(|c| [0, 8].map(|k| from_linear.convert(load_u16x8(&sums[c], k))));
+        let [c0, c1, c2] = each!(c in [0, 1, 2] => {
+            each!(k in [0, 8] => from_linear.convert(load_u16x8(&sums[c], k)))
+        });
         store_chroma::<BGR>([c0, c1, c2], u, v, at / 2);
         i += STEP_PIXELS;
     }
@@ -79,9 +80,10 @@ fn planes<const STEP: usize>(row: &[u8], at: usize) -> [__m128i; 6] {
     }
     // Groups the bytes of each register by channel, four of each.
     let by_channel = _mm_setr_epi8(0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15);
-    let [lo, hi] = [at, at + 64].map(|at| {
-        let [a, b, c, d] = [0, 16, 32, 48]
-            .map(|offset| _mm_shuffle_epi8(load_u8x16(row, at + offset), by_channel));
+    let [lo, hi] = each!(start in [at, at + 64] => {
+        let [a, b, c, d] = each!(offset in [0, 16, 32, 48] => {
+            _mm_shuffle_epi8(load_u8x16(row, start + offset), by_channel)
+        });
         let ab = _mm_unpacklo_epi32(a, b); // c0 of a and b, c1 of a and b
         let cd = _mm_unpacklo_epi32(c, d);
         [
@@ -105,7 +107,7 @@ impl FromLinear {
     #[inline]
     #[target_feature(enable = "sse4.1")]
     fn new(gamma: &GammaTables) -> Self {
-        let [start, step] = [&gamma.gamma_start, &gamma.gamma_step].map(|table| {
+        let [start, step] = each!(table in [&gamma.gamma_start, &gamma.gamma_step] => {
             let first = load_u8x16(table, 0);
             [first, _mm_xor_si128(load_u8x16(table, 16), first)]
         });
@@ -125,7 +127,7 @@ impl FromLinear {
         let second = _mm_subs_epi8(index, _mm_set1_epi8(16));
         // For an index from 16 on, the first lookup ignores bit 4 and the
         // second one cancels what it gave.
-        let [start, step] = [self.start, self.step].map(|[first, change]| {
+        let [start, step] = each!([first, change] in [self.start, self.step] => {
             _mm_xor_si128(
                 _mm_shuffle_epi8(first, index),
                 _mm_shuffle_epi8(change, second),

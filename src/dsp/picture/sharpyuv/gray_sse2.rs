@@ -24,7 +24,7 @@ pub(super) const GREEN_BLUE: i32 = (4732 << 16) | 23435;
 #[target_feature(enable = "sse2")]
 fn gray_8(rgb: [__m128i; 3]) -> __m128i {
     let bias = _mm_set1_epi16(i16::MIN);
-    let [r, g, b] = rgb.map(|v| _mm_xor_si128(v, bias));
+    let [r, g, b] = each!(v in [rgb[0], rgb[1], rgb[2]] => _mm_xor_si128(v, bias));
     // The whole sum is within 65536 times -32768..=32767, and adding one half
     // of 65536 keeps it within 32 bits.
     let weigh = |rg, gb| {
@@ -44,7 +44,7 @@ pub(super) fn gray(rgb: &[u16], y: &mut [u16]) {
     let w = y.len();
     let mut i = 0;
     while i + 8 <= w {
-        let v = gray_8([0, w, 2 * w].map(|channel| load_u16x8(rgb, channel + i)));
+        let v = gray_8(each!(channel in [0, w, 2 * w] => load_u16x8(rgb, channel + i)));
         store_u16x8(y, i, v);
         i += 8;
     }
@@ -56,7 +56,7 @@ pub(super) fn subtract_gray(rgb: &[u16], dst: &mut [i16]) {
     let w = dst.len() / 3;
     let mut i = 0;
     while i + 8 <= w {
-        let values = [0, w, 2 * w].map(|channel| load_u16x8(rgb, channel + i));
+        let values = each!(channel in [0, w, 2 * w] => load_u16x8(rgb, channel + i));
         let gray = gray_8(values);
         for (c, v) in values.into_iter().enumerate() {
             store_s16x8(dst, c * w + i, _mm_sub_epi16(v, gray));
@@ -73,13 +73,14 @@ pub(super) fn average(rows: [&[u16]; 2], out: &mut [u16]) {
     let one = _mm_set1_epi16(1);
     let mut i = 0;
     while i + 8 <= len {
-        let [lo, hi] = [2 * i, 2 * i + 8].map(|at| {
-            let [a, b] =
-                rows.map(|row| _mm_madd_epi16(_mm_xor_si128(load_u16x8(row, at), bias), one));
+        let [lo, hi] = each!(at in [2 * i, 2 * i + 8] => {
+            let [a, b] = each!(row in [rows[0], rows[1]] => {
+                _mm_madd_epi16(_mm_xor_si128(load_u16x8(row, at), bias), one)
+            });
             _mm_srai_epi32::<2>(_mm_add_epi32(_mm_add_epi32(a, b), _mm_set1_epi32(2)))
         });
         store_u16x8(out, i, _mm_xor_si128(_mm_packs_epi32(lo, hi), bias));
         i += 8;
     }
-    portable::average(rows.map(|row| &row[2 * i..]), &mut out[i..]);
+    portable::average([&rows[0][2 * i..], &rows[1][2 * i..]], &mut out[i..]);
 }

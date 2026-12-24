@@ -59,7 +59,7 @@ fn convert<const STEP: usize, const BGR: bool>(
             store_u8x16(y, at + 16, hi);
         }
         let sums = block_sums::<STEP>(rows, at, |block| gamma.sum_4(block));
-        let [c0, c1, c2] = [0, 1, 2].map(|c| [0, 8].map(|k| load_u16x8(&sums[c], k)));
+        let [c0, c1, c2] = each!(c in [0, 1, 2] => each!(k in [0, 8] => load_u16x8(&sums[c], k)));
         store_chroma::<BGR>([c0, c1, c2], u, v, at / 2);
         i += STEP_PIXELS;
     }
@@ -74,8 +74,9 @@ fn planes<const STEP: usize>(row: &[u8], at: usize) -> [__m128i; 6] {
     if STEP == 3 {
         return rgb24_packed_to_planar(row, at);
     }
-    let [lo, hi] = [at, at + 64]
-        .map(|at| packed_32b_to_planar([0, 16, 32, 48].map(|offset| load_u8x16(row, at + offset))));
+    let [lo, hi] = each!(start in [at, at + 64] => {
+        packed_32b_to_planar(each!(offset in [0, 16, 32, 48] => load_u8x16(row, start + offset)))
+    });
     // The channels come last byte first.
     [lo[3], hi[3], lo[2], hi[2], lo[1], hi[1]]
 }

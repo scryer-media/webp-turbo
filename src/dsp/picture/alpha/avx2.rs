@@ -306,7 +306,7 @@ fn and_4([a, b, c, d]: [__m256i; 4]) -> __m256i {
 fn has_alpha_8b(src: &[u8]) -> bool {
     let mut i = 0;
     while i + 128 <= src.len() {
-        let v = and_4([0, 32, 64, 96].map(|at| load_u8x32(src, i + at)));
+        let v = and_4(each!(at in [0, 32, 64, 96] => load_u8x32(src, i + at)));
         if !all_ones(v) {
             return true;
         }
@@ -329,7 +329,7 @@ fn has_alpha_32b(src: &[u8], length: usize) -> bool {
     // The three bytes after the last alpha value may be past the end of `src`,
     // hence `<` rather than `<=`.
     while i + 32 < length {
-        let v = and_4([0, 32, 64, 96].map(|at| load_u8x32(src, 4 * i + at)));
+        let v = and_4(each!(at in [0, 32, 64, 96] => load_u8x32(src, 4 * i + at)));
         if !all_ones(_mm256_or_si256(v, others)) {
             return true;
         }

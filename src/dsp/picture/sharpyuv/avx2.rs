@@ -215,7 +215,7 @@ fn filter_row_32(a: &[i16], b: &[i16], best_y: &[u16], out: &mut [u16], bit_dept
 #[target_feature(enable = "avx2")]
 fn gray_16(rgb: [__m256i; 3]) -> __m256i {
     let bias = _mm256_set1_epi16(i16::MIN);
-    let [r, g, b] = rgb.map(|v| _mm256_xor_si256(v, bias));
+    let [r, g, b] = each!(v in [rgb[0], rgb[1], rgb[2]] => _mm256_xor_si256(v, bias));
     // The whole sum is within 65536 times -32768..=32767, and adding one half
     // of 65536 keeps it within 32 bits.
     let weigh = |rg, gb| {
@@ -235,7 +235,7 @@ fn gray(rgb: &[u16], y: &mut [u16]) {
     let w = y.len();
     let mut i = 0;
     while i + 16 <= w {
-        let v = gray_16([0, w, 2 * w].map(|channel| load_u16x16(rgb, channel + i)));
+        let v = gray_16(each!(channel in [0, w, 2 * w] => load_u16x16(rgb, channel + i)));
         store_u16x16(y, i, v);
         i += 16;
     }
@@ -247,7 +247,7 @@ fn subtract_gray(rgb: &[u16], dst: &mut [i16]) {
     let w = dst.len() / 3;
     let mut i = 0;
     while i + 16 <= w {
-        let values = [0, w, 2 * w].map(|channel| load_u16x16(rgb, channel + i));
+        let values = each!(channel in [0, w, 2 * w] => load_u16x16(rgb, channel + i));
         let gray = gray_16(values);
         for (c, v) in values.into_iter().enumerate() {
             store_s16x16(dst, c * w + i, _mm256_sub_epi16(v, gray));
@@ -264,9 +264,11 @@ fn average(rows: [&[u16]; 2], out: &mut [u16]) {
     let one = _mm256_set1_epi16(1);
     let mut i = 0;
     while i + 16 <= len {
-        let [lo, hi] = [2 * i, 2 * i + 16].map(|at| {
-            let [a, b] = rows
-                .map(|row| _mm256_madd_epi16(_mm256_xor_si256(load_u16x16(row, at), bias), one));
+        let [lo, hi] = each!(at in [2 * i, 2 * i + 16] => {
+            let [a, b] = each!(row in [rows[0], rows[1]] => {
+                let v = _mm256_xor_si256(load_u16x16(row, at), bias);
+                _mm256_madd_epi16(v, one)
+            });
             _mm256_srai_epi32::<2>(_mm256_add_epi32(
                 _mm256_add_epi32(a, b),
                 _mm256_set1_epi32(2),
@@ -277,7 +279,7 @@ fn average(rows: [&[u16]; 2], out: &mut [u16]) {
         store_u16x16(out, i, _mm256_xor_si256(packed, bias));
         i += 16;
     }
-    portable::average(rows.map(|row| &row[2 * i..]), &mut out[i..]);
+    portable::average([&rows[0][2 * i..], &rows[1][2 * i..]], &mut out[i..]);
 }
 
 //------------------------------------------------------------------------------

@@ -10,6 +10,22 @@
 //! are safe to call. Row widths are the length of the slice the kernel writes,
 //! or of the one named in its documentation.
 
+/// `[a, b].map(|x| body)`, written out: `each!(x in [a, b] => body)`.
+///
+/// A closure takes on the target features of the kernel it is in, and `map` is
+/// compiled without them, so the compiler cannot inline the one into the other.
+/// What is left is a call for each element, with the vectors passed through
+/// memory.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+macro_rules! each {
+    ($x:pat in [$($value:expr),+ $(,)?] => $body:expr) => {
+        [$({
+            let $x = $value;
+            $body
+        }),+]
+    };
+}
+
 pub(crate) mod alpha;
 pub(crate) mod filters;
 pub(crate) mod rescaler;
