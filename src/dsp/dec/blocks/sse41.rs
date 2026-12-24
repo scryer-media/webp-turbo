@@ -194,142 +194,147 @@ fn side_by_side(blocks: [__m128i; 4]) -> [__m128i; 4] {
 }
 
 /// The inverse transforms of two blocks.
-#[inline]
-#[target_feature(enable = "sse4.1")]
-fn transform(coeffs: &[i16; 32]) -> [Delta; 2] {
-    let p = coeffs.as_ptr();
-    // SAFETY: the four loads cover the 32 coefficients.
-    let blocks = unsafe {
-        [
+#[inline(always)]
+unsafe fn transform(coeffs: &[i16; 32]) -> [Delta; 2] {
+    // SAFETY: the caller has SSE4.1, and the four loads cover the 32 coefficients.
+    unsafe {
+        let p = coeffs.as_ptr();
+        let blocks = [
             _mm_loadu_si128(p.cast()),
             _mm_loadu_si128(p.add(8).cast()),
             _mm_loadu_si128(p.add(16).cast()),
             _mm_loadu_si128(p.add(24).cast()),
+        ];
+        let columns = side_by_side(transpose(transform_pass(side_by_side(blocks))));
+        let [c0, c1, c2, c3] = columns;
+        // Every output has the first column once, so this rounds all of them.
+        let c0 = _mm_add_epi16(c0, _mm_set1_epi16(4));
+        let [a01, a23, b01, b23] = transpose(transform_pass([c0, c1, c2, c3]));
+        [
+            Delta::new(_mm_srai_epi16::<3>(a01), _mm_srai_epi16::<3>(a23)),
+            Delta::new(_mm_srai_epi16::<3>(b01), _mm_srai_epi16::<3>(b23)),
         ]
-    };
-    let columns = side_by_side(transpose(transform_pass(side_by_side(blocks))));
-    let [c0, c1, c2, c3] = columns;
-    // Every output has the first column once, so this rounds all of them.
-    let c0 = _mm_add_epi16(c0, _mm_set1_epi16(4));
-    let [a01, a23, b01, b23] = transpose(transform_pass([c0, c1, c2, c3]));
-    [
-        Delta::new(_mm_srai_epi16::<3>(a01), _mm_srai_epi16::<3>(a23)),
-        Delta::new(_mm_srai_epi16::<3>(b01), _mm_srai_epi16::<3>(b23)),
-    ]
+    }
 }
 
 /// The inverse transforms of `BLOCKS` blocks, an even number of them.
-#[inline]
-#[target_feature(enable = "sse4.1")]
-fn deltas<const BLOCKS: usize>(coeffs: &[i16], residual: Residual) -> [Delta; BLOCKS] {
-    let zero = _mm_setzero_si128();
-    let mut deltas = [Delta {
-        more: zero,
-        less: zero,
-    }; BLOCKS];
-    match residual {
-        Residual::Zero => {}
-        Residual::Dc => {
-            for (delta, block) in deltas.iter_mut().zip(coeffs.as_chunks::<16>().0) {
-                let dc = _mm_set1_epi16((block[0] + 4) >> 3);
-                *delta = Delta::new(dc, dc);
+#[inline(always)]
+unsafe fn deltas<const BLOCKS: usize>(coeffs: &[i16], residual: Residual) -> [Delta; BLOCKS] {
+    // SAFETY: the caller has SSE4.1.
+    unsafe {
+        let zero = _mm_setzero_si128();
+        let mut deltas = [Delta {
+            more: zero,
+            less: zero,
+        }; BLOCKS];
+        match residual {
+            Residual::Zero => {}
+            Residual::Dc => {
+                for (delta, block) in deltas.iter_mut().zip(coeffs.as_chunks::<16>().0) {
+                    let dc = _mm_set1_epi16((block[0] + 4) >> 3);
+                    *delta = Delta::new(dc, dc);
+                }
+            }
+            Residual::Full => {
+                let pairs = deltas.as_chunks_mut::<2>().0.iter_mut();
+                for (pair, blocks) in pairs.zip(coeffs.as_chunks::<32>().0) {
+                    *pair = transform(blocks);
+                }
             }
         }
-        Residual::Full => {
-            let pairs = deltas.as_chunks_mut::<2>().0.iter_mut();
-            for (pair, blocks) in pairs.zip(coeffs.as_chunks::<32>().0) {
-                *pair = transform(blocks);
-            }
-        }
+        deltas
     }
-    deltas
 }
 
 /// The four rows of four blocks next to each other.
-#[inline]
-#[target_feature(enable = "sse4.1")]
-fn rows(blocks: [__m128i; 4]) -> [__m128i; 4] {
-    let [a, b, c, d] = blocks;
-    let ab01 = _mm_unpacklo_epi32(a, b);
-    let ab23 = _mm_unpackhi_epi32(a, b);
-    let cd01 = _mm_unpacklo_epi32(c, d);
-    let cd23 = _mm_unpackhi_epi32(c, d);
-    [
-        _mm_unpacklo_epi64(ab01, cd01),
-        _mm_unpackhi_epi64(ab01, cd01),
-        _mm_unpacklo_epi64(ab23, cd23),
-        _mm_unpackhi_epi64(ab23, cd23),
-    ]
+#[inline(always)]
+unsafe fn rows(blocks: [__m128i; 4]) -> [__m128i; 4] {
+    // SAFETY: the caller has SSE4.1.
+    unsafe {
+        let [a, b, c, d] = blocks;
+        let ab01 = _mm_unpacklo_epi32(a, b);
+        let ab23 = _mm_unpackhi_epi32(a, b);
+        let cd01 = _mm_unpacklo_epi32(c, d);
+        let cd23 = _mm_unpackhi_epi32(c, d);
+        [
+            _mm_unpacklo_epi64(ab01, cd01),
+            _mm_unpackhi_epi64(ab01, cd01),
+            _mm_unpacklo_epi64(ab23, cd23),
+            _mm_unpackhi_epi64(ab23, cd23),
+        ]
+    }
 }
 
 /// Predicts a block by a mode, from the blocks around it in the order of
 /// [`EDGE`].
-#[inline]
-#[target_feature(enable = "sse4.1")]
-fn predict(mode: u8, around: [__m128i; 4]) -> __m128i {
-    const FROM_LEFT: [u8; 16] = within(EDGE, 0);
-    // The last four bytes of the other three are put in one register, those of
-    // the corner twice.
-    const FROM_ABOVE: [u8; 16] = {
-        let mut picks = [NONE; 16];
-        let mut i = 0;
-        while i < 16 {
-            if EDGE[i] >= 16 {
-                picks[i] = EDGE[i] % 16 - 12 + EDGE[i] / 16 * 4;
+#[inline(always)]
+unsafe fn predict(mode: u8, around: [__m128i; 4]) -> __m128i {
+    // SAFETY: the caller has SSE4.1.
+    unsafe {
+        const FROM_LEFT: [u8; 16] = within(EDGE, 0);
+        // The last four bytes of the other three are put in one register, those of
+        // the corner twice.
+        const FROM_ABOVE: [u8; 16] = {
+            let mut picks = [NONE; 16];
+            let mut i = 0;
+            while i < 16 {
+                if EDGE[i] >= 16 {
+                    picks[i] = EDGE[i] % 16 - 12 + EDGE[i] / 16 * 4;
+                }
+                i += 1;
             }
-            i += 1;
-        }
-        picks
-    };
-    const TOP: [u8; 16] = [5, 6, 7, 8, 5, 6, 7, 8, 5, 6, 7, 8, 5, 6, 7, 8];
-    const LEFT: [u8; 16] = [3, 3, 3, 3, 2, 2, 2, 2, 1, 1, 1, 1, 0, 0, 0, 0];
-    const BESIDE: [u8; 16] = [
-        0, 1, 2, 3, 5, 6, 7, 8, NONE, NONE, NONE, NONE, NONE, NONE, NONE, NONE,
-    ];
-    let [left, corner, above, right] = around;
-    let above = _mm_unpackhi_epi32(above, right);
-    let above = _mm_unpackhi_epi64(_mm_shuffle_epi32::<0xff>(corner), above);
-    let edge = _mm_or_si128(
-        _mm_shuffle_epi8(above, load(&FROM_ABOVE)),
-        _mm_shuffle_epi8(left, load(&FROM_LEFT)),
-    );
-    let before = _mm_alignr_epi8::<15>(edge, edge);
-    let after = _mm_alignr_epi8::<1>(edge, edge);
-    let avg2 = _mm_avg_epu8(edge, after);
-    // The average rounds up. Rounded down, it makes the other average
-    // (a + 2 * b + c + 2) >> 2.
-    let odd = _mm_and_si128(_mm_xor_si128(before, after), _mm_set1_epi8(1));
-    let avg3 = _mm_avg_epu8(_mm_sub_epi8(_mm_avg_epu8(before, after), odd), edge);
+            picks
+        };
+        const TOP: [u8; 16] = [5, 6, 7, 8, 5, 6, 7, 8, 5, 6, 7, 8, 5, 6, 7, 8];
+        const LEFT: [u8; 16] = [3, 3, 3, 3, 2, 2, 2, 2, 1, 1, 1, 1, 0, 0, 0, 0];
+        const BESIDE: [u8; 16] = [
+            0, 1, 2, 3, 5, 6, 7, 8, NONE, NONE, NONE, NONE, NONE, NONE, NONE, NONE,
+        ];
+        let [left, corner, above, right] = around;
+        let above = _mm_unpackhi_epi32(above, right);
+        let above = _mm_unpackhi_epi64(_mm_shuffle_epi32::<0xff>(corner), above);
+        let edge = _mm_or_si128(
+            _mm_shuffle_epi8(above, load(&FROM_ABOVE)),
+            _mm_shuffle_epi8(left, load(&FROM_LEFT)),
+        );
+        let before = _mm_alignr_epi8::<15>(edge, edge);
+        let after = _mm_alignr_epi8::<1>(edge, edge);
+        let avg2 = _mm_avg_epu8(edge, after);
+        // The average rounds up. Rounded down, it makes the other average
+        // (a + 2 * b + c + 2) >> 2.
+        let odd = _mm_and_si128(_mm_xor_si128(before, after), _mm_set1_epi8(1));
+        let avg3 = _mm_avg_epu8(_mm_sub_epi8(_mm_avg_epu8(before, after), odd), edge);
 
-    let zero = _mm_setzero_si128();
-    let sum = _mm_sad_epu8(_mm_shuffle_epi8(edge, load(&BESIDE)), zero);
-    let dc = _mm_srli_epi16::<3>(_mm_add_epi16(sum, _mm_set1_epi16(4)));
+        let zero = _mm_setzero_si128();
+        let sum = _mm_sad_epu8(_mm_shuffle_epi8(edge, load(&BESIDE)), zero);
+        let dc = _mm_srli_epi16::<3>(_mm_add_epi16(sum, _mm_set1_epi16(4)));
 
-    // top + left - corner. Either `more` or `less` is zero, so clipping after
-    // each step is clipping the sum.
-    let top = _mm_shuffle_epi8(edge, load(&TOP));
-    let left = _mm_shuffle_epi8(edge, load(&LEFT));
-    let corner = _mm_shuffle_epi8(edge, _mm_set1_epi8(4));
-    let more = _mm_subs_epu8(left, corner);
-    let less = _mm_subs_epu8(corner, left);
-    let true_motion = _mm_subs_epu8(_mm_adds_epu8(top, more), less);
+        // top + left - corner. Either `more` or `less` is zero, so clipping after
+        // each step is clipping the sum.
+        let top = _mm_shuffle_epi8(edge, load(&TOP));
+        let left = _mm_shuffle_epi8(edge, load(&LEFT));
+        let corner = _mm_shuffle_epi8(edge, _mm_set1_epi8(4));
+        let more = _mm_subs_epu8(left, corner);
+        let less = _mm_subs_epu8(corner, left);
+        let true_motion = _mm_subs_epu8(_mm_adds_epu8(top, more), less);
 
-    let picks = &PICK.0[usize::from(mode & 15)];
-    _mm_or_si128(
+        let picks = &PICK.0[usize::from(mode & 15)];
         _mm_or_si128(
-            _mm_shuffle_epi8(avg3, load(&picks.avg3)),
-            _mm_shuffle_epi8(avg2, load(&picks.avg2)),
-        ),
-        _mm_or_si128(
-            // Only the first byte is picked.
-            _mm_shuffle_epi8(dc, load(&picks.dc)),
-            _mm_shuffle_epi8(true_motion, load(&picks.true_motion)),
-        ),
-    )
+            _mm_or_si128(
+                _mm_shuffle_epi8(avg3, load(&picks.avg3)),
+                _mm_shuffle_epi8(avg2, load(&picks.avg2)),
+            ),
+            _mm_or_si128(
+                // Only the first byte is picked.
+                _mm_shuffle_epi8(dc, load(&picks.dc)),
+                _mm_shuffle_epi8(true_motion, load(&picks.true_motion)),
+            ),
+        )
+    }
 }
 
-// These have no instruction set of their own, and get that of the kernel in
-// `compile_for` they are part of. With one, the compiler would be free to compile
+// These, like the larger functions above, have no instruction set of their own, and
+// get that of the kernel in `compile_for` they are part of. With one, the compiler would be free to compile
 // them once and make the AVX2 kernel a jump to that.
 
 #[inline(always)]

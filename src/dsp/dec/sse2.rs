@@ -20,7 +20,8 @@
 //!
 //! What is `inline(always)` here has no instruction set of its own, so that it gets
 //! that of `avx2.rs` there. With one, the compiler would be free to compile it once
-//! and make the AVX2 kernel a jump to that.
+//! and make the AVX2 kernel a jump to that. So are the larger functions the kernels
+//! are made of; the small ones cost less than a call and are always inlined.
 
 #[cfg(target_arch = "x86")]
 use std::arch::x86::*;
@@ -178,18 +179,20 @@ fn transform_pass(rows: [__m128i; 4]) -> [__m128i; 4] {
 }
 
 /// Both passes, giving the rows to add to the prediction.
-#[inline]
-#[target_feature(enable = "sse2")]
-fn transform(coeffs: [__m128i; 4]) -> [__m128i; 4] {
-    let [t0, t1, t2, t3] = transpose_2_4x4_16b(transform_pass(coeffs));
-    let dc = _mm_add_epi16(t0, _mm_set1_epi16(4));
-    let [t0, t1, t2, t3] = transform_pass([dc, t1, t2, t3]);
-    transpose_2_4x4_16b([
-        _mm_srai_epi16::<3>(t0),
-        _mm_srai_epi16::<3>(t1),
-        _mm_srai_epi16::<3>(t2),
-        _mm_srai_epi16::<3>(t3),
-    ])
+#[inline(always)]
+unsafe fn transform(coeffs: [__m128i; 4]) -> [__m128i; 4] {
+    // SAFETY: the caller has SSE2.
+    unsafe {
+        let [t0, t1, t2, t3] = transpose_2_4x4_16b(transform_pass(coeffs));
+        let dc = _mm_add_epi16(t0, _mm_set1_epi16(4));
+        let [t0, t1, t2, t3] = transform_pass([dc, t1, t2, t3]);
+        transpose_2_4x4_16b([
+            _mm_srai_epi16::<3>(t0),
+            _mm_srai_epi16::<3>(t1),
+            _mm_srai_epi16::<3>(t2),
+            _mm_srai_epi16::<3>(t3),
+        ])
+    }
 }
 
 /// Adds a row of the transform to pixels.
@@ -422,122 +425,130 @@ fn update_2_pixels(p: __m128i, q: __m128i, a0_lo: __m128i, a0_hi: __m128i) -> (_
 
 /// Set where `abs(p0 - q0) * 2 + abs(p1 - q1) / 2 <= thresh`, on unsigned
 /// pixels.
-#[inline]
-#[target_feature(enable = "sse2")]
-fn needs_filter(p1: __m128i, p0: __m128i, q0: __m128i, q1: __m128i, thresh: i32) -> __m128i {
-    let m_thresh = _mm_set1_epi8(thresh as i8);
-    let t1 = abs_diff(p1, q1); // abs(p1 - q1)
-    let t2 = _mm_and_si128(t1, _mm_set1_epi8(0xfe_u8 as i8)); // set lsb of each byte to zero
-    let t3 = _mm_srli_epi16::<1>(t2); // abs(p1 - q1) / 2
+#[inline(always)]
+unsafe fn needs_filter(p1: __m128i, p0: __m128i, q0: __m128i, q1: __m128i, thresh: i32) -> __m128i {
+    // SAFETY: the caller has SSE2.
+    unsafe {
+        let m_thresh = _mm_set1_epi8(thresh as i8);
+        let t1 = abs_diff(p1, q1); // abs(p1 - q1)
+        let t2 = _mm_and_si128(t1, _mm_set1_epi8(0xfe_u8 as i8)); // set lsb of each byte to zero
+        let t3 = _mm_srli_epi16::<1>(t2); // abs(p1 - q1) / 2
 
-    let t4 = abs_diff(p0, q0); // abs(p0 - q0)
-    let t5 = _mm_adds_epu8(t4, t4); // abs(p0 - q0) * 2
-    let t6 = _mm_adds_epu8(t5, t3); // abs(p0-q0)*2 + abs(p1-q1)/2
+        let t4 = abs_diff(p0, q0); // abs(p0 - q0)
+        let t5 = _mm_adds_epu8(t4, t4); // abs(p0 - q0) * 2
+        let t6 = _mm_adds_epu8(t5, t3); // abs(p0-q0)*2 + abs(p1-q1)/2
 
-    let t7 = _mm_subs_epu8(t6, m_thresh); // mask <= m_thresh
-    _mm_cmpeq_epi8(t7, _mm_setzero_si128())
+        let t7 = _mm_subs_epu8(t6, m_thresh); // mask <= m_thresh
+        _mm_cmpeq_epi8(t7, _mm_setzero_si128())
+    }
 }
 
 //------------------------------------------------------------------------------
 // Edge filtering functions. The pixels are unsigned.
 
 /// Applies the simple filter: the new p0 and q0.
-#[inline]
-#[target_feature(enable = "sse2")]
-fn do_filter2(
+#[inline(always)]
+unsafe fn do_filter2(
     p1: __m128i,
     p0: __m128i,
     q0: __m128i,
     q1: __m128i,
     thresh: i32,
 ) -> (__m128i, __m128i) {
-    let mask = needs_filter(p1, p0, q0, q1, thresh);
-    let (p0s, q0s) = (flip_sign(p0), flip_sign(q0));
-    let a = get_base_delta(flip_sign(p1), p0s, q0s, flip_sign(q1));
-    // mask filter values we don't care about
-    let (p0s, q0s) = do_simple_filter(p0s, q0s, _mm_and_si128(a, mask));
-    (flip_sign(p0s), flip_sign(q0s))
+    // SAFETY: the caller has SSE2.
+    unsafe {
+        let mask = needs_filter(p1, p0, q0, q1, thresh);
+        let (p0s, q0s) = (flip_sign(p0), flip_sign(q0));
+        let a = get_base_delta(flip_sign(p1), p0s, q0s, flip_sign(q1));
+        // mask filter values we don't care about
+        let (p0s, q0s) = do_simple_filter(p0s, q0s, _mm_and_si128(a, mask));
+        (flip_sign(p0s), flip_sign(q0s))
+    }
 }
 
 /// Applies filter on 4 pixels (p1, p0, q0 and q1).
-#[inline]
-#[target_feature(enable = "sse2")]
-fn do_filter4(pixels: [__m128i; 4], mask: __m128i, hev_thresh: i32) -> [__m128i; 4] {
-    let [p1, p0, q0, q1] = pixels;
-    let not_hev = get_not_hev(p1, p0, q0, q1, hev_thresh);
+#[inline(always)]
+unsafe fn do_filter4(pixels: [__m128i; 4], mask: __m128i, hev_thresh: i32) -> [__m128i; 4] {
+    // SAFETY: the caller has SSE2.
+    unsafe {
+        let [p1, p0, q0, q1] = pixels;
+        let not_hev = get_not_hev(p1, p0, q0, q1, hev_thresh);
 
-    // convert to signed values
-    let (p1, p0) = (flip_sign(p1), flip_sign(p0));
-    let (q0, q1) = (flip_sign(q0), flip_sign(q1));
+        // convert to signed values
+        let (p1, p0) = (flip_sign(p1), flip_sign(p0));
+        let (q0, q1) = (flip_sign(q0), flip_sign(q1));
 
-    let t1 = _mm_subs_epi8(p1, q1); // p1 - q1
-    let t1 = _mm_andnot_si128(not_hev, t1); // hev(p1 - q1)
-    let t2 = _mm_subs_epi8(q0, p0); // q0 - p0
-    let t1 = _mm_adds_epi8(t1, t2); // hev(p1 - q1) + 1 * (q0 - p0)
-    let t1 = _mm_adds_epi8(t1, t2); // hev(p1 - q1) + 2 * (q0 - p0)
-    let t1 = _mm_adds_epi8(t1, t2); // hev(p1 - q1) + 3 * (q0 - p0)
-    let t1 = _mm_and_si128(t1, mask); // mask filter values we don't care about
+        let t1 = _mm_subs_epi8(p1, q1); // p1 - q1
+        let t1 = _mm_andnot_si128(not_hev, t1); // hev(p1 - q1)
+        let t2 = _mm_subs_epi8(q0, p0); // q0 - p0
+        let t1 = _mm_adds_epi8(t1, t2); // hev(p1 - q1) + 1 * (q0 - p0)
+        let t1 = _mm_adds_epi8(t1, t2); // hev(p1 - q1) + 2 * (q0 - p0)
+        let t1 = _mm_adds_epi8(t1, t2); // hev(p1 - q1) + 3 * (q0 - p0)
+        let t1 = _mm_and_si128(t1, mask); // mask filter values we don't care about
 
-    // (3 * (q0 - p0) + hev(p1 - q1) + 3) >> 3
-    let t2 = signed_shift_8b(_mm_adds_epi8(t1, _mm_set1_epi8(3)));
-    // (3 * (q0 - p0) + hev(p1 - q1) + 4) >> 3
-    let t3 = signed_shift_8b(_mm_adds_epi8(t1, _mm_set1_epi8(4)));
-    let p0 = _mm_adds_epi8(p0, t2); // p0 += t2
-    let q0 = _mm_subs_epi8(q0, t3); // q0 -= t3
+        // (3 * (q0 - p0) + hev(p1 - q1) + 3) >> 3
+        let t2 = signed_shift_8b(_mm_adds_epi8(t1, _mm_set1_epi8(3)));
+        // (3 * (q0 - p0) + hev(p1 - q1) + 4) >> 3
+        let t3 = signed_shift_8b(_mm_adds_epi8(t1, _mm_set1_epi8(4)));
+        let p0 = _mm_adds_epi8(p0, t2); // p0 += t2
+        let q0 = _mm_subs_epi8(q0, t3); // q0 -= t3
 
-    // this is equivalent to signed (a + 1) >> 1 calculation
-    let t2 = _mm_add_epi8(t3, _mm_set1_epi8(SIGN_BIT));
-    let t3 = _mm_avg_epu8(t2, _mm_setzero_si128());
-    let t3 = _mm_sub_epi8(t3, _mm_set1_epi8(64));
+        // this is equivalent to signed (a + 1) >> 1 calculation
+        let t2 = _mm_add_epi8(t3, _mm_set1_epi8(SIGN_BIT));
+        let t3 = _mm_avg_epu8(t2, _mm_setzero_si128());
+        let t3 = _mm_sub_epi8(t3, _mm_set1_epi8(64));
 
-    let t3 = _mm_and_si128(not_hev, t3); // if !hev
-    let q1 = _mm_subs_epi8(q1, t3); // q1 -= t3
-    let p1 = _mm_adds_epi8(p1, t3); // p1 += t3
-    [flip_sign(p1), flip_sign(p0), flip_sign(q0), flip_sign(q1)]
+        let t3 = _mm_and_si128(not_hev, t3); // if !hev
+        let q1 = _mm_subs_epi8(q1, t3); // q1 -= t3
+        let p1 = _mm_adds_epi8(p1, t3); // p1 += t3
+        [flip_sign(p1), flip_sign(p0), flip_sign(q0), flip_sign(q1)]
+    }
 }
 
 /// Applies filter on 6 pixels (p2, p1, p0, q0, q1 and q2).
-#[inline]
-#[target_feature(enable = "sse2")]
-fn do_filter6(pixels: [__m128i; 6], mask: __m128i, hev_thresh: i32) -> [__m128i; 6] {
-    let [p2, p1, p0, q0, q1, q2] = pixels;
-    let zero = _mm_setzero_si128();
-    let not_hev = get_not_hev(p1, p0, q0, q1, hev_thresh);
+#[inline(always)]
+unsafe fn do_filter6(pixels: [__m128i; 6], mask: __m128i, hev_thresh: i32) -> [__m128i; 6] {
+    // SAFETY: the caller has SSE2.
+    unsafe {
+        let [p2, p1, p0, q0, q1, q2] = pixels;
+        let zero = _mm_setzero_si128();
+        let not_hev = get_not_hev(p1, p0, q0, q1, hev_thresh);
 
-    let (p2, p1, p0) = (flip_sign(p2), flip_sign(p1), flip_sign(p0));
-    let (q0, q1, q2) = (flip_sign(q0), flip_sign(q1), flip_sign(q2));
-    let a = get_base_delta(p1, p0, q0, q1);
+        let (p2, p1, p0) = (flip_sign(p2), flip_sign(p1), flip_sign(p0));
+        let (q0, q1, q2) = (flip_sign(q0), flip_sign(q1), flip_sign(q2));
+        let a = get_base_delta(p1, p0, q0, q1);
 
-    // do simple filter on pixels with hev
-    let m = _mm_andnot_si128(not_hev, mask);
-    let (p0, q0) = do_simple_filter(p0, q0, _mm_and_si128(a, m));
+        // do simple filter on pixels with hev
+        let m = _mm_andnot_si128(not_hev, mask);
+        let (p0, q0) = do_simple_filter(p0, q0, _mm_and_si128(a, m));
 
-    // do strong filter on pixels with not hev
-    let k9 = _mm_set1_epi16(0x0900);
-    let k63 = _mm_set1_epi16(63);
+        // do strong filter on pixels with not hev
+        let k9 = _mm_set1_epi16(0x0900);
+        let k63 = _mm_set1_epi16(63);
 
-    let m = _mm_and_si128(not_hev, mask);
-    let f = _mm_and_si128(a, m);
+        let m = _mm_and_si128(not_hev, mask);
+        let f = _mm_and_si128(a, m);
 
-    let f_lo = _mm_unpacklo_epi8(zero, f);
-    let f_hi = _mm_unpackhi_epi8(zero, f);
+        let f_lo = _mm_unpacklo_epi8(zero, f);
+        let f_hi = _mm_unpackhi_epi8(zero, f);
 
-    let f9_lo = _mm_mulhi_epi16(f_lo, k9); // Filter (lo) * 9
-    let f9_hi = _mm_mulhi_epi16(f_hi, k9); // Filter (hi) * 9
+        let f9_lo = _mm_mulhi_epi16(f_lo, k9); // Filter (lo) * 9
+        let f9_hi = _mm_mulhi_epi16(f_hi, k9); // Filter (hi) * 9
 
-    let a2_lo = _mm_add_epi16(f9_lo, k63); // Filter * 9 + 63
-    let a2_hi = _mm_add_epi16(f9_hi, k63); // Filter * 9 + 63
+        let a2_lo = _mm_add_epi16(f9_lo, k63); // Filter * 9 + 63
+        let a2_hi = _mm_add_epi16(f9_hi, k63); // Filter * 9 + 63
 
-    let a1_lo = _mm_add_epi16(a2_lo, f9_lo); // Filter * 18 + 63
-    let a1_hi = _mm_add_epi16(a2_hi, f9_hi); // Filter * 18 + 63
+        let a1_lo = _mm_add_epi16(a2_lo, f9_lo); // Filter * 18 + 63
+        let a1_hi = _mm_add_epi16(a2_hi, f9_hi); // Filter * 18 + 63
 
-    let a0_lo = _mm_add_epi16(a1_lo, f9_lo); // Filter * 27 + 63
-    let a0_hi = _mm_add_epi16(a1_hi, f9_hi); // Filter * 27 + 63
+        let a0_lo = _mm_add_epi16(a1_lo, f9_lo); // Filter * 27 + 63
+        let a0_hi = _mm_add_epi16(a1_hi, f9_hi); // Filter * 27 + 63
 
-    let (p2, q2) = update_2_pixels(p2, q2, a2_lo, a2_hi);
-    let (p1, q1) = update_2_pixels(p1, q1, a1_lo, a1_hi);
-    let (p0, q0) = update_2_pixels(p0, q0, a0_lo, a0_hi);
-    [p2, p1, p0, q0, q1, q2]
+        let (p2, q2) = update_2_pixels(p2, q2, a2_lo, a2_hi);
+        let (p1, q1) = update_2_pixels(p1, q1, a1_lo, a1_hi);
+        let (p0, q0) = update_2_pixels(p0, q0, a0_lo, a0_hi);
+        [p2, p1, p0, q0, q1, q2]
+    }
 }
 
 /// Reads 8 rows of four pixels: the first two columns, then the last two.
@@ -545,29 +556,30 @@ fn do_filter6(pixels: [__m128i; 6], mask: __m128i, hev_thresh: i32) -> [__m128i;
 /// # Safety
 ///
 /// Four bytes are readable in each of the eight rows from `b`.
-#[inline]
-#[target_feature(enable = "sse2")]
+#[inline(always)]
 unsafe fn load_8x4(b: *const u8, stride: isize) -> (__m128i, __m128i) {
-    // SAFETY: the caller guarantees rows 0 to 7.
-    let row = |y: isize| unsafe { b.offset(y * stride).cast::<i32>().read_unaligned() };
-    // A0 = 63 62 61 60 23 22 21 20 43 42 41 40 03 02 01 00
-    // A1 = 73 72 71 70 33 32 31 30 53 52 51 50 13 12 11 10
-    let a0 = _mm_set_epi32(row(6), row(2), row(4), row(0));
-    let a1 = _mm_set_epi32(row(7), row(3), row(5), row(1));
+    // SAFETY: the caller has SSE2 and guarantees rows 0 to 7.
+    unsafe {
+        let row = |y: isize| b.offset(y * stride).cast::<i32>().read_unaligned();
+        // A0 = 63 62 61 60 23 22 21 20 43 42 41 40 03 02 01 00
+        // A1 = 73 72 71 70 33 32 31 30 53 52 51 50 13 12 11 10
+        let a0 = _mm_set_epi32(row(6), row(2), row(4), row(0));
+        let a1 = _mm_set_epi32(row(7), row(3), row(5), row(1));
 
-    // B0 = 53 43 52 42 51 41 50 40 13 03 12 02 11 01 10 00
-    // B1 = 73 63 72 62 71 61 70 60 33 23 32 22 31 21 30 20
-    let b0 = _mm_unpacklo_epi8(a0, a1);
-    let b1 = _mm_unpackhi_epi8(a0, a1);
+        // B0 = 53 43 52 42 51 41 50 40 13 03 12 02 11 01 10 00
+        // B1 = 73 63 72 62 71 61 70 60 33 23 32 22 31 21 30 20
+        let b0 = _mm_unpacklo_epi8(a0, a1);
+        let b1 = _mm_unpackhi_epi8(a0, a1);
 
-    // C0 = 33 23 13 03 32 22 12 02 31 21 11 01 30 20 10 00
-    // C1 = 73 63 53 43 72 62 52 42 71 61 51 41 70 60 50 40
-    let c0 = _mm_unpacklo_epi16(b0, b1);
-    let c1 = _mm_unpackhi_epi16(b0, b1);
+        // C0 = 33 23 13 03 32 22 12 02 31 21 11 01 30 20 10 00
+        // C1 = 73 63 53 43 72 62 52 42 71 61 51 41 70 60 50 40
+        let c0 = _mm_unpacklo_epi16(b0, b1);
+        let c1 = _mm_unpackhi_epi16(b0, b1);
 
-    // 71 61 51 41 31 21 11 01 70 60 50 40 30 20 10 00
-    // 73 63 53 43 33 23 13 03 72 62 52 42 32 22 12 02
-    (_mm_unpacklo_epi32(c0, c1), _mm_unpackhi_epi32(c0, c1))
+        // 71 61 51 41 31 21 11 01 70 60 50 40 30 20 10 00
+        // 73 63 53 43 33 23 13 03 72 62 52 42 32 22 12 02
+        (_mm_unpacklo_epi32(c0, c1), _mm_unpackhi_epi32(c0, c1))
+    }
 }
 
 /// Four columns of sixteen pixels: eight rows from `r0`, then eight from `r8`.
@@ -575,17 +587,18 @@ unsafe fn load_8x4(b: *const u8, stride: isize) -> (__m128i, __m128i) {
 /// # Safety
 ///
 /// Four bytes are readable in each of the eight rows from `r0` and from `r8`.
-#[inline]
-#[target_feature(enable = "sse2")]
+#[inline(always)]
 unsafe fn load_16x4(r0: *const u8, r8: *const u8, stride: isize) -> [__m128i; 4] {
-    // SAFETY: the promise of the caller.
-    let ((lo01, lo23), (hi01, hi23)) = unsafe { (load_8x4(r0, stride), load_8x4(r8, stride)) };
-    [
-        _mm_unpacklo_epi64(lo01, hi01),
-        _mm_unpackhi_epi64(lo01, hi01),
-        _mm_unpacklo_epi64(lo23, hi23),
-        _mm_unpackhi_epi64(lo23, hi23),
-    ]
+    // SAFETY: the caller has SSE2 and makes the promise of `load_8x4` for both.
+    unsafe {
+        let ((lo01, lo23), (hi01, hi23)) = (load_8x4(r0, stride), load_8x4(r8, stride));
+        [
+            _mm_unpacklo_epi64(lo01, hi01),
+            _mm_unpackhi_epi64(lo01, hi01),
+            _mm_unpacklo_epi64(lo23, hi23),
+            _mm_unpackhi_epi64(lo23, hi23),
+        ]
+    }
 }
 
 /// Stores the sixteen bytes of `x` as four rows.
@@ -610,23 +623,22 @@ unsafe fn store_4x4(x: __m128i, dst: *mut u8, stride: isize) {
 /// # Safety
 ///
 /// Four bytes are writable in each of the eight rows from `r0` and from `r8`.
-#[inline]
-#[target_feature(enable = "sse2")]
+#[inline(always)]
 unsafe fn store_16x4(columns: [__m128i; 4], r0: *mut u8, r8: *mut u8, stride: isize) {
-    let [p1, p0, q0, q1] = columns;
-    // p0 = 71 70 61 60 51 50 41 40 31 30 21 20 11 10 01 00
-    // p1 = f1 f0 e1 e0 d1 d0 c1 c0 b1 b0 a1 a0 91 90 81 80
-    let p0_s = _mm_unpacklo_epi8(p1, p0);
-    let p1_s = _mm_unpackhi_epi8(p1, p0);
-
-    // q0 = 73 72 63 62 53 52 43 42 33 32 23 22 13 12 03 02
-    // q1 = f3 f2 e3 e2 d3 d2 c3 c2 b3 b2 a3 a2 93 92 83 82
-    let q0_s = _mm_unpacklo_epi8(q0, q1);
-    let q1_s = _mm_unpackhi_epi8(q0, q1);
-
-    // SAFETY: rows 0 to 3 and 4 to 7 of what the caller guarantees at `r0` and
-    // at `r8`.
+    // SAFETY: the caller has SSE2. The stores are rows 0 to 3 and 4 to 7 of what
+    // it guarantees at `r0` and at `r8`.
     unsafe {
+        let [p1, p0, q0, q1] = columns;
+        // p0 = 71 70 61 60 51 50 41 40 31 30 21 20 11 10 01 00
+        // p1 = f1 f0 e1 e0 d1 d0 c1 c0 b1 b0 a1 a0 91 90 81 80
+        let p0_s = _mm_unpacklo_epi8(p1, p0);
+        let p1_s = _mm_unpackhi_epi8(p1, p0);
+
+        // q0 = 73 72 63 62 53 52 43 42 33 32 23 22 13 12 03 02
+        // q1 = f3 f2 e3 e2 d3 d2 c3 c2 b3 b2 a3 a2 93 92 83 82
+        let q0_s = _mm_unpacklo_epi8(q0, q1);
+        let q1_s = _mm_unpackhi_epi8(q0, q1);
+
         // 33 32 31 30 23 22 21 20 13 12 11 10 03 02 01 00
         // 73 72 71 70 63 62 61 60 53 52 51 50 43 42 41 40
         store_4x4(_mm_unpacklo_epi16(p0_s, q0_s), r0, stride);
@@ -671,8 +683,7 @@ unsafe fn load_rows(p: *const u8, stride: isize) -> [__m128i; 4] {
 /// # Safety
 ///
 /// Sixteen bytes are writable in each of the `N` rows from `p`.
-#[inline]
-#[target_feature(enable = "sse2")]
+#[inline(always)]
 unsafe fn store_rows<const N: usize>(rows: [__m128i; N], p: *mut u8, stride: isize) {
     for (y, row) in rows.into_iter().enumerate() {
         // SAFETY: the caller guarantees rows 0 to `N - 1`.
@@ -707,8 +718,7 @@ unsafe fn load_uv_rows(u: *const u8, v: *const u8, stride: isize) -> [__m128i; 4
 /// # Safety
 ///
 /// Eight bytes are writable in each of the `N` rows from `u` and from `v`.
-#[inline]
-#[target_feature(enable = "sse2")]
+#[inline(always)]
 unsafe fn store_uv_rows<const N: usize>(rows: [__m128i; N], u: *mut u8, v: *mut u8, stride: isize) {
     for (y, row) in rows.into_iter().enumerate() {
         let delta = y as isize * stride;
@@ -727,8 +737,7 @@ unsafe fn store_uv_rows<const N: usize>(rows: [__m128i; N], u: *mut u8, v: *mut 
 ///
 /// Sixteen bytes are readable and writable in the two rows before `p` and the
 /// two from it.
-#[inline]
-#[target_feature(enable = "sse2")]
+#[inline(always)]
 unsafe fn simple_v_edge16(p: *mut u8, stride: isize, thresh: i32) {
     // SAFETY: rows -2 to 1 are read and rows -1 and 0 written, which the
     // caller guarantees.
@@ -743,8 +752,7 @@ unsafe fn simple_v_edge16(p: *mut u8, stride: isize, thresh: i32) {
 ///
 /// In sixteen rows from `p`, the two bytes before it and the two from it are
 /// readable and writable.
-#[inline]
-#[target_feature(enable = "sse2")]
+#[inline(always)]
 unsafe fn simple_h_edge16(p: *mut u8, stride: isize, thresh: i32) {
     // SAFETY: columns -2 to 1 of sixteen rows are read and written, which the
     // caller guarantees.
@@ -807,15 +815,17 @@ fn max_diff(p3: __m128i, p2: __m128i, p1: __m128i, p0: __m128i) -> __m128i {
 }
 
 /// Set for the pixels to filter, from p3 to q3.
-#[inline]
-#[target_feature(enable = "sse2")]
-fn complex_mask(p: [__m128i; 4], q: [__m128i; 4], thresh: i32, ithresh: i32) -> __m128i {
-    let [p3, p2, p1, p0] = p;
-    let [q0, q1, q2, q3] = q;
-    let max = _mm_max_epu8(max_diff(p3, p2, p1, p0), max_diff(q3, q2, q1, q0));
-    let diff = _mm_subs_epu8(max, _mm_set1_epi8(ithresh as i8));
-    let thresh_mask = _mm_cmpeq_epi8(diff, _mm_setzero_si128());
-    _mm_and_si128(thresh_mask, needs_filter(p1, p0, q0, q1, thresh))
+#[inline(always)]
+unsafe fn complex_mask(p: [__m128i; 4], q: [__m128i; 4], thresh: i32, ithresh: i32) -> __m128i {
+    // SAFETY: the caller has SSE2.
+    unsafe {
+        let [p3, p2, p1, p0] = p;
+        let [q0, q1, q2, q3] = q;
+        let max = _mm_max_epu8(max_diff(p3, p2, p1, p0), max_diff(q3, q2, q1, q0));
+        let diff = _mm_subs_epu8(max, _mm_set1_epi8(ithresh as i8));
+        let thresh_mask = _mm_cmpeq_epi8(diff, _mm_setzero_si128());
+        _mm_and_si128(thresh_mask, needs_filter(p1, p0, q0, q1, thresh))
+    }
 }
 
 // on macroblock edges
@@ -954,62 +964,66 @@ pub(super) unsafe fn h_filter16i(
 // that were just stored in parts would have to wait for them.
 
 /// Transposes 16x16 pixels.
-#[inline]
-#[target_feature(enable = "sse2")]
-fn transpose_16x16(mut rows: [__m128i; 16]) -> [__m128i; 16] {
-    // The numbers of a pixel's row and column are four bits each. Each pass
-    // moves the first bit of the eight to the end, and four swap the numbers.
-    for _ in 0..4 {
-        let mut next = rows;
-        for i in 0..8 {
-            next[2 * i] = _mm_unpacklo_epi8(rows[i], rows[i + 8]);
-            next[2 * i + 1] = _mm_unpackhi_epi8(rows[i], rows[i + 8]);
+#[inline(always)]
+unsafe fn transpose_16x16(mut rows: [__m128i; 16]) -> [__m128i; 16] {
+    // SAFETY: the caller has SSE2.
+    unsafe {
+        // The numbers of a pixel's row and column are four bits each. Each pass
+        // moves the first bit of the eight to the end, and four swap the numbers.
+        for _ in 0..4 {
+            let mut next = rows;
+            for i in 0..8 {
+                next[2 * i] = _mm_unpacklo_epi8(rows[i], rows[i + 8]);
+                next[2 * i + 1] = _mm_unpackhi_epi8(rows[i], rows[i + 8]);
+            }
+            rows = next;
         }
-        rows = next;
+        rows
     }
-    rows
 }
 
 /// Transposes the 8x8 pixels in each half.
-#[inline]
-#[target_feature(enable = "sse2")]
-fn transpose_8x8x2(rows: [__m128i; 8]) -> [__m128i; 8] {
-    let [r0, r1, r2, r3, r4, r5, r6, r7] = rows;
-    // Two of the result's rows for a half in each register.
-    let pairs = |r01, r23, r45, r67| {
-        let lo03 = _mm_unpacklo_epi16(r01, r23);
-        let hi03 = _mm_unpackhi_epi16(r01, r23);
-        let lo47 = _mm_unpacklo_epi16(r45, r67);
-        let hi47 = _mm_unpackhi_epi16(r45, r67);
+#[inline(always)]
+unsafe fn transpose_8x8x2(rows: [__m128i; 8]) -> [__m128i; 8] {
+    // SAFETY: the caller has SSE2.
+    unsafe {
+        let [r0, r1, r2, r3, r4, r5, r6, r7] = rows;
+        // Two of the result's rows for a half in each register.
+        let pairs = |r01, r23, r45, r67| {
+            let lo03 = _mm_unpacklo_epi16(r01, r23);
+            let hi03 = _mm_unpackhi_epi16(r01, r23);
+            let lo47 = _mm_unpacklo_epi16(r45, r67);
+            let hi47 = _mm_unpackhi_epi16(r45, r67);
+            [
+                _mm_unpacklo_epi32(lo03, lo47),
+                _mm_unpackhi_epi32(lo03, lo47),
+                _mm_unpacklo_epi32(hi03, hi47),
+                _mm_unpackhi_epi32(hi03, hi47),
+            ]
+        };
+        let [a01, a23, a45, a67] = pairs(
+            _mm_unpacklo_epi8(r0, r1),
+            _mm_unpacklo_epi8(r2, r3),
+            _mm_unpacklo_epi8(r4, r5),
+            _mm_unpacklo_epi8(r6, r7),
+        );
+        let [b01, b23, b45, b67] = pairs(
+            _mm_unpackhi_epi8(r0, r1),
+            _mm_unpackhi_epi8(r2, r3),
+            _mm_unpackhi_epi8(r4, r5),
+            _mm_unpackhi_epi8(r6, r7),
+        );
         [
-            _mm_unpacklo_epi32(lo03, lo47),
-            _mm_unpackhi_epi32(lo03, lo47),
-            _mm_unpacklo_epi32(hi03, hi47),
-            _mm_unpackhi_epi32(hi03, hi47),
+            _mm_unpacklo_epi64(a01, b01),
+            _mm_unpackhi_epi64(a01, b01),
+            _mm_unpacklo_epi64(a23, b23),
+            _mm_unpackhi_epi64(a23, b23),
+            _mm_unpacklo_epi64(a45, b45),
+            _mm_unpackhi_epi64(a45, b45),
+            _mm_unpacklo_epi64(a67, b67),
+            _mm_unpackhi_epi64(a67, b67),
         ]
-    };
-    let [a01, a23, a45, a67] = pairs(
-        _mm_unpacklo_epi8(r0, r1),
-        _mm_unpacklo_epi8(r2, r3),
-        _mm_unpacklo_epi8(r4, r5),
-        _mm_unpacklo_epi8(r6, r7),
-    );
-    let [b01, b23, b45, b67] = pairs(
-        _mm_unpackhi_epi8(r0, r1),
-        _mm_unpackhi_epi8(r2, r3),
-        _mm_unpackhi_epi8(r4, r5),
-        _mm_unpackhi_epi8(r6, r7),
-    );
-    [
-        _mm_unpacklo_epi64(a01, b01),
-        _mm_unpackhi_epi64(a01, b01),
-        _mm_unpacklo_epi64(a23, b23),
-        _mm_unpackhi_epi64(a23, b23),
-        _mm_unpacklo_epi64(a45, b45),
-        _mm_unpackhi_epi64(a45, b45),
-        _mm_unpacklo_epi64(a67, b67),
-        _mm_unpackhi_epi64(a67, b67),
-    ]
+    }
 }
 
 #[inline(always)]
