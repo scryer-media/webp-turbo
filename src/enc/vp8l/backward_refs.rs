@@ -514,14 +514,20 @@ fn tag_limit(length: usize) -> u32 {
 const LONGEST_MATCH: [usize; 5] = [0, 2, 3, 4, MAX_LENGTH];
 
 impl Segment {
-    /// A segment of up to `len` positions.
+    /// A segment of up to `len` positions. The memory for them is only used
+    /// as far as a segment needs it.
     fn new(len: usize) -> Result<Segment, EncodeError> {
-        let capacity = len + len.min(HASH_SIZE);
+        let with_capacity = || -> Result<Vec<u32>, EncodeError> {
+            let mut vec = Vec::new();
+            vec.try_reserve_exact(len + len.min(HASH_SIZE))
+                .map_err(|_| EncodeError::OutOfMemory)?;
+            Ok(vec)
+        };
         Ok(Segment {
             start: 0,
             buckets: try_vec(if len == 0 { 0 } else { HASH_SIZE }, Bucket::default())?,
-            positions: try_vec(capacity, 0)?,
-            tags: try_vec(capacity, 0)?,
+            positions: with_capacity()?,
+            tags: with_capacity()?,
         })
     }
 
@@ -545,7 +551,9 @@ impl Segment {
         }
         self.start = start;
         let chain = &mut chain[start..end];
-        // Count the positions of each bucket.
+        // Count the positions of each bucket, and the places that all need: one
+        // for each position and one for each bucket.
+        let mut size = 0;
         let mut after = argb.get(end + 1).copied();
         let mut following = argb[end];
         for (&pixel, code) in argb[start..end].iter().zip(&mut *chain).rev() {
@@ -569,7 +577,15 @@ impl Segment {
             }
             let hash = get_pix_pair_hash64(pixel, second);
             *code = hash as u32;
-            self.buckets[hash].len += 1;
+            let bucket = &mut self.buckets[hash];
+            size += 1 + usize::from(bucket.len == 0);
+            bucket.len += 1;
+        }
+        // A position in no bucket still reads the first tag.
+        let size = size.max(1);
+        if self.positions.len() < size {
+            self.positions.resize(size, 0);
+            self.tags.resize(size, 0);
         }
         // Give out the places. The buckets are in the order in which they are
         // met. While that is done, their length is that of what they have.
