@@ -7,7 +7,8 @@
 // the root of this crate.
 //
 // Changes from the original: translated to Rust; the kernels take slices, and
-// sums that C lets overflow wrap.
+// sums that C lets overflow wrap; the combined entropy counts only what the
+// first histogram adds.
 
 //! The portable kernels, complete on their own.
 
@@ -22,7 +23,7 @@ pub(super) const DSP: LosslessEncDsp = LosslessEncDsp {
     collect_color_blue,
     collect_color_red,
     extra_cost,
-    combined_shannon_entropy,
+    added_slog2,
     shannon_entropy,
     get_entropy_unrefined,
     get_combined_entropy_unrefined,
@@ -111,25 +112,17 @@ pub(super) fn fast_log2_slow(v: u32) -> u32 {
 //------------------------------------------------------------------------------
 // Entropy (Shannon)
 
-pub(super) fn combined_shannon_entropy(x: &[u32; 256], y: &[u32; 256]) -> u64 {
-    let mut retval = 0u64;
-    let mut sum_x = 0u32;
-    let mut sum_xy = 0u32;
-    for (&x, &y) in x.iter().zip(y) {
+fn added_slog2(x: &[u32; 256], y: &[u32; 256], slog2_y: &[u64; 256]) -> u64 {
+    let mut sum = 0u64;
+    for ((&x, &y), &slog2_y) in x.iter().zip(y).zip(slog2_y) {
         if x != 0 {
-            let xy = x.wrapping_add(y);
-            sum_x = sum_x.wrapping_add(x);
-            retval = retval.wrapping_add(fast_slog2(x));
-            sum_xy = sum_xy.wrapping_add(xy);
-            retval = retval.wrapping_add(fast_slog2(xy));
-        } else if y != 0 {
-            sum_xy = sum_xy.wrapping_add(y);
-            retval = retval.wrapping_add(fast_slog2(y));
+            sum = sum
+                .wrapping_add(fast_slog2(x))
+                .wrapping_add(fast_slog2(x.wrapping_add(y)))
+                .wrapping_sub(slog2_y);
         }
     }
-    fast_slog2(sum_x)
-        .wrapping_add(fast_slog2(sum_xy))
-        .wrapping_sub(retval)
+    sum
 }
 
 fn shannon_entropy(x: &[u32]) -> u64 {

@@ -125,8 +125,14 @@ fn entropies_match_libwebp() {
         let x: [u32; 256] = rng.histogram(256).try_into().unwrap();
         let y: [u32; 256] = rng.histogram(256).try_into().unwrap();
         for dsp in tables() {
+            let slog2_y = y.map(fast_slog2);
+            let sum_x = x.iter().fold(0u32, |sum, &x| sum.wrapping_add(x));
+            let sum_xy = y.iter().fold(sum_x, |sum, &y| sum.wrapping_add(y));
             assert_eq!(
-                (dsp.combined_shannon_entropy)(&x, &y),
+                fast_slog2(sum_x)
+                    .wrapping_add(fast_slog2(sum_xy))
+                    .wrapping_sub(slog2_y.iter().sum())
+                    .wrapping_sub((dsp.added_slog2)(&x, &y, &slog2_y)),
                 oracle::combined_shannon_entropy(&x, &y)
             );
             for len in [1, 2, 14, 19, 24, 40, 256] {

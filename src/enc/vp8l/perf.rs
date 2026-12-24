@@ -174,8 +174,8 @@ impl Input {
         .unwrap()
     }
 
-    /// The median times of some runs of both, in seconds.
-    fn time(&self, config: &Config) -> (f64, f64) {
+    /// The median and the shortest time of some runs of both, in seconds.
+    fn time(&self, config: &Config) -> ([f64; 2], [f64; 2]) {
         let run = |encode: &dyn Fn() -> Vec<u8>| {
             let start = Instant::now();
             let file = black_box(encode());
@@ -183,7 +183,7 @@ impl Input {
         };
         let (mut ours, mut theirs) = (Vec::new(), Vec::new());
         let mut total = 0.0;
-        while ours.len() < 3 || (total < 0.3 && ours.len() < 15) {
+        while ours.len() < 3 || (total < 0.8 && ours.len() < 25) {
             let (our_time, our_file) = run(&|| self.ours(config));
             let (their_time, their_file) = run(&|| self.theirs(config));
             assert!(our_file == their_file, "{} with {config:?}", self.name);
@@ -191,11 +191,11 @@ impl Input {
             theirs.push(their_time);
             total += our_time + their_time;
         }
-        let median = |mut times: Vec<f64>| {
+        let summary = |mut times: Vec<f64>| {
             times.sort_by(f64::total_cmp);
-            times[times.len() / 2]
+            [times[times.len() / 2], times[0]]
         };
-        (median(ours), median(theirs))
+        (summary(ours), summary(theirs))
     }
 }
 
@@ -212,9 +212,11 @@ fn speed() {
     let inputs = inputs();
     let crops: Vec<Input> = inputs.iter().map(|input| input.crop(200, 160)).collect();
 
+    println!("Millions of pixels per second from median times, and the ratios of the");
+    println!("median and of the shortest times; then the latter for each image.");
     print!(
-        "{:<24}{:>9}{:>9}{:>7} |",
-        "MP/s", "ours", "libwebp", "ratio"
+        "{:<24}{:>9}{:>9}{:>7}{:>7} |",
+        "", "ours", "libwebp", "median", "best"
     );
     for input in &inputs {
         print!("{:>11}", input.name);
@@ -239,21 +241,24 @@ fn speed() {
     let only = std::env::var("VP8L_PERF_ONLY").unwrap_or_default();
     settings.retain(|(name, ..)| name.contains(&only));
     for (name, config, inputs) in settings {
-        let (mut pixels, mut ours, mut theirs) = (0, 0.0, 0.0);
+        let (mut pixels, mut ours, mut theirs) = (0, [0.0; 2], [0.0; 2]);
         let mut ratios = String::new();
         for input in inputs {
-            let (our_time, their_time) = input.time(&config);
+            let (our_times, their_times) = input.time(&config);
             pixels += input.width * input.height;
-            ours += our_time;
-            theirs += their_time;
-            ratios += &format!("{:>11.2}", their_time / our_time);
+            for i in 0..2 {
+                ours[i] += our_times[i];
+                theirs[i] += their_times[i];
+            }
+            ratios += &format!("{:>11.2}", their_times[1] / our_times[1]);
         }
         let speed = |time: f64| pixels as f64 / 1e6 / time;
         println!(
-            "{name:<24}{:>9.2}{:>9.2}{:>7.2} |{ratios}",
-            speed(ours),
-            speed(theirs),
-            theirs / ours
+            "{name:<24}{:>9.2}{:>9.2}{:>7.2}{:>7.2} |{ratios}",
+            speed(ours[0]),
+            speed(theirs[0]),
+            theirs[0] / ours[0],
+            theirs[1] / ours[1],
         );
     }
     println!("* parts of 200 by 160 pixels");

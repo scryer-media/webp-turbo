@@ -1,0 +1,404 @@
+//! More kernels for AArch64 NEON, which libwebp has none for.
+
+// Where the target always has these instructions, the compiler asks for no
+// `unsafe` to call the functions that use them.
+#![allow(unused_unsafe)]
+
+use std::arch::aarch64::*;
+
+use super::{
+    BitEntropy, LosslessEncDsp, PredictorSub, Streaks, fast_slog2,
+    portable::{self, add_streak},
+};
+
+/// Installs the kernels of this file.
+///
+/// # Safety
+///
+/// The CPU has NEON.
+pub(super) unsafe fn init(dsp: &mut LosslessEncDsp) {
+    dsp.added_slog2 = added_slog2;
+    dsp.get_entropy_unrefined = get_entropy_unrefined;
+    dsp.get_combined_entropy_unrefined = get_combined_entropy_unrefined;
+    dsp.collect_color_blue = collect_color_blue;
+    dsp.collect_color_red = collect_color_red;
+    dsp.predictors_sub = PREDICTORS_SUB;
+}
+
+const PREDICTORS_SUB: [PredictorSub; 16] = [
+    portable::PREDICTORS_SUB[0],
+    portable::PREDICTORS_SUB[1],
+    predictor_sub::<2>,
+    predictor_sub::<3>,
+    predictor_sub::<4>,
+    predictor_sub::<5>,
+    predictor_sub::<6>,
+    predictor_sub::<7>,
+    predictor_sub::<8>,
+    predictor_sub::<9>,
+    predictor_sub::<10>,
+    predictor_sub::<11>,
+    predictor_sub::<12>,
+    predictor_sub::<13>,
+    portable::PREDICTORS_SUB[14],
+    portable::PREDICTORS_SUB[15],
+];
+
+fn added_slog2(x: &[u32; 256], y: &[u32; 256], slog2_y: &[u64; 256]) -> u64 {
+    // SAFETY: only `init` hands this function out, and its caller promises
+    // NEON.
+    unsafe { added_slog2_neon(x, y, slog2_y) }
+}
+
+fn get_entropy_unrefined(x: &[u32], bit_entropy: &mut BitEntropy, stats: &mut Streaks) {
+    // SAFETY: only `init` hands this function out, and its caller promises
+    // NEON.
+    unsafe {
+        entropy_of_runs(
+            x.len(),
+            |start, block| {
+                let x = &x[start..];
+                let len = x.len().min(64);
+                block[..len].copy_from_slice(&x[..len]);
+            },
+            bit_entropy,
+            stats,
+        );
+    }
+}
+
+fn get_combined_entropy_unrefined(
+    x: &[u32],
+    y: &[u32],
+    bit_entropy: &mut BitEntropy,
+    stats: &mut Streaks,
+) {
+    // SAFETY: only `init` hands this function out, and its caller promises
+    // NEON.
+    unsafe {
+        entropy_of_runs(
+            x.len().min(y.len()),
+            |start, block| portable::add_vector(&x[start..], &y[start..], block),
+            bit_entropy,
+            stats,
+        );
+    }
+}
+
+fn collect_color_blue(
+    argb: &[u32],
+    stride: usize,
+    tile_width: usize,
+    tile_height: usize,
+    green_to_blue: i32,
+    red_to_blue: i32,
+    histo: &mut [u32; 256],
+) {
+    // SAFETY: only `init` hands this function out, and its caller promises
+    // NEON.
+    unsafe {
+        let green_to_blue_v = vdup_n_s8(green_to_blue as i8);
+        let red_to_blue_v = vdup_n_s8(red_to_blue as i8);
+        for row in argb.chunks(stride).take(tile_height) {
+            let (chunks, rest) = row[..tile_width].as_chunks::<8>();
+            for pixels in chunks {
+                let [blue, green, red] = planes(pixels);
+                let blue = vsub_u8(blue, delta(green, green_to_blue_v));
+                count(vsub_u8(blue, delta(red, red_to_blue_v)), histo);
+            }
+            let width = rest.len();
+            if width > 0 {
+                portable::collect_color_blue(
+                    rest,
+                    width,
+                    width,
+                    1,
+                    green_to_blue,
+                    red_to_blue,
+                    histo,
+                );
+            }
+        }
+    }
+}
+
+fn collect_color_red(
+    argb: &[u32],
+    stride: usize,
+    tile_width: usize,
+    tile_height: usize,
+    green_to_red: i32,
+    histo: &mut [u32; 256],
+) {
+    // SAFETY: only `init` hands this function out, and its caller promises
+    // NEON.
+    unsafe {
+        let green_to_red_v = vdup_n_s8(green_to_red as i8);
+        for row in argb.chunks(stride).take(tile_height) {
+            let (chunks, rest) = row[..tile_width].as_chunks::<8>();
+            for pixels in chunks {
+                let [_, green, red] = planes(pixels);
+                count(vsub_u8(red, delta(green, green_to_red_v)), histo);
+            }
+            let width = rest.len();
+            if width > 0 {
+                portable::collect_color_red(rest, width, width, 1, green_to_red, histo);
+            }
+        }
+    }
+}
+
+fn predictor_sub<const MODE: usize>(input: &[u32], upper: &[u32], out: &mut [u32]) {
+    // SAFETY: only `init` hands this function out, and its caller promises
+    // NEON.
+    unsafe { predictor_sub_neon::<MODE>(input, upper, out) }
+}
+
+#[inline]
+#[target_feature(enable = "neon")]
+fn load(values: &[u32; 4]) -> uint32x4_t {
+    // SAFETY: the array holds the 16 bytes read.
+    unsafe { vld1q_u32(values.as_ptr()) }
+}
+
+//------------------------------------------------------------------------------
+// Entropy
+
+/// A bit for each of 64 values, the first one the lowest. The masks have all
+/// or no bits set for each value.
+#[inline]
+#[target_feature(enable = "neon")]
+fn to_bits(masks: [uint8x16_t; 4]) -> u64 {
+    let bits = vreinterpretq_u8_u64(vdupq_n_u64(0x8040_2010_0804_0201));
+    let [a, b, c, d] = masks.map(|mask| {
+        // SAFETY: the caller has NEON, as the target feature says.
+        unsafe { vandq_u8(mask, bits) }
+    });
+    let sum = vpaddq_u8(vpaddq_u8(a, b), vpaddq_u8(c, d));
+    vgetq_lane_u64::<0>(vreinterpretq_u64_u8(vpaddq_u8(sum, sum)))
+}
+
+/// Narrows the masks of 16 values.
+#[inline]
+#[target_feature(enable = "neon")]
+fn narrow(masks: [uint32x4_t; 4]) -> uint8x16_t {
+    let [a, b, c, d] = masks.map(|mask| {
+        // SAFETY: the caller has NEON, as the target feature says.
+        unsafe { vreinterpretq_u16_u32(mask) }
+    });
+    let low = vreinterpretq_u8_u16(vuzp1q_u16(a, b));
+    let high = vreinterpretq_u8_u16(vuzp1q_u16(c, d));
+    vuzp1q_u8(low, high)
+}
+
+/// A bit for each of 64 counts, set where it is not zero.
+#[inline]
+#[target_feature(enable = "neon")]
+fn nonzero_mask(counts: &[u32; 64]) -> u64 {
+    let mut masks = [vdupq_n_u8(0); 4];
+    for (mask, counts) in masks.iter_mut().zip(counts.as_chunks::<16>().0) {
+        let counts = counts.as_chunks::<4>().0;
+        let nonzero = |i: usize| {
+            // SAFETY: the caller has NEON, as the target feature says.
+            unsafe {
+                let counts = load(&counts[i]);
+                vtstq_u32(counts, counts)
+            }
+        };
+        *mask = narrow([nonzero(0), nonzero(1), nonzero(2), nonzero(3)]);
+    }
+    to_bits(masks)
+}
+
+#[target_feature(enable = "neon")]
+fn added_slog2_neon(x: &[u32; 256], y: &[u32; 256], slog2_y: &[u64; 256]) -> u64 {
+    let mut sum = 0u64;
+    let y = y.as_chunks::<64>().0;
+    let slog2_y = slog2_y.as_chunks::<64>().0;
+    for ((x, y), slog2_y) in x.as_chunks::<64>().0.iter().zip(y).zip(slog2_y) {
+        let mut mask = nonzero_mask(x);
+        while mask != 0 {
+            let j = mask.trailing_zeros() as usize % 64;
+            sum = sum
+                .wrapping_add(fast_slog2(x[j]))
+                .wrapping_add(fast_slog2(x[j].wrapping_add(y[j])))
+                .wrapping_sub(slog2_y[j]);
+            mask &= mask - 1;
+        }
+    }
+    sum
+}
+
+/// The entropy and the runs of `len` values, which `fill` gives in blocks: it
+/// writes those from a position on to a slice, up to its end or that of the
+/// values.
+#[inline]
+#[target_feature(enable = "neon")]
+fn entropy_of_runs(
+    len: usize,
+    fill: impl Fn(usize, &mut [u32]),
+    bit_entropy: &mut BitEntropy,
+    stats: &mut Streaks,
+) {
+    let mut entropy = BitEntropy::default();
+    let mut streaks = Streaks::default();
+    // Each block follows the last value of the one before.
+    let mut block = [0u32; 65];
+    let mut prev = 0;
+    let mut i_prev = 0;
+    for start in (0..len).step_by(64) {
+        let size = (len - start).min(64);
+        block[0] = block[64];
+        fill(start, &mut block[1..]);
+        if start == 0 {
+            prev = block[1];
+            block[0] = prev;
+        }
+        if size < 64 {
+            // Extend the last run.
+            let last = block[size];
+            block[size + 1..].fill(last);
+        }
+        let before = block[..64].as_chunks::<4>().0;
+        let values = block[1..].as_chunks::<4>().0;
+        let mut masks = [vdupq_n_u8(0); 4];
+        for (i, mask) in masks.iter_mut().enumerate() {
+            let same = |j: usize| {
+                // SAFETY: the caller has NEON, as the target feature says.
+                unsafe { vceqq_u32(load(&before[4 * i + j]), load(&values[4 * i + j])) }
+            };
+            *mask = narrow([same(0), same(1), same(2), same(3)]);
+        }
+        let mut changes = !to_bits(masks);
+        while changes != 0 {
+            let j = changes.trailing_zeros() as usize % 64;
+            let i = start + j;
+            add_streak(prev, i_prev, i - i_prev, &mut entropy, &mut streaks);
+            prev = block[j + 1];
+            i_prev = i;
+            changes &= changes - 1;
+        }
+    }
+    if len > 0 {
+        add_streak(prev, i_prev, len - i_prev, &mut entropy, &mut streaks);
+        entropy.entropy = fast_slog2(entropy.sum).wrapping_sub(entropy.entropy);
+    }
+    *bit_entropy = entropy;
+    *stats = streaks;
+}
+
+//------------------------------------------------------------------------------
+// Cross-colour histograms
+
+/// The blue, green and red of eight pixels.
+#[inline]
+#[target_feature(enable = "neon")]
+fn planes(pixels: &[u32; 8]) -> [uint8x8_t; 3] {
+    // SAFETY: the array holds the 32 bytes read.
+    let planes = unsafe { vld4_u8(pixels.as_ptr().cast()) };
+    [planes.0, planes.1, planes.2]
+}
+
+/// What a multiplier takes from a colour.
+#[inline]
+#[target_feature(enable = "neon")]
+fn delta(color: uint8x8_t, multiplier: int8x8_t) -> uint8x8_t {
+    let product = vmull_s8(vreinterpret_s8_u8(color), multiplier);
+    vreinterpret_u8_s8(vshrn_n_s16::<5>(product))
+}
+
+#[inline]
+#[target_feature(enable = "neon")]
+fn count(values: uint8x8_t, histo: &mut [u32; 256]) {
+    for value in vget_lane_u64::<0>(vreinterpret_u64_u8(values)).to_le_bytes() {
+        histo[usize::from(value)] += 1;
+    }
+}
+
+//------------------------------------------------------------------------------
+// Predictors
+
+/// The prediction `MODE` of four pixels from those to the left, above to the
+/// left, above, and above to the right.
+#[inline]
+#[target_feature(enable = "neon")]
+fn predict<const MODE: usize>(
+    left: uint8x16_t,
+    top_left: uint8x16_t,
+    top: uint8x16_t,
+    top_right: uint8x16_t,
+) -> uint8x16_t {
+    match MODE {
+        2 => top,
+        3 => top_right,
+        4 => top_left,
+        5 => vhaddq_u8(vhaddq_u8(left, top_right), top),
+        6 => vhaddq_u8(left, top_left),
+        7 => vhaddq_u8(left, top),
+        8 => vhaddq_u8(top_left, top),
+        9 => vhaddq_u8(top, top_right),
+        10 => vhaddq_u8(vhaddq_u8(left, top_left), vhaddq_u8(top, top_right)),
+        11 => {
+            let sum = |diff: uint8x16_t| {
+                // SAFETY: the caller has NEON, as the target feature says.
+                unsafe { vpaddlq_u16(vpaddlq_u8(diff)) }
+            };
+            let pa = sum(vabdq_u8(top, top_left));
+            let pb = sum(vabdq_u8(left, top_left));
+            vbslq_u8(vreinterpretq_u8_u32(vcleq_u32(pb, pa)), top, left)
+        }
+        12 => {
+            let low = vaddl_u8(vget_low_u8(left), vget_low_u8(top));
+            let low = vsubw_u8(low, vget_low_u8(top_left));
+            let high = vsubw_high_u8(vaddl_high_u8(left, top), top_left);
+            let low = vqmovun_s16(vreinterpretq_s16_u16(low));
+            vqmovun_high_s16(low, vreinterpretq_s16_u16(high))
+        }
+        13 => {
+            let average = vhaddq_u8(left, top);
+            // Half the difference, rounded towards zero.
+            let half = |difference: uint16x8_t| {
+                // SAFETY: the caller has NEON, as the target feature says.
+                unsafe {
+                    let sign = vshrq_n_u16::<15>(difference);
+                    vshrq_n_s16::<1>(vreinterpretq_s16_u16(vaddq_u16(difference, sign)))
+                }
+            };
+            let low = half(vsubl_u8(vget_low_u8(average), vget_low_u8(top_left)));
+            let high = half(vsubl_high_u8(average, top_left));
+            let low = vaddw_u8(vreinterpretq_u16_s16(low), vget_low_u8(average));
+            let high = vaddw_high_u8(vreinterpretq_u16_s16(high), average);
+            let low = vqmovun_s16(vreinterpretq_s16_u16(low));
+            vqmovun_high_s16(low, vreinterpretq_s16_u16(high))
+        }
+        _ => unreachable!(),
+    }
+}
+
+#[target_feature(enable = "neon")]
+fn predictor_sub_neon<const MODE: usize>(input: &[u32], upper: &[u32], out: &mut [u32]) {
+    let len = out.len();
+    let (left, pixels) = (&input[..len], &input[1..=len]);
+    let (top_left, top, top_right) = (&upper[..len], &upper[1..=len], &upper[2..len + 2]);
+    let done = len / 4 * 4;
+    let (chunks, rest) = out.as_chunks_mut::<4>();
+    let left = left.as_chunks::<4>().0.iter();
+    let pixels = pixels.as_chunks::<4>().0;
+    let tops = top.as_chunks::<4>().0.iter();
+    let tops = tops.zip(top_left.as_chunks::<4>().0);
+    let tops = tops.zip(top_right.as_chunks::<4>().0);
+    for (((out, pixels), left), ((top, top_left), top_right)) in
+        chunks.iter_mut().zip(pixels).zip(left).zip(tops)
+    {
+        let bytes = |values: &[u32; 4]| {
+            // SAFETY: the caller has NEON, as the target feature says.
+            unsafe { vreinterpretq_u8_u32(load(values)) }
+        };
+        let prediction =
+            predict::<MODE>(bytes(left), bytes(top_left), bytes(top), bytes(top_right));
+        let residual = vreinterpretq_u32_u8(vsubq_u8(bytes(pixels), prediction));
+        // SAFETY: the array holds the 16 bytes written.
+        unsafe { vst1q_u32(out.as_mut_ptr(), residual) }
+    }
+    portable::PREDICTORS_SUB[MODE](&input[done..], &upper[done..], rest);
+}

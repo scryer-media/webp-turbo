@@ -7,7 +7,8 @@
 //
 // Changes from the original: translated to Rust; the histograms are arrays of
 // their own type; runs that need no change to the source are predicted by the
-// batch kernels even when transparent pixels may be changed.
+// batch kernels even when transparent pixels may be changed; costs leave out
+// what is the same for all choices, and keep what is the same for several.
 
 //! Image transform methods for the lossless encoder: the choice of the spatial
 //! predictors and of the cross-colour multipliers, and their application.
@@ -15,7 +16,7 @@
 use super::try_vec;
 use crate::{
     dsp::lossless_enc::{
-        ARGB_BLACK, LOG_2_PRECISION_BITS, Multipliers, add_pixels, div_round, dsp,
+        ARGB_BLACK, LOG_2_PRECISION_BITS, Multipliers, add_pixels, div_round, dsp, fast_slog2,
         near_lossless_bits, predict, sub_pixels, sub_sample_size,
     },
     enc::EncodeError,
@@ -35,38 +36,86 @@ type Histo = [[u32; 256]; 4];
 //------------------------------------------------------------------------------
 // Methods to calculate Entropy (Shannon).
 
-/// Compute a bias for prediction entropy using a global heuristic to favor
-/// values closer to 0. Hence the final negative sign.
-/// `exp_val` has a scaling factor of 1/100.
-fn prediction_cost_bias(counts: &[u32; 256], weight_0: u64, exp_val: u64) -> i64 {
-    const SIGNIFICANT_SYMBOLS: usize = 256 >> 4;
-    const EXP_DECAY_FACTOR: i64 = 6; // has a scaling factor of 1/10
-    let mut bits = ((weight_0 * u64::from(counts[0])) << LOG_2_PRECISION_BITS) as i64;
-    let mut exp_val = (exp_val << LOG_2_PRECISION_BITS) as i64;
-    for i in 1..SIGNIFICANT_SYMBOLS {
-        let count = i64::from(counts[i].wrapping_add(counts[256 - i]));
-        bits = bits.wrapping_add(div_round(exp_val.wrapping_mul(count), 100));
-        exp_val = div_round(EXP_DECAY_FACTOR * exp_val, 10);
+/// The weights of the counts near zero in the bias: `exp_val`, which has a
+/// scaling factor of 1/100, and what it decays to for each next symbol.
+const fn bias_weights(exp_val: u64) -> [u64; SIGNIFICANT_SYMBOLS] {
+    const EXP_DECAY_FACTOR: u64 = 6; // has a scaling factor of 1/10
+    let mut weights = [0; SIGNIFICANT_SYMBOLS];
+    let mut exp_val = exp_val << LOG_2_PRECISION_BITS;
+    let mut i = 1;
+    while i < SIGNIFICANT_SYMBOLS {
+        weights[i] = exp_val;
+        exp_val = (EXP_DECAY_FACTOR * exp_val + 5) / 10;
+        i += 1;
     }
-    -div_round(bits, 10)
+    weights
 }
 
+const SIGNIFICANT_SYMBOLS: usize = 256 >> 4;
+
+/// Compute a bias for prediction entropy using a global heuristic to favor
+/// values closer to 0. Hence the final negative sign.
+fn prediction_cost_bias(
+    counts: &[u32; 256],
+    weight_0: u64,
+    weights: &[u64; SIGNIFICANT_SYMBOLS],
+) -> i64 {
+    let mut bits = (weight_0 * u64::from(counts[0])) << LOG_2_PRECISION_BITS;
+    for i in 1..SIGNIFICANT_SYMBOLS {
+        let count = u64::from(counts[i].wrapping_add(counts[256 - i]));
+        bits += (weights[i] * count + 50) / 100;
+    }
+    -(((bits + 5) / 10) as i64)
+}
+
+/// A histogram that others are added to, with the terms of its entropy.
+struct Accumulated {
+    counts: [u32; 256],
+    /// `v * log2(v)` for each count.
+    slog2: [u64; 256],
+}
+
+impl Accumulated {
+    const NEW: Accumulated = Accumulated {
+        counts: [0; 256],
+        slog2: [0; 256],
+    };
+
+    /// Adds a histogram.
+    fn add(&mut self, histo: &[u32; 256]) {
+        let counts = self.counts.iter_mut().zip(&mut self.slog2);
+        for (&added, (count, slog2)) in histo.iter().zip(counts) {
+            if added != 0 {
+                *count = count.wrapping_add(added);
+                *slog2 = fast_slog2(*count);
+            }
+        }
+    }
+
+    /// `VP8LCombinedShannonEntropy(histo, self)`, less a value that is the
+    /// same for all histograms with the same sum of counts.
+    fn relative_entropy(&self, histo: &[u32; 256]) -> i64 {
+        -((dsp().added_slog2)(histo, &self.counts, &self.slog2) as i64)
+    }
+}
+
+/// The cost of a tile's residuals, up to a value that is the same for all of
+/// its modes.
 fn prediction_cost_spatial_histogram(
-    accumulated: &Histo,
+    accumulated: &[Accumulated; 4],
     tile: &Histo,
     mode: u32,
     left_mode: u32,
     above_mode: u32,
 ) -> i64 {
-    let combined_shannon_entropy = dsp().combined_shannon_entropy;
+    const WEIGHTS: [u64; SIGNIFICANT_SYMBOLS] = bias_weights(94);
     let mut retval = 0;
     for (tile, accumulated) in tile.iter().zip(accumulated) {
-        const EXP_VALUE: u64 = 94;
-        retval += prediction_cost_bias(tile, 1, EXP_VALUE);
+        retval += prediction_cost_bias(tile, 1, &WEIGHTS);
         // Compute the new cost if 'tile' is added to 'accumulate' but also add
         // the cost of the current histogram to guide the spatial predictor
         // selection. Basically, favor low entropy, locally and globally.
-        retval += combined_shannon_entropy(tile, accumulated) as i64;
+        retval += accumulated.relative_entropy(tile);
     }
     // Favor keeping the areas locally similar.
     if mode == left_mode {
@@ -386,7 +435,7 @@ fn get_residual(
 /// The histograms of every sampling. A sampling has one of each mode.
 struct Search {
     all_argb: Vec<Histo>,
-    all_accumulated_argb: Vec<Histo>,
+    all_accumulated_argb: Vec<[Accumulated; 4]>,
     all_pred_histos: Vec<[u32; NUM_PRED_MODES]>,
     /// The mode of every tile of a sampling.
     all_modes: Vec<Vec<u32>>,
@@ -438,10 +487,9 @@ impl Search {
             }
         }
         // Update the accumulated histogram.
-        (dsp().add_vector_eq)(
-            histos[best_mode].as_flattened(),
-            accumulated_argb.as_flattened_mut(),
-        );
+        for (histo, accumulated) in histos[best_mode].iter().zip(accumulated_argb) {
+            accumulated.add(histo);
+        }
         modes[position] = ARGB_BLACK | ((best_mode as u32) << 8);
         pred_histos[best_mode] += 1;
     }
@@ -669,7 +717,7 @@ fn get_best_predictors_and_sub_sampling(
     let num_samplings = max_subsampling_index + 1;
     let mut search = Search {
         all_argb: try_vec(num_samplings * NUM_PRED_MODES, [[0; 256]; 4])?,
-        all_accumulated_argb: try_vec(num_samplings, [[0; 256]; 4])?,
+        all_accumulated_argb: (0..num_samplings).map(|_| [Accumulated::NEW; 4]).collect(),
         all_pred_histos: vec![[0; NUM_PRED_MODES]; num_samplings],
         all_modes: (min_bits..=max_bits)
             .map(|bits| {
@@ -789,7 +837,7 @@ fn get_best_predictors_and_sub_sampling(
     for (subsampling_index, (pred_histos, accumulated)) in costs.enumerate() {
         let mut cost = shannon_entropy(pred_histos) as i64;
         for plane in accumulated {
-            cost += shannon_entropy(plane) as i64;
+            cost += shannon_entropy(&plane.counts) as i64;
         }
         if cost < best_cost {
             best_cost = cost;
@@ -858,12 +906,13 @@ fn multipliers_to_color_code(m: &Multipliers) -> u32 {
     u32::from_le_bytes([m.green_to_red, m.green_to_blue, m.red_to_blue, 0xFF])
 }
 
-fn prediction_cost_cross_color(accumulated: &[u32; 256], counts: &[u32; 256]) -> i64 {
+/// The cost of a colour of a tile, up to a value that is the same for all
+/// multipliers.
+fn prediction_cost_cross_color(accumulated: &Accumulated, counts: &[u32; 256]) -> i64 {
     // Favor low entropy, locally and globally.
     // Favor small absolute values for prediction_cost_spatial_histogram.
-    const EXP_VALUE: u64 = 240;
-    (dsp().combined_shannon_entropy)(counts, accumulated) as i64
-        + prediction_cost_bias(counts, 3, EXP_VALUE)
+    const WEIGHTS: [u64; SIGNIFICANT_SYMBOLS] = bias_weights(240);
+    accumulated.relative_entropy(counts) + prediction_cost_bias(counts, 3, &WEIGHTS)
 }
 
 /// What a tile's multipliers are chosen from.
@@ -875,8 +924,8 @@ struct ColorTile<'a> {
     prev_x: Multipliers,
     prev_y: Multipliers,
     quality: i32,
-    accumulated_red_histo: &'a [u32; 256],
-    accumulated_blue_histo: &'a [u32; 256],
+    accumulated_red: &'a Accumulated,
+    accumulated_blue: &'a Accumulated,
 }
 
 impl ColorTile<'_> {
@@ -898,7 +947,7 @@ impl ColorTile<'_> {
             green_to_red,
             &mut histo,
         );
-        prediction_cost_cross_color(self.accumulated_red_histo, &histo)
+        prediction_cost_cross_color(self.accumulated_red, &histo)
             - Self::bonus(
                 green_to_red,
                 self.prev_x.green_to_red,
@@ -939,7 +988,7 @@ impl ColorTile<'_> {
             red_to_blue,
             &mut histo,
         );
-        prediction_cost_cross_color(self.accumulated_blue_histo, &histo)
+        prediction_cost_cross_color(self.accumulated_blue, &histo)
             - Self::bonus(
                 green_to_blue,
                 self.prev_x.green_to_blue,
@@ -973,12 +1022,28 @@ impl ColorTile<'_> {
         };
         let mut green_to_blue_best = 0;
         let mut red_to_blue_best = 0;
+        // The pairs already tried, whose costs are no lower than the best.
+        let mut tried = [0; 1 + 8 * DELTA_LUT.len()];
+        let mut num_tried = 0;
+        let mut is_new = |green_to_blue: i32, red_to_blue: i32| {
+            let pair = u16::from_le_bytes([green_to_blue as u8, red_to_blue as u8]);
+            if tried[..num_tried].contains(&pair) {
+                return false;
+            }
+            tried[num_tried] = pair;
+            num_tried += 1;
+            true
+        };
+        is_new(0, 0);
         // Initial value at origin:
         let mut best_diff = self.cost_blue(green_to_blue_best, red_to_blue_best);
         for &delta in &DELTA_LUT[..iters] {
             for (green, red) in OFFSET {
                 let green_to_blue_cur = green * delta + green_to_blue_best;
                 let red_to_blue_cur = red * delta + red_to_blue_best;
+                if !is_new(green_to_blue_cur, red_to_blue_cur) {
+                    continue;
+                }
                 let cur_diff = self.cost_blue(green_to_blue_cur, red_to_blue_cur);
                 if cur_diff < best_diff {
                     best_diff = cur_diff;
@@ -1020,8 +1085,8 @@ pub(super) fn color_space_transform(
     let tile_ysize = sub_sample_size(height, bits);
     let transform_color = dsp().transform_color;
     let mut image = try_vec(tile_xsize * tile_ysize, 0)?;
-    let mut accumulated_red_histo = [0u32; 256];
-    let mut accumulated_blue_histo = [0u32; 256];
+    let mut accumulated_red = Accumulated::NEW;
+    let mut accumulated_blue = Accumulated::NEW;
     let mut prev_x = Multipliers::default();
     let mut prev_y = Multipliers::default();
     for tile_y in 0..tile_ysize {
@@ -1042,8 +1107,8 @@ pub(super) fn color_space_transform(
                 prev_x,
                 prev_y,
                 quality,
-                accumulated_red_histo: &accumulated_red_histo,
-                accumulated_blue_histo: &accumulated_blue_histo,
+                accumulated_red: &accumulated_red,
+                accumulated_blue: &accumulated_blue,
             }
             .best_transform();
             image[offset] = multipliers_to_color_code(&prev_x);
@@ -1055,6 +1120,7 @@ pub(super) fn color_space_transform(
             }
 
             // Gather accumulated histogram data.
+            let (mut red_histo, mut blue_histo) = ([0; 256], [0; 256]);
             for y in tile_y_offset..all_y_max {
                 for ix in y * width + tile_x_offset..y * width + all_x_max {
                     let pix = argb[ix];
@@ -1068,10 +1134,12 @@ pub(super) fn color_space_transform(
                     {
                         continue; // repeated pixels are handled by backward references
                     }
-                    accumulated_red_histo[((pix >> 16) & 0xFF) as usize] += 1;
-                    accumulated_blue_histo[(pix & 0xFF) as usize] += 1;
+                    red_histo[((pix >> 16) & 0xFF) as usize] += 1;
+                    blue_histo[(pix & 0xFF) as usize] += 1;
                 }
             }
+            accumulated_red.add(&red_histo);
+            accumulated_blue.add(&blue_histo);
         }
     }
     let best_bits = optimize_sampling(&mut image, width, height, bits, MAX_TRANSFORM_BITS);
