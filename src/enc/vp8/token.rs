@@ -7,7 +7,7 @@
 //
 // Changes from the original: translated to Rust; a page is only started
 // between two blocks, so that a block has room for all its tokens; pages are kept
-// for the next pass.
+// for the next pass; a sign is not a token but part of the one before it.
 
 //! The token buffer: the coding of the coefficients is recorded first and
 //! written once the probabilities are known.
@@ -24,15 +24,19 @@ pub(super) const CAT5: [u8; 5] = [180, 157, 141, 134, 130];
 pub(super) const CAT6: [u8; 11] = [254, 254, 243, 230, 196, 177, 153, 140, 133, 130, 129];
 
 // bit #15: bit value
+// bit #14: whether a sign follows, a bit with even odds
+// bit #13: the sign
 // bits #0..11: slot, or FIXED_PROBA + constant proba
 const FIXED_PROBA: usize = 2048;
 const NUM_SLOTS: usize = 4096;
+const SIGN_FOLLOWS: u16 = 1 << 14;
+const NEGATIVE: u16 = 1 << 13;
+const SIGN_PROBA: u8 = 128;
 
 const MIN_PAGE_SIZE: usize = 8192; // number of tokens in the first page
-/// How often the size of the next page doubles. Less than one block's room is
-/// lost at the end of a page, so large pages lose little.
+/// How often the size of the next page doubles.
 const PAGE_DOUBLINGS: usize = 2;
-// More than what one block takes: 16 coefficients of up to 20 tokens, and one
+// More than what one block takes: 16 coefficients of up to 19 tokens, and one
 // for the end of the block.
 const MAX_BLOCK_TOKENS: usize = 512;
 
@@ -77,6 +81,13 @@ impl BlockTokens<'_> {
         self.len += 1;
     }
 
+    /// Adds the sign of a level to its last token.
+    #[inline(always)]
+    fn add_sign(&mut self, negative: bool) {
+        let sign = if negative { NEGATIVE } else { 0 };
+        self.tokens[self.len.wrapping_sub(1) % MAX_BLOCK_TOKENS] |= SIGN_FOLLOWS | sign;
+    }
+
     #[inline(always)]
     fn add(&mut self, bit: bool, proba_idx: usize, stats: &mut u32) -> bool {
         self.push(bit, proba_idx);
@@ -111,22 +122,41 @@ impl TokenBuffer {
 
     /// Records the coding of coefficients without knowing the probabilities yet.
     pub(super) fn record_coeffs(&mut self, ctx: u32, res: &Levels, stats: &mut StatsArray) -> bool {
-        let room = |page: &Page| page.tokens.len() - page.len >= MAX_BLOCK_TOKENS;
-        if self.used == 0 || !room(&self.pages[self.used - 1]) {
-            if self.used == self.pages.len() {
-                self.pages.push(Page::new(self.pages.len()));
-            }
-            self.pages[self.used].len = 0;
-            self.used += 1;
+        if self.used == 0 {
+            self.start_page();
         }
         let page = &mut self.pages[self.used - 1];
-        let Some(tokens) = page.tokens[page.len..].first_chunk_mut() else {
-            unreachable!("a page has room for a block");
+        if let Some(tokens) = page.tokens[page.len..].first_chunk_mut() {
+            let mut block = BlockTokens { tokens, len: 0 };
+            let has_coeffs = block.record_coeffs(ctx, res, stats);
+            page.len += block.len;
+            return has_coeffs;
+        }
+        // The page may still have room for as many tokens as the block takes.
+        let mut tokens = [0; MAX_BLOCK_TOKENS];
+        let mut block = BlockTokens {
+            tokens: &mut tokens,
+            len: 0,
         };
-        let mut block = BlockTokens { tokens, len: 0 };
         let has_coeffs = block.record_coeffs(ctx, res, stats);
-        page.len += block.len;
+        let tokens = &block.tokens[..block.len];
+        if page.tokens.len() - page.len < tokens.len() {
+            self.start_page();
+        }
+        let page = &mut self.pages[self.used - 1];
+        page.tokens[page.len..][..tokens.len()].copy_from_slice(tokens);
+        page.len += tokens.len();
         has_coeffs
+    }
+
+    /// Goes to the next page.
+    #[cold]
+    fn start_page(&mut self) {
+        if self.used == self.pages.len() {
+            self.pages.push(Page::new(self.pages.len()));
+        }
+        self.pages[self.used].len = 0;
+        self.used += 1;
     }
 
     /// Writes the tokens with the final probabilities, and frees them.
@@ -134,10 +164,15 @@ impl TokenBuffer {
         let probas = slot_probas(probas);
         self.pages.truncate(self.used);
         for page in self.pages.drain(..) {
-            for &token in page.tokens() {
-                let slot = usize::from(token) % NUM_SLOTS;
-                bw.put_bit(token >> 15 != 0, probas[slot]);
-            }
+            bw.run(|run| {
+                for &token in page.tokens() {
+                    let slot = usize::from(token) % NUM_SLOTS;
+                    run.put_bit(token >> 15 != 0, probas[slot]);
+                    if token & SIGN_FOLLOWS != 0 {
+                        run.put_bit(token & NEGATIVE != 0, SIGN_PROBA);
+                    }
+                }
+            });
         }
         *self = TokenBuffer::default();
     }
@@ -150,6 +185,9 @@ impl TokenBuffer {
             for &token in page.tokens() {
                 let slot = usize::from(token) % NUM_SLOTS;
                 size += bit_cost(token >> 15 != 0, probas[slot]) as u64;
+                if token & SIGN_FOLLOWS != 0 {
+                    size += bit_cost(token & NEGATIVE != 0, SIGN_PROBA) as u64;
+                }
             }
         }
         size
@@ -227,7 +265,7 @@ impl BlockTokens<'_> {
                 base_id = token_id(coeff_type, band(n), 2); // ctx=2
                 s = &mut stats[band(n)][2];
             }
-            self.add_constant(c < 0, 128);
+            self.add_sign(c < 0);
             if n == 16 || !self.add(n as i32 <= last, base_id, &mut s[0]) {
                 return true; // EOB
             }

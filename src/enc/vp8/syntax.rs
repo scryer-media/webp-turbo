@@ -5,7 +5,8 @@
 // The licence is in LICENSE-BSD-3-Clause and the patent grant in PATENTS, at
 // the root of this crate.
 //
-// Changes from the original: translated to Rust; writes to a vector.
+// Changes from the original: translated to Rust; the file is made
+// in the vector of the first token partition.
 
 //! Header syntax writing.
 
@@ -174,25 +175,32 @@ pub(super) fn write(enc: &mut Encoder) -> Result<Vec<u8>, EncodeError> {
         return Err(EncodeError::FileTooBig);
     }
 
-    // Emit headers and partition #0
-    let mut out = Vec::with_capacity(CHUNK_HEADER_SIZE + riff_size);
-    put_chunk_header(&mut out, b"RIFF", riff_size);
-    out.extend_from_slice(b"WEBP");
-    if let Some(alpha_data) = &enc.alpha_data {
-        put_vp8x_header(&mut out, enc);
-        put_alpha_chunk(&mut out, alpha_data);
+    // The headers and partition #0
+    let parts_size = enc.parts.iter().map(BitWriter::len).sum::<usize>();
+    let mut head = Vec::with_capacity(CHUNK_HEADER_SIZE + riff_size - pad - parts_size);
+    put_chunk_header(&mut head, b"RIFF", riff_size);
+    head.extend_from_slice(b"WEBP");
+    if let Some(alpha_data) = enc.alpha_data.take() {
+        put_vp8x_header(&mut head, enc);
+        put_alpha_chunk(&mut head, &alpha_data);
     }
-    // Each part is freed once it is in the file, which only takes up memory as
-    // it is written.
-    enc.alpha_data = None;
-    put_chunk_header(&mut out, b"VP8 ", vp8_size);
-    put_vp8_frame_header(&mut out, enc, size0)?;
-    out.extend_from_slice(enc.bw.as_bytes());
+    put_chunk_header(&mut head, b"VP8 ", vp8_size);
+    put_vp8_frame_header(&mut head, enc, size0)?;
+    head.extend_from_slice(enc.bw.as_bytes());
     enc.bw = BitWriter::new(0);
-    emit_partitions_size(&mut out, enc)?;
+    emit_partitions_size(&mut head, enc)?;
 
-    // Token partitions
-    for part in std::mem::take(&mut enc.parts) {
+    // The first token partition becomes the file, so that the file is not in
+    // memory twice: move it up to make room for what comes before it.
+    let mut parts = std::mem::take(&mut enc.parts).into_iter();
+    let mut out = parts.next().map_or_else(Vec::new, BitWriter::into_bytes);
+    let first_size = out.len();
+    out.reserve_exact(CHUNK_HEADER_SIZE + riff_size - first_size);
+    out.resize(head.len() + first_size, 0);
+    out.copy_within(..first_size, head.len());
+    out[..head.len()].copy_from_slice(&head);
+    drop(head);
+    for part in parts {
         out.extend_from_slice(part.as_bytes());
     }
 
@@ -200,5 +208,6 @@ pub(super) fn write(enc: &mut Encoder) -> Result<Vec<u8>, EncodeError> {
     if pad != 0 {
         out.push(0);
     }
+    out.shrink_to_fit();
     Ok(out)
 }
