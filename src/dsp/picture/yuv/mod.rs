@@ -192,8 +192,6 @@ mod tests {
                     extremes.collect::<Vec<u8>>()
                 });
                 for rows in [noise, smooth, extremes] {
-                    // The CPU's own table comes last and is the widest.
-                    let mut widest = 0;
                     for table in tables() {
                         let mut y = [vec![0; width], vec![0; width]];
                         let mut uv = [vec![0; width / 2], vec![0; width / 2]];
@@ -202,7 +200,10 @@ mod tests {
                         let [row0, row1] = &rows;
                         let done = (table.convert_rows)([row0, row1], bytes, gamma, [y0, y1], u, v);
                         assert!(done <= width && done % 16 == 0);
-                        widest = done;
+                        // Or else a kernel that does nothing would pass.
+                        if !std::ptr::eq(table, &portable::KERNELS) && width >= 32 {
+                            assert_eq!(done, width & !15, "{bytes:?}, width {width}");
+                        }
                         for (row, y) in rows.iter().zip(&y) {
                             for (p, &y) in row.chunks(step).zip(y).take(done) {
                                 let [r, g, b] = [r, g, b].map(|i| i32::from(p[i]));
@@ -218,9 +219,6 @@ mod tests {
                             assert_eq!(uv[0][i], rgb_to_u(r, g, b, YUV_HALF << 2), "{bytes:?}");
                             assert_eq!(uv[1][i], rgb_to_v(r, g, b, YUV_HALF << 2), "{bytes:?}");
                         }
-                    }
-                    if !std::ptr::eq(select(cpu::features()), &portable::KERNELS) && width >= 32 {
-                        assert_eq!(widest, width & !15, "{bytes:?}, width {width}");
                     }
                 }
             }

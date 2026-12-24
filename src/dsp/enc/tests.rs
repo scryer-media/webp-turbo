@@ -437,6 +437,94 @@ fn sve2_kernels_match_plain_code() {
     }
 }
 
+/// On slices cut to what a kernel may read, where an access past the end panics
+/// or is one that AddressSanitizer sees, and with the largest sums and counts.
+#[test]
+fn kernels_stay_within_the_smallest_slices() {
+    /// The bytes from the first to the last of a block.
+    const fn span(width: usize, height: usize) -> usize {
+        (height - 1) * BPS + width
+    }
+    // Those of the encoder's luma. The vector kernels need the symmetry, as in
+    // libwebp: they transform rows and columns in the other order.
+    let weights = [38, 32, 20, 9, 32, 28, 17, 7, 20, 17, 10, 4, 9, 7, 4, 2];
+    let mut rng = Rng::new(9);
+    let flat = |value: u8| [value; AREA];
+    let extremes = [
+        (flat(0), flat(255)),
+        (flat(255), flat(0)),
+        (flat(77), flat(77)),
+    ];
+    let pairs = (0..2 * ROUNDS).map(|round| pair(&mut rng, round));
+    for (round, (a, b)) in extremes.into_iter().chain(pairs).enumerate() {
+        let cut = |size: usize| (a[..size].to_vec(), b[..size].to_vec());
+        for (t, table) in tables().iter().enumerate() {
+            let metrics: [(MetricFn, MetricFn, usize); 4] = [
+                (table.sse16x16, PORTABLE.sse16x16, span(16, 16)),
+                (table.sse16x8, PORTABLE.sse16x8, span(16, 8)),
+                (table.sse8x8, PORTABLE.sse8x8, span(8, 8)),
+                (table.sse4x4, PORTABLE.sse4x4, span(4, 4)),
+            ];
+            for (metric, plain, size) in metrics {
+                let (a, b) = cut(size);
+                assert_eq!(metric(&a, &b), plain(&a, &b), "{t}: {size} bytes, {round}");
+            }
+            let distortions: [(WMetricFn, WMetricFn, usize); 2] = [
+                (table.tdisto4x4, PORTABLE.tdisto4x4, span(4, 4)),
+                (table.tdisto16x16, PORTABLE.tdisto16x16, span(16, 16)),
+            ];
+            for (metric, plain, size) in distortions {
+                let (a, b) = cut(size);
+                let expected = plain(&a, &b, &weights);
+                assert_eq!(
+                    metric(&a, &b, &weights),
+                    expected,
+                    "{t}: {size} bytes, {round}"
+                );
+            }
+
+            let (row, _) = cut(span(16, 4));
+            let mut dc = [[7; 4]; 2];
+            (table.mean16x4)(&row, &mut dc[0]);
+            (PORTABLE.mean16x4)(&row, &mut dc[1]);
+            assert_eq!(dc[0], dc[1], "{t}: mean16x4 {round}");
+
+            // Forward and back, one block and two.
+            for (blocks, do_two) in [(1, false), (2, true)] {
+                let (src, reference) = cut(span(4 * blocks, 4));
+                let (mut out, mut expected) = (vec![0; 16 * blocks], vec![0; 16 * blocks]);
+                if do_two {
+                    (table.ftransform2)(&src, &reference, &mut out);
+                    (PORTABLE.ftransform2)(&src, &reference, &mut expected);
+                } else {
+                    (table.ftransform)(&src, &reference, &mut out);
+                    (PORTABLE.ftransform)(&src, &reference, &mut expected);
+                }
+                assert_eq!(out, expected, "{t}: ftransform of {blocks}, {round}");
+                let (mut dst, mut expected_dst) = (src.clone(), src);
+                (table.itransform)(&reference, &out, &mut dst, do_two);
+                (PORTABLE.itransform)(&reference, &out, &mut expected_dst, do_two);
+                assert_eq!(dst, expected_dst, "{t}: itransform of {blocks}, {round}");
+            }
+
+            let (src, pred) = cut(span(16, 16));
+            for (start, end) in [(0, 16), (16, 24), (0, 24), (3, 4), (5, 5)] {
+                assert_eq!(
+                    (table.collect_histogram)(&src, &pred, start, end),
+                    (PORTABLE.collect_histogram)(&src, &pred, start, end),
+                    "{t}: blocks {start} to {end}, {round}"
+                );
+            }
+            let (src, reference) = cut(span(7, 7));
+            assert_eq!(
+                (table.ssim_get)(&src, BPS, &reference, BPS).to_bits(),
+                (PORTABLE.ssim_get)(&src, BPS, &reference, BPS).to_bits(),
+                "{t}: ssim_get {round}"
+            );
+        }
+    }
+}
+
 #[test]
 fn residual_costs_match_libwebp() {
     let mut rng = Rng::new(5);
