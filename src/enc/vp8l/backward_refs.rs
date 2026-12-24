@@ -1669,13 +1669,15 @@ fn backward_references_lz77_box(
                 best_offset = 0;
                 window_offsets
             };
+            let first = argb[i];
+            let mut after_best = argb.get(i + best_length);
             // Find the longest match in a window around the pixel.
             for &offset in offsets {
-                if offset > i || argb[i - offset] != argb[i] {
+                if offset > i || argb[i - offset] != first {
                     continue;
                 }
                 // A longer match has the pixel after the best one too.
-                if argb.get(i + best_length) != argb.get(i + best_length - offset) {
+                if after_best != Some(&argb[i - offset + best_length]) {
                     continue;
                 }
                 let mut curr_length = 0;
@@ -1706,6 +1708,7 @@ fn backward_references_lz77_box(
                         break;
                     }
                     best_length = curr_length;
+                    after_best = argb.get(i + best_length);
                 }
             }
         }
