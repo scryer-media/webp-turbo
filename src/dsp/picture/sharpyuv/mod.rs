@@ -108,4 +108,19 @@ mod tests {
             }
         }
     }
+
+    /// Values worked out by hand, so that this runs without libwebp.
+    #[test]
+    fn the_portable_kernels_give_known_values() {
+        let table = &portable::KERNELS;
+        let mut luma = [1000, 5, 7];
+        let diff = (table.update_y)(&[500, 10, 3], &[400, 20, 2], &mut luma, 10);
+        assert_eq!((luma, diff), ([1023, 0, 8], 111));
+        let mut rgb = [10, -10, 0];
+        (table.update_rgb)(&[5, 5, -7], &[2, 9, 0], &mut rgb);
+        assert_eq!(rgb, [13, -14, -7]);
+        let mut out = [0; 4];
+        (table.filter_row)(&[16; 3], &[16; 3], &[0, 1000, 1023, 7], &mut out, 10);
+        assert_eq!(out, [16, 1016, 1023, 23]);
+    }
 }

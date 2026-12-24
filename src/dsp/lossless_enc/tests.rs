@@ -275,3 +275,76 @@ fn vector_helpers_match_libwebp() {
         }
     }
 }
+
+/// Values worked out by hand, so that this runs without libwebp.
+#[test]
+fn the_portable_kernels_give_known_values() {
+    let dsp = &portable::DSP;
+    let mut pixels = [0x1050_3070; 5];
+    (dsp.subtract_green)(&mut pixels);
+    assert_eq!(pixels, [0x1020_3040; 5]);
+    // 32 in 3.5-bit fixed point takes the whole of green from red.
+    let m = Multipliers {
+        green_to_red: 32,
+        ..Multipliers::default()
+    };
+    let mut pixels = [0x1050_3040; 5];
+    (dsp.transform_color)(&m, &mut pixels);
+    assert_eq!(pixels, [0x1020_3040; 5]);
+    // Three by two pixels, four to a row. The last row ends with the tile.
+    let tile = [0x1020_3040; 7];
+    let (mut blue, mut red) = ([0; 256], [0; 256]);
+    (dsp.collect_color_blue)(&tile, 4, 3, 2, 0, 0, &mut blue);
+    (dsp.collect_color_red)(&tile, 4, 3, 2, 0, &mut red);
+    assert_eq!((blue[0x40], blue.iter().sum()), (6, 6));
+    assert_eq!((red[0x20], red.iter().sum()), (6, 6));
+
+    let mut rng = Rng(1);
+    let (input, upper) = (rng.pixels(6), rng.pixels(7));
+    for mode in 0..16 {
+        let mut out = [0; 5];
+        (dsp.predictors_sub[mode])(&input, &upper, &mut out);
+        for (x, &residual) in out.iter().enumerate() {
+            let pred = predict(mode, input[x], upper[x], upper[x + 1], upper[x + 2]);
+            assert_eq!(add_pixels(residual, pred), input[x + 1], "mode {mode}");
+        }
+    }
+
+    // Two symbols, four times each: one bit for each of the eight.
+    let mut histogram = [0; 256];
+    histogram[3] = 4;
+    histogram[9] = 4;
+    let bits = |n: u64| n << LOG_2_PRECISION_BITS;
+    assert_eq!((dsp.shannon_entropy)(&histogram), bits(8));
+    let combined = (dsp.combined_shannon_entropy)(&histogram, &[0; 256]);
+    assert_eq!(combined, bits(16));
+    let mut entropy = (BitEntropy::default(), Streaks::default());
+    (dsp.get_entropy_unrefined)(&histogram, &mut entropy.0, &mut entropy.1);
+    assert_eq!(
+        entropy.0,
+        BitEntropy {
+            entropy: bits(8),
+            sum: 8,
+            nonzeros: 2,
+            max_val: 4,
+            nonzero_code: 9,
+        }
+    );
+    let mut combined = (BitEntropy::default(), Streaks::default());
+    (dsp.get_combined_entropy_unrefined)(&histogram, &[0; 256], &mut combined.0, &mut combined.1);
+    assert_eq!(combined, entropy);
+    // Codes 4 and 5 have one extra bit, and each two after them one more.
+    assert_eq!((dsp.extra_cost)(&[1; 24]), 2 * (1..=10).sum::<u32>());
+
+    let (a, b) = ([1, 2, 3, 4, 5], [1, 2, 3, 9, 5]);
+    assert_eq!((dsp.vector_mismatch)(&a, &b), 3);
+    let mut sum = [0; 5];
+    (dsp.add_vector)(&a, &b, &mut sum);
+    assert_eq!(sum, [2, 4, 6, 13, 10]);
+    (dsp.add_vector_eq)(&a, &mut sum);
+    assert_eq!(sum, [3, 6, 9, 17, 15]);
+    // One bit for each index, the first in the lowest.
+    let mut packed = [0; 2];
+    (dsp.bundle_color_map)(&[1, 0, 1, 1, 0, 0, 0, 1, 1], 3, &mut packed);
+    assert_eq!(packed, [0xFF00_8D00, 0xFF00_0100]);
+}

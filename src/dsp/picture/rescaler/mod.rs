@@ -352,4 +352,21 @@ mod tests {
             }
         }
     }
+
+    /// Results known without libwebp: a size that does not change keeps every
+    /// sample, and a flat image stays flat.
+    #[test]
+    fn the_portable_kernels_keep_what_they_should() {
+        let table = &portable::KERNELS;
+        let mut random = Random::new(2);
+        for num_channels in [1, 4] {
+            let src = random.bytes(7 * 5 * num_channels);
+            assert_eq!(rescale(table, &src, (7, 5), (7, 5), num_channels), src);
+            let flat = vec![100; 7 * 5 * num_channels];
+            for size in [(3, 2), (3, 9), (12, 2), (12, 9), (1, 1)] {
+                let out = rescale(table, &flat, (7, 5), size, num_channels);
+                assert!(out.iter().all(|&p| p.abs_diff(100) <= 1), "{size:?}");
+            }
+        }
+    }
 }

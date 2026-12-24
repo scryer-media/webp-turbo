@@ -304,3 +304,83 @@ fn a_predictor_needs_the_row_above() {
     let mut area = [0; AREA];
     DecDsp::get().pred_luma16(0, &mut area, BPS);
 }
+
+/// Values worked out by hand, so that this runs without libwebp.
+#[test]
+fn the_portable_kernels_give_known_values() {
+    let dsp = portable_table();
+    let flat = [100u8; AREA];
+    // `flat`, with a block of `width` by `height` pixels set to `value`.
+    let with_block = |width: usize, height: usize, value: u8| {
+        let mut area = flat;
+        for row in area[OFF..].chunks_mut(BPS).take(height) {
+            row[..width].fill(value);
+        }
+        area
+    };
+
+    // A first coefficient of 80 adds (80 + 4) >> 3 to every pixel.
+    let coeffs: [i16; 64] = std::array::from_fn(|i| if i % 16 == 0 { 80 } else { 0 });
+    let block = &coeffs.as_chunks::<16>().0[0];
+    let transforms: [(usize, &dyn Fn(&mut [u8])); 5] = [
+        (4, &|b| dsp.transform_one(block, b, OFF)),
+        (4, &|b| dsp.transform_ac3(block, b, OFF)),
+        (4, &|b| dsp.transform_dc(block, b, OFF)),
+        (8, &|b| dsp.transform_uv(&coeffs, b, OFF)),
+        (8, &|b| dsp.transform_dc_uv(&coeffs, b, OFF)),
+    ];
+    for (index, (size, transform)) in transforms.into_iter().enumerate() {
+        let mut area = flat;
+        transform(&mut area);
+        assert_eq!(area, with_block(size, size, 110), "transform {index}");
+    }
+    let mut out = [7; 256];
+    let mut dc = [0; 16];
+    dc[0] = 8;
+    dsp.transform_wht(&dc, &mut out);
+    for (i, &value) in out.iter().enumerate() {
+        assert_eq!(value, if i % 16 == 0 { 1 } else { 7 }, "wht {i}");
+    }
+
+    // Every prediction from flat edges is flat, and without edges it is 128.
+    for mode in 0..10 {
+        let mut area = with_block(4, 4, 7);
+        dsp.pred_luma4(mode, &mut area, OFF);
+        assert_eq!(area, flat, "4x4 mode {mode}");
+    }
+    for mode in 0..7 {
+        let value = if mode == 6 { 128 } else { 100 };
+        let mut area = with_block(16, 16, 7);
+        dsp.pred_luma16(mode, &mut area, OFF);
+        assert_eq!(area, with_block(16, 16, value), "16x16 mode {mode}");
+        let mut area = with_block(8, 8, 7);
+        dsp.pred_chroma8(mode, &mut area, OFF);
+        assert_eq!(area, with_block(8, 8, value), "8x8 mode {mode}");
+    }
+
+    // The loop filters leave a flat area as it is.
+    let (mut a, mut b) = (flat, flat);
+    dsp.v_filter16(&mut a, OFF, BPS, 40, 20, 1);
+    dsp.h_filter16(&mut a, OFF, BPS, 40, 20, 1);
+    dsp.v_filter16i(&mut a, OFF, BPS, 40, 20, 1);
+    dsp.h_filter16i(&mut a, OFF, BPS, 40, 20, 1);
+    dsp.v_filter8(&mut a, &mut b, OFF, BPS, 40, 20, 1);
+    dsp.h_filter8(&mut a, &mut b, OFF, BPS, 40, 20, 1);
+    dsp.v_filter8i(&mut a, &mut b, OFF, BPS, 40, 20, 1);
+    dsp.h_filter8i(&mut a, &mut b, OFF, BPS, 40, 20, 1);
+    dsp.simple_v_filter16i(&mut a, OFF, BPS, 40);
+    dsp.simple_h_filter16i(&mut a, OFF, BPS, 40);
+    assert_eq!((a, b), (flat, flat));
+
+    // The simple filter turns a step from 100 to 104 into 100 101 103 104.
+    let step = with_block(16, 16, 104);
+    let (mut vertical, mut horizontal) = (step, step);
+    dsp.simple_v_filter16(&mut vertical, OFF, BPS, 40);
+    dsp.simple_h_filter16(&mut horizontal, OFF, BPS, 40);
+    for i in 0..16 {
+        let down = [-2, -1, 0, 1].map(|k| vertical[(OFF + i).strict_add_signed(k * BPS as isize)]);
+        assert_eq!(down, [100, 101, 103, 104], "column {i}");
+        let across = &horizontal[OFF + i * BPS - 2..][..4];
+        assert_eq!(across, [100, 101, 103, 104], "row {i}");
+    }
+}
