@@ -11,7 +11,7 @@
 
 //! Encoding a picture in either form with any configuration.
 
-use std::borrow::Cow;
+use std::{borrow::Cow, thread};
 
 use super::picture::YuvConversion;
 use super::{Config, EncodeError, Picture, vp8, vp8l};
@@ -55,6 +55,31 @@ fn encode_cow(config: &Config, mut picture: Cow<'_, Picture>) -> Result<Vec<u8>,
     }
 }
 
+/// Whether an encode may use a second thread. WebAssembly has none to give.
+pub(super) fn uses_threads(config: &Config) -> bool {
+    config.thread_level && !cfg!(target_family = "wasm")
+}
+
+/// Runs `side` on a second thread and `main` on this one, and returns when
+/// both have ended: libwebp's `Launch`, `Execute` and `Sync` of its workers.
+///
+/// An error of `main` comes before one of `side`. A thread that cannot be
+/// started is out of memory, as in libwebp, and so is one that panicked.
+pub(super) fn in_parallel<S: Send, M>(
+    side: impl FnOnce() -> Result<S, EncodeError> + Send,
+    main: impl FnOnce() -> Result<M, EncodeError>,
+) -> Result<(S, M), EncodeError> {
+    thread::scope(|scope| {
+        let side = thread::Builder::new()
+            .spawn_scoped(scope, side)
+            .map_err(|_| EncodeError::OutOfMemory)?;
+        let main = main();
+        let side = side.join().unwrap_or(Err(EncodeError::OutOfMemory));
+        let main = main?;
+        Ok((side?, main))
+    })
+}
+
 impl Config {
     /// How a lossy encode with this configuration converts RGB to YUV.
     pub(crate) fn yuv_conversion(&self) -> YuvConversion {
@@ -74,6 +99,8 @@ impl Config {
 
 #[cfg(test)]
 mod tests {
+    use std::ops::RangeInclusive;
+
     use libwebp_oracle::{Source, Yuva, mux::encode_argb, sys};
 
     use super::*;
@@ -91,9 +118,35 @@ mod tests {
         );
     }
 
+    /// Encodes the pixels with a second thread allowed and without, in this
+    /// crate and in libwebp. All four files must be the same.
+    fn check_threads(
+        config: &Config,
+        size: (u32, u32),
+        pixels: &[u8],
+        layout: PixelLayout,
+        name: &str,
+    ) {
+        let [single, threaded] = [false, true].map(|thread_level| {
+            let config = Config {
+                thread_level,
+                ..config.clone()
+            };
+            let name = format!("{name}, threads {thread_level}");
+            check(&config, size, pixels, layout, &name)
+        });
+        assert!(single == threaded, "{name} {size:?}: threads change it");
+    }
+
     /// Encodes the pixels as `cwebp` would without conversion settings, and
     /// again from ARGB, where those settings apply.
-    fn check(config: &Config, size: (u32, u32), pixels: &[u8], layout: PixelLayout, name: &str) {
+    fn check(
+        config: &Config,
+        size: (u32, u32),
+        pixels: &[u8],
+        layout: PixelLayout,
+        name: &str,
+    ) -> [Vec<u8>; 2] {
         let (width, height) = size;
         let (w, h) = (width as usize, height as usize);
         let name = format!("{name} {width}x{height} {layout:?}");
@@ -109,7 +162,8 @@ mod tests {
         };
         let expected = libwebp_oracle::encode(&theirs, width, height, source).unwrap();
         let picture = import(config.lossless);
-        assert_same(&encode(config, &picture).unwrap(), &expected, &name);
+        let from_import = encode(config, &picture).unwrap();
+        assert_same(&from_import, &expected, &name);
 
         let picture = import(true);
         let expected = encode_argb(&theirs, width, height, &picture.argb).unwrap();
@@ -119,6 +173,7 @@ mod tests {
         assert_eq!(picture, before, "{name}: the picture changed");
         let owned = encode_owned(config, picture).unwrap();
         assert_same(&owned, &expected, &format!("{name} from owned ARGB"));
+        [from_import, owned]
     }
 
     /// Every size, opaque, as RGB and as RGBA.
@@ -228,7 +283,7 @@ mod tests {
             |c| (c.partitions, c.low_memory) = (3, true),
             |c| c.emulate_jpeg_size = true,
             // Accepted, and without effect on the file.
-            |c| (c.thread_level, c.show_compressed) = (true, true),
+            |c| c.show_compressed = true,
         ];
         for (index, edit) in edits.iter().enumerate() {
             let mut config = Config::default();
@@ -262,21 +317,52 @@ mod tests {
         }
     }
 
+    /// The levels with one setting of `exact` and `near_lossless`.
+    fn check_lossless(levels: RangeInclusive<u8>, exact: bool, near_lossless: u8) {
+        for level in levels {
+            let mut config = Config {
+                exact,
+                near_lossless,
+                ..Config::default()
+            };
+            config.lossless_preset(level).unwrap();
+            let name = format!("level {level} exact {exact} near {near_lossless}");
+            check_opaque(&config, &name);
+            check_transparent(&config, &name);
+        }
+    }
+
+    // Level 9 takes the longest by far, so it has tests of its own that can
+    // run at the same time.
+
     #[test]
     fn lossless_matches_libwebp() {
-        for level in 0..=9 {
-            for (exact, near_lossless) in [(false, 100), (true, 100), (false, 60)] {
-                let mut config = Config {
-                    exact,
-                    near_lossless,
-                    ..Config::default()
-                };
-                config.lossless_preset(level).unwrap();
-                let name = format!("level {level} exact {exact} near {near_lossless}");
-                check_opaque(&config, &name);
-                check_transparent(&config, &name);
-            }
-        }
+        check_lossless(0..=8, false, 100);
+    }
+
+    #[test]
+    fn lossless_exact_matches_libwebp() {
+        check_lossless(0..=8, true, 100);
+    }
+
+    #[test]
+    fn near_lossless_matches_libwebp() {
+        check_lossless(0..=8, false, 60);
+    }
+
+    #[test]
+    fn lossless_level_9_matches_libwebp() {
+        check_lossless(9..=9, false, 100);
+    }
+
+    #[test]
+    fn lossless_level_9_exact_matches_libwebp() {
+        check_lossless(9..=9, true, 100);
+    }
+
+    #[test]
+    fn near_lossless_level_9_matches_libwebp() {
+        check_lossless(9..=9, false, 60);
     }
 
     #[test]
@@ -367,10 +453,58 @@ mod tests {
     }
 
     #[test]
+    fn parallel_work_runs_on_two_threads_and_keeps_errors() {
+        let here = thread::current().id();
+        let id = || Ok(thread::current().id());
+        let (side, main) = in_parallel(id, id).unwrap();
+        assert_eq!(main, here);
+        assert_ne!(side, here);
+
+        let ok = || Ok(());
+        let too_big = || Err::<(), _>(EncodeError::FileTooBig);
+        let overflow = || Err::<(), _>(EncodeError::PartitionOverflow);
+        assert_eq!(in_parallel(too_big, ok), Err(EncodeError::FileTooBig));
+        assert_eq!(in_parallel(ok, too_big), Err(EncodeError::FileTooBig));
+        let error = Err(EncodeError::PartitionOverflow);
+        assert_eq!(in_parallel(too_big, overflow), error);
+        let panicking = || -> Result<(), EncodeError> { panic!("on purpose") };
+        assert_eq!(in_parallel(panicking, ok), Err(EncodeError::OutOfMemory));
+    }
+
+    #[test]
     fn the_longest_sides_match_libwebp() {
         for size in [(16383, 1), (1, 16383)] {
             let config = Config::default();
-            check(&config, size, &rgb(size), PixelLayout::Rgb, "longest");
+            check_threads(&config, size, &rgb(size), PixelLayout::Rgb, "longest");
+        }
+    }
+
+    /// The work a second thread takes: half of the lossy analysis, the alpha
+    /// plane, and half of the lossless configurations, which are several with
+    /// method 6 at quality 100 and with method 5 for few colours.
+    #[test]
+    fn threads_do_not_change_the_file() {
+        let lossy = [0, 4].map(|method| Config {
+            method,
+            ..Config::default()
+        });
+        for config in &lossy {
+            for size in SIZES {
+                let name = format!("lossy method {}", config.method);
+                check_threads(config, size, &rgb(size), PixelLayout::Rgb, &name);
+            }
+        }
+        let lossless = [8, 9].map(|level| {
+            let mut config = Config::default();
+            config.lossless_preset(level).unwrap();
+            config
+        });
+        for config in lossy.iter().chain(&lossless) {
+            for size in [(1, 1), (15, 17), (25, 49)] {
+                let name = format!("lossless {} method {}", config.lossless, config.method);
+                let pixels = rgba(size, Alpha::Holes);
+                check_threads(config, size, &pixels, PixelLayout::Rgba, &name);
+            }
         }
     }
 }

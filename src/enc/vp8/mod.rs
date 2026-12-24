@@ -15,10 +15,11 @@
 //! [`alpha::encode_alpha`](super::alpha::encode_alpha) when the picture has
 //! transparency. The file is the one libwebp writes with the same settings.
 //!
-//! Two settings are accepted and ignored: `thread_level`, as everything runs
-//! on the calling thread, and `show_compressed`, as the reconstructed picture
-//! is not handed back. Neither changes the file. The settings of the
-//! conversion from RGB apply in [`encode`](super::encode), before this.
+//! With `thread_level`, a second thread takes part of the analysis, and then
+//! encodes the alpha plane while this one codes the colours. `show_compressed`
+//! is accepted and ignored, as the reconstructed picture is not handed back.
+//! Neither changes the file. The settings of the conversion from RGB apply in
+//! [`encode`](super::encode), before this.
 
 mod analysis;
 mod bit_writer;
@@ -46,7 +47,10 @@ use types::{
     RdLevel, Score, SegmentHeader, SegmentInfo,
 };
 
-use super::{Config, EncodeError, FilterType, Picture, alpha};
+use super::{
+    Config, EncodeError, FilterType, Picture, alpha,
+    encode::{in_parallel, uses_threads},
+};
 
 /// The largest width and height.
 const MAX_DIMENSION: usize = 16383;
@@ -155,7 +159,7 @@ pub(crate) fn encode(config: &Config, picture: &Picture) -> Result<Vec<u8>, Enco
 fn encode_with(
     config: &Config,
     picture: &Picture,
-    encode_alpha: impl FnOnce(&Config, &Picture) -> Result<Vec<u8>, EncodeError>,
+    encode_alpha: impl FnOnce(&Config, &Picture) -> Result<Vec<u8>, EncodeError> + Send,
 ) -> Result<Vec<u8>, EncodeError> {
     encode_cow_with(config, Cow::Borrowed(picture), encode_alpha)
 }
@@ -173,7 +177,7 @@ pub(crate) fn encode_cow(
 fn encode_cow_with(
     config: &Config,
     mut picture: Cow<'_, Picture>,
-    encode_alpha: impl FnOnce(&Config, &Picture) -> Result<Vec<u8>, EncodeError>,
+    encode_alpha: impl FnOnce(&Config, &Picture) -> Result<Vec<u8>, EncodeError> + Send,
 ) -> Result<Vec<u8>, EncodeError> {
     config.validate()?;
     if config.lossless || picture.use_argb {
@@ -198,23 +202,42 @@ fn encode_cow_with(
         picture.to_mut().cleanup_transparent_area();
     }
 
-    let alpha_data = if has_alpha {
-        Some(encode_alpha(config, &picture)?)
-    } else {
-        None
-    };
-    if let Cow::Owned(picture) = &mut picture {
+    let mut encode_alpha = has_alpha.then_some(encode_alpha);
+    let mut alpha_data = None;
+    if !uses_threads(config)
+        && let Some(encode_alpha) = encode_alpha.take()
+    {
+        alpha_data = Some(encode_alpha(config, &picture)?);
+    }
+    // With threads, transparency is still to be encoded.
+    if encode_alpha.is_none()
+        && let Cow::Owned(picture) = &mut picture
+    {
         picture.a = Vec::new();
         picture.a_stride = 0;
     }
 
     let mut enc = new_encoder(config, &picture);
     enc.alpha_data = alpha_data;
-    analysis::analyze(&mut enc);
-    if enc.use_tokens {
-        frame::encode_token_loop(&mut enc);
+    analysis::analyze(&mut enc)?;
+    if let Some(encode_alpha) = encode_alpha {
+        let side = || encode_alpha(config, &picture);
+        let main = || {
+            encode_colours(&mut enc);
+            Ok(())
+        };
+        let (alpha_data, ()) = in_parallel(side, main)?;
+        enc.alpha_data = Some(alpha_data);
     } else {
-        frame::encode_loop(&mut enc);
+        encode_colours(&mut enc);
     }
     syntax::write(&mut enc)
+}
+
+fn encode_colours(enc: &mut Encoder) {
+    if enc.use_tokens {
+        frame::encode_token_loop(enc);
+    } else {
+        frame::encode_loop(enc);
+    }
 }

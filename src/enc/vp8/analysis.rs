@@ -5,13 +5,19 @@
 // The licence is in LICENSE-BSD-3-Clause and the patent grant in PATENTS, at
 // the root of this crate.
 //
-// Changes from the original: translated to Rust; one thread only.
+// Changes from the original: translated to Rust; the second job works on an
+// encoder of its own, whose rows are then copied.
 
 //! Macroblock analysis: susceptibility to quantisation, and segmentation.
 
+use std::ops::Range;
+
 use super::iterator::Iterator;
+use super::new_encoder;
 use super::types::{Encoder, MbInfo, NUM_MB_SEGMENTS};
 use crate::dsp::enc::{BPS, C8DC8, C8TM8, I16DC16, I16TM16, U_OFF_ENC, Vp8Histogram, Y_OFF_ENC};
+use crate::enc::EncodeError;
+use crate::enc::encode::{in_parallel, uses_threads};
 
 const MAX_ITERS_K_MEANS: usize = 6;
 
@@ -264,33 +270,83 @@ fn mb_analyze(it: &mut Iterator, enc: &mut Encoder, alphas: &mut Alphas) -> (i32
     (best_alpha, best_uv_alpha)
 }
 
+/// What one job of the analysis collects.
+struct SegmentJob {
+    alphas: Alphas,
+    alpha: i32,
+    uv_alpha: i32,
+}
+
+/// `DoSegmentsJob`: analyses some rows, of which there is at least one.
+fn analyze_rows(enc: &mut Encoder, rows: Range<usize>) -> SegmentJob {
+    let mut job = SegmentJob {
+        alphas: [0; MAX_ALPHA as usize + 1],
+        alpha: 0,
+        uv_alpha: 0,
+    };
+    let mut it = Iterator::new(enc);
+    it.set_row(enc, rows.start);
+    it.set_count_down(rows.len() * enc.mb_w);
+    loop {
+        // Let's pretend we have perfect lossless reconstruction.
+        it.import(enc, true);
+        let (alpha, uv_alpha) = mb_analyze(&mut it, enc, &mut job.alphas);
+        // Accumulate for later complexity analysis.
+        job.alpha += alpha; // mixed susceptibility (not just luma)
+        job.uv_alpha += uv_alpha;
+        if !it.next(enc) {
+            break;
+        }
+    }
+    job
+}
+
+/// Analyses the rows from `split_row` on in a second thread. The two parts
+/// share nothing but the picture, so the split does not change the result.
+fn analyze_in_parallel(enc: &mut Encoder, split_row: usize) -> Result<SegmentJob, EncodeError> {
+    let (config, pic, last_row) = (enc.config, enc.pic, enc.mb_h);
+    let first_mb = split_row * enc.mb_w;
+    let first_pred = (1 + 4 * split_row) * enc.preds_w;
+    let side = || {
+        let mut enc = new_encoder(config, pic);
+        let job = analyze_rows(&mut enc, split_row..last_row);
+        Ok((job, enc.mb_info, enc.preds))
+    };
+    let ((side, mb_info, preds), mut job) =
+        in_parallel(side, || Ok(analyze_rows(enc, 0..split_row)))?;
+    enc.mb_info[first_mb..].copy_from_slice(&mb_info[first_mb..]);
+    enc.preds[first_pred..].copy_from_slice(&preds[first_pred..]);
+    // `MergeJobs`
+    for (sum, count) in job.alphas.iter_mut().zip(side.alphas) {
+        *sum += count;
+    }
+    job.alpha += side.alpha;
+    job.uv_alpha += side.uv_alpha;
+    Ok(job)
+}
+
 /// Collects all susceptibilities for each macroblock and records their
 /// distribution. Segments are assigned a-posteriori, based on this histogram.
 /// We also pick an intra16 prediction mode, which shouldn't be considered
 /// final except for fast-encode settings.
-pub(super) fn analyze(enc: &mut Encoder) {
+pub(super) fn analyze(enc: &mut Encoder) -> Result<(), EncodeError> {
     let do_segments = enc.config.emulate_jpeg_size // We need the complexity evaluation.
         || enc.segment_hdr.num_segments > 1
         || enc.method <= 1; // for method 0 - 1, we need preds[] to be filled.
     if do_segments {
         let total_mb = (enc.mb_w * enc.mb_h) as i32;
-        let mut alphas = [0; MAX_ALPHA as usize + 1];
-        let (mut alpha, mut uv_alpha) = (0, 0);
-        let mut it = Iterator::new(enc);
-        loop {
-            // Let's pretend we have perfect lossless reconstruction.
-            it.import(enc, true);
-            let (mb_alpha, mb_uv_alpha) = mb_analyze(&mut it, enc, &mut alphas);
-            // Accumulate for later complexity analysis.
-            alpha += mb_alpha; // mixed susceptibility (not just luma)
-            uv_alpha += mb_uv_alpha;
-            if !it.next(enc) {
-                break;
-            }
-        }
-        enc.alpha = alpha / total_mb;
-        enc.uv_alpha = uv_alpha / total_mb;
-        assign_segments(enc, &alphas);
+        let last_row = enc.mb_h;
+        // We give a little more than a half work to the main thread.
+        let split_row = (9 * last_row + 15) >> 4;
+        // Two rows are too few to split; libwebp's second job then has none.
+        let job = if uses_threads(enc.config) && last_row > 2 {
+            analyze_in_parallel(enc, split_row)?
+        } else {
+            analyze_rows(enc, 0..last_row)
+        };
+        enc.alpha = job.alpha / total_mb;
+        enc.uv_alpha = job.uv_alpha / total_mb;
+        assign_segments(enc, &job.alphas);
     } else {
         // Use only one default segment.
         enc.mb_info.fill(MbInfo {
@@ -304,4 +360,5 @@ pub(super) fn analyze(enc: &mut Encoder) {
         enc.alpha = 0;
         enc.uv_alpha = 0;
     }
+    Ok(())
 }
