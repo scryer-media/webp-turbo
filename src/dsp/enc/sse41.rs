@@ -8,7 +8,7 @@
 // Changes from the original: translated to Rust; pointers became slices;
 // rows of 4x4 blocks are loaded 4 bytes at a time, so that nothing is read past
 // a block; the texture distortion of a macroblock takes four blocks at a time;
-// the histogram transforms blocks in pairs and counts on four sets of counters;
+// the histogram transforms blocks in pairs and only counts the bins that matter;
 // the source of a 4x4 block is loaded and transformed once for its ten
 // predictions; the 4x4 predictions by table lookups and what is around the
 // trellis search are new.
@@ -22,7 +22,7 @@ use std::arch::x86::*;
 use std::arch::x86_64::*;
 
 use super::sse2::{
-    Counters, POSITION_BITS, abs_sums, any_non_zero, ftransform, ftransform2, hadamard_pass,
+    POSITION_BITS, abs_sums, any_non_zero, ftransform, ftransform2, hadamard_pass, histogram,
     horizontal_add8b, horizontal_add32b, intra4_trials, itransform_rows, load_s16, load_u16, load4,
     load8, load16, next_blocks, quantdiv8, shuffle, store_s16, store_two_s32, store_u16, store8,
     store16, subtract_and_square, transpose_2_4x4_16b, trellis_quantizer, two_sums,
@@ -40,8 +40,8 @@ fn collect_histogram(
     start_block: usize,
     end_block: usize,
 ) -> Vp8Histogram {
-    let max_coeff_thresh = _mm_set1_epi16(MAX_COEFF_THRESH as i16);
-    let mut counters = Counters::new();
+    let max_coeff_thresh = _mm_set1_epi8(MAX_COEFF_THRESH as i8);
+    let mut bins = Bins::new();
     let mut blocks = &DSP_SCAN[start_block..end_block];
     while let Some((scan, two)) = next_blocks(&mut blocks) {
         let mut out = [0i16; 32];
@@ -53,16 +53,17 @@ fn collect_histogram(
             &mut out[..16]
         };
 
-        // Convert coefficients to bin (within out[]).
-        for out in out.as_chunks_mut::<8>().0 {
+        // Convert coefficients to bin.
+        for out in out.as_chunks::<16>().0 {
             // v = abs(out) >> 3
-            let v = _mm_srai_epi16::<3>(_mm_abs_epi16(load_s16(out)));
+            let [low, high] =
+                [0, 8].map(|i| _mm_srai_epi16::<3>(_mm_abs_epi16(load_s16(&out[i..]))));
             // bin = min(v, MAX_COEFF_THRESH)
-            store_s16(out, _mm_min_epi16(v, max_coeff_thresh));
+            let v = _mm_min_epu8(_mm_packus_epi16(low, high), max_coeff_thresh);
+            store16(bins.next(), v);
         }
-        counters.add(out);
     }
-    counters.histogram()
+    histogram(&bins)
 }
 
 //------------------------------------------------------------------------------

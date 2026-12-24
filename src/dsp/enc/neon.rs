@@ -635,21 +635,14 @@ fn collect_histogram(
     start_block: usize,
     end_block: usize,
 ) -> Vp8Histogram {
-    let max_coeff_thresh = vdupq_n_u16(MAX_COEFF_THRESH as u16);
-    // Most coefficients fall in one bin, so they take turns on several counters.
-    let mut distributions = [[0i32; MAX_COEFF_THRESH + 1]; 4];
-    let mut count = |out: &mut [i16; 16]| {
-        for out in out.as_chunks_mut::<8>().0 {
-            let a = vreinterpretq_u16_s16(vabsq_s16(load_s16(out)));
-            let a = vminq_u16(vshrq_n_u16::<3>(a), max_coeff_thresh);
-            store_s16(out, vreinterpretq_s16_u16(a));
-        }
+    let max_coeff_thresh = vdupq_n_u8(MAX_COEFF_THRESH as u8);
+    let mut bins = Bins::new();
+    let mut add = |out: &[i16; 16]| {
         // Convert coefficients to bin.
-        for out in out.as_chunks::<4>().0 {
-            for (&k, distribution) in out.iter().zip(&mut distributions) {
-                distribution[k as usize % (MAX_COEFF_THRESH + 1)] += 1;
-            }
-        }
+        let low = vreinterpretq_u16_s16(vabsq_s16(load_s16(out)));
+        let high = vreinterpretq_u16_s16(vabsq_s16(load_s16(&out[8..])));
+        let v = vqshrn_high_n_u16::<3>(vqshrn_n_u16::<3>(low), high);
+        store16(bins.next(), vminq_u8(v, max_coeff_thresh));
     };
     let mut blocks = &DSP_SCAN[start_block..end_block];
     while let [scan, rest @ ..] = blocks {
@@ -661,20 +654,28 @@ fn collect_histogram(
             blocks = rest;
             let mut out = [0i16; 32];
             ftransform2(reference, pred, &mut out);
-            out.as_chunks_mut().0.iter_mut().for_each(&mut count);
+            out.as_chunks().0.iter().for_each(&mut add);
         } else {
             let mut out = [0i16; 16];
             ftransform(reference, pred, &mut out);
-            count(&mut out);
+            add(&out);
         }
     }
-    let [mut distribution, others @ ..] = distributions;
-    for other in &others {
-        for (sum, &n) in distribution.iter_mut().zip(other) {
-            *sum += n;
+
+    let last_bin = bins
+        .blocks()
+        .iter()
+        .fold(vdupq_n_u8(0), |max, bins| vmaxq_u8(max, load16(bins)));
+    bins.histogram(vmaxvq_u8(last_bin), |bin| {
+        let bin = vdupq_n_u8(bin);
+        let mut counts = vdupq_n_u8(0);
+        for bins in bins.groups::<4>() {
+            let [a, b, c, d] = [0, 1, 2, 3].map(|i| vceqq_u8(load16(&bins[i]), bin));
+            // Each match is -1.
+            counts = vsubq_u8(counts, vaddq_u8(vaddq_u8(a, b), vaddq_u8(c, d)));
         }
-    }
-    set_histogram_data(&distribution)
+        vaddlvq_u8(counts).into()
+    })
 }
 
 //------------------------------------------------------------------------------

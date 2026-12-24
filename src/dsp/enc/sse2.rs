@@ -606,35 +606,36 @@ fn abs16(v: __m128i) -> __m128i {
     _mm_max_epi16(v, _mm_sub_epi16(_mm_setzero_si128(), v))
 }
 
-/// Counts coefficients by bin. Most of them fall in one bin, so they take turns
-/// on four sets of counters, and an addition seldom waits for the one before.
-pub(super) struct Counters([[i32; MAX_COEFF_THRESH + 1]; 4]);
+/// The last bin that is not empty.
+#[inline]
+#[target_feature(enable = "sse2")]
+pub(super) fn last_bin(bins: &Bins) -> u8 {
+    let max = |max, bins: &[u8; 16]| _mm_max_epu8(max, load16(bins));
+    let v = bins.blocks().iter().fold(_mm_setzero_si128(), max);
+    let v = _mm_max_epu8(v, _mm_srli_si128::<8>(v));
+    let v = _mm_max_epu8(v, _mm_srli_si128::<4>(v));
+    let v = _mm_max_epu8(v, _mm_srli_si128::<2>(v));
+    let v = _mm_max_epu8(v, _mm_srli_si128::<1>(v));
+    _mm_cvtsi128_si32(v) as u8
+}
 
-impl Counters {
-    pub(super) fn new() -> Self {
-        Counters([[0; MAX_COEFF_THRESH + 1]; 4])
-    }
-
-    /// `bins` holds values up to `MAX_COEFF_THRESH`, a multiple of four of them.
-    #[inline(always)]
-    pub(super) fn add(&mut self, bins: &[i16]) {
-        for bins in bins.as_chunks::<4>().0 {
-            for (&k, counters) in bins.iter().zip(&mut self.0) {
-                // The remainder only shows that the index is within bounds.
-                counters[k as usize % (MAX_COEFF_THRESH + 1)] += 1;
-            }
+/// The histogram of `bins`.
+#[inline]
+#[target_feature(enable = "sse2")]
+pub(super) fn histogram(bins: &Bins) -> Vp8Histogram {
+    let zero = _mm_setzero_si128();
+    bins.histogram(last_bin(bins), |bin| {
+        let bin = _mm_set1_epi8(bin as i8);
+        let mut counts = zero;
+        for bins in bins.groups::<4>() {
+            let [a, b, c, d] = [0, 1, 2, 3].map(|i| _mm_cmpeq_epi8(load16(&bins[i]), bin));
+            // Each match is -1.
+            let sum = _mm_add_epi8(_mm_add_epi8(a, b), _mm_add_epi8(c, d));
+            counts = _mm_sub_epi8(counts, sum);
         }
-    }
-
-    pub(super) fn histogram(self) -> Vp8Histogram {
-        let [mut sum, others @ ..] = self.0;
-        for other in &others {
-            for (sum, &n) in sum.iter_mut().zip(other) {
-                *sum += n;
-            }
-        }
-        set_histogram_data(&sum)
-    }
+        let counts = _mm_sad_epu8(counts, zero);
+        _mm_cvtsi128_si32(_mm_add_epi32(counts, _mm_unpackhi_epi64(counts, counts)))
+    })
 }
 
 /// Takes the first block off `blocks`, or the first two if the second one is to
@@ -658,8 +659,8 @@ fn collect_histogram(
     start_block: usize,
     end_block: usize,
 ) -> Vp8Histogram {
-    let max_coeff_thresh = _mm_set1_epi16(MAX_COEFF_THRESH as i16);
-    let mut counters = Counters::new();
+    let max_coeff_thresh = _mm_set1_epi8(MAX_COEFF_THRESH as i8);
+    let mut bins = Bins::new();
     let mut blocks = &DSP_SCAN[start_block..end_block];
     while let Some((scan, two)) = next_blocks(&mut blocks) {
         let mut out = [0i16; 32];
@@ -671,16 +672,16 @@ fn collect_histogram(
             &mut out[..16]
         };
 
-        // Convert coefficients to bin (within out[]).
-        for out in out.as_chunks_mut::<8>().0 {
+        // Convert coefficients to bin.
+        for out in out.as_chunks::<16>().0 {
             // v = abs(out) >> 3
-            let v = _mm_srai_epi16::<3>(abs16(load_s16(out)));
+            let [low, high] = [0, 8].map(|i| _mm_srai_epi16::<3>(abs16(load_s16(&out[i..]))));
             // bin = min(v, MAX_COEFF_THRESH)
-            store_s16(out, _mm_min_epi16(v, max_coeff_thresh));
+            let v = _mm_min_epu8(_mm_packus_epi16(low, high), max_coeff_thresh);
+            store16(bins.next(), v);
         }
-        counters.add(out);
     }
-    counters.histogram()
+    histogram(&bins)
 }
 
 //------------------------------------------------------------------------------

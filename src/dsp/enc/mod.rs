@@ -341,6 +341,74 @@ pub(crate) fn dsp() -> &'static EncDsp {
     })
 }
 
+/// The bins of the coefficients of blocks, a byte each.
+///
+/// Of a histogram, only the largest count and the last bin that is not empty are
+/// used. Most coefficients are in the first bins. A kernel therefore counts one bin
+/// after the other, until fewer coefficients are left than the largest count.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86", target_arch = "x86_64"))]
+pub(crate) struct Bins {
+    bins: [[u8; 16]; DSP_SCAN.len()],
+    len: usize,
+}
+
+#[cfg(any(target_arch = "aarch64", target_arch = "x86", target_arch = "x86_64"))]
+impl Bins {
+    /// What the bytes after the blocks are, which is no bin.
+    const NONE: u8 = 0xff;
+
+    #[inline(always)]
+    pub(crate) fn new() -> Self {
+        Bins {
+            bins: [[Self::NONE; 16]; DSP_SCAN.len()],
+            len: 0,
+        }
+    }
+
+    /// The memory for the bins of the next block.
+    #[inline(always)]
+    pub(crate) fn next(&mut self) -> &mut [u8; 16] {
+        let bins = &mut self.bins[self.len];
+        self.len += 1;
+        bins
+    }
+
+    /// The bins of all blocks.
+    #[inline(always)]
+    pub(crate) fn blocks(&self) -> &[[u8; 16]] {
+        &self.bins[..self.len]
+    }
+
+    /// The same, `N` blocks at a time. There may be some without bins at the end.
+    #[inline(always)]
+    pub(crate) fn groups<const N: usize>(&self) -> &[[[u8; 16]; N]] {
+        const { assert!(DSP_SCAN.len().is_multiple_of(N)) };
+        &self.bins.as_chunks().0[..self.len.div_ceil(N)]
+    }
+
+    /// Finds the largest count with `count`, which counts a bin.
+    #[inline(always)]
+    pub(crate) fn histogram(&self, last_bin: u8, count: impl Fn(u8) -> i32) -> Vp8Histogram {
+        if self.len == 0 {
+            return set_histogram_data(&[0; MAX_COEFF_THRESH + 1]);
+        }
+        let mut max_value = 0;
+        let mut left = 16 * self.len as i32;
+        for bin in 0..=last_bin {
+            let value = count(bin);
+            max_value = max_value.max(value);
+            left -= value;
+            if left <= max_value {
+                break;
+            }
+        }
+        Vp8Histogram {
+            max_value,
+            last_non_zero: last_bin.into(),
+        }
+    }
+}
+
 /// Summarises the distribution of the coefficients.
 pub(crate) fn set_histogram_data(distribution: &[i32; MAX_COEFF_THRESH + 1]) -> Vp8Histogram {
     let mut max_value = 0;
