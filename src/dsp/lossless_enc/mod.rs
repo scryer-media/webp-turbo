@@ -22,6 +22,8 @@ use super::cpu::{self, CpuFeatures};
 mod avx2;
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 mod avx2_more;
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+mod avx512;
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 mod neon;
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
@@ -166,6 +168,10 @@ impl LosslessEncDsp {
                     avx2::init(&mut dsp);
                     avx2_more::init(&mut dsp);
                 }
+            }
+            if features.avx512 {
+                // SAFETY: the CPU has AVX-512 F, BW, DQ and VL.
+                unsafe { avx512::init(&mut dsp) }
             }
         }
         #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
