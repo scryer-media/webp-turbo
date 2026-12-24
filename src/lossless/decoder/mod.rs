@@ -12,7 +12,7 @@
 // as long as the longest copy distance instead of a whole image; the loop over
 // them is split into runs of literals and what ends them; all but the end of the
 // data is read with a `Lookahead`, a tile's row at a time, where a table gives
-// green and red together.
+// green and red together; pixels wait for the colour cache only after a copy.
 
 //! Decoding of lossless WebP images
 //!
@@ -23,6 +23,8 @@ mod color_cache;
 mod huffman;
 #[cfg(test)]
 mod tests;
+
+use std::hint::select_unpredictable;
 
 use super::{CODE_LENGTH_CODE_ORDER, CODE_LENGTH_CODES};
 use crate::decoder::DecodingError;
@@ -740,15 +742,15 @@ fn get_copy_distance_ahead(distance_symbol: usize, ahead: &mut Lookahead<'_>) ->
 /// `PlaneCodeToDistance`. `plane_code` is 1 or more.
 #[inline(always)]
 fn plane_code_to_distance(xsize: usize, plane_code: usize) -> usize {
-    match CODE_TO_PLANE.get(plane_code - 1) {
-        None => plane_code - CODE_TO_PLANE.len(),
-        Some(&dist_code) => {
-            let yoffset = usize::from(dist_code >> 4);
-            let xoffset = usize::from(dist_code & 0xf);
-            // Below 1 only in very narrow images.
-            (yoffset * xsize + 8).saturating_sub(xoffset).max(1)
-        }
-    }
+    // Without a branch, which would be hard to predict.
+    let near = plane_code <= CODE_TO_PLANE.len();
+    let dist_code = CODE_TO_PLANE[(plane_code - 1).min(CODE_TO_PLANE.len() - 1)];
+    let yoffset = usize::from(dist_code >> 4);
+    let xoffset = usize::from(dist_code & 0xf);
+    // Below 1 only in very narrow images.
+    let near_dist = (yoffset * xsize + 8).saturating_sub(xoffset).max(1);
+    let far_dist = plane_code.wrapping_sub(CODE_TO_PLANE.len());
+    select_unpredictable(near, near_dist, far_dist)
 }
 
 /// Copies `length` elements to `pos` from `dist` before it, repeating the
@@ -934,8 +936,9 @@ struct Run<'a, P> {
     run_end: usize,
     end: usize,
     width: usize,
-    /// Has all pixels before `pos`.
     color_cache: Option<&'a mut ColorCache>,
+    /// Pixels from here on are not in the colour cache yet.
+    last_cached: &'a mut usize,
 }
 
 /// How to read the literals of a group.
@@ -974,9 +977,9 @@ impl<P: Pixel> Run<'_, P> {
     /// Out of line, so that each kind of literal gets a loop with the registers
     /// to itself.
     #[inline(never)]
-    fn decode_with(
+    fn decode_with<C: Cache<P>>(
         self,
-        cache: &mut impl Cache<P>,
+        cache: &mut C,
         group: &HTreeGroup,
         tables: &HuffmanTables,
         ahead: &mut Lookahead<'_>,
@@ -988,35 +991,67 @@ impl<P: Pixel> Run<'_, P> {
             run_end,
             end,
             width,
+            last_cached,
             ..
         } = self;
         let distances = tables
             .root(group.htrees[DIST])
             .ok_or(DecodingError::HuffmanError)?;
         while pos < run_end {
-            let mut length_symbol = None;
+            let mut other = None;
             let mut num_pixels = 0;
+            // Whether the cache has all pixels so far.
+            let is_cached = !C::KEEPS_COLORS || *last_cached == pos;
             for pixel in &mut data[pos..run_end] {
                 if !ahead.can_refill() {
+                    if C::KEEPS_COLORS && is_cached {
+                        *last_cached += num_pixels;
+                    }
                     return Ok(pos + num_pixels);
                 }
                 *pixel = match literals.read(ahead) {
-                    Ok(value) => value,
-                    Err(code) if code < LEN_CODE_LIMIT => {
-                        length_symbol = Some(code - NUM_LITERAL_CODES);
+                    Ok(value) => {
+                        if is_cached {
+                            cache.insert(value);
+                        }
+                        value
+                    }
+                    Err(code) if is_cached && code >= LEN_CODE_LIMIT => {
+                        // Not `ok_or`: dropping its error for every colour is
+                        // slow.
+                        let Some(value) = cache.get(code - LEN_CODE_LIMIT) else {
+                            return Err(DecodingError::BitStreamError);
+                        };
+                        cache.insert(value);
+                        value
+                    }
+                    Err(code) => {
+                        other = Some(code);
                         break;
                     }
-                    Err(code) => cache
-                        .get(code - LEN_CODE_LIMIT)
-                        .ok_or(DecodingError::BitStreamError)?,
                 };
-                cache.insert(*pixel);
                 num_pixels += 1;
             }
             pos += num_pixels;
-            let Some(length_symbol) = length_symbol else {
+            if C::KEEPS_COLORS && is_cached {
+                *last_cached = pos;
+            }
+            let Some(code) = other else {
                 break;
             };
+            if code >= LEN_CODE_LIMIT {
+                // The first cached colour after a copy.
+                cache.insert_all(&data[*last_cached..pos]);
+                let Some(value) = cache.get(code - LEN_CODE_LIMIT) else {
+                    return Err(DecodingError::BitStreamError);
+                };
+                cache.insert(value);
+                data[pos] = value;
+                pos += 1;
+                *last_cached = pos;
+                continue;
+            }
+            let length_symbol = code - NUM_LITERAL_CODES;
 
             // A copy of earlier pixels. The length takes at most 10 bits and
             // the distance's symbol 15, after 15 for green.
@@ -1030,7 +1065,6 @@ impl<P: Pixel> Run<'_, P> {
                 return Err(DecodingError::BitStreamError);
             }
             copy_block(data, pos, dist, length);
-            cache.insert_all(&data[pos..pos + length]);
             pos += length;
         }
         Ok(pos)
@@ -1273,6 +1307,9 @@ fn decode_image_data<P: Pixel>(
     let mut end = num_pixels;
     // Where the rows not processed yet start.
     let mut unprocessed = 0;
+    // Pixels from here on are not in the colour cache yet. After a copy they
+    // are put there when it is read, as in libwebp, which may be never.
+    let mut last_cached = 0;
     // A copy, so that it can stay in registers.
     let mut reader = *br;
 
@@ -1298,6 +1335,7 @@ fn decode_image_data<P: Pixel>(
                 end,
                 width,
                 color_cache: color_cache.as_mut(),
+                last_cached: &mut last_cached,
             };
             pos = P::decode_ahead(run, htree_group, tables, &mut ahead)?;
             ahead.finish(&mut reader);
@@ -1307,11 +1345,7 @@ fn decode_image_data<P: Pixel>(
             // a literal.
             let out = &mut data[pos..run_end];
             let (num_literals, code) = P::read_literals(htree_group, tables, &mut reader, out);
-            if let Some(color_cache) = &mut color_cache {
-                P::insert_all(color_cache, &data[pos..pos + num_literals]);
-            }
             pos += num_literals;
-            let new = pos;
             if let Some(code) = code {
                 if code < LEN_CODE_LIMIT {
                     // A copy of earlier pixels.
@@ -1326,14 +1360,15 @@ fn decode_image_data<P: Pixel>(
                     copy_block(data, pos, dist, length);
                     pos += length;
                 } else {
+                    if let Some(color_cache) = &mut color_cache {
+                        P::insert_all(color_cache, &data[last_cached..pos]);
+                        last_cached = pos;
+                    }
                     data[pos] = color_cache
                         .as_ref()
                         .and_then(|cache| P::lookup(cache, code - LEN_CODE_LIMIT))
                         .ok_or(DecodingError::BitStreamError)?;
                     pos += 1;
-                }
-                if let Some(color_cache) = &mut color_cache {
-                    P::insert_all(color_cache, &data[new..pos]);
                 }
             }
             if reader.is_end_of_stream() && (pos < end || !P::MAY_END_LATE) {
@@ -1352,11 +1387,15 @@ fn decode_image_data<P: Pixel>(
 
         // Make room for a row of literals and a copy.
         if end > data.len() && data.len() - pos < width + MAX_LENGTH {
+            if let Some(color_cache) = &mut color_cache {
+                P::insert_all(color_cache, &data[last_cached..pos]);
+            }
             let start = pos - MAX_DISTANCE;
             data.copy_within(start..pos, 0);
             pos -= start;
             end -= start;
             unprocessed -= start;
+            last_cached = pos;
         }
     }
 

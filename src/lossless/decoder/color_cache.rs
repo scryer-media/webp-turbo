@@ -42,6 +42,9 @@ impl ColorCache {
 /// What the loop over the pixels does with the cache of an image, or without
 /// one.
 pub(super) trait Cache<P: Copy> {
+    /// Whether there is a cache to keep up to date.
+    const KEEPS_COLORS: bool;
+
     /// The colour for a key, which is below the cache's size.
     fn get(&self, key: usize) -> Option<P>;
 
@@ -56,6 +59,8 @@ pub(super) trait Cache<P: Copy> {
 }
 
 impl Cache<u32> for ColorCache {
+    const KEEPS_COLORS: bool = true;
+
     #[inline(always)]
     fn get(&self, key: usize) -> Option<u32> {
         Some(self.colors[key & (MAX_SIZE - 1)])
@@ -73,6 +78,8 @@ impl Cache<u32> for ColorCache {
 pub(super) struct NoCache;
 
 impl<P: Copy> Cache<P> for NoCache {
+    const KEEPS_COLORS: bool = false;
+
     #[inline(always)]
     fn get(&self, _: usize) -> Option<P> {
         None

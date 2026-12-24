@@ -508,6 +508,83 @@ fn a_code_has_no_symbols_past_the_colour_cache() {
     }
 }
 
+/// Colours of the cache between literals and copies, some of them from before
+/// anything was put there.
+#[test]
+fn cached_colours_and_copies_are_read_like_libwebp() {
+    const WIDTH: usize = 20;
+    const HEIGHT: usize = 300;
+    let mut rng = 0x4d59_5df4;
+    for cache_bits in [1, 2, 3, 4, 7, 10] {
+        // 16 green symbols of 4 bits: colours of the cache, copies of 1, 2, 4
+        // or 33 to 48 pixels, and literals.
+        let cached = 8.min(1 << cache_bits);
+        let step = ((1 << cache_bits) / cached).min(90);
+        let mut symbols: Vec<usize> = (0..12 - cached).map(|i| 7 * i).collect();
+        let num_literals = symbols.len();
+        symbols.extend([0, 1, 3, 10].map(|i| NUM_LITERAL_CODES + i));
+        symbols.extend((0..cached).map(|i| LEN_CODE_LIMIT + i * step));
+        let lengths = |symbols: &[usize], len: u32| {
+            let mut lengths = vec![0; symbols[symbols.len() - 1] + 1];
+            for &symbol in symbols {
+                lengths[symbol] = len;
+            }
+            lengths
+        };
+        // How many of 16 pixels are copies.
+        for copies in [0, 1, 4, 12] {
+            let mut w = BitWriter::header(WIDTH as u32, HEIGHT as u32);
+            w.put(0, 1).put(1, 1).put(cache_bits, 4).put(0, 1);
+            w.put_code(&lengths(&symbols, 4))
+                .put_simple_code(&[1, 2])
+                .put_simple_code(&[3])
+                .put_simple_code(&[255])
+                // The pixel above, the one before, the one above that, and 9 to
+                // 72 pixels back.
+                .put_code(&lengths(&[0, 1, 2, 14], 2));
+            let start = w.bytes().len();
+            let mut pos = 0;
+            while pos < WIDTH * HEIGHT {
+                let random = xorshift(&mut rng) as usize >> 4;
+                let left = WIDTH * HEIGHT - pos;
+                let mut i = random % 12;
+                if i >= num_literals {
+                    i += 4;
+                }
+                if pos >= 80 && left >= 48 && random >> 8 & 15 < copies {
+                    i = num_literals + (random >> 12 & 3);
+                }
+                w.put((i as u32).reverse_bits() >> 28, 4);
+                if i < num_literals {
+                    w.put(random as u32 >> 14 & 1, 1);
+                    pos += 1;
+                } else if i < num_literals + 4 {
+                    let extra = random >> 14 & 15;
+                    if i == num_literals + 3 {
+                        w.put(extra as u32, 4);
+                    }
+                    pos += [1, 2, 4, 33 + extra][i - num_literals];
+                    let distance = random as u32 >> 18 & 3;
+                    w.put(distance.reverse_bits() >> 30, 2);
+                    if distance == 3 {
+                        w.put(random as u32 >> 20 & 63, 6);
+                    }
+                } else {
+                    pos += 1;
+                }
+            }
+            let bytes = w.bytes();
+            let what = format!("{cache_bits} bits, {copies} copies");
+            let (width, height) = (WIDTH as u32, HEIGHT as u32);
+            assert!(check(&bytes, width, height, &what), "{what}");
+            for len in [start + 1, (start + bytes.len()) / 2, bytes.len() - 3] {
+                let what = format!("{what}, {len} bytes");
+                assert!(!check(&bytes[..len], width, height, &what), "{what}");
+            }
+        }
+    }
+}
+
 #[test]
 fn codes_that_are_not_complete_are_refused() {
     for (lengths, valid) in [
