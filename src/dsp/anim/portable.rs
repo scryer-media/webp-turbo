@@ -15,11 +15,16 @@ pub(super) static KERNELS: AnimKernels = AnimKernels {
 fn blend_over_opaque<const N: usize>(frame: &[[u8; 4]; N], canvas: &mut [[u8; 4]; N]) {
     for (input, output) in frame.iter().zip(canvas) {
         let alpha = u16::from(input[3]);
+        // The scale for a sum of 255 is rounded down, which turns the exact
+        // quotients into the next lower ones. An opaque or a transparent pixel
+        // is taken whole.
+        let less = u16::from(alpha != 0 && alpha != 255);
         for channel in 0..3 {
             let sum =
-                u16::from(input[channel]) * alpha + u16::from(output[channel]) * (255 - alpha) + 1;
+                u16::from(input[channel]) * alpha + u16::from(output[channel]) * (255 - alpha);
+            let sum = sum.saturating_sub(less);
             // Division by 255, rounding down.
-            output[channel] = ((sum + (sum >> 8)) >> 8) as u8;
+            output[channel] = ((sum + 1 + (sum >> 8)) >> 8) as u8;
         }
         output[3] = 255;
     }

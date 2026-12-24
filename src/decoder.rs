@@ -265,6 +265,8 @@ struct AnimationState {
     next_frame: u32,
     next_frame_start: u64,
     dispose_next_frame: bool,
+    /// Whether the previous frame owed nothing to those before it.
+    previous_frame_was_key: bool,
     previous_frame_width: u32,
     previous_frame_height: u32,
     previous_frame_x_offset: u32,
@@ -277,6 +279,7 @@ impl Default for AnimationState {
             next_frame: 0,
             next_frame_start: 0,
             dispose_next_frame: true,
+            previous_frame_was_key: false,
             previous_frame_width: 0,
             previous_frame_height: 0,
             previous_frame_x_offset: 0,
@@ -820,7 +823,7 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
                 let frame = &mut buf[..frame_len];
                 decode_pixels_into(data, frame_width, frame_height, format, method, frame)
             })
-            .map(|()| false),
+            .map(|()| (false, false)),
             WebPRiffChunk::VP8L => with_data(r, chunk_size, |data| {
                 let frame = match &mut separate {
                     Some(frame) => {
@@ -829,9 +832,11 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
                     }
                     None => &mut buf[..frame_len],
                 };
-                LosslessDecoder::new(data).decode_frame(frame_width, frame_height, false, frame)
-            })
-            .map(|()| true),
+                LosslessDecoder::new(data).decode_frame(frame_width, frame_height, false, frame)?;
+                // The bit of the header that says whether alpha is used. It
+                // does not change the pixels.
+                Ok((true, data.get(4).is_some_and(|bits| bits & 0x10 != 0)))
+            }),
             WebPRiffChunk::ALPH => {
                 let sizes = (chunk_size, chunk_size_rounded);
                 read_frame_with_alpha(r, sizes, anmf_size, |data, part| {
@@ -853,12 +858,13 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
                         }
                     }
                 })
-                .map(|()| true)
+                .map(|()| (true, true))
             }
             _ => return Err(DecodingError::ChunkHeaderInvalid(chunk.to_fourcc())),
         };
-        let frame_has_alpha = match decoded {
-            Ok(frame_has_alpha) => frame_has_alpha,
+        // Whether there can be alpha in the pixels, and whether the file says so.
+        let (frame_has_alpha, alpha_is_used) = match decoded {
+            Ok(alpha) => alpha,
             Err(error) => {
                 // In place of the part of the frame that was decoded.
                 match &self.animation.canvas {
@@ -869,20 +875,32 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
             }
         };
 
+        // `IsKeyFrame`: whether all of the canvas that the frame does not cover
+        // is empty.
+        let animation = &self.animation;
+        let canvas_size = (self.width, self.height);
+        let is_full = (frame_width, frame_height) == canvas_size;
+        let previous_size = (
+            animation.previous_frame_width,
+            animation.previous_frame_height,
+        );
+        let is_key = animation.next_frame == 0
+            || (is_full && !(alpha_is_used && use_alpha_blending))
+            || (animation.dispose_next_frame
+                && (previous_size == canvas_size || animation.previous_frame_was_key));
+
+        // A frame is not blended with an empty canvas. Its transparent pixels
+        // keep their colors then. A canvas with a background color is not empty.
+        let background_color = info.background_color.unwrap_or([0; 4]);
+        let on_empty_canvas = is_key && background_color == [0; 4];
+        let blend = frame_has_alpha && use_alpha_blending && !on_empty_canvas;
         // A frame that replaces the canvas is what comes out.
-        let blend = frame_has_alpha && use_alpha_blending;
-        let is_canvas = (frame_width, frame_height) == (self.width, self.height)
-            && !blend
-            && frame_bytes_per_pixel == bytes_per_pixel;
+        let is_canvas = is_full && !blend && frame_bytes_per_pixel == bytes_per_pixel;
 
         if more_follow || !is_canvas {
             // The previous frame's disposal clears its area, whatever this frame holds.
             // The canvas is always RGBA, so transparent black is used without a background color.
-            let clear_color = if self.animation.dispose_next_frame {
-                Some(info.background_color.unwrap_or([0, 0, 0, 0]))
-            } else {
-                None
-            };
+            let clear_color = (self.animation.dispose_next_frame).then_some(background_color);
 
             // fill starting canvas with clear color
             let canvas = self.animation.canvas.get_or_insert_with(|| {
@@ -924,6 +942,7 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
         self.animation.previous_frame_y_offset = frame_y;
 
         self.animation.dispose_next_frame = dispose;
+        self.animation.previous_frame_was_key = is_key;
         self.animation.next_frame_start += anmf_size + 8;
         self.animation.next_frame += 1;
 

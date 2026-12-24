@@ -1,93 +1,58 @@
-//! Optimized alpha blending routines based on libwebp
-//!
-//! <https://github.com/webmproject/libwebp/blob/e4f7a9f0c7c9fbfae1568bc7fa5c94b989b50872/src/demux/anim_decode.c#L215-L267>
+// Ported from libwebp 1.6.0 (4fa2191): src/demux/anim_decode.c
+//
+// Copyright 2015 Google Inc. All Rights Reserved.
+// SPDX-License-Identifier: BSD-3-Clause
+// The licence is in LICENSE-BSD-3-Clause and the patent grant in PATENTS, at
+// the root of this crate.
+//
+// Changes from the original: translated to Rust; the division that gives the
+// scale is looked up in a table; opaque pixels are handled here and not by the
+// caller.
 
-const fn channel_shift(i: u32) -> u32 {
-    i * 8
-}
+//! Blending of single pixels, as `WebPAnimDecoder` does it.
 
-/// Blend a single channel of `src` over `dst`, given their alpha channel values.
-/// `src` and `dst` are assumed to be NOT pre-multiplied by alpha.
-fn blend_channel_nonpremult(
-    src: u32,
-    src_a: u8,
-    dst: u32,
-    dst_a: u8,
-    scale: u32,
-    shift: u32,
-) -> u8 {
-    let src_channel = ((src >> shift) & 0xff) as u8;
-    let dst_channel = ((dst >> shift) & 0xff) as u8;
-    let blend_unscaled =
-        (u32::from(src_channel) * u32::from(src_a)) + (u32::from(dst_channel) * u32::from(dst_a));
+/// `BlendChannelNonPremult`: blends a single channel of `src` over `dst`, given
+/// their alpha channel values. Neither is premultiplied by alpha.
+fn blend_channel_nonpremult(src: u8, src_a: u8, dst: u8, dst_a: u8, scale: u32) -> u8 {
+    let blend_unscaled = u32::from(src) * u32::from(src_a) + u32::from(dst) * u32::from(dst_a);
     debug_assert!(blend_unscaled.checked_mul(scale).is_some());
-    ((blend_unscaled * scale) >> channel_shift(3)) as u8
+    ((blend_unscaled * scale) >> 24) as u8
 }
 
-/// Blend `src` over `dst` assuming they are NOT pre-multiplied by alpha.
-fn blend_pixel_nonpremult(src: u32, dst: u32) -> u32 {
-    let src_a = ((src >> channel_shift(3)) & 0xff) as u8;
-
+/// `BlendPixelNonPremult`, and the test for opaque pixels that
+/// `BlendPixelRowNonPremult` makes before it: blends one RGBA pixel over
+/// another.
+pub(crate) fn do_alpha_blending(src: [u8; 4], dst: [u8; 4]) -> [u8; 4] {
+    let src_a = src[3];
     if src_a == 255 {
-        src
-    } else if src_a == 0 {
-        dst
-    } else {
-        let dst_a = ((dst >> channel_shift(3)) & 0xff) as u8;
-        // Approximate integer arithmetic for: dst_factor_a = (dst_a * (255 - src_a)) / 255
-        // libwebp used the following formula here:
-        //let dst_factor_a = (dst_a as u32 * (256 - src_a as u32)) >> 8;
-        // however, we've found that we can use a more precise approximation without losing performance:
-        let dst_factor_a = div_by_255(u32::from(dst_a) * (255 - u32::from(src_a)));
-        let blend_a = u32::from(src_a) + dst_factor_a;
-        let scale = SCALES[blend_a as usize];
-
-        let blend_r =
-            blend_channel_nonpremult(src, src_a, dst, dst_factor_a as u8, scale, channel_shift(0));
-        let blend_g =
-            blend_channel_nonpremult(src, src_a, dst, dst_factor_a as u8, scale, channel_shift(1));
-        let blend_b =
-            blend_channel_nonpremult(src, src_a, dst, dst_factor_a as u8, scale, channel_shift(2));
-        debug_assert!(u32::from(src_a) + dst_factor_a < 256);
-
-        (u32::from(blend_r) << channel_shift(0))
-            | (u32::from(blend_g) << channel_shift(1))
-            | (u32::from(blend_b) << channel_shift(2))
-            | (blend_a << channel_shift(3))
+        return src;
     }
-}
-
-/// Blends one RGBA pixel over another.
-pub(crate) fn do_alpha_blending(buffer: [u8; 4], canvas: [u8; 4]) -> [u8; 4] {
-    // The original C code contained different shift functions for different endianness,
-    // but they didn't work when ported to Rust directly (and probably didn't work in C either).
-    // So instead we reverse the order of bytes on big-endian here, at the interface.
-    // `from_le_bytes` is a no-op on little endian (most systems) and a cheap shuffle on big endian.
-    blend_pixel_nonpremult(u32::from_le_bytes(buffer), u32::from_le_bytes(canvas)).to_le_bytes()
+    if src_a == 0 {
+        return dst;
+    }
+    // An approximation of dst_a * (255 - src_a) / 255.
+    let dst_factor_a = ((u32::from(dst[3]) * (256 - u32::from(src_a))) >> 8) as u8;
+    // At most 255, since the factor is at most 255 - src_a.
+    let blend_a = src_a + dst_factor_a;
+    let scale = SCALES[usize::from(blend_a)];
+    let blend = |i: usize| blend_channel_nonpremult(src[i], src_a, dst[i], dst_factor_a, scale);
+    [blend(0), blend(1), blend(2), blend_a]
 }
 
 /// What brings a sum of channels weighted by alpha back to 8 bits, times 2^24,
 /// for each sum of the weights but 0, which does not come up.
+///
+/// It is rounded down, so that a sum which is a multiple of the weights gives
+/// one less than the quotient, unless the weights are a power of two.
 const SCALES: [u32; 256] = {
     let mut scales = [0; 256];
     let mut alpha = 1;
     while alpha < 256 {
-        scales[alpha] = (1 << 24) / alpha as u32 + 1;
+        scales[alpha] = (1 << 24) / alpha as u32;
         alpha += 1;
     }
     scales
 };
-
-/// Divides by 255, rounding to nearest (as opposed to down, like regular integer division does).
-/// TODO: cannot output 256, so the output is effecitively u8. Plumb that through the code.
-//
-// Sources:
-// https://arxiv.org/pdf/2202.02864
-// https://github.com/image-rs/image-webp/issues/119#issuecomment-2544007820
-#[inline]
-const fn div_by_255(v: u32) -> u32 {
-    (((v + 0x80) >> 8) + v + 0x80) >> 8
-}
 
 #[cfg(test)]
 mod tests {
@@ -130,10 +95,11 @@ mod tests {
                     for a2 in 11..u8::MAX {
                         let opt = do_alpha_blending([r1, 0, 0, a1], [r2, 0, 0, a2]);
                         let slow = do_alpha_blending_reference([r1, 0, 0, a1], [r2, 0, 0, a2]);
-                        // libwebp doesn't do exact blending and so we don't either
+                        // The weight of the canvas and the scale are both rounded down, as in
+                        // libwebp, which is coarse where the alphas are low.
                         for (o, s) in opt.iter().zip(slow.iter()) {
                             assert!(
-                                o.abs_diff(*s) <= 3,
+                                o.abs_diff(*s) <= 6,
                                 "Mismatch in results! opt: {opt:?}, slow: {slow:?}, blended values: [{r1}, 0, 0, {a1}], [{r2}, 0, 0, {a2}]"
                             );
                         }

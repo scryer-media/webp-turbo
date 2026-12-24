@@ -32,6 +32,9 @@ pub(crate) struct WebPExtendedInfo {
 ///
 /// Starts by filling the rectangle occupied by the previous frame with the background
 /// color, if provided. Then copies or blends the frame onto the canvas.
+///
+/// As in libwebp, nothing is blended with what was cleared to transparent
+/// black: the pixels of the frame are taken as they are there.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn composite_frame(
     canvas: &mut [u8],
@@ -84,16 +87,31 @@ pub(crate) fn composite_frame(
     let height = frame_height.min(canvas_height.saturating_sub(frame_offset_y)) as usize;
 
     if frame_has_alpha && frame_use_alpha_blending {
+        // The columns of the frame that were cleared, in the rows that were.
+        // `FindBlendRangeAtRow` gives the others.
+        let column = |x: u32| (x.saturating_sub(frame_offset_x) as usize).min(width);
+        let cleared_columns = column(previous_frame_offset_x)
+            ..column(previous_frame_offset_x.saturating_add(previous_frame_width));
+        let cleared_rows = if clear_color == Some([0; 4]) {
+            previous_frame_offset_y..previous_frame_offset_y.saturating_add(previous_frame_height)
+        } else {
+            0..0
+        };
         for y in 0..height {
             let frame_index = (y * frame_width as usize) * 4;
-            let canvas_index = (frame_offset_x as usize
-                + (y + frame_offset_y as usize) * canvas_width as usize)
-                * 4;
+            let canvas_y = y + frame_offset_y as usize;
+            let canvas_index = (frame_offset_x as usize + canvas_y * canvas_width as usize) * 4;
+            let frame = &frame[frame_index..][..width * 4];
+            let canvas = &mut canvas[canvas_index..][..width * 4];
 
-            (kernels.blend_row)(
-                &frame[frame_index..][..width * 4],
-                &mut canvas[canvas_index..][..width * 4],
-            );
+            if cleared_rows.contains(&(canvas_y as u32)) {
+                let (start, end) = (cleared_columns.start * 4, cleared_columns.end * 4);
+                (kernels.blend_row)(&frame[..start], &mut canvas[..start]);
+                canvas[start..end].copy_from_slice(&frame[start..end]);
+                (kernels.blend_row)(&frame[end..], &mut canvas[end..]);
+            } else {
+                (kernels.blend_row)(frame, canvas);
+            }
         }
     } else if frame_has_alpha {
         for y in 0..height {
