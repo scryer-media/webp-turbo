@@ -25,14 +25,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "webp-turbo"
-version = "0.2.0"
-dependencies = [
- "byteorder-lite",
- "quick-error",
-]
-
-[[package]]
 name = "jobserver"
 version = "0.1.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -74,6 +66,14 @@ checksum = "a993555f31e5a609f617c12db6250dedcac1b0a85076912c436e6fc9b2c8e6a3"
 name = "webp-fuzz"
 version = "0.0.0"
 dependencies = [
- "webp-turbo",
  "libfuzzer-sys",
+ "webp-turbo",
+]
+
+[[package]]
+name = "webp-turbo"
+version = "0.3.0"
+dependencies = [
+ "byteorder-lite",
+ "quick-error",
 ]
