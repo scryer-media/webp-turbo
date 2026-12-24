@@ -68,12 +68,13 @@ const APPROX_LOG_MAX: u32 = 4096;
 pub(super) const LOG_2_RECIPROCAL_FIXED: u64 = 12_102_203;
 const LOG_2_RECIPROCAL_FIXED_DOUBLE: f64 = 12_102_203.161_561_486;
 
-/// `a * b + 0.5`, rounded once or twice as the C compiler for this target
-/// does: C permits fusing the two operations, and compilers do where the
-/// baseline CPU has the instruction.
+/// `a * b + 0.5`, rounded once or twice as in an optimised build of libwebp for
+/// this target. C permits fusing the two operations, and GCC (from `-O2`) and
+/// Clang do where the baseline CPU has the instruction. MSVC does not unless
+/// asked to with `/fp:contract` or `/fp:fast`.
 #[inline]
 fn mul_add_half(a: f64, b: f64) -> f64 {
-    if cfg!(target_arch = "aarch64") {
+    if cfg!(all(target_arch = "aarch64", not(target_env = "msvc"))) {
         a.mul_add(b, 0.5)
     } else {
         a * b + 0.5
