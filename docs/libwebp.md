@@ -66,14 +66,14 @@ Decoding:
   passes over the rows above, the last of which the first row of the part is
   predicted from. This crate gives the alpha of the whole image. The test that
   shows it is `every_part_matches_libwebp`.
-- `WebPDecoder::set_background_color` puts a colour under an animation. Without
+- `Animation::with_background` puts a colour under an animation. Without
   it the canvas starts out transparent, as in libwebp.
 
 Encoding:
 
-- `EncoderConfig` refuses a `quality` that is not a number. libwebp's check lets
-  it through.
-- `show_compressed` and `image_hint` are accepted and do not change the file.
+- A `quality` that is not a number is an error. libwebp's check lets it through.
+- libwebp's `show_compressed` and `image_hint` have no counterpart: they do not
+  change the file.
 - A file too large for the container's 32-bit sizes is an error, where libwebp
   has an assertion.
 

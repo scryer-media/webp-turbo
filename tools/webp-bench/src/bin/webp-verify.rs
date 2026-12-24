@@ -20,14 +20,13 @@
 //! or nothing does. Both animation encoders get the same pictures, times and
 //! settings.
 //!
-//! `decode` compares every way out of the decoder: `read_image` to RGB and
-//! RGBA with both upsampling methods, `Vp8Decoder::decode_frame`, and for an
-//! animation `read_image` and `read_frame`. With `--generated` it also decodes
+//! `decode` compares every way out of the decoder: `to_pixels` to RGB and RGBA
+//! with both ways of upsampling, and for an animation `to_pixels` and
+//! `next_frame`. With `--generated` it also decodes
 //! what this crate encodes for the cases of `encode`.
 
 use std::collections::BTreeMap;
 use std::f64::consts::PI;
-use std::io::{BufReader, Cursor};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -36,12 +35,8 @@ use std::time::{Duration, Instant};
 use std::{env, fs, io};
 
 use libwebp_oracle::{Source, lossy_dec, mux as oracle, sys};
-use webp_turbo::mux::{AnimEncoder, AnimEncoderOptions, AnimParams};
-use webp_turbo::vp8::Vp8Decoder;
-use webp_turbo::{
-    AlphaFiltering, ColorType, EncoderConfig, FilterType, ImageHint, Preset, UpsamplingMethod,
-    WebPDecodeOptions, WebPDecoder, WebPEncoder,
-};
+use webp_bench::{AnimConfig, Config, FilterType, pixels};
+use webp_turbo::{AlphaFilter, AnimationEncoder, Compression, DecodeOptions, Rgba, Upsampling};
 
 const USAGE: &str = "\
 webp-verify encode [options] <files or directories>
@@ -155,13 +150,10 @@ impl Image {
         self.channels.is_multiple_of(2)
     }
 
-    fn color(&self) -> ColorType {
-        match self.channels {
-            1 => ColorType::L8,
-            2 => ColorType::La8,
-            3 => ColorType::Rgb8,
-            _ => ColorType::Rgba8,
-        }
+    /// The pixels for this crate.
+    fn pixels(&self) -> webp_turbo::Pixels<'_> {
+        let (width, height) = (self.width as u32, self.height as u32);
+        pixels(&self.data, width, height, self.channels)
     }
 
     /// The pixels as libwebp keeps them.
@@ -347,11 +339,10 @@ impl Files {
         let mut sizes = Vec::new();
         for path in paths {
             let error = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
-            let file = fs::File::open(&path).map_err(|e| error(&e))?;
-            let decoder = WebPDecoder::new(BufReader::new(file)).map_err(|e| error(&e))?;
-            if !decoder.is_animated() {
-                let (width, height) = decoder.dimensions();
-                sizes.push((width as usize, height as usize));
+            let file = fs::read(&path).map_err(|e| error(&e))?;
+            let image = webp_bench::read(&file).map_err(|e| error(&e))?;
+            if !image.is_animated() {
+                sizes.push((image.width() as usize, image.height() as usize));
                 stills.push(path);
             }
         }
@@ -419,8 +410,8 @@ impl Files {
 macro_rules! settings {
     ($($field:ident),* $(,)?) => {
         /// The settings that are not the default.
-        fn describe(config: &EncoderConfig) -> String {
-            let default = EncoderConfig::default();
+        fn describe(config: &Config) -> String {
+            let default = Config::default();
             let mut text = Vec::new();
             $(if config.$field != default.$field {
                 text.push(format!("{}={:?}", stringify!($field), config.$field));
@@ -429,8 +420,8 @@ macro_rules! settings {
         }
 
         /// Each sets one setting back to its default.
-        const RESETS: &[fn(&mut EncoderConfig)] = &[
-            $(|config| config.$field = EncoderConfig::default().$field),*
+        const RESETS: &[fn(&mut Config)] = &[
+            $(|config| config.$field = Config::default().$field),*
         ];
     };
 }
@@ -439,7 +430,6 @@ settings!(
     lossless,
     quality,
     method,
-    image_hint,
     target_size,
     target_psnr,
     segments,
@@ -452,7 +442,6 @@ settings!(
     alpha_filtering,
     alpha_quality,
     pass,
-    show_compressed,
     preprocessing,
     partitions,
     partition_limit,
@@ -466,51 +455,8 @@ settings!(
     qmax,
 );
 
-/// The same settings as libwebp's own struct.
-fn to_libwebp(config: &EncoderConfig) -> sys::WebPConfig {
-    let mut c = libwebp_oracle::config();
-    c.lossless = config.lossless.into();
-    c.quality = config.quality;
-    c.method = config.method.into();
-    c.image_hint = match config.image_hint {
-        ImageHint::Picture => sys::WebPImageHint::WEBP_HINT_PICTURE,
-        ImageHint::Photo => sys::WebPImageHint::WEBP_HINT_PHOTO,
-        ImageHint::Graph => sys::WebPImageHint::WEBP_HINT_GRAPH,
-        _ => sys::WebPImageHint::WEBP_HINT_DEFAULT,
-    };
-    c.target_size = i32::try_from(config.target_size).expect("a size that fits a C int");
-    c.target_PSNR = config.target_psnr;
-    c.segments = config.segments.into();
-    c.sns_strength = config.sns_strength.into();
-    c.filter_strength = config.filter_strength.into();
-    c.filter_sharpness = config.filter_sharpness.into();
-    c.filter_type = (config.filter_type == FilterType::Strong).into();
-    c.autofilter = config.autofilter.into();
-    c.alpha_compression = config.alpha_compression.into();
-    c.alpha_filtering = match config.alpha_filtering {
-        AlphaFiltering::None => 0,
-        AlphaFiltering::Best => 2,
-        _ => 1,
-    };
-    c.alpha_quality = config.alpha_quality.into();
-    c.pass = config.pass.into();
-    c.show_compressed = config.show_compressed.into();
-    c.preprocessing = config.preprocessing.into();
-    c.partitions = config.partitions.into();
-    c.partition_limit = config.partition_limit.into();
-    c.emulate_jpeg_size = config.emulate_jpeg_size.into();
-    c.thread_level = config.thread_level.into();
-    c.low_memory = config.low_memory.into();
-    c.near_lossless = config.near_lossless.into();
-    c.exact = config.exact.into();
-    c.use_sharp_yuv = config.use_sharp_yuv.into();
-    c.qmin = config.qmin.into();
-    c.qmax = config.qmax.into();
-    c
-}
-
 /// Roughly how long libwebp takes, in milliseconds per million pixels.
-fn cost(config: &EncoderConfig, has_alpha: bool) -> f64 {
+fn cost(config: &Config, has_alpha: bool) -> f64 {
     let method = usize::from(config.method);
     if config.lossless {
         let effort = match config.quality {
@@ -530,7 +476,7 @@ fn cost(config: &EncoderConfig, has_alpha: bool) -> f64 {
     }
     if has_alpha && config.alpha_compression {
         let tries = match config.alpha_filtering {
-            AlphaFiltering::Best => 4.0,
+            AlphaFilter::Best => 4.0,
             _ => 1.0,
         };
         cost += [50.0, 80.0, 100.0, 150.0, 150.0, 200.0, 300.0][method] * tries;
@@ -553,7 +499,7 @@ struct Case {
     direct: bool,
     /// Bits per pixel to aim for, which makes `target_size`.
     target_bits: f64,
-    config: EncoderConfig,
+    config: Config,
     /// Makes an animation of the image.
     animation: Option<Animation>,
 }
@@ -562,11 +508,7 @@ struct Case {
 const MIN_AREA: f64 = 320.0 * 320.0;
 
 const QUALITIES: [f32; 8] = [0.0, 1.0, 25.0, 50.0, 75.0, 90.0, 99.0, 100.0];
-const FILTERINGS: [AlphaFiltering; 3] = [
-    AlphaFiltering::None,
-    AlphaFiltering::Fast,
-    AlphaFiltering::Best,
-];
+const FILTERINGS: [AlphaFilter; 3] = [AlphaFilter::None, AlphaFilter::Fast, AlphaFilter::Best];
 
 struct Cases<'a> {
     sizes: &'a [(usize, usize)],
@@ -580,7 +522,7 @@ struct Cases<'a> {
 impl Cases<'_> {
     /// A case with the next file, a piece as large as its cost allows, and
     /// changes to be made to it.
-    fn add(&mut self, family: &'static str, config: EncoderConfig, change: impl FnOnce(&mut Case)) {
+    fn add(&mut self, family: &'static str, config: Config, change: impl FnOnce(&mut Case)) {
         let mut case = Case {
             id: self.list.len(),
             family,
@@ -631,36 +573,36 @@ impl Cases<'_> {
     fn whole_images(&mut self) {
         for file in 0..self.sizes.len() {
             let whole = |case: &mut Case| (case.file, case.region) = (file, Region::Full);
-            self.add("whole-lossy", EncoderConfig::default(), |case| {
+            self.add("whole-lossy", Config::default(), |case| {
                 whole(case);
                 case.direct = true;
             });
-            let config = EncoderConfig {
+            let config = Config {
                 method: (file % 3) as u8,
                 quality: QUALITIES[file / 3 % QUALITIES.len()],
-                ..EncoderConfig::default()
+                ..Config::default()
             };
             self.add("whole-lossy-fast", config, whole);
             if file.is_multiple_of(4) {
-                let config = EncoderConfig {
+                let config = Config {
                     method: [3, 5, 6][file / 4 % 3],
                     quality: [90.0, 40.0, 75.0, 60.0][file / 4 % 4],
-                    ..EncoderConfig::default()
+                    ..Config::default()
                 };
                 self.add("whole-lossy-slow", config, whole);
-                let config = EncoderConfig {
+                let config = Config {
                     alpha_quality: [100, 50][file / 4 % 2],
-                    ..EncoderConfig::default()
+                    ..Config::default()
                 };
                 self.add("whole-alpha", config, |case| {
                     whole(case);
                     case.alpha = ALPHAS[file / 4 % ALPHAS.len()];
                 });
-                let config = EncoderConfig {
+                let config = Config {
                     lossless: true,
                     method: (file / 4 % 5) as u8,
                     quality: [75.0, 25.0, 0.0][file / 4 % 3],
-                    ..EncoderConfig::default()
+                    ..Config::default()
                 };
                 self.add("whole-lossless", config, whole);
             }
@@ -671,21 +613,25 @@ impl Cases<'_> {
     fn lossy_grid(&mut self) {
         for quality in QUALITIES {
             for method in 0..=6 {
-                let config = EncoderConfig {
+                let config = Config {
                     quality,
                     method,
-                    ..EncoderConfig::default()
+                    ..Config::default()
                 };
                 self.add("lossy-grid", config, |_| ());
             }
             for preset in [
-                Preset::Picture,
-                Preset::Photo,
-                Preset::Drawing,
-                Preset::Icon,
-                Preset::Text,
+                sys::WebPPreset::WEBP_PRESET_PICTURE,
+                sys::WebPPreset::WEBP_PRESET_PHOTO,
+                sys::WebPPreset::WEBP_PRESET_DRAWING,
+                sys::WebPPreset::WEBP_PRESET_ICON,
+                sys::WebPPreset::WEBP_PRESET_TEXT,
             ] {
-                let config = EncoderConfig::preset(preset, quality).expect("a valid quality");
+                let mut config = Config {
+                    quality,
+                    ..Config::default()
+                };
+                config.set_preset(preset);
                 self.add("preset", config, |_| ());
             }
         }
@@ -695,12 +641,12 @@ impl Cases<'_> {
     /// default method and the slowest one.
     fn lossy_sweeps(&mut self) {
         for method in [1, 4, 6] {
-            let base = EncoderConfig {
+            let base = Config {
                 method,
-                ..EncoderConfig::default()
+                ..Config::default()
             };
             let mut configs = Vec::new();
-            let mut add = |change: &dyn Fn(&mut EncoderConfig)| {
+            let mut add = |change: &dyn Fn(&mut Config)| {
                 let mut config = base.clone();
                 change(&mut config);
                 configs.push(config);
@@ -739,13 +685,9 @@ impl Cases<'_> {
             for pass in [2, 3, 6, 10] {
                 add(&|c| c.pass = pass);
             }
-            for hint in [ImageHint::Picture, ImageHint::Photo, ImageHint::Graph] {
-                add(&|c| c.image_hint = hint);
-            }
             add(&|c| c.use_sharp_yuv = true);
             add(&|c| (c.use_sharp_yuv, c.quality) = (true, 95.0));
             add(&|c| c.emulate_jpeg_size = true);
-            add(&|c| c.show_compressed = true);
             add(&|c| c.exact = true);
             add(&|c| (c.qmin, c.qmax) = (30, 60));
             for config in configs {
@@ -760,18 +702,18 @@ impl Cases<'_> {
             for (pass, (qmin, qmax)) in
                 [(1, (0, 100)), (3, (0, 100)), (6, (0, 100)), (10, (20, 80))]
             {
-                let config = EncoderConfig {
+                let config = Config {
                     method,
                     pass,
                     qmin,
                     qmax,
-                    ..EncoderConfig::default()
+                    ..Config::default()
                 };
                 for bits in [0.1, 0.6, 3.0] {
                     self.add("target-size", config.clone(), |c| c.target_bits = bits);
                 }
                 for target_psnr in [28.0, 38.5, 47.0] {
-                    let config = EncoderConfig {
+                    let config = Config {
                         target_psnr,
                         ..config.clone()
                     };
@@ -787,30 +729,30 @@ impl Cases<'_> {
             for exact in [false, true] {
                 for alpha_filtering in FILTERINGS {
                     for alpha_quality in [0, 50, 100] {
-                        let config = EncoderConfig {
+                        let config = Config {
                             exact,
                             alpha_filtering,
                             alpha_quality,
-                            ..EncoderConfig::default()
+                            ..Config::default()
                         };
                         self.add("alpha", config, |case| case.alpha = alpha);
                     }
                 }
                 for alpha_quality in [30, 100] {
-                    let config = EncoderConfig {
+                    let config = Config {
                         exact,
                         alpha_quality,
                         alpha_compression: false,
-                        ..EncoderConfig::default()
+                        ..Config::default()
                     };
                     self.add("alpha-raw", config, |case| case.alpha = alpha);
                 }
             }
             for method in [0, 1, 2, 3, 5, 6] {
-                let config = EncoderConfig {
+                let config = Config {
                     method,
                     quality: [20.0, 90.0][usize::from(method % 2)],
-                    ..EncoderConfig::default()
+                    ..Config::default()
                 };
                 self.add("alpha-method", config, |case| case.alpha = alpha);
             }
@@ -818,13 +760,13 @@ impl Cases<'_> {
     }
 
     fn lossless(&mut self) {
-        let base = EncoderConfig {
+        let base = Config {
             lossless: true,
-            ..EncoderConfig::default()
+            ..Config::default()
         };
         for method in 0..=6 {
             for quality in [0.0, 25.0, 75.0, 100.0] {
-                let config = EncoderConfig {
+                let config = Config {
                     method,
                     quality,
                     ..base.clone()
@@ -843,13 +785,29 @@ impl Cases<'_> {
             }
         }
         for level in 0..=9 {
-            let mut config = EncoderConfig::default();
-            config.lossless_preset(level).expect("a valid level");
+            // `kLosslessPresets` of libwebp.
+            let (method, quality) = [
+                (0, 0.0),
+                (1, 20.0),
+                (2, 25.0),
+                (3, 30.0),
+                (3, 50.0),
+                (4, 50.0),
+                (4, 75.0),
+                (4, 90.0),
+                (5, 90.0),
+                (6, 100.0),
+            ][level];
+            let config = Config {
+                method,
+                quality,
+                ..base.clone()
+            };
             self.add("lossless-level", config, |_| ());
         }
         for near_lossless in [0, 20, 40, 60, 80, 99, 100] {
             for (method, quality) in [(0, 75.0), (3, 0.0), (4, 75.0), (5, 90.0), (6, 30.0)] {
-                let config = EncoderConfig {
+                let config = Config {
                     near_lossless,
                     method,
                     quality,
@@ -860,7 +818,7 @@ impl Cases<'_> {
         }
         for alpha in ALPHAS {
             for (exact, near_lossless) in [(false, 100), (true, 100), (false, 40), (true, 60)] {
-                let config = EncoderConfig {
+                let config = Config {
                     exact,
                     near_lossless,
                     ..base.clone()
@@ -868,26 +826,16 @@ impl Cases<'_> {
                 self.add("lossless-exact", config, |case| case.alpha = alpha);
             }
         }
-        for hint in [ImageHint::Picture, ImageHint::Photo, ImageHint::Graph] {
-            for low_memory in [false, true] {
-                let config = EncoderConfig {
-                    image_hint: hint,
-                    low_memory,
-                    ..base.clone()
-                };
-                self.add("lossless-hint", config, |_| ());
-            }
-        }
     }
 
     /// Settings of every kind for images of any size.
-    fn samples() -> Vec<(EncoderConfig, Alpha)> {
-        let default = EncoderConfig::default;
+    fn samples() -> Vec<(Config, Alpha)> {
+        let default = Config::default;
         let mut samples = Vec::new();
         for method in 0..=6 {
             for (quality, alpha) in [(75.0, Alpha::None), (100.0, Alpha::Vignette)] {
                 for lossless in [false, true] {
-                    let config = EncoderConfig {
+                    let config = Config {
                         lossless,
                         method,
                         quality,
@@ -898,14 +846,14 @@ impl Cases<'_> {
             }
         }
         #[allow(clippy::type_complexity)] // a list of settings, each with its alpha
-        let others: [(fn(&mut EncoderConfig), Alpha); 10] = [
+        let others: [(fn(&mut Config), Alpha); 10] = [
             (|c| c.use_sharp_yuv = true, Alpha::None),
             (|c| (c.preprocessing, c.quality) = (2, 10.0), Alpha::None),
             (|c| c.autofilter = true, Alpha::None),
             (|c| (c.target_size, c.pass) = (300, 5), Alpha::None),
             (|c| (c.target_psnr, c.pass) = (40.0, 5), Alpha::None),
             (|c| (c.partitions, c.method) = (3, 1), Alpha::None),
-            (|c| c.alpha_filtering = AlphaFiltering::Best, Alpha::Noise),
+            (|c| c.alpha_filtering = AlphaFilter::Best, Alpha::Noise),
             (|c| c.alpha_quality = 20, Alpha::Photo),
             (|c| (c.lossless, c.near_lossless) = (true, 30), Alpha::None),
             (|c| c.lossless = true, Alpha::Holes),
@@ -959,11 +907,11 @@ impl Cases<'_> {
             }
         }
 
-        let fast = |method, quality, lossless| EncoderConfig {
+        let fast = |method, quality, lossless| Config {
             method,
             quality,
             lossless,
-            ..EncoderConfig::default()
+            ..Config::default()
         };
         for (width, height) in [
             (16383, 1),
@@ -982,14 +930,14 @@ impl Cases<'_> {
                 (fast(0, 50.0, true), Alpha::None),
                 (fast(4, 75.0, true), Alpha::Vignette),
                 (
-                    EncoderConfig {
+                    Config {
                         use_sharp_yuv: true,
-                        ..EncoderConfig::default()
+                        ..Config::default()
                     },
                     Alpha::None,
                 ),
                 (
-                    EncoderConfig {
+                    Config {
                         near_lossless: 40,
                         ..fast(3, 20.0, true)
                     },
@@ -1027,10 +975,10 @@ impl Cases<'_> {
         for alpha in [Alpha::None, Alpha::Vignette, Alpha::Holes] {
             for lossless in [false, true] {
                 for method in [0, 4] {
-                    let config = EncoderConfig {
+                    let config = Config {
                         lossless,
                         method,
-                        ..EncoderConfig::default()
+                        ..Config::default()
                     };
                     self.add("grey", config, |case| {
                         (case.alpha, case.colors) = (alpha, Colors::Grey);
@@ -1043,11 +991,11 @@ impl Cases<'_> {
     fn noise(&mut self) {
         for method in 0..=6 {
             for (quality, lossless) in [(30.0, false), (100.0, false), (50.0, true)] {
-                let config = EncoderConfig {
+                let config = Config {
                     method,
                     quality,
                     lossless,
-                    ..EncoderConfig::default()
+                    ..Config::default()
                 };
                 self.add("noise", config, |case| case.colors = Colors::Noise);
             }
@@ -1063,12 +1011,12 @@ impl Cases<'_> {
                 (75.0, Alpha::None, true),
                 (100.0, Alpha::Holes, true),
             ] {
-                let config = EncoderConfig {
+                let config = Config {
                     method,
                     quality,
                     lossless,
                     thread_level: true,
-                    ..EncoderConfig::default()
+                    ..Config::default()
                 };
                 self.add("threads", config, |case| case.alpha = alpha);
             }
@@ -1103,17 +1051,17 @@ impl Cases<'_> {
 
 /// Settings drawn at random, each the default half the time, and the bits per
 /// pixel to aim for.
-fn random_config(rng: &mut Rng, lossless: bool) -> (EncoderConfig, f64) {
+fn random_config(rng: &mut Rng, lossless: bool) -> (Config, f64) {
     let quality = |rng: &mut Rng| match rng.below(4) {
         0 => rng.pick(&QUALITIES),
         1 => rng.below(101) as f32,
         _ => (rng.unit() * 100.0) as f32,
     };
-    let mut config = EncoderConfig {
+    let mut config = Config {
         lossless,
         quality: quality(rng),
         method: rng.below(7) as u8,
-        ..EncoderConfig::default()
+        ..Config::default()
     };
     macro_rules! maybe {
         ($($field:ident: $value:expr),* $(,)?) => {
@@ -1121,7 +1069,6 @@ fn random_config(rng: &mut Rng, lossless: bool) -> (EncoderConfig, f64) {
         };
     }
     maybe! {
-        image_hint: rng.pick(&[ImageHint::Picture, ImageHint::Photo, ImageHint::Graph]),
         segments: 1 + rng.below(4) as u8,
         sns_strength: rng.below(101) as u8,
         filter_strength: rng.below(101) as u8,
@@ -1138,7 +1085,6 @@ fn random_config(rng: &mut Rng, lossless: bool) -> (EncoderConfig, f64) {
         low_memory: true,
         exact: true,
         use_sharp_yuv: rng.chance(3),
-        show_compressed: true,
     }
     if rng.chance(3) {
         config.pass = 1 + rng.below(10) as u8;
@@ -1284,7 +1230,7 @@ struct Animation {
     /// Whether the end of the last picture is given.
     end: bool,
     configs: Configs,
-    options: AnimEncoderOptions,
+    options: AnimConfig,
 }
 
 /// How much larger than the canvas the image is on each side, for the view to
@@ -1294,7 +1240,7 @@ const MARGIN: usize = 32;
 struct Picture {
     image: Image,
     timestamp: u32,
-    config: Option<EncoderConfig>,
+    config: Option<Config>,
 }
 
 /// The pictures of an animation. They are shared, to try it without some.
@@ -1302,10 +1248,10 @@ struct Picture {
 struct Movie {
     pictures: Vec<Rc<Picture>>,
     end: Option<u32>,
-    options: AnimEncoderOptions,
+    options: AnimConfig,
 }
 
-fn render(source: &Image, animation: &Animation, config: &EncoderConfig) -> Movie {
+fn render(source: &Image, animation: &Animation, config: &Config) -> Movie {
     let source = Image {
         channels: 4,
         data: if source.has_alpha() {
@@ -1405,14 +1351,14 @@ fn render(source: &Image, animation: &Animation, config: &EncoderConfig) -> Movi
     };
     let mut pictures = Vec::new();
     for image in images {
-        let mut config = config.clone();
         let config = match animation.configs {
             Configs::Varied if rng.chance(4) => None,
             Configs::Varied => {
+                let mut config = config.clone();
                 config.lossless ^= rng.chance(2);
-                Some(config)
+                Some(config.of_one_coding())
             }
-            Configs::Same => Some(config),
+            Configs::Same => Some(config.of_one_coding()),
         };
         pictures.push(Rc::new(Picture {
             image,
@@ -1459,41 +1405,27 @@ impl Movie {
     fn encode_ours(&self) -> Result<Vec<u8>, String> {
         let (width, height) = self.size();
         guarded(|| {
-            let encoder = AnimEncoder::new(width as u32, height as u32, self.options);
+            let options = self.options.options();
+            let encoder = AnimationEncoder::new(width as u32, height as u32, &options);
             let mut encoder = encoder.map_err(|e| e.to_string())?;
             for picture in &self.pictures {
-                let Picture {
-                    image,
-                    timestamp,
-                    config,
-                } = &**picture;
+                let config = picture.config.clone().unwrap_or_default();
                 encoder
-                    .add(&image.data, image.color(), *timestamp, config.as_ref())
+                    .add_frame(picture.image.pixels(), picture.timestamp, config.coding())
                     .map_err(|e| e.to_string())?;
             }
-            if let Some(end) = self.end {
-                encoder.end(end).map_err(|e| e.to_string())?;
-            }
-            encoder.assemble().map_err(|e| e.to_string())
+            encoder.finish(self.end).map_err(|e| e.to_string())
         })
     }
 
     fn encode_theirs(&self) -> Result<Vec<u8>, String> {
-        let int = |value: u32| i32::try_from(value).expect("a number that fits a C int");
-        let mut options = oracle::anim_options();
-        options.anim_params.bgcolor = self.options.params.bgcolor;
-        options.anim_params.loop_count = self.options.params.loop_count.into();
-        options.minimize_size = self.options.minimize_size.into();
-        options.kmin = int(self.options.kmin);
-        options.kmax = int(self.options.kmax);
-        options.allow_mixed = self.options.allow_mixed.into();
-
+        let options = self.options.to_libwebp();
         let (width, height) = self.size();
         let encoder = oracle::AnimEncoder::new(width as u32, height as u32, &options);
         let mut encoder = encoder.ok_or("no encoder")?;
         for (index, picture) in self.pictures.iter().enumerate() {
             let argb = picture.image.argb();
-            let config = picture.config.as_ref().map(to_libwebp);
+            let config = picture.config.as_ref().map(Config::to_libwebp);
             encoder
                 .add(
                     oracle::AnimPicture::Argb(&argb),
@@ -1525,9 +1457,13 @@ impl Movie {
             }
             shrink(&mut self, Movie::size, Movie::crop, differs);
 
-            let default = AnimEncoderOptions::default();
-            let resets: [fn(&mut Movie, AnimEncoderOptions); 5] = [
-                |movie, default| movie.options.params = default.params,
+            let default = AnimConfig::default();
+            let resets: [fn(&mut Movie, AnimConfig); 5] = [
+                |movie, default| {
+                    let options = &mut movie.options;
+                    (options.background, options.loop_count) =
+                        (default.background, default.loop_count);
+                },
                 |movie, default| movie.options.minimize_size = default.minimize_size,
                 |movie, default| movie.options.allow_mixed = default.allow_mixed,
                 |movie, default| {
@@ -1609,14 +1545,14 @@ impl Cases<'_> {
     fn add_animation(
         &mut self,
         family: &'static str,
-        config: EncoderConfig,
+        config: Config,
         animation: Animation,
         size: Option<(usize, usize)>,
         change: impl FnOnce(&mut Case),
     ) {
         let mut both = cost(&config, true);
         if animation.options.allow_mixed || matches!(animation.configs, Configs::Varied) {
-            let other = EncoderConfig {
+            let other = Config {
                 lossless: !config.lossless,
                 ..config.clone()
             };
@@ -1647,7 +1583,7 @@ impl Cases<'_> {
     }
 
     fn animations(&mut self) {
-        let default = AnimEncoderOptions::default();
+        let default = AnimConfig::default();
         let no_limit = (default.kmin, default.kmax);
         // Lossless or not, `allow_mixed`, and settings that vary.
         let modes = [
@@ -1668,28 +1604,30 @@ impl Cases<'_> {
             (false, (9, 4)),
             (false, (2, 9)),
         ];
-        let options =
-            |rng: &mut Rng, minimize_size, (kmin, kmax), allow_mixed| AnimEncoderOptions {
-                params: AnimParams {
-                    bgcolor: rng.pick(&[default.params.bgcolor, 0, 0xff00_0000, 0x8010_20f0]),
-                    loop_count: rng.pick(&[0, 1, 3, u16::MAX]),
-                },
-                minimize_size,
-                kmin,
-                kmax,
-                allow_mixed,
-            };
+        let options = |rng: &mut Rng, minimize_size, (kmin, kmax), allow_mixed| AnimConfig {
+            background: rng.pick(&[
+                default.background,
+                Rgba::TRANSPARENT,
+                Rgba::new(0, 0, 0, 0xff),
+                Rgba::new(0x10, 0x20, 0xf0, 0x80),
+            ]),
+            loop_count: rng.pick(&[0, 1, 3, u16::MAX]),
+            minimize_size,
+            kmin,
+            kmax,
+            allow_mixed,
+        };
         let times = |rng: &mut Rng| match rng.below(8) {
             0 => Times::Steady(MAX_DURATION),
             1..=3 => Times::Uneven,
             _ => Times::Steady(rng.pick(&[1, 33, 40, 100])),
         };
-        let quality = |rng: &mut Rng, lossless| EncoderConfig {
+        let quality = |rng: &mut Rng, lossless| Config {
             lossless,
             quality: rng.pick(&QUALITIES),
             method: rng.below(7) as u8,
             exact: rng.chance(4),
-            ..EncoderConfig::default()
+            ..Config::default()
         };
         let looks = |rng: &mut Rng, case: &mut Case| {
             if rng.chance(5) {
@@ -1813,28 +1751,15 @@ fn guarded<T>(call: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
     catch_unwind(AssertUnwindSafe(call)).unwrap_or_else(|_| Err("a panic".into()))
 }
 
-fn encode_ours(config: &EncoderConfig, image: &Image) -> Result<Vec<u8>, String> {
-    guarded(|| {
-        let mut file = Vec::new();
-        let mut encoder = WebPEncoder::new(&mut file);
-        encoder.set_config(config.clone());
-        encoder
-            .encode(
-                &image.data,
-                image.width as u32,
-                image.height as u32,
-                image.color(),
-            )
-            .map_err(|e| e.to_string())?;
-        Ok(file)
-    })
+fn encode_ours(config: &Config, image: &Image) -> Result<Vec<u8>, String> {
+    guarded(|| webp_turbo::encode(image.pixels(), &config.options()).map_err(|e| e.to_string()))
 }
 
 /// `direct` has libwebp convert the pixels as it reads them, where conversion
 /// settings do not apply. Otherwise it gets ARGB and converts that.
-fn encode_theirs(config: &EncoderConfig, image: &Image, direct: bool) -> Result<Vec<u8>, String> {
+fn encode_theirs(config: &Config, image: &Image, direct: bool) -> Result<Vec<u8>, String> {
     let (width, height) = (image.width as u32, image.height as u32);
-    let config = to_libwebp(config);
+    let config = config.to_libwebp();
     let result = if direct {
         let pixels = image.colors();
         let source = if image.has_alpha() {
@@ -1901,7 +1826,7 @@ fn first_difference(ours: &[u8], theirs: &[u8]) -> String {
     format!("{} chunks, libwebp {}", ours.len(), theirs.len())
 }
 
-fn compare_encoders(config: &EncoderConfig, image: &Image, direct: bool) -> Outcome {
+fn compare_encoders(config: &Config, image: &Image, direct: bool) -> Outcome {
     compare_files(
         encode_ours(config, image),
         encode_theirs(config, image, direct),
@@ -1965,9 +1890,9 @@ fn shrink<T>(
 }
 
 /// Simpler settings and a smaller image that still differ.
-fn reduce(mut config: EncoderConfig, mut image: Image, direct: bool) -> (EncoderConfig, Image) {
+fn reduce(mut config: Config, mut image: Image, direct: bool) -> (Config, Image) {
     let start = Instant::now();
-    let differs = |config: &EncoderConfig, image: &Image| {
+    let differs = |config: &Config, image: &Image| {
         start.elapsed() < Duration::from_secs(90)
             && matches!(compare_encoders(config, image, direct), Outcome::Differs(_))
     };
@@ -1991,7 +1916,7 @@ fn reduce(mut config: EncoderConfig, mut image: Image, direct: bool) -> (Encoder
 fn save(
     directory: &Path,
     name: &str,
-    config: &EncoderConfig,
+    config: &Config,
     image: &Image,
     direct: bool,
 ) -> io::Result<()> {
@@ -2017,19 +1942,6 @@ fn save_files(
 
 //------------------------------------------------------------------------------
 // Decoding
-
-/// The chunk with the image of a simple or extended still file.
-fn image_chunk<'a>(file: &'a [u8], fourcc: &[u8; 4]) -> Option<&'a [u8]> {
-    let mut rest = file.get(12..)?;
-    loop {
-        let size = u32::from_le_bytes(*rest.get(4..)?.first_chunk()?) as usize;
-        let data = rest.get(8..8 + size)?;
-        if rest.starts_with(fourcc) {
-            return Some(data);
-        }
-        rest = rest.get(8 + size + size % 2..)?;
-    }
-}
 
 /// Puts a simple file into the extended format, with the bit set that says it
 /// has alpha, so that it is decoded to RGBA. `None` for an extended file.
@@ -2136,14 +2048,10 @@ fn same_pixels(ours: &[u8], theirs: &[u8], width: u32, channels: usize) -> Resul
 }
 
 /// The pixels of a still image or of the first frame, and their channels.
-fn read_image(file: &[u8], method: UpsamplingMethod) -> Result<(Vec<u8>, usize), String> {
-    let mut options = WebPDecodeOptions::default();
-    options.lossy_upsampling = method;
-    let decoder = WebPDecoder::new_with_options(Cursor::new(file), options);
-    let mut decoder = decoder.map_err(|e| e.to_string())?;
-    let mut data = vec![0; decoder.output_buffer_size().ok_or("too large")?];
-    decoder.read_image(&mut data).map_err(|e| e.to_string())?;
-    Ok((data, if decoder.has_alpha() { 4 } else { 3 }))
+fn read_image(file: &[u8], upsampling: Upsampling) -> Result<(Vec<u8>, usize), String> {
+    let image = webp_bench::read(file)?;
+    let data = webp_bench::decode(&image, upsampling)?;
+    Ok((data, if image.has_alpha() { 4 } else { 3 }))
 }
 
 fn without_alpha(rgba: &[u8]) -> Vec<u8> {
@@ -2153,19 +2061,17 @@ fn without_alpha(rgba: &[u8]) -> Vec<u8> {
 
 fn check_still(report: &mut Report, name: &str, file: &[u8]) {
     let Some(features) = oracle::features(file) else {
-        report.check("features", name, 0, || {
-            match WebPDecoder::new(Cursor::new(file)) {
-                Ok(_) => Err("read, but libwebp refuses it".into()),
-                Err(_) => Ok(()),
-            }
+        report.check("features", name, 0, || match webp_bench::read(file) {
+            Ok(_) => Err("read, but libwebp refuses it".into()),
+            Err(_) => Ok(()),
         });
         return;
     };
     let (width, height) = (features.width, features.height);
     let pixels = width as usize * height as usize;
     report.check("features", name, 0, || {
-        let decoder = WebPDecoder::new(Cursor::new(file)).map_err(|e| e.to_string())?;
-        let ours = (decoder.dimensions(), decoder.has_alpha());
+        let image = webp_bench::read(file)?;
+        let ours = ((image.width(), image.height()), image.has_alpha());
         let theirs = ((width, height), features.has_alpha);
         (ours == theirs)
             .then_some(())
@@ -2173,7 +2079,7 @@ fn check_still(report: &mut Report, name: &str, file: &[u8]) {
     });
 
     let fancy = |file: &[u8]| {
-        let (ours, channels) = read_image(file, UpsamplingMethod::Bilinear)?;
+        let (ours, channels) = read_image(file, Upsampling::Fancy)?;
         let mut theirs = vec![0; pixels * channels];
         if !oracle::decode_into(file, width, channels == 4, &mut theirs) {
             return Err("decoded, but libwebp refuses it".into());
@@ -2181,68 +2087,24 @@ fn check_still(report: &mut Report, name: &str, file: &[u8]) {
         same_pixels(&ours, &theirs, width, channels)
     };
     let family = if features.has_alpha {
-        "read_image RGBA"
+        "to_pixels RGBA"
     } else {
-        "read_image RGB"
+        "to_pixels RGB"
     };
     report.check(family, name, pixels, || fancy(file));
     if let Some(file) = say_it_has_alpha(file, width, height) {
-        report.check("read_image as RGBA", name, pixels, || fancy(&file));
+        report.check("to_pixels as RGBA", name, pixels, || fancy(&file));
     }
 
-    if let Some(frame) = image_chunk(file, b"VP8 ") {
-        report.check("read_image simple", name, pixels, || {
-            let (ours, channels) = read_image(file, UpsamplingMethod::Simple)?;
+    if webp_bench::read(file).is_ok_and(|i| i.compression() == Compression::Lossy) {
+        report.check("to_pixels simple", name, pixels, || {
+            let (ours, channels) = read_image(file, Upsampling::Nearest)?;
             let theirs = lossy_dec::decode_rgba_point_sampled(file);
             let mut theirs = theirs.ok_or("decoded, but libwebp refuses it")?.data;
             if channels == 3 {
                 theirs = without_alpha(&theirs);
             }
             same_pixels(&ours, &theirs, width, channels)
-        });
-        report.check("decode_frame", name, pixels, || {
-            let ours = Vp8Decoder::decode_frame(frame).map_err(|e| e.to_string())?;
-            let theirs = libwebp_oracle::decode_yuv(file);
-            let theirs = theirs.ok_or("decoded, but libwebp refuses it")?;
-            let size = (u32::from(ours.width), u32::from(ours.height));
-            if size != (theirs.width, theirs.height) {
-                return Err(format!("{size:?}"));
-            }
-            // The planes of a frame hold whole macroblocks, those of libwebp
-            // only the pixels of the image.
-            let (stride, rows) = (width.next_multiple_of(16), height.next_multiple_of(16));
-            let (uv_width, uv_height) = (width.div_ceil(2), height.div_ceil(2));
-            for (plane, ours, theirs, (stride, rows), (width, height)) in [
-                ("Y", ours.ybuf, &theirs.y, (stride, rows), (width, height)),
-                (
-                    "U",
-                    ours.ubuf,
-                    &theirs.u,
-                    (stride / 2, rows / 2),
-                    (uv_width, uv_height),
-                ),
-                (
-                    "V",
-                    ours.vbuf,
-                    &theirs.v,
-                    (stride / 2, rows / 2),
-                    (uv_width, uv_height),
-                ),
-            ] {
-                let (stride, rows) = (stride as usize, rows as usize);
-                if ours.len() != stride * rows {
-                    return Err(format!("{plane}: {} bytes, not whole blocks", ours.len()));
-                }
-                let ours = Image {
-                    width: stride,
-                    height: rows,
-                    channels: 1,
-                    data: ours,
-                }
-                .crop(0, 0, width as usize, height as usize);
-                same_pixels(&ours.data, theirs, width, 1).map_err(|e| format!("{plane}: {e}"))?;
-            }
-            Ok(())
         });
     }
 }
@@ -2259,32 +2121,39 @@ fn check_animation(report: &mut Report, name: &str, file: &[u8]) {
         let features = oracle::features(file);
         features.map_or(0, |f| (f.width * f.height * frames) as usize)
     };
-    report.check("animation read_image", name, pixels(1), || {
+    report.check("animation to_pixels", name, pixels(1), || {
         let mut theirs = oracle::AnimDecoder::new(file).ok_or("libwebp refuses it")?;
         let (width, _) = theirs.dimensions();
-        let (ours, channels) = read_image(file, UpsamplingMethod::Bilinear)?;
+        let (ours, channels) = read_image(file, Upsampling::Fancy)?;
         let (theirs, _) = theirs.next_frame().ok_or("libwebp has no frame")?;
         compare(&ours, theirs, width, channels == 4)
     });
 
-    let mut decoder = match WebPDecoder::new(Cursor::new(file)) {
-        Ok(decoder) => decoder,
-        Err(error) => return report.check("read_frame", name, 0, || Err(error.to_string())),
+    let open = || {
+        let image = webp_bench::read(file)?;
+        let options = DecodeOptions::new(image.native_format());
+        let animation = image.animation(&options).map_err(|e| e.to_string())?;
+        Ok((animation, image.has_alpha()))
     };
-    let has_alpha = decoder.has_alpha();
-    let count = decoder.num_frames();
-    let mut buffer = vec![0; decoder.output_buffer_size().unwrap_or(0)];
+    let (mut animation, has_alpha) = match open() {
+        Ok(opened) => opened,
+        Err(error) => return report.check("next_frame", name, 0, || Err(error)),
+    };
+    let count = animation.num_frames();
+    let mut buffer = vec![0; animation.output_size().len];
     // The second time over checks that nothing is left of the first.
     for pass in 0..2 {
         let Some(mut theirs) = oracle::AnimDecoder::new(file) else {
-            return report.check("read_frame", name, 0, || Err("libwebp refuses it".into()));
+            return report.check("next_frame", name, 0, || Err("libwebp refuses it".into()));
         };
         let mut time = 0;
         for frame in 0..count {
             let name = format!("{name} pass {pass} frame {frame}");
-            report.check("read_frame", &name, pixels(1), || {
-                let duration = decoder.read_frame(&mut buffer).map_err(|e| e.to_string())?;
-                time += duration;
+            report.check("next_frame", &name, pixels(1), || {
+                let shown = animation
+                    .next_frame(&mut buffer)
+                    .map_err(|e| e.to_string())?;
+                time += shown.ok_or("no more frames")?.duration_ms;
                 let (width, _) = theirs.dimensions();
                 let (canvas, end) = theirs.next_frame().ok_or("libwebp has no more frames")?;
                 if end as u32 != time {
@@ -2293,13 +2162,13 @@ fn check_animation(report: &mut Report, name: &str, file: &[u8]) {
                 compare(&buffer, canvas, width, has_alpha)
             });
         }
-        report.check("read_frame", &format!("{name} end"), 0, || {
-            if theirs.next_frame().is_some() || decoder.read_frame(&mut buffer).is_ok() {
+        report.check("next_frame", &format!("{name} end"), 0, || {
+            if theirs.next_frame().is_some() || animation.next_frame(&mut buffer) != Ok(None) {
                 return Err("a frame more than the file says".into());
             }
             Ok(())
         });
-        decoder.reset_animation();
+        animation.rewind();
     }
 }
 

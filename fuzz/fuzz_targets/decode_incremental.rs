@@ -1,23 +1,24 @@
 #![no_main]
 
-use std::io::Cursor;
-
 use libfuzzer_sys::fuzz_target;
 use webp_turbo::{
-    CropRect, DecodingError, IncrementalDecoder, OutputFormat, WebPDecodeOptions, WebPDecoder,
+    AlphaOutput, Crop, DecodeError, DecodeLimits, DecodeOptions, IncrementalDecoder, PixelFormat,
+    Unsupported, read,
 };
 
 /// Images with more pixels are not decoded: they only take the fuzzer's time.
-const MAX_PIXELS: usize = 1 << 20;
+const MAX_PIXELS: u64 = 1 << 20;
 
-fn decode(file: &[u8], options: &WebPDecodeOptions) -> Result<Vec<u8>, DecodingError> {
-    let mut decoder = WebPDecoder::new_with_options(Cursor::new(file), options.clone())?;
-    if decoder.is_animated() {
-        return Err(DecodingError::UnsupportedFeature(String::new()));
+fn decode(
+    file: &[u8],
+    limits: DecodeLimits,
+    options: &DecodeOptions,
+) -> Result<Vec<u8>, DecodeError> {
+    let image = read(file, limits)?;
+    if image.is_animated() {
+        return Err(Unsupported::IncrementalAnimation.into());
     }
-    let mut pixels = vec![0; decoder.output_buffer_size().expect("a small image")];
-    decoder.read_image(&mut pixels)?;
-    Ok(pixels)
+    image.to_pixels(options)
 }
 
 fuzz_target!(|file: &[u8]| {
@@ -25,33 +26,24 @@ fuzz_target!(|file: &[u8]| {
     let hash = |hash: u32, &b: &u8| (hash ^ u32::from(b)).wrapping_mul(0x0100_0193);
     let mut rng = file.iter().fold(0x811c_9dc5, hash) | 1;
     let (format, crop) = (rng >> 8, rng >> 16);
-    let mut options = WebPDecodeOptions::default();
-    options.output_format = match format % 4 {
-        0 => None,
-        1 => Some(OutputFormat::Bgr),
-        2 => Some(OutputFormat::Bgra),
-        _ => Some(OutputFormat::ArgbPremultiplied),
+    let mut options = match format % 4 {
+        0 => DecodeOptions::new(PixelFormat::Rgba8),
+        1 => DecodeOptions::new(PixelFormat::Bgr8),
+        2 => DecodeOptions::new(PixelFormat::Bgra8),
+        _ => DecodeOptions::new(PixelFormat::Argb8).with_alpha(AlphaOutput::Premultiplied),
     };
-    if let Ok(decoder) = WebPDecoder::new(Cursor::new(file)) {
-        let (width, height) = decoder.dimensions();
-        if width as usize * height as usize > MAX_PIXELS {
-            return;
-        }
-        if crop & 1 != 0 {
-            let (left, top) = (width * (crop >> 1 & 7) / 8, height / 3);
-            options.crop = Some(CropRect::new(
-                left,
-                top,
-                (width - left).div_ceil(2),
-                1 + height / 3,
-            ));
-        }
+    let limits = DecodeLimits::new(MAX_PIXELS);
+    if let Ok(image) = read(file, limits)
+        && crop & 1 != 0
+    {
+        let (width, height) = (image.width(), image.height());
+        let (left, top) = (width * (crop >> 1 & 7) / 8, height / 3);
+        let crop = Crop::new(left, top, (width - left).div_ceil(2), 1 + height / 3);
+        options = options.with_crop(crop);
     }
-    let expected = decode(file, &options);
+    let expected = decode(file, limits, &options);
 
-    let mut decoder = IncrementalDecoder::new_with_options(options);
-    // For what `WebPDecoder` does not open.
-    decoder.set_memory_limit(64 << 20);
+    let mut decoder = IncrementalDecoder::new(limits, &options);
     let mut rest = file;
     let mut num_rows = 0;
     let mut result = Ok(());
@@ -62,7 +54,7 @@ fuzz_target!(|file: &[u8]| {
         let len = (rng >> 8) as usize % (1 << (rng % 14));
         let (piece, after) = rest.split_at(len.min(rest.len()));
         rest = after;
-        result = decoder.append(piece).map(|_| ());
+        result = decoder.push(piece).map(|_| ());
         assert!(decoder.num_rows() >= num_rows, "rows went away");
         num_rows = decoder.num_rows();
         if let Ok(expected) = &expected {

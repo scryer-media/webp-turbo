@@ -19,12 +19,13 @@
 //! of the system.
 
 use std::hint::black_box;
-use std::io::Cursor;
 use std::process::ExitCode;
 use std::time::Instant;
 use std::{env, fs};
 
-use webp_turbo::{ColorType, EncoderConfig, WebPDecoder, WebPEncoder};
+use webp_turbo::{
+    Coding, DecodeLimits, DecodeOptions, EncodeOptions, Lossless, Lossy, PixelFormat, Pixels, read,
+};
 
 const USAGE: &str = "\
 wasm-bench <decode|encode> [--runs N] [settings] <files>
@@ -38,33 +39,24 @@ wasm-bench <decode|encode> [--runs N] [settings] <files>
 struct Image {
     pixels: Vec<u8>,
     size: (u32, u32),
-    color: ColorType,
+    format: PixelFormat,
 }
 
 fn decode(file: &[u8]) -> Result<Image, String> {
-    let mut decoder = WebPDecoder::new(Cursor::new(file)).map_err(|e| e.to_string())?;
-    let mut pixels = vec![0; decoder.output_buffer_size().ok_or("too large")?];
-    decoder.read_image(&mut pixels).map_err(|e| e.to_string())?;
-    let color = if decoder.has_alpha() {
-        ColorType::Rgba8
-    } else {
-        ColorType::Rgb8
-    };
+    let image = read(file, DecodeLimits::default()).map_err(|e| e.to_string())?;
+    let format = image.native_format();
+    let pixels = image.to_pixels(&DecodeOptions::new(format));
     Ok(Image {
-        pixels,
-        size: decoder.dimensions(),
-        color,
+        pixels: pixels.map_err(|e| e.to_string())?,
+        size: (image.width(), image.height()),
+        format,
     })
 }
 
-fn encode(image: &Image, config: &EncoderConfig) -> Result<Vec<u8>, String> {
-    let mut file = Vec::new();
-    let mut encoder = WebPEncoder::new(&mut file);
-    encoder.set_config(config.clone());
-    encoder
-        .encode(&image.pixels, image.size.0, image.size.1, image.color)
-        .map_err(|e| e.to_string())?;
-    Ok(file)
+fn encode(image: &Image, options: &EncodeOptions<'_>) -> Result<Vec<u8>, String> {
+    let (width, height) = image.size;
+    let pixels = Pixels::new(&image.pixels, width, height, image.format);
+    webp_turbo::encode(pixels, options).map_err(|e| e.to_string())
 }
 
 fn run() -> Result<(), String> {
@@ -74,7 +66,8 @@ fn run() -> Result<(), String> {
         Some("encode") => true,
         _ => return Err(USAGE.into()),
     };
-    let mut config = EncoderConfig::default();
+    let (mut quality, mut method) = (75.0, 4);
+    let (mut lossless, mut sharp_yuv) = (false, false);
     let mut runs = 5;
     let mut images = Vec::new();
     while let Some(arg) = args.next() {
@@ -84,10 +77,10 @@ fn run() -> Result<(), String> {
         };
         match arg.as_str() {
             "--runs" => runs = number()?.max(1).into(),
-            "--quality" => config.quality = number()?.into(),
-            "--method" => config.method = number()?.try_into().map_err(|_| USAGE)?,
-            "--lossless" => config.lossless = true,
-            "--sharp-yuv" => config.use_sharp_yuv = true,
+            "--quality" => quality = number()?.into(),
+            "--method" => method = number()?.try_into().map_err(|_| USAGE)?,
+            "--lossless" => lossless = true,
+            "--sharp-yuv" => sharp_yuv = true,
             path => {
                 let file = fs::read(path).map_err(|e| format!("{path}: {e}"))?;
                 let mut image = decode(&file).map_err(|e| format!("{path}: {e}"))?;
@@ -102,6 +95,15 @@ fn run() -> Result<(), String> {
         return Err(USAGE.into());
     }
 
+    let coding: Coding = if lossless {
+        let lossless = Lossless::new().with_method(method);
+        lossless.with_effort(quality).into()
+    } else {
+        let lossy = Lossy::new(quality).with_method(method);
+        lossy.with_sharp_yuv(sharp_yuv).into()
+    };
+    let options = EncodeOptions::new(coding);
+
     let mut times = Vec::new();
     let mut bytes = 0;
     for run in 0..=runs {
@@ -109,7 +111,7 @@ fn run() -> Result<(), String> {
         bytes = 0;
         for (file, image) in &images {
             bytes += if encodes {
-                black_box(encode(image, &config)?).len()
+                black_box(encode(image, &options)?).len()
             } else {
                 black_box(decode(file)?).pixels.len()
             };

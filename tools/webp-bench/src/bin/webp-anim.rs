@@ -24,15 +24,14 @@
 //! this crate: it is faster, uses less CPU time, or uses less memory.
 
 use std::hint::black_box;
-use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::{Duration, Instant};
 use std::{env, fs};
 
 use libwebp_oracle::mux as oracle;
-use webp_turbo::mux::{AnimEncoder, AnimEncoderOptions};
-use webp_turbo::{ColorType, EncoderConfig, WebPDecoder};
+use webp_bench::{AnimConfig, Config, describe, pixels};
+use webp_turbo::{Animation, AnimationEncoder, DecodeOptions, Image};
 
 const USAGE: &str = "\
 webp-anim decode --lib ours|libwebp [--runs N] <files>
@@ -190,8 +189,8 @@ impl Library {
 /// How to encode.
 #[derive(Clone, Default)]
 struct Encoding {
-    config: EncoderConfig,
-    options: AnimEncoderOptions,
+    config: Config,
+    options: AnimConfig,
 }
 
 /// What a run produced.
@@ -219,20 +218,26 @@ fn text(error: impl ToString) -> String {
     error.to_string()
 }
 
+/// The frames, as RGB if there is no alpha.
+fn animation<'a>(image: &Image<'a>) -> Result<Animation<'a>, String> {
+    let options = DecodeOptions::new(image.native_format());
+    image.animation(&options).map_err(|e| describe(&e))
+}
+
 fn decode_ours(file: &[u8]) -> Result<Outcome, String> {
-    let mut decoder = WebPDecoder::new(Cursor::new(file)).map_err(text)?;
-    if !decoder.is_animated() {
-        return Err("not an animation".into());
-    }
-    let mut canvas = vec![0; decoder.output_buffer_size().ok_or("too large")?];
-    let frames = decoder.num_frames();
+    let image = webp_bench::read(file)?;
+    let mut animation = animation(&image)?;
+    let mut canvas = vec![0; animation.output_size().len];
+    let frames = animation.num_frames();
     for _ in 0..frames {
-        decoder.read_frame(&mut canvas).map_err(text)?;
+        animation
+            .next_frame(&mut canvas)
+            .map_err(|e| describe(&e))?;
         black_box(&canvas);
     }
     Ok(Outcome {
         frames: frames.into(),
-        pixels: u64::from(frames) * canvas_pixels(decoder.dimensions()),
+        pixels: u64::from(frames) * canvas_pixels((image.width(), image.height())),
         ..Outcome::default()
     })
 }
@@ -282,34 +287,25 @@ fn encode(
     let (width, height) = decoder.dimensions();
     let (frames, encoded) = match library {
         Library::Ours => {
+            let options = encoding.options.options();
             let mut encoder = watch
-                .time(|| AnimEncoder::new(width, height, encoding.options))
-                .map_err(text)?;
+                .time(|| AnimationEncoder::new(width, height, &options))
+                .map_err(|e| describe(&e))?;
             let (frames, end) = for_each_canvas(&mut decoder, |canvas, start| {
-                let (color, config) = (ColorType::Rgba8, Some(&encoding.config));
+                let coding = encoding.config.coding();
                 let start = u32::try_from(start).map_err(text)?;
                 watch
-                    .time(|| encoder.add(canvas, color, start, config))
-                    .map_err(text)
+                    .time(|| encoder.add_frame(pixels(canvas, width, height, 4), start, coding))
+                    .map_err(|e| describe(&e))
             })?;
             let end = u32::try_from(end).map_err(text)?;
-            let encoded = watch.time(|| {
-                encoder.end(end)?;
-                encoder.assemble()
-            });
-            (frames, encoded.map_err(text)?)
+            let encoded = watch.time(|| encoder.finish(Some(end)));
+            (frames, encoded.map_err(|e| describe(&e))?)
         }
         Library::Libwebp => {
             const ERROR: &str = "libwebp cannot encode it";
-            let mut config = libwebp_oracle::config();
-            config.lossless = encoding.config.lossless.into();
-            config.quality = encoding.config.quality;
-            config.method = encoding.config.method.into();
-            let mut options = oracle::anim_options();
-            options.minimize_size = encoding.options.minimize_size.into();
-            options.allow_mixed = encoding.options.allow_mixed.into();
-            options.kmin = i32::try_from(encoding.options.kmin).map_err(text)?;
-            options.kmax = i32::try_from(encoding.options.kmax).map_err(text)?;
+            let config = encoding.config.to_libwebp();
+            let options = encoding.options.to_libwebp();
             let mut encoder = watch
                 .time(|| oracle::AnimEncoder::new(width, height, &options))
                 .ok_or(ERROR)?;
@@ -679,14 +675,15 @@ fn run_diff(paths: &[PathBuf]) -> Result<(), String> {
     );
     for path in paths {
         let file = read(path)?;
-        let mut ours = WebPDecoder::new(Cursor::new(&file[..])).map_err(text)?;
+        let image = webp_bench::read(&file)?;
+        let mut ours = animation(&image)?;
         let mut theirs = oracle::AnimDecoder::new(&file).ok_or("libwebp cannot read it")?;
-        let channels = if ours.has_alpha() { 4 } else { 3 };
-        let mut canvas = vec![0; ours.output_buffer_size().ok_or("too large")?];
+        let channels = if image.has_alpha() { 4 } else { 3 };
+        let mut canvas = vec![0; ours.output_size().len];
         let (mut pixels, mut different) = (0u64, 0u64);
         let (mut max_color, mut max_alpha, mut max_visible) = (0, 0, 0.0f64);
         for _ in 0..ours.num_frames() {
-            ours.read_frame(&mut canvas).map_err(text)?;
+            ours.next_frame(&mut canvas).map_err(|e| describe(&e))?;
             let (expected, _) = theirs.next_frame().ok_or("libwebp cannot decode it")?;
             for (a, b) in canvas.chunks_exact(channels).zip(expected.chunks_exact(4)) {
                 pixels += 1;

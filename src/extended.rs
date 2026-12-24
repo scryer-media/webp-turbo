@@ -1,9 +1,7 @@
 use super::lossless::AlphaImage;
-use crate::decoder::DecodingError;
-use crate::decoder::format::Output;
-use crate::decoder::memory::Budget;
-use byteorder_lite::ReadBytesExt;
-use std::io::{self, Read};
+use crate::decode::format::Output;
+use crate::decode::memory::Budget;
+use crate::error::{DecodeError, Malformed};
 
 use crate::{
     dsp::anim,
@@ -12,19 +10,6 @@ use crate::{
         filters::{self, FilterType},
     },
 };
-
-#[derive(Debug, Clone)]
-pub(crate) struct WebPExtendedInfo {
-    pub(crate) alpha: bool,
-
-    pub(crate) canvas_width: u32,
-    pub(crate) canvas_height: u32,
-
-    pub(crate) animation: bool,
-
-    pub(crate) background_color: Option<[u8; 4]>,
-    pub(crate) background_color_hint: [u8; 4],
-}
 
 /// Composites a frame onto a canvas.
 ///
@@ -164,45 +149,6 @@ pub(crate) fn copy_canvas(canvas: &[u8], buf: &mut [u8]) {
     }
 }
 
-pub(crate) fn read_extended_header<R: Read>(
-    reader: &mut R,
-) -> Result<WebPExtendedInfo, DecodingError> {
-    let chunk_flags = reader.read_u8()?;
-
-    let alpha = chunk_flags & 0b00010000 != 0;
-    let animation = chunk_flags & 0b00000010 != 0;
-
-    // reserved bytes are ignored
-    let _reserved_bytes = read_3_bytes(reader)?;
-
-    let canvas_width = read_3_bytes(reader)? + 1;
-    let canvas_height = read_3_bytes(reader)? + 1;
-
-    //product of canvas dimensions cannot be larger than u32 max
-    if u32::checked_mul(canvas_width, canvas_height).is_none() {
-        return Err(DecodingError::ImageTooLarge);
-    }
-
-    let info = WebPExtendedInfo {
-        alpha,
-        animation,
-        canvas_width,
-        canvas_height,
-        background_color_hint: [0; 4],
-        background_color: None,
-    };
-
-    Ok(info)
-}
-
-pub(crate) fn read_3_bytes<R: Read>(reader: &mut R) -> Result<u32, DecodingError> {
-    let mut buffer: [u8; 3] = [0; 3];
-    reader.read_exact(&mut buffer)?;
-    let value: u32 =
-        (u32::from(buffer[2]) << 16) | (u32::from(buffer[1]) << 8) | u32::from(buffer[0]);
-    Ok(value)
-}
-
 /// How many rows of alpha that is not compressed are decoded at a time.
 const RAW_ROWS: usize = 16;
 
@@ -256,13 +202,16 @@ impl AlphaSink<'_> {
                 self.previous.extend_from_slice(last);
             }
         }
-        let Output { layout, window } = self.output;
+        let Output {
+            layout,
+            window,
+            stride,
+        } = *self.output;
         let (above, height) = window.clip_rows(first_row, rows.len() / width);
         if height == 0 {
             return;
         }
         let kernels = alpha::kernels();
-        let stride = self.output.stride();
         let rows = &rows[above * width + window.left..];
         let pixels = &mut self.pixels[(first_row + above - window.top) * stride..];
         let alpha = &mut pixels[layout.alpha_offset()..];
@@ -284,17 +233,15 @@ impl AlphaDecoder {
         height: u32,
         output: Output,
         mut memory: Budget,
-    ) -> Result<Self, DecodingError> {
-        let (&info_byte, data) = data
-            .split_first()
-            .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))?;
+    ) -> Result<Self, DecodeError> {
+        let (&info_byte, data) = data.split_first().ok_or(Malformed::Alpha)?;
 
         let preprocessing = (info_byte & 0b00110000) >> 4;
         let filtering = (info_byte & 0b00001100) >> 2;
         let compression = info_byte & 0b00000011;
 
         if preprocessing > 1 {
-            return Err(DecodingError::InvalidAlphaPreprocessing);
+            return Err(Malformed::Alpha.into());
         }
         let filter = match filtering {
             1 => FilterType::Horizontal,
@@ -303,7 +250,7 @@ impl AlphaDecoder {
             _ => FilterType::None,
         };
         if compression > 1 {
-            return Err(DecodingError::InvalidCompressionMethod);
+            return Err(Malformed::Alpha.into());
         }
 
         let mut previous = Vec::new();
@@ -318,7 +265,7 @@ impl AlphaDecoder {
             AlphaSource::Compressed(Box::new(image))
         } else {
             if data.len() < width as usize * height as usize {
-                return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
+                return Err(Malformed::Alpha.into());
             }
             let mut rows = Vec::new();
             memory.reserve(&mut rows, width as usize * RAW_ROWS.min(bottom))?;
@@ -341,7 +288,7 @@ impl AlphaDecoder {
         data: &[u8],
         num_rows: usize,
         pixels: &mut [u8],
-    ) -> Result<(), DecodingError> {
+    ) -> Result<(), DecodeError> {
         self.decode(data, self.output.window.top + num_rows, pixels)
     }
 
@@ -358,7 +305,7 @@ impl AlphaDecoder {
         data: &[u8],
         stop_row: usize,
         pixels: &mut [u8],
-    ) -> Result<(), DecodingError> {
+    ) -> Result<(), DecodeError> {
         let data = data.get(1..).unwrap_or_default();
         let width = self.width;
         let mut sink = AlphaSink {
@@ -399,9 +346,10 @@ pub(crate) fn decode_alpha_chunk(
     output: Output,
     pixels: &mut [u8],
     memory: Budget,
-) -> Result<(), DecodingError> {
-    if output.len().is_none_or(|len| pixels.len() < len) {
-        return Err(DecodingError::ImageTooLarge);
+) -> Result<(), DecodeError> {
+    let (expected, actual) = (output.len()?, pixels.len());
+    if actual < expected {
+        return Err(DecodeError::BufferLength { expected, actual });
     }
     if width == 0 || height == 0 {
         return Ok(());
@@ -416,7 +364,7 @@ pub(crate) fn decode_alpha_chunk(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::decoder::format::Window;
+    use crate::decode::format::Window;
     use crate::dsp::dec::yuv::PixelLayout;
 
     fn decode_alpha(
@@ -424,7 +372,7 @@ mod tests {
         width: u32,
         height: u32,
         rgba: &mut [u8],
-    ) -> Result<(), DecodingError> {
+    ) -> Result<(), DecodeError> {
         let output = Output::new(PixelLayout::RGBA, Window::full(width, height));
         decode_alpha_chunk(data, width, height, output, rgba, Budget::UNLIMITED)
     }

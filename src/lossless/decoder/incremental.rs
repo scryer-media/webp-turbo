@@ -24,7 +24,7 @@ impl LosslessImage {
         height: u32,
         output: Output,
         memory: Budget,
-    ) -> Result<Option<Self>, DecodingError> {
+    ) -> Result<Option<Self>, DecodeError> {
         num_pixels(width, height)?;
         let (width, height) = (width as usize, height as usize);
         let decoder = LosslessDecoder::new(data, memory);
@@ -52,7 +52,7 @@ impl LosslessImage {
         data: &ChunkData<'_>,
         is_complete: bool,
         pixels: &mut [u8],
-    ) -> Result<(), DecodingError> {
+    ) -> Result<(), DecodeError> {
         let mut br = self.position.reader(data);
         let (output, width) = (&self.output, self.width);
         self.dec.decode_rows(

@@ -16,6 +16,7 @@
 use std::borrow::Cow;
 
 use super::Mux;
+use crate::Rgba;
 
 /// Bytes in a chunk's tag.
 pub(super) const TAG_SIZE: usize = 4;
@@ -30,7 +31,7 @@ pub(super) const ANIM_CHUNK_SIZE: usize = 6;
 /// Bytes in a `VP8X` chunk.
 pub(super) const VP8X_CHUNK_SIZE: usize = 10;
 /// The largest canvas side.
-pub(super) const MAX_CANVAS_SIZE: u32 = 1 << 24;
+pub(crate) const MAX_CANVAS_SIZE: u32 = 1 << 24;
 /// The canvas area must be below this.
 pub(super) const MAX_IMAGE_AREA: u64 = 1 << 32;
 /// The loop count must be below this, which its type implies.
@@ -47,8 +48,7 @@ pub(super) const MAX_CHUNK_PAYLOAD: usize = (u32::MAX - CHUNK_HEADER_SIZE as u32
 /// Why a container could not be read, changed or written: libwebp's
 /// `WebPMuxError`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum MuxError {
+pub(crate) enum MuxError {
     /// `WEBP_MUX_NOT_FOUND`: no such chunk or frame, or the place for the
     /// chunk is taken.
     NotFound,
@@ -59,24 +59,13 @@ pub enum MuxError {
     BadData,
     /// `WEBP_MUX_NOT_ENOUGH_DATA`: the file ends inside a chunk.
     NotEnoughData,
+    /// `WEBP_MUX_MEMORY_ERROR`: there is no memory for the file.
+    OutOfMemory,
 }
-
-impl std::fmt::Display for MuxError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            MuxError::NotFound => "no such chunk or frame",
-            MuxError::InvalidArgument => "a value is out of range or the parts are inconsistent",
-            MuxError::BadData => "not a valid WebP container",
-            MuxError::NotEnoughData => "the file ends inside a chunk",
-        })
-    }
-}
-
-impl std::error::Error for MuxError {}
 
 /// What a file contains, as its `VP8X` chunk declares: `WebPFeatureFlags`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Features(pub(super) u32);
+pub(crate) struct Features(pub(super) u32);
 
 impl Features {
     pub(super) const ANIMATION: u32 = 0x02;
@@ -84,37 +73,12 @@ impl Features {
     pub(super) const EXIF: u32 = 0x08;
     pub(super) const ALPHA: u32 = 0x10;
     pub(super) const ICCP: u32 = 0x20;
-
-    /// The file is an animation.
-    pub fn animation(self) -> bool {
-        self.0 & Self::ANIMATION != 0
-    }
-
-    /// The file has XMP metadata.
-    pub fn xmp(self) -> bool {
-        self.0 & Self::XMP != 0
-    }
-
-    /// The file has Exif metadata.
-    pub fn exif(self) -> bool {
-        self.0 & Self::EXIF != 0
-    }
-
-    /// An image in the file may have transparency.
-    pub fn alpha(self) -> bool {
-        self.0 & Self::ALPHA != 0
-    }
-
-    /// The file has an ICC profile.
-    pub fn iccp(self) -> bool {
-        self.0 & Self::ICCP != 0
-    }
 }
 
-/// What happens to a frame's rectangle once its duration ends:
-/// `WebPMuxAnimDispose`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[non_exhaustive]
+/// What happens to a frame's part of the canvas once its duration ends.
+///
+/// Nothing will be added: it is one bit in the file.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Dispose {
     /// It stays as it is.
     #[default]
@@ -123,9 +87,10 @@ pub enum Dispose {
     Background,
 }
 
-/// How a frame's pixels meet the canvas: `WebPMuxAnimBlend`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[non_exhaustive]
+/// How a frame's pixels meet what is on the canvas.
+///
+/// Nothing will be added: it is one bit in the file.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Blend {
     /// Alpha-blended over it.
     #[default]
@@ -136,7 +101,7 @@ pub enum Blend {
 
 /// One frame of an animation: `WebPMuxFrameInfo`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Frame<'a> {
+pub(crate) struct Frame<'a> {
     /// A still WebP file, or the payload of a `VP8 ` or `VP8L` chunk.
     pub bitstream: Cow<'a, [u8]>,
     /// Left edge on the canvas. Odd values are rounded down to even.
@@ -153,12 +118,21 @@ pub struct Frame<'a> {
 
 /// Settings for the whole animation: `WebPMuxAnimParams`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct AnimParams {
-    /// Background colour, `0xAARRGGBB` as a number: the bytes in the file are
-    /// blue, green, red, alpha. Decoders may ignore it.
-    pub bgcolor: u32,
+pub(crate) struct AnimParams {
+    /// What is behind the frames. Decoders may ignore it.
+    pub background: Rgba,
     /// How many times to play the animation. 0 is forever.
     pub loop_count: u16,
+}
+
+impl Default for AnimParams {
+    /// Forever, over white: what libwebp's animation encoder has.
+    fn default() -> Self {
+        AnimParams {
+            background: Rgba::new(255, 255, 255, 255),
+            loop_count: 0,
+        }
+    }
 }
 
 /// Which part of a container a chunk belongs to: `WebPChunkId`.
@@ -215,6 +189,14 @@ pub(super) struct Chunk<'a> {
 }
 
 impl Chunk<'_> {
+    /// The same chunk without a copy of its data.
+    pub(super) fn borrowed(&self) -> Chunk<'_> {
+        Chunk {
+            tag: self.tag,
+            data: Cow::Borrowed(&self.data),
+        }
+    }
+
     /// `ChunkDiskSize`: the header, the payload and any padding.
     pub(super) fn disk_size(&self) -> u64 {
         size_with_padding(self.data.len() as u64)
@@ -277,6 +259,12 @@ pub(super) struct MuxImage<'a> {
 }
 
 impl MuxImage<'_> {
+    /// The left and top edges on the canvas, if it is a frame.
+    pub(super) fn offset(&self) -> Option<(u32, u32)> {
+        let data = &self.header.as_ref()?.data;
+        Some((2 * get_le24(data, 0)?, 2 * get_le24(data, 3)?))
+    }
+
     /// `MuxImageDiskSize`.
     pub(super) fn disk_size(&self) -> u64 {
         self.header.as_ref().map_or(0, Chunk::disk_size)

@@ -4,10 +4,8 @@
 // libwebp, which these compare with, is not built for WebAssembly.
 #![cfg(not(target_family = "wasm"))]
 
-use std::io::Cursor;
-
 use libwebp_oracle::mux::{self as oracle, AnimDecoder, Frame, Parts};
-use webp_turbo::{DecodingError, WebPDecoder};
+use webp_turbo::{Animation, DecodeLimits, DecodeOptions, Rgba, read};
 
 /// Numbers with a fixed seed.
 struct Rng(u32);
@@ -46,30 +44,42 @@ impl Rng {
     }
 }
 
+/// The frames of a file, as RGB if it says that there is no alpha.
+fn open(file: &[u8]) -> Animation<'_> {
+    let image = read(file, DecodeLimits::default()).unwrap();
+    let options = DecodeOptions::new(image.native_format());
+    image.animation(&options).unwrap()
+}
+
 /// Every canvas of a file, against libwebp's. Where the file is said to have no
 /// alpha, this crate gives RGB. Returns how many canvases there were.
 fn check(file: &[u8], what: &str) -> u32 {
     let mut expected = AnimDecoder::new(file).unwrap_or_else(|| panic!("{what}: libwebp refuses"));
-    let mut decoder = WebPDecoder::new(Cursor::new(file)).unwrap();
-    assert_eq!(decoder.dimensions(), expected.dimensions(), "{what}");
-    assert_eq!(decoder.num_frames(), expected.num_frames(), "{what}");
-    let channels = if decoder.has_alpha() { 4 } else { 3 };
-    let mut canvas = vec![0; decoder.output_buffer_size().unwrap()];
+    let image = read(file, DecodeLimits::default()).unwrap();
+    let options = DecodeOptions::new(image.native_format());
+    let mut animation = image.animation(&options).unwrap();
+    let size = (image.width(), image.height());
+    assert_eq!(size, expected.dimensions(), "{what}");
+    assert_eq!(animation.num_frames(), expected.num_frames(), "{what}");
+    let channels = if image.has_alpha() { 4 } else { 3 };
+    let mut canvas = vec![0; animation.output_size().len];
 
     let mut last_time = 0;
     let mut first = Vec::new();
-    for n in 0..decoder.num_frames() {
-        let duration = decoder.read_frame(&mut canvas).unwrap();
+    for n in 0..animation.num_frames() {
+        let frame = animation.next_frame(&mut canvas).unwrap().unwrap();
         let (pixels, time) = expected.next_frame().unwrap();
-        assert_eq!(duration as i32, time - last_time, "{what}, frame {n}");
+        assert_eq!(frame.index, n);
+        assert_eq!(frame.timestamp_ms, last_time as u64, "{what}, frame {n}");
+        let duration = frame.duration_ms as i32;
+        assert_eq!(duration, time - last_time, "{what}, frame {n}");
         last_time = time;
         let pairs = canvas
             .chunks_exact(channels)
             .zip(pixels.as_chunks::<4>().0)
             .enumerate();
         for (i, (actual, expected)) in pairs {
-            let x = i % decoder.dimensions().0 as usize;
-            let y = i / decoder.dimensions().0 as usize;
+            let (x, y) = (i % size.0 as usize, i / size.0 as usize);
             assert_eq!(actual, &expected[..channels], "{what}, frame {n}, {x},{y}");
         }
         if n == 0 {
@@ -77,15 +87,16 @@ fn check(file: &[u8], what: &str) -> u32 {
         }
     }
     assert!(expected.next_frame().is_none(), "{what}");
-    let end = decoder.read_frame(&mut canvas);
-    assert!(matches!(end, Err(DecodingError::NoMoreFrames)), "{what}");
+    let last = canvas.clone();
+    assert_eq!(animation.next_frame(&mut canvas), Ok(None), "{what}");
+    assert!(canvas == last, "{what}: the canvas after the last frame");
 
-    decoder.read_image(&mut canvas).unwrap();
-    assert!(canvas == first, "{what}: the image is not the first frame");
-    decoder.reset_animation();
-    decoder.read_frame(&mut canvas).unwrap();
+    let still = image.to_pixels(&options).unwrap();
+    assert!(still == first, "{what}: the image is not the first frame");
+    animation.rewind();
+    animation.next_frame(&mut canvas).unwrap();
     assert!(canvas == first, "{what}: the first frame changes");
-    decoder.num_frames()
+    animation.num_frames()
 }
 
 /// A still lossless file that keeps the colours of transparent pixels.
@@ -280,40 +291,39 @@ fn frames_without_alpha_match_libwebp() {
         let mut rng = Rng::new(seed);
         let size = (2 + rng.below(50), 2 + rng.below(20));
         let file = animation(size, without_alpha(&mut rng, size, seed % 3 != 0));
-        let decoder = WebPDecoder::new(Cursor::new(&file[..])).unwrap();
-        assert!(!decoder.has_alpha());
+        assert!(!read(&file, DecodeLimits::default()).unwrap().has_alpha());
         check(&file, &format!("seed {seed}"));
     }
 }
 
-/// Reading the first frame as an image does not disturb the animation.
+/// Going back to the first frame after any other gives the same frames again.
 #[test]
-fn an_image_can_be_read_between_frames() {
+fn an_animation_can_be_rewound_after_any_frame() {
     for seed in 0..60 {
         let mut rng = Rng::new(seed);
         let size = (2 + rng.below(30), 2 + rng.below(20));
         let file = animation(size, without_alpha(&mut rng, size, true));
         let frames = canvases(&file);
-        let mut decoder = WebPDecoder::new(Cursor::new(&file[..])).unwrap();
-        let mut canvas = vec![0; decoder.output_buffer_size().unwrap()];
-        for (n, frame) in frames.iter().enumerate() {
-            decoder.read_image(&mut canvas).unwrap();
-            assert!(canvas == frames[0], "seed {seed}, image before {n}");
-            decoder.read_frame(&mut canvas).unwrap();
-            assert!(&canvas == frame, "seed {seed}, frame {n}");
+        let mut animation = open(&file);
+        let mut canvas = vec![0; animation.output_size().len];
+        for n in 0..=frames.len() {
+            for (i, frame) in frames[..n].iter().enumerate() {
+                animation.next_frame(&mut canvas).unwrap().unwrap();
+                assert!(&canvas == frame, "seed {seed}, frame {i} of {n}");
+            }
+            animation.rewind();
         }
     }
 }
 
 fn canvases(file: &[u8]) -> Vec<Vec<u8>> {
-    let mut decoder = WebPDecoder::new(Cursor::new(file)).unwrap();
-    let mut canvas = vec![0; decoder.output_buffer_size().unwrap()];
-    (0..decoder.num_frames())
-        .map(|_| {
-            decoder.read_frame(&mut canvas).unwrap();
-            canvas.clone()
-        })
-        .collect()
+    let mut animation = open(file);
+    let mut canvas = vec![0; animation.output_size().len];
+    let mut canvases = Vec::new();
+    while animation.next_frame(&mut canvas).unwrap().is_some() {
+        canvases.push(canvas.clone());
+    }
+    canvases
 }
 
 /// Cuts the image of frame `n` in half. The sizes in the file stay consistent.
@@ -365,14 +375,14 @@ fn a_damaged_frame_leaves_the_last_canvas() {
         let expected = canvases(&file);
         for n in 1..expected.len() {
             let cut = cut_frame(&file, n);
-            let mut decoder = WebPDecoder::new(Cursor::new(&cut[..])).unwrap();
-            let mut canvas = vec![0; decoder.output_buffer_size().unwrap()];
+            let mut animation = open(&cut);
+            let mut canvas = vec![0; animation.output_size().len];
             for expected in &expected[..n] {
-                decoder.read_frame(&mut canvas).unwrap();
+                animation.next_frame(&mut canvas).unwrap().unwrap();
                 assert!(&canvas == expected, "seed {seed}, before {n}");
             }
             for _ in 0..2 {
-                if decoder.read_frame(&mut canvas).is_ok() {
+                if animation.next_frame(&mut canvas).is_ok() {
                     break;
                 }
                 damaged += 1;
@@ -423,25 +433,22 @@ fn a_background_color_that_is_set_shows() {
     let mut spot = frame(lossless(1, 1, &[0]));
     spot.dispose_background = true;
     let file = animation((3, 1), vec![spot, frame(lossless(1, 1, &[0xFF01_0203]))]);
-    let mut decoder = WebPDecoder::new(Cursor::new(&file[..])).unwrap();
-    // As the file has it: blue, green, red and alpha.
-    let hint = decoder.background_color_hint();
-    assert_eq!(hint, Some([0x56, 0x34, 0x12, 0xA0]));
+    let animation = open(&file);
+    assert_eq!(animation.background(), Rgba::new(0x12, 0x34, 0x56, 0xA0));
     let color = [9, 8, 7, 255];
-    decoder.set_background_color(color).unwrap();
+    let mut animation = animation.with_background(color.into());
     let mut canvas = [0; 12];
-    decoder.read_frame(&mut canvas).unwrap();
+    animation.next_frame(&mut canvas).unwrap();
     assert_eq!(canvas, *[color; 3].as_flattened());
-    decoder.read_frame(&mut canvas).unwrap();
+    animation.next_frame(&mut canvas).unwrap();
     assert_eq!(canvas, *[[1, 2, 3, 255], color, color].as_flattened());
 }
 
-/// The canvas color can change between frames, also under pixels that have alpha
-/// in a file that says it has none. libwebp has no such setting, so this follows
-/// the frames one by one.
+/// The canvas color is also under pixels that have alpha in a file that says it has
+/// none. libwebp has no such setting, so this follows the frames one by one.
 #[test]
-fn a_background_color_that_changes_is_under_later_frames() {
-    // How often a frame that follows a change is on the canvas of the last one.
+fn a_background_color_is_under_every_frame() {
+    // How often a whole frame is on the canvas of the last one.
     let mut seen = 0;
     for seed in 0..300 {
         let mut rng = Rng::new(seed);
@@ -475,24 +482,19 @@ fn a_background_color_that_changes_is_under_later_frames() {
         let is_blended: Vec<_> = frames.iter().map(|frame| !frame.no_blend).collect();
         let is_disposed: Vec<_> = frames.iter().map(|f| f.dispose_background).collect();
         let file = animation((width, height), frames);
-        let mut decoder = WebPDecoder::new(Cursor::new(&file[..])).unwrap();
-        assert!(!decoder.has_alpha());
-        let mut actual = vec![0; decoder.output_buffer_size().unwrap()];
+        assert!(!read(&file, DecodeLimits::default()).unwrap().has_alpha());
 
         let mut color = [0; 4];
+        if !rng.one_in(3) {
+            color = [rng.channel(), rng.channel(), rng.channel(), 255].map(|v| v as u8);
+        }
+        let mut decoder = open(&file).with_background(color.into());
+        let mut actual = vec![0; decoder.output_size().len];
         let mut canvas = vec![[0; 3]; (width * height) as usize];
         // The area to clear before the next frame.
         let mut disposed = None;
         let mut was_key = true;
         for (n, ((x, y, w, h), pixels)) in pictures.into_iter().enumerate() {
-            let changes = rng.one_in(3);
-            if changes {
-                color = [rng.channel(), rng.channel(), rng.channel(), 255].map(|v| v as u8);
-                if rng.one_in(3) {
-                    color = [0; 4];
-                }
-                decoder.set_background_color(color).unwrap();
-            }
             let [r, g, b, _] = color;
             if n == 0 {
                 canvas.fill([r, g, b]);
@@ -507,7 +509,7 @@ fn a_background_color_that_changes_is_under_later_frames() {
                 }
             }
             let blend = is_blended[n] && !(is_key && color == [0; 4]);
-            seen += u32::from(changes && is_full && blend && n > 0 && disposed.is_none());
+            seen += u32::from(color != [0; 4] && is_full && blend && n > 0 && disposed.is_none());
             for (i, argb) in (0..).zip(&pixels) {
                 let (x, y) = (x + i % w, y + i / w);
                 // Nothing is blended with an area that is cleared to nothing.
@@ -523,7 +525,7 @@ fn a_background_color_that_changes_is_under_later_frames() {
             disposed = is_disposed[n].then_some((x, y, w, h));
             was_key = is_key;
 
-            decoder.read_frame(&mut actual).unwrap();
+            decoder.next_frame(&mut actual).unwrap();
             assert!(actual == canvas.as_flattened(), "seed {seed}, frame {n}");
         }
     }

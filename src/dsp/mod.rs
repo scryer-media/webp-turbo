@@ -14,6 +14,7 @@
 // those of the whole crate, and needs none.
 #![cfg_attr(target_arch = "wasm32", allow(unused_unsafe))]
 
+pub(crate) mod alloc;
 pub(crate) mod anim;
 pub(crate) mod cpu;
 pub(crate) mod dec;

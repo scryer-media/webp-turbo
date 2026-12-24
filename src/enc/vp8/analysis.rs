@@ -280,7 +280,7 @@ struct SegmentJob {
 }
 
 /// `DoSegmentsJob`: analyses some rows, of which there is at least one.
-fn analyze_rows(enc: &mut Encoder, pic: &Picture, rows: Range<usize>) -> SegmentJob {
+fn analyze_rows(enc: &mut Encoder, pic: &Picture<'_>, rows: Range<usize>) -> SegmentJob {
     let mut job = SegmentJob {
         alphas: [0; MAX_ALPHA as usize + 1],
         alpha: 0,
@@ -307,7 +307,7 @@ fn analyze_rows(enc: &mut Encoder, pic: &Picture, rows: Range<usize>) -> Segment
 /// share nothing but the picture, so the split does not change the result.
 fn analyze_in_parallel(
     enc: &mut Encoder,
-    pic: &Picture,
+    pic: &Picture<'_>,
     split_row: usize,
 ) -> Result<SegmentJob, EncodeError> {
     let (config, last_row) = (enc.config, enc.mb_h);

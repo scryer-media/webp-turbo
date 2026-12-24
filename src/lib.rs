@@ -3,33 +3,38 @@
 // `unsafe` is allowed in `dsp` alone, which opts back in.
 #![deny(unsafe_code)]
 #![deny(missing_docs)]
-// Increase recursion limit for the `quick_error!` macro.
-#![recursion_limit = "256"]
 
-pub use decoder::{
-    CropRect, DecodingError, IncrementalDecoder, IncrementalStatus, LoopCount, OutputFormat,
-    UpsamplingMethod, WebPDecodeOptions, WebPDecoder,
+pub use decode::{
+    Animation, Compression, Crop, DecodeLimits, DecodeOptions, DecodedPixels, FrameInfo, Image,
+    IncrementalDecoder, LoopCount, OutputSize, OwnedImage, Progress, RgbaImage, Upsampling, decode,
+    decode_from, read, read_from,
 };
-pub use enc::{
-    AlphaFiltering, Config as EncoderConfig, ConfigField, FilterType, ImageHint, InvalidConfig,
-    Preset,
+pub use dsp::cpu::cpu_level;
+pub use enc::{AlphaFilter, Preset};
+pub use encode::{
+    AnimationEncoder, AnimationOptions, Coding, EncodeError, EncodeOptions, InputPlane, LoopFilter,
+    Lossless, Lossy, MAX_DIMENSION, Pixels, PlanarImage, Setting, Target, encode, encode_planes,
+    encode_rgba8,
 };
-pub use encoder::{ColorType, EncoderParams, EncodingError, WebPEncoder};
-// The module itself keeps its internal animation encoder under the names of
-// the public one.
+pub use error::{DecodeError, FourCc, LosslessError, Malformed, ReadError, Unsupported, Vp8Error};
+pub use pixel::{AlphaOutput, Channel, PixelFormat, Rgba};
+// The module itself has the container and the animation encoder that the public
+// ones are made of.
 pub use container::api as mux;
 
 mod alpha_blending;
 #[path = "mux/mod.rs"]
 mod container;
 mod contraction;
-mod decoder;
+mod decode;
 mod dsp;
 mod enc;
-mod encoder;
+mod encode;
+mod error;
 mod extended;
 mod lossless;
 mod lossy;
+mod pixel;
 mod sharpyuv;
 
 /// What the targets in `fuzz/` run.
@@ -37,18 +42,3 @@ mod sharpyuv;
 #[doc(hidden)]
 #[path = "mux/fuzzing.rs"]
 pub mod fuzzing;
-
-/// An implementation of the VP8 Video Codec
-///
-/// This module contains a partial implementation of the
-/// VP8 video format as defined in RFC-6386.
-///
-/// It decodes Keyframes only.
-/// VP8 is the underpinning of the WebP image format
-///
-/// # Related Links
-/// * [rfc-6386](http://tools.ietf.org/html/rfc6386) - The VP8 Data Format and Decoding Guide
-/// * [VP8.pdf](http://static.googleusercontent.com/media/research.google.com/en//pubs/archive/37073.pdf) - An overview of of the VP8 format
-pub mod vp8 {
-    pub use crate::lossy::{Frame, Vp8Decoder};
-}

@@ -3,36 +3,30 @@
 // libwebp, which these compare with, is not built for WebAssembly.
 #![cfg(not(target_family = "wasm"))]
 
-use std::io::Cursor;
-
 use libwebp_oracle::decode::{self as oracle, Image, Mode, Request};
 use libwebp_oracle::mux::AnimDecoder;
 use stills::{FORMATS, Rng};
 use webp_turbo::{
-    CropRect, DecodingError, OutputFormat, UpsamplingMethod, WebPDecodeOptions, WebPDecoder,
+    Compression, Crop, DecodeError, DecodeLimits, DecodeOptions, PixelFormat, Rgba, Unsupported,
+    Upsampling, read,
 };
 
 mod stills;
 
-fn decode(
-    file: &[u8],
-    format: OutputFormat,
-    crop: Option<(u32, u32, u32, u32)>,
-    upsampling: UpsamplingMethod,
-) -> Result<Image, DecodingError> {
-    let mut decoder = WebPDecoder::new(Cursor::new(file))?;
-    decoder.set_lossy_upsampling(upsampling);
-    decoder.set_output_format(Some(format))?;
-    decoder
-        .set_crop(crop.map(|(left, top, width, height)| CropRect::new(left, top, width, height)))?;
-    let (width, height) = decoder.output_dimensions();
-    let mut data = vec![7; decoder.output_buffer_size().unwrap()];
-    decoder.read_image(&mut data)?;
-    Ok(Image {
-        width,
-        height,
+fn open(file: &[u8]) -> webp_turbo::Image<'_> {
+    read(file, DecodeLimits::default()).unwrap()
+}
+
+fn decode(file: &[u8], options: &DecodeOptions) -> Image {
+    let image = open(file);
+    let size = image.output_size(options).unwrap();
+    let mut data = vec![7; size.len];
+    image.write_pixels(&mut data, options).unwrap();
+    Image {
+        width: size.width,
+        height: size.height,
         data,
-    })
+    }
 }
 
 #[track_caller]
@@ -50,18 +44,17 @@ fn assert_same(actual: &Image, expected: &Image, bytes: usize, what: &str) {
 #[test]
 fn every_layout_matches_libwebp() {
     for (name, file) in stills::files().into_iter().chain(stills::encoded()) {
-        for (format, mode) in FORMATS {
-            for upsampling in [UpsamplingMethod::Bilinear, UpsamplingMethod::Simple] {
+        for (options, mode) in FORMATS {
+            for upsampling in [Upsampling::Fancy, Upsampling::Nearest] {
                 let mut request = Request::new(mode);
-                request.no_fancy_upsampling = matches!(upsampling, UpsamplingMethod::Simple);
+                request.no_fancy_upsampling = upsampling == Upsampling::Nearest;
                 let expected = oracle::decode(&file, &request).unwrap();
-                let actual = decode(&file, format, None, upsampling).unwrap();
-                assert_eq!(format.bytes_per_pixel(), mode.bytes());
+                let actual = decode(&file, &options.with_upsampling(upsampling));
                 assert_same(
                     &actual,
                     &expected,
                     mode.bytes(),
-                    &format!("{name}, {format:?}"),
+                    &format!("{name}, {mode:?}"),
                 );
             }
         }
@@ -84,24 +77,29 @@ fn check_crop(
     file: &[u8],
     whole: &Image,
     crop: (u32, u32, u32, u32),
-    layouts: &[(OutputFormat, Mode)],
+    layouts: &[(DecodeOptions, Mode)],
 ) -> bool {
     let mut libwebp_differs = false;
-    let is_lossy = WebPDecoder::new(Cursor::new(file)).unwrap().is_lossy();
+    let is_lossy = open(file).compression() == Compression::Lossy;
     let mask = if is_lossy { !1 } else { !0 };
     let (left, top) = (crop.0 & mask, crop.1 & mask);
-    for &(format, mode) in layouts {
-        for upsampling in [UpsamplingMethod::Bilinear, UpsamplingMethod::Simple] {
+    let part = Crop::new(crop.0, crop.1, crop.2, crop.3);
+    for &(options, mode) in layouts {
+        let options = options.with_crop(part);
+        for upsampling in [Upsampling::Fancy, Upsampling::Nearest] {
             let request = Request {
                 mode,
                 crop: Some(crop),
-                no_fancy_upsampling: matches!(upsampling, UpsamplingMethod::Simple),
+                no_fancy_upsampling: upsampling == Upsampling::Nearest,
             };
-            let what = format!("{name}, {crop:?}, {format:?}");
+            let what = format!("{name}, {crop:?}, {mode:?}");
             let mut expected = oracle::decode(file, &request).unwrap();
-            let actual = decode(file, format, Some(crop), upsampling).unwrap();
-            if format.has_alpha() && has_wrong_alpha_in_libwebp(file, top) {
-                if format.is_premultiplied() {
+            let actual = decode(file, &options.with_upsampling(upsampling));
+            if mode.bytes() == 4 && has_wrong_alpha_in_libwebp(file, top) {
+                if matches!(
+                    mode,
+                    Mode::RgbaPremultiplied | Mode::BgraPremultiplied | Mode::ArgbPremultiplied
+                ) {
                     continue;
                 }
                 let alpha = if mode == Mode::Argb { 0 } else { 3 };
@@ -171,8 +169,8 @@ fn every_offset_matches_libwebp() {
 fn a_part_has_to_be_in_the_image() {
     for name in ["gallery1/1", "gallery2/1_webp_ll", "regression/color_index"] {
         let file = std::fs::read(format!("tests/images/{name}.webp")).unwrap();
-        let mut decoder = WebPDecoder::new(Cursor::new(&file)).unwrap();
-        let (width, height) = decoder.dimensions();
+        let image = open(&file);
+        let (width, height) = (image.width(), image.height());
         let request = |crop| Request {
             crop: Some(crop),
             ..Request::new(Mode::Rgba)
@@ -193,23 +191,23 @@ fn a_part_has_to_be_in_the_image() {
         ] {
             let accepted = oracle::decode(&file, &request(crop)).is_ok();
             let (left, top, crop_width, crop_height) = crop;
-            let rect = CropRect::new(left, top, crop_width, crop_height);
-            let result = decoder.set_crop(Some(rect));
+            let crop = Crop::new(left, top, crop_width, crop_height);
+            let options = DecodeOptions::new(PixelFormat::Rgba8).with_crop(crop);
+            let result = image.output_size(&options);
             assert_eq!(result.is_ok(), accepted, "{name}, {crop:?}");
-            let mut options = WebPDecodeOptions::default();
-            options.crop = Some(rect);
-            let made = WebPDecoder::new_with_options(Cursor::new(&file), options);
-            assert_eq!(made.is_ok(), accepted, "{name}, {crop:?}");
-            if accepted {
-                assert_eq!(decoder.output_dimensions(), (crop_width, crop_height));
-                decoder.set_crop(None).unwrap();
-            } else {
-                assert!(matches!(result, Err(DecodingError::InvalidParameter(_))));
+            assert_eq!(image.to_pixels(&options).is_ok(), accepted);
+            match result {
+                Ok(size) => assert_eq!((size.width, size.height), (crop_width, crop_height)),
+                Err(error) => {
+                    let outside = DecodeError::Crop {
+                        crop,
+                        width,
+                        height,
+                    };
+                    assert_eq!(error, outside);
+                }
             }
-            // What was set before stays.
-            assert_eq!(decoder.output_dimensions(), (width, height));
         }
-        assert_eq!(decoder.dimensions(), (width, height));
     }
 }
 
@@ -228,9 +226,8 @@ fn animation(name: &str) -> Vec<u8> {
 fn animations_match_libwebp_in_every_layout() {
     for name in ANIMATIONS {
         let file = animation(name);
-        for (format, mode) in FORMATS {
-            let mut decoder = WebPDecoder::new(Cursor::new(&file)).unwrap();
-            let result = decoder.set_output_format(Some(format));
+        for (options, mode) in FORMATS {
+            let result = open(&file).animation(&options);
             // Without alpha, the colors are those of the canvas that has it.
             let canvas_mode = match mode {
                 Mode::Rgb => Mode::Rgba,
@@ -238,59 +235,59 @@ fn animations_match_libwebp_in_every_layout() {
                 mode => mode,
             };
             let Some(mut expected) = AnimDecoder::with_mode(&file, canvas_mode) else {
-                assert!(matches!(result, Err(DecodingError::UnsupportedFeature(_))));
+                let refused = Unsupported::AlphaFirstAnimation.into();
+                assert_eq!(result.err(), Some(refused));
                 continue;
             };
-            result.unwrap();
-            let mut canvas = vec![0; decoder.output_buffer_size().unwrap()];
-            let bytes = format.bytes_per_pixel();
-            for n in 0..decoder.num_frames() {
-                decoder.read_frame(&mut canvas).unwrap();
+            let mut animation = result.unwrap();
+            let mut canvas = vec![0; animation.output_size().len];
+            let bytes = mode.bytes();
+            while let Some(frame) = animation.next_frame(&mut canvas).unwrap() {
                 let (pixels, _) = expected.next_frame().unwrap();
                 assert!(
                     canvas
                         .chunks_exact(bytes)
                         .eq(pixels.chunks_exact(4).map(|pixel| &pixel[..bytes])),
-                    "{name}, {format:?}, frame {n}"
+                    "{name}, {mode:?}, frame {}",
+                    frame.index
                 );
             }
+            assert!(expected.next_frame().is_none());
         }
     }
 }
 
-/// The layout can change between two frames, which are those of an animation
-/// that was in that layout from the start.
+/// Every layout has the same colors, on a background too, for which libwebp has no
+/// setting.
 #[test]
-fn the_layout_of_an_animation_can_change() {
-    let layouts = [
-        None,
-        Some(OutputFormat::BgraPremultiplied),
-        Some(OutputFormat::Rgb),
-        Some(OutputFormat::Bgra),
-    ];
+fn the_layouts_of_an_animation_agree() {
     for name in ANIMATIONS {
         let file = animation(name);
-        let new = || WebPDecoder::new(Cursor::new(&file)).unwrap();
-        let mut decoder = new();
-        for background in [[0; 4], [200, 100, 50, 128]] {
-            decoder.reset_animation();
-            decoder.set_background_color(background).unwrap();
-            for n in 0..decoder.num_frames() {
-                let format = layouts[n as usize % layouts.len()];
-                decoder.set_output_format(format).unwrap();
-                let mut canvas = vec![0; decoder.output_buffer_size().unwrap()];
-                decoder.read_frame(&mut canvas).unwrap();
-
-                let mut fresh = new();
-                fresh.set_background_color(background).unwrap();
-                fresh.set_output_format(format).unwrap();
-                let mut expected = vec![0; canvas.len()];
-                for _ in 0..=n {
-                    fresh.read_frame(&mut expected).unwrap();
+        let image = open(&file);
+        for background in [Rgba::TRANSPARENT, Rgba::new(200, 100, 50, 255)] {
+            let new = |format| {
+                let animation = image.animation(&DecodeOptions::new(format)).unwrap();
+                animation.with_background(background)
+            };
+            let mut rgba = new(PixelFormat::Rgba8);
+            let mut others = [
+                (new(PixelFormat::Rgb8), &[0, 1, 2][..]),
+                (new(PixelFormat::Bgr8), &[2, 1, 0]),
+                (new(PixelFormat::Bgra8), &[2, 1, 0, 3]),
+            ];
+            let mut expected = vec![0; rgba.output_size().len];
+            while let Some(frame) = rgba.next_frame(&mut expected).unwrap() {
+                for (animation, order) in &mut others {
+                    let mut canvas = vec![0; animation.output_size().len];
+                    let there = animation.next_frame(&mut canvas).unwrap();
+                    assert_eq!(there, Some(frame));
+                    let pixels = expected.chunks_exact(4);
+                    let pixels = pixels.flat_map(|pixel| order.iter().map(|&at| pixel[at]));
+                    assert!(
+                        canvas.into_iter().eq(pixels),
+                        "{name}, {frame:?}, {order:?}"
+                    );
                 }
-                assert!(canvas == expected, "{name}, frame {n}, {format:?}");
-                // An image between two frames changes nothing.
-                decoder.read_image(&mut canvas).unwrap();
             }
         }
     }
@@ -299,17 +296,10 @@ fn the_layout_of_an_animation_can_change() {
 #[test]
 fn an_animation_has_no_part_to_decode() {
     let file = animation("random_lossy");
-    let crop = CropRect::new(0, 0, 1, 1);
-    let mut decoder = WebPDecoder::new(Cursor::new(&file)).unwrap();
-    assert!(matches!(
-        decoder.set_crop(Some(crop)),
-        Err(DecodingError::UnsupportedFeature(_))
-    ));
-    decoder.set_crop(None).unwrap();
-    let mut options = WebPDecodeOptions::default();
-    options.crop = Some(crop);
-    assert!(WebPDecoder::new_with_options(Cursor::new(&file), options).is_err());
-    let mut options = WebPDecodeOptions::default();
-    options.output_format = Some(OutputFormat::Argb);
-    assert!(WebPDecoder::new_with_options(Cursor::new(&file), options).is_err());
+    let image = open(&file);
+    let options = DecodeOptions::new(PixelFormat::Rgba8).with_crop(Crop::new(0, 0, 1, 1));
+    let refused = DecodeError::from(Unsupported::CropOfAnimation);
+    assert_eq!(image.output_size(&options), Err(refused));
+    assert_eq!(image.to_pixels(&options), Err(refused));
+    assert_eq!(image.animation(&options).err(), Some(refused));
 }

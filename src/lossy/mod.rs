@@ -1,9 +1,7 @@
-use std::default::Default;
-use std::io::Read;
-use std::marker::PhantomData;
-
-use crate::decoder::format::{Output, Window};
-use crate::decoder::{DecodingError, UpsamplingMethod, set_len};
+use crate::decode::Upsampling;
+use crate::decode::format::Output;
+use crate::decode::memory::set_len;
+use crate::error::{DecodeError, Malformed, Vp8Error};
 use crate::lossless::ChunkData;
 
 #[cfg(test)]
@@ -16,78 +14,6 @@ mod quant;
 mod tree;
 mod vp8;
 
-/// A Representation of the last decoded video frame
-#[derive(Default, Debug, Clone)]
-pub struct Frame {
-    /// The width of the luma plane
-    pub width: u16,
-
-    /// The height of the luma plane
-    pub height: u16,
-
-    /// The luma plane of the frame
-    pub ybuf: Vec<u8>,
-
-    /// The blue plane of the frame
-    pub ubuf: Vec<u8>,
-
-    /// The red plane of the frame
-    pub vbuf: Vec<u8>,
-
-    /// Indicates whether this frame is a keyframe
-    // TODO: Remove in the next API breaking release
-    pub keyframe: bool,
-
-    /// Indicates whether this frame is intended for display
-    pub for_display: bool,
-
-    // Section 9.2
-    /// The pixel type of the frame as defined by Section 9.2
-    /// of the VP8 Specification
-    pub pixel_type: u8,
-}
-
-impl Frame {
-    /// Gets the buffer size
-    #[must_use]
-    pub fn get_buf_size(&self) -> usize {
-        self.ybuf.len() * 3
-    }
-}
-
-/// VP8 Decoder
-///
-/// Only decodes keyframes
-pub struct Vp8Decoder<R> {
-    reader: PhantomData<R>,
-}
-
-impl<R: Read> Vp8Decoder<R> {
-    /// Decodes the current frame
-    pub fn decode_frame(mut r: R) -> Result<Frame, DecodingError> {
-        // There can be less than the chunk's header claims.
-        let mut data = Vec::new();
-        r.read_to_end(&mut data)?;
-        let headers = vp8::get_headers(&data, data.len())?;
-        let params = &headers.params;
-        let window = Window::full(params.width.into(), params.height.into());
-        let mut frame = Frame {
-            width: params.width,
-            height: params.height,
-            keyframe: true,
-            for_display: true,
-            pixel_type: u8::from(params.clamp_type),
-            ..Frame::default()
-        };
-        let mut planes = io::PlaneSink::default();
-        vp8::parse_frame(headers, &data, &window, &mut planes)?;
-        frame.ybuf = planes.y;
-        frame.ubuf = planes.u;
-        frame.vbuf = planes.v;
-        Ok(frame)
-    }
-}
-
 /// Decodes a frame of `width` by `height` pixels, or the part of it that
 /// `output` says, into `buf`, whatever its length was. All pixels are opaque.
 ///
@@ -98,30 +24,30 @@ pub(crate) fn decode_pixels(
     width: u32,
     height: u32,
     output: &Output,
-    method: UpsamplingMethod,
+    upsampling: Upsampling,
     buf: &mut Vec<u8>,
-) -> Result<(), DecodingError> {
+) -> Result<(), DecodeError> {
     let headers = get_headers_for(data, data.len(), width, height)?;
-    set_len(buf, output.len().ok_or(DecodingError::ImageTooLarge)?);
-    decode_rows(headers, data, output, method, buf)
+    set_len(buf, output.len()?)?;
+    decode_rows(headers, data, output, upsampling, buf)
 }
 
 /// Decodes a frame of `width` by `height` pixels, or the part of it that
 /// `output` says, into `buf`. All pixels are opaque.
 ///
 /// Fails if the frame has another size, before anything is written, or if
-/// `buf` is not exactly large enough. The first rows can have been written when
+/// `buf` is not large enough. The first rows can have been written when
 /// a later error is found.
 pub(crate) fn decode_pixels_into(
     data: &[u8],
     width: u32,
     height: u32,
     output: &Output,
-    method: UpsamplingMethod,
+    upsampling: Upsampling,
     buf: &mut [u8],
-) -> Result<(), DecodingError> {
+) -> Result<(), DecodeError> {
     let headers = get_headers_for(data, data.len(), width, height)?;
-    decode_rows(headers, data, output, method, buf)
+    decode_rows(headers, data, output, upsampling, buf)
 }
 
 fn get_headers_for(
@@ -129,14 +55,14 @@ fn get_headers_for(
     len: usize,
     width: u32,
     height: u32,
-) -> Result<vp8::Headers<'_>, DecodingError> {
+) -> Result<vp8::Headers<'_>, DecodeError> {
     let headers = vp8::get_headers(data, len)?;
     if (
         u32::from(headers.params.width),
         u32::from(headers.params.height),
     ) != (width, height)
     {
-        return Err(DecodingError::InconsistentImageSizes);
+        return Err(Malformed::ImageSize.into());
     }
     Ok(headers)
 }
@@ -145,13 +71,14 @@ fn decode_rows(
     headers: vp8::Headers<'_>,
     data: &[u8],
     output: &Output,
-    method: UpsamplingMethod,
+    upsampling: Upsampling,
     buf: &mut [u8],
-) -> Result<(), DecodingError> {
-    if Some(buf.len()) != output.len() {
-        return Err(DecodingError::ImageTooLarge);
+) -> Result<(), DecodeError> {
+    let (expected, actual) = (output.len()?, buf.len());
+    if actual < expected {
+        return Err(DecodeError::BufferLength { expected, actual });
     }
-    let mut writer = io::PixelWriter::new(output.window, output.layout.format, method);
+    let mut writer = io::PixelWriter::new(output, upsampling)?;
     let mut sink = io::PixelSink {
         writer: &mut writer,
         dst: buf,
@@ -160,7 +87,7 @@ fn decode_rows(
 }
 
 /// The width and height of the frame that starts with `data`.
-pub(crate) fn frame_size(data: &[u8]) -> Result<(u32, u32), DecodingError> {
+pub(crate) fn frame_size(data: &[u8]) -> Result<(u32, u32), DecodeError> {
     let (width, height, _) = vp8::get_size(data)?;
     Ok((width.into(), height.into()))
 }
@@ -183,15 +110,17 @@ impl LossyImage {
         width: u32,
         height: u32,
         output: &Output,
-        method: UpsamplingMethod,
-    ) -> Result<Option<Self>, DecodingError> {
+        upsampling: Upsampling,
+    ) -> Result<Option<Self>, DecodeError> {
         let headers = match get_headers_for(data, len, width, height) {
-            Err(DecodingError::IoError(_)) if data.len() < len => return Ok(None),
+            Err(DecodeError::Malformed(Malformed::Vp8(Vp8Error::TooShort))) if data.len() < len => {
+                return Ok(None);
+            }
             result => result?,
         };
         Ok(Some(Self {
-            frame: vp8::PartialFrame::new(headers, &output.window),
-            writer: io::PixelWriter::new(output.window, output.layout.format, method),
+            frame: vp8::PartialFrame::new(headers, &output.window)?,
+            writer: io::PixelWriter::new(output, upsampling)?,
         }))
     }
 
@@ -203,7 +132,7 @@ impl LossyImage {
         data: &ChunkData<'_>,
         is_complete: bool,
         pixels: &mut [u8],
-    ) -> Result<(), DecodingError> {
+    ) -> Result<(), DecodeError> {
         let mut sink = io::PixelSink {
             writer: &mut self.writer,
             dst: pixels,
@@ -229,9 +158,11 @@ impl LossyImage {
 
 #[cfg(all(test, not(target_family = "wasm")))]
 mod tests {
-    use std::io::Cursor;
-
-    use crate::WebPDecoder;
+    use super::*;
+    use crate::decode::format::Window;
+    use crate::decode::{DecodeLimits, DecodeOptions, read};
+    use crate::enc::{Config, test_util};
+    use crate::pixel::PixelFormat;
 
     /// A picture whose token partition, at `TOKENS`, starts with 0xff. No encoder
     /// writes that: the value of the bit reader is over its range from the start.
@@ -251,15 +182,15 @@ mod tests {
 
     fn assert_same_as_libwebp(file: &[u8], name: &str) -> bool {
         let expected = libwebp_oracle::decode_rgba(file);
-        let mut decoder = WebPDecoder::new(Cursor::new(file)).unwrap();
-        let mut rgb = vec![0; decoder.output_buffer_size().unwrap()];
-        let res = decoder.read_image(&mut rgb);
-        assert_eq!(res.is_ok(), expected.is_some(), "{name}");
+        let image = read(file, DecodeLimits::default()).unwrap();
+        let rgb = image.to_pixels(&DecodeOptions::new(PixelFormat::Rgb8));
+        assert_eq!(rgb.is_ok(), expected.is_some(), "{name}");
         let Some(expected) = expected else {
             return false;
         };
         let expected = expected.data.as_chunks::<4>().0;
         let same = rgb
+            .unwrap()
             .as_chunks::<3>()
             .0
             .iter()
@@ -288,5 +219,56 @@ mod tests {
             accepted += u32::from(assert_same_as_libwebp(&file, &format!("round {round}")));
         }
         assert!(accepted > 0);
+    }
+
+    #[test]
+    fn planes_match_libwebp() {
+        let sizes = [
+            (1, 1),
+            (2, 3),
+            (8, 9),
+            (16, 16),
+            (17, 15),
+            (31, 33),
+            (100, 7),
+            (5, 130),
+            (131, 77),
+        ];
+        for (n, (width, height)) in (0u8..).zip(sizes) {
+            let what = format!("{width}x{height}");
+            let config = Config {
+                quality: f32::from(5 + 11 * n),
+                method: n % 7,
+                partitions: n % 4,
+                filter_sharpness: n % 8,
+                ..Config::default()
+            };
+            let rgb = test_util::rgb((width, height));
+            let config = test_util::to_libwebp(&config);
+            let source = libwebp_oracle::Source::Rgb(&rgb);
+            let file = libwebp_oracle::encode(&config, width, height, source).unwrap();
+            let theirs = libwebp_oracle::decode_yuv(&file).unwrap();
+
+            let data = &file[20..];
+            let headers = vp8::get_headers(data, data.len()).unwrap();
+            let mut ours = io::PlaneSink::default();
+            vp8::parse_frame(headers, data, &Window::full(width, height), &mut ours).unwrap();
+
+            let (stride, rows) = (width.next_multiple_of(16), height.next_multiple_of(16));
+            let uv = (width.div_ceil(2), height.div_ceil(2));
+            for (ours, theirs, (stride, rows), (width, height)) in [
+                (&ours.y, &theirs.y, (stride, rows), (width, height)),
+                (&ours.u, &theirs.u, (stride / 2, rows / 2), uv),
+                (&ours.v, &theirs.v, (stride / 2, rows / 2), uv),
+            ] {
+                assert_eq!(ours.len(), (stride * rows) as usize, "{what}");
+                let rows = ours.chunks(stride as usize).take(height as usize);
+                let ours: Vec<u8> = rows
+                    .flat_map(|row| &row[..width as usize])
+                    .copied()
+                    .collect();
+                assert!(ours == *theirs, "{what}");
+            }
+        }
     }
 }

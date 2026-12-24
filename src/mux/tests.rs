@@ -6,7 +6,9 @@ use libwebp_oracle::Source;
 use libwebp_oracle::mux as oracle;
 use libwebp_oracle::sys::WebPMuxError;
 
+use super::internal::Features;
 use super::{AnimParams, Blend, Dispose, Frame, Mux, MuxError};
+use crate::Rgba;
 
 /// A small generator with a fixed seed.
 pub(super) struct Rng(pub(super) u64);
@@ -68,6 +70,7 @@ fn error_code(error: MuxError) -> WebPMuxError {
         MuxError::InvalidArgument => WebPMuxError::WEBP_MUX_INVALID_ARGUMENT,
         MuxError::BadData => WebPMuxError::WEBP_MUX_BAD_DATA,
         MuxError::NotEnoughData => WebPMuxError::WEBP_MUX_NOT_ENOUGH_DATA,
+        MuxError::OutOfMemory => WebPMuxError::WEBP_MUX_MEMORY_ERROR,
     }
 }
 
@@ -85,7 +88,7 @@ fn assemble(parts: &oracle::Parts) -> Result<Vec<u8>, MuxError> {
     }
     if let Some((bgcolor, loop_count)) = parts.anim_params {
         mux.set_animation_params(AnimParams {
-            bgcolor,
+            background: Rgba::from_file(bgcolor.to_le_bytes()),
             loop_count: loop_count as u16,
         });
     }
@@ -278,7 +281,10 @@ fn compare_read(name: &str, file: &[u8]) -> bool {
     assert_eq!(ours.features().unwrap().0, theirs.flags, "{name}");
     let params = ours.animation_params().ok();
     assert_eq!(
-        params.map(|p| (p.bgcolor, i32::from(p.loop_count))),
+        params.map(|p| (
+            u32::from_le_bytes(p.background.to_file()),
+            i32::from(p.loop_count)
+        )),
         theirs.anim_params,
         "{name}"
     );
@@ -346,9 +352,8 @@ fn metadata_reads_back() {
     assert_eq!(mux.chunk(*b"ABCD"), Ok(&[4; 3][..]));
     assert_eq!(mux.chunk(*b"NONE"), Err(MuxError::NotFound));
     assert_eq!(mux.chunk(*b"VP8 "), Err(MuxError::InvalidArgument));
-    let features = mux.features().unwrap();
-    assert!(features.iccp() && features.exif() && features.xmp() && features.alpha());
-    assert!(!features.animation());
+    let all = Features::ICCP | Features::EXIF | Features::XMP | Features::ALPHA;
+    assert_eq!(mux.features().unwrap().0, all);
 }
 
 #[test]
@@ -388,6 +393,21 @@ fn a_still_beside_a_frame_is_refused_not_written() {
     let mut mux = Mux::read(&file).unwrap();
     assert_eq!(mux.num_images(), 5);
     assert_eq!(mux.assemble(), Err(MuxError::InvalidArgument));
+}
+
+/// An image or chunk that is refused does not take the place of what is there.
+#[test]
+fn a_refused_change_leaves_the_container() {
+    let animation = &sample_files()[5];
+    let mut mux = Mux::read(animation).unwrap();
+    mux.set_chunk(*b"JUNK", &b"kept"[..]).unwrap();
+    let before = mux.clone().assemble().unwrap();
+    for bad in [&b""[..], b"RIFF", b"no image"] {
+        mux.set_image(bad).unwrap_err();
+    }
+    mux.set_chunk(*b"MORE", &b"lost"[..]).unwrap_err();
+    mux.set_chunk(*b"VP8 ", &b"lost"[..]).unwrap_err();
+    assert_eq!(mux.assemble().unwrap(), before);
 }
 
 /// What follows the image in a frame is after the image of the file once the

@@ -22,7 +22,7 @@ use self::{
     filter::estimate_best_filter,
     quant_levels::{histogram, quantize_levels},
 };
-use super::{AlphaFiltering, Config, EncodeError, Picture, picture::zeroed, vp8l};
+use super::{AlphaFilter, Config, EncodeError, Picture, picture::zeroed, vp8l};
 use crate::dsp::picture::{
     alpha,
     filters::{self, FilterType},
@@ -101,15 +101,15 @@ fn filter_map(
     alpha: &[u8],
     width: usize,
     height: usize,
-    filtering: AlphaFiltering,
+    filtering: AlphaFilter,
     effort_level: u8,
 ) -> [bool; 4] {
     const MIN_COLORS_FOR_FILTER_NONE: usize = 16;
     const MAX_COLORS_FOR_FILTER_NONE: usize = 192;
     match filtering {
-        AlphaFiltering::None => [true, false, false, false],
-        AlphaFiltering::Best => [true; 4],
-        AlphaFiltering::Fast => {
+        AlphaFilter::None => [true, false, false, false],
+        AlphaFilter::Best => [true; 4],
+        AlphaFilter::Fast => {
             let num_colors = num_colors(alpha);
             // With few colours, no filter compresses better.
             let filter = if num_colors <= MIN_COLORS_FOR_FILTER_NONE {
@@ -187,7 +187,7 @@ fn apply_filters_and_encode<'a>(
 ///
 /// libwebp leaves the chunk out when no pixel is transparent, which is for the
 /// caller to check with [`Picture::has_transparency`].
-pub(crate) fn encode_alpha(config: &Config, picture: &Picture) -> Result<Vec<u8>, EncodeError> {
+pub(crate) fn encode_alpha(config: &Config, picture: &Picture<'_>) -> Result<Vec<u8>, EncodeError> {
     picture.validate()?;
     let quality = usize::from(config.alpha_quality);
     if picture.use_argb || !picture.has_alpha_plane() || quality > 100 || config.method > 6 {
@@ -216,7 +216,7 @@ pub(crate) fn encode_alpha(config: &Config, picture: &Picture) -> Result<Vec<u8>
 /// The alpha values, with as many levels as `quality` asks for, after the header
 /// if there is one.
 fn copy_alpha(
-    picture: &Picture,
+    picture: &Picture<'_>,
     quality: usize,
     header: Option<u8>,
 ) -> Result<Vec<u8>, EncodeError> {
@@ -305,7 +305,7 @@ mod tests {
         alph_chunk(&file).unwrap().to_vec()
     }
 
-    fn picture(width: usize, height: usize, alpha: &[u8]) -> Picture {
+    fn picture(width: usize, height: usize, alpha: &[u8]) -> Picture<'static> {
         let mut picture = Picture::alloc_yuva(width, height, true).unwrap();
         // Rows wider than the picture.
         picture.a_stride = width + 3;
@@ -346,7 +346,7 @@ mod tests {
         let mut checked = 0;
         for (width, height) in SIZES {
             for alpha in planes(width, height) {
-                for filtering in [AlphaFiltering::None, AlphaFiltering::Fast] {
+                for filtering in [AlphaFilter::None, AlphaFilter::Fast] {
                     let config = Config {
                         method: 2,
                         alpha_filtering: filtering,
@@ -368,11 +368,7 @@ mod tests {
     fn compressed_alpha_matches_libwebp() {
         for (width, height) in SIZES {
             for alpha in planes(width, height) {
-                for alpha_filtering in [
-                    AlphaFiltering::None,
-                    AlphaFiltering::Fast,
-                    AlphaFiltering::Best,
-                ] {
+                for alpha_filtering in [AlphaFilter::None, AlphaFilter::Fast, AlphaFilter::Best] {
                     for (method, alpha_quality) in [(0, 100), (3, 60), (4, 100), (6, 100)] {
                         let config = Config {
                             method,

@@ -11,8 +11,8 @@
 
 //! The cache of recently used colours.
 
-use crate::decoder::DecodingError;
-use crate::decoder::memory::Budget;
+use crate::decode::memory::Budget;
+use crate::error::DecodeError;
 
 /// Largest log2 of the cache's size.
 pub(super) const MAX_CACHE_BITS: u32 = 11;
@@ -35,7 +35,7 @@ pub(super) struct ColorCache {
 
 impl ColorCache {
     /// A cache of `1 << hash_bits` colours, `hash_bits` in `1..=11`.
-    pub(super) fn new(hash_bits: u32, memory: &mut Budget) -> Result<Self, DecodingError> {
+    pub(super) fn new(hash_bits: u32, memory: &mut Budget) -> Result<Self, DecodeError> {
         debug_assert!((1..=MAX_CACHE_BITS).contains(&hash_bits));
         memory.take::<u32>(MAX_SIZE)?;
         Ok(Self {

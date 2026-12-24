@@ -9,18 +9,18 @@ use libwebp_oracle::mux::AnimPicture;
 
 use super::anim::refine_rect;
 use super::tests::Rng;
-use super::{AnimEncodeError, AnimEncoder, AnimEncoderOptions, AnimParams, Mux};
+use super::{AnimEncodeError, AnimEncoder, AnimEncoderOptions, AnimParams};
+use crate::Rgba;
 use crate::enc::test_util::to_libwebp;
-use crate::enc::{Config, ConfigField, EncodeError, Picture};
-use crate::encoder::EncodingError;
+use crate::enc::{Config, EncodeError, Picture};
 
-fn encode(config: &Config, picture: Cow<'_, Picture>) -> Result<Vec<u8>, EncodeError> {
+fn encode(config: &Config, picture: Cow<'_, Picture<'_>>) -> Result<Vec<u8>, EncodeError> {
     assert_eq!(picture.argb_stride, picture.width);
     let (width, height) = (picture.width as u32, picture.height as u32);
     Ok(oracle::encode_argb(&to_libwebp(config), width, height, &picture.argb).unwrap())
 }
 
-fn argb_picture(width: u32, height: u32, argb: &[u32]) -> Picture {
+fn argb_picture(width: u32, height: u32, argb: &[u32]) -> Picture<'static> {
     Picture {
         use_argb: true,
         width: width as usize,
@@ -31,17 +31,17 @@ fn argb_picture(width: u32, height: u32, argb: &[u32]) -> Picture {
     }
 }
 
-fn yuva_picture(yuva: &Yuva) -> Picture {
+fn yuva_picture(yuva: &Yuva) -> Picture<'static> {
     Picture {
         use_argb: false,
         width: yuva.width as usize,
         height: yuva.height as usize,
-        y: yuva.y.clone(),
-        u: yuva.u.clone(),
-        v: yuva.v.clone(),
+        y: yuva.y.clone().into(),
+        u: yuva.u.clone().into(),
+        v: yuva.v.clone().into(),
         y_stride: yuva.width as usize,
         uv_stride: yuva.width.div_ceil(2) as usize,
-        a: yuva.a.clone().unwrap_or_default(),
+        a: yuva.a.clone().unwrap_or_default().into(),
         a_stride: if yuva.a.is_some() {
             yuva.width as usize
         } else {
@@ -64,7 +64,7 @@ fn compare(name: &str, animation: &Animation, options: AnimEncoderOptions) -> Ve
     let Animation { width, height, .. } = *animation;
 
     let mut theirs = oracle::anim_options();
-    theirs.anim_params.bgcolor = options.params.bgcolor;
+    theirs.anim_params.bgcolor = u32::from_le_bytes(options.params.background.to_file());
     theirs.anim_params.loop_count = options.params.loop_count.into();
     theirs.minimize_size = options.minimize_size.into();
     theirs.kmin = options.kmin as i32;
@@ -96,7 +96,6 @@ fn compare(name: &str, animation: &Animation, options: AnimEncoderOptions) -> Ve
         encoder.end(end).unwrap();
     }
     encoder.set_chunk(*b"EXIF", b"metadata".to_vec()).unwrap();
-    assert_eq!(encoder.chunk(*b"EXIF"), Ok(&b"metadata"[..]));
     let ours = encoder.assemble().unwrap();
 
     let first = ours.iter().zip(&theirs).position(|(a, b)| a != b);
@@ -276,7 +275,7 @@ fn key_frames_match_libwebp() {
         ] {
             let options = AnimEncoderOptions {
                 params: AnimParams {
-                    bgcolor: 0x1020_3040,
+                    background: Rgba::new(0x20, 0x30, 0x40, 0x10),
                     loop_count: 3,
                 },
                 kmin,
@@ -334,7 +333,7 @@ fn single_frames_match_libwebp() {
                     let name =
                         format!("{scene:?} lossless {lossless} mixed {allow_mixed} count {count}");
                     let file = compare(&name, &animation, options);
-                    stills += u32::from(!Mux::read(&file).unwrap().features().unwrap().animation());
+                    stills += u32::from(!crate::read(&file, u64::MAX).unwrap().is_animated());
                 }
             }
         }
@@ -539,8 +538,7 @@ fn misuse_is_an_error() {
     };
     assert!(matches!(
         encoder.add(picture.clone(), 100, Some(&config)),
-        Err(AnimEncodeError::Encode(EncodingError::InvalidConfig(error)))
-            if error.field() == ConfigField::Quality
+        Err(AnimEncodeError::Encode(EncodeError::InvalidConfiguration))
     ));
     encoder.assemble().unwrap();
 }
@@ -553,7 +551,7 @@ fn a_picture_the_still_encoder_refuses_leaves_the_rest() {
         let failing = std::cell::Cell::new(false);
         let options = AnimEncoderOptions::default();
         let mut encoder =
-            AnimEncoder::new(6, 6, options, |config: &Config, p: Cow<'_, Picture>| {
+            AnimEncoder::new(6, 6, options, |config: &Config, p: Cow<'_, Picture<'_>>| {
                 if failing.get() {
                     return Err(EncodeError::OutOfMemory);
                 }
@@ -565,7 +563,7 @@ fn a_picture_the_still_encoder_refuses_leaves_the_rest() {
             failing.set(true);
             assert!(matches!(
                 encoder.add(red.clone(), 10, None),
-                Err(AnimEncodeError::Encode(EncodingError::OutOfMemory))
+                Err(AnimEncodeError::Encode(EncodeError::OutOfMemory))
             ));
             failing.set(false);
         }

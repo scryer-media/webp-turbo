@@ -147,6 +147,36 @@ impl CpuFeatures {
             simd128: self.simd128 && within(Cap::Simd128, Cap::Simd128),
         }
     }
+
+    /// The newest of them, by the name that `WEBP_TURBO_CPU` has for it.
+    fn level(self) -> &'static str {
+        let names = [
+            (self.avx512, "avx512"),
+            (self.avx2, "avx2"),
+            (self.sse41, "sse41"),
+            (self.sse2, "sse2"),
+            (self.dotprod, "dotprod"),
+            (self.neon, "neon"),
+            (self.simd128, "simd128"),
+        ];
+        let newest = names.iter().find(|(is_there, _)| *is_there);
+        newest.map_or("portable", |&(_, name)| name)
+    }
+}
+
+/// The newest vector instructions that this crate uses in this process, for a log
+/// or a bug report: `avx512`, `avx2`, `sse41` or `sse2` on x86, `dotprod` or `neon`
+/// on AArch64, `simd128` on WebAssembly, and `portable` for none.
+///
+/// It is for diagnosis only. Files and pixels are the same with each of them, and
+/// a later version can have other names.
+///
+/// ```
+/// println!("webp-turbo runs with {}", webp_turbo::cpu_level());
+/// ```
+#[must_use]
+pub fn cpu_level() -> &'static str {
+    features().level()
 }
 
 /// The instruction sets kernels may use in this process.
@@ -241,6 +271,15 @@ mod tests {
         assert_eq!(sse2.capped(Cap::Avx512), sse2);
         assert_eq!(sse2.capped(Cap::Dotprod), CpuFeatures::default());
         assert_eq!(neon.capped(Cap::Avx512), CpuFeatures::default());
+    }
+
+    #[test]
+    fn a_level_has_the_name_of_its_cap() {
+        for name in [
+            "portable", "sse2", "sse41", "avx2", "avx512", "neon", "dotprod", "simd128",
+        ] {
+            assert_eq!(ALL.capped(Cap::parse(name)).level(), name);
+        }
     }
 
     #[test]

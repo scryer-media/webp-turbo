@@ -40,7 +40,7 @@
 //! `cargo`.
 
 use std::hint::black_box;
-use std::io::{Cursor, Read, Write};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::{Duration, Instant};
@@ -48,9 +48,8 @@ use std::{env, fs, io};
 
 use libwebp_oracle::Source;
 use libwebp_oracle::sys::{WebPConfig, WebPPreset};
-use webp_turbo::{
-    AlphaFiltering, ColorType, EncoderConfig, FilterType, Preset, WebPDecoder, WebPEncoder,
-};
+use webp_bench::{Config, FilterType};
+use webp_turbo::{AlphaFilter, Upsampling};
 
 const USAGE: &str = "\
 webp-measure decode --lib ours|libwebp [--runs N] <files or directories>
@@ -266,12 +265,11 @@ struct Header {
 impl Header {
     /// `None` for an animation.
     fn read(file: &[u8]) -> Result<Option<Header>, String> {
-        let decoder = WebPDecoder::new(Cursor::new(file)).map_err(|e| e.to_string())?;
-        let (width, height) = decoder.dimensions();
-        Ok((!decoder.is_animated()).then_some(Header {
-            width,
-            height,
-            has_alpha: decoder.has_alpha(),
+        let image = webp_bench::read(file)?;
+        Ok((!image.is_animated()).then_some(Header {
+            width: image.width(),
+            height: image.height(),
+            has_alpha: image.has_alpha(),
         }))
     }
 
@@ -288,12 +286,7 @@ impl Header {
 
 fn decode(library: Library, file: &[u8], header: Header) -> Result<Vec<u8>, String> {
     match library {
-        Library::Ours => {
-            let mut decoder = WebPDecoder::new(Cursor::new(file)).map_err(|e| e.to_string())?;
-            let mut data = vec![0; decoder.output_buffer_size().ok_or("too large")?];
-            decoder.read_image(&mut data).map_err(|e| e.to_string())?;
-            Ok(data)
-        }
+        Library::Ours => webp_bench::decode(&webp_bench::read(file)?, Upsampling::Fancy),
         Library::Libwebp => {
             let mut data = vec![0; header.output_size()?];
             if !libwebp_oracle::mux::decode_into(file, header.width, header.has_alpha, &mut data) {
@@ -307,7 +300,7 @@ fn decode(library: Library, file: &[u8], header: Header) -> Result<Vec<u8>, Stri
 /// A field that `--set` changes.
 struct Field {
     name: &'static str,
-    ours: fn(&mut EncoderConfig, u8),
+    ours: fn(&mut Config, u8),
     libwebp: fn(&mut WebPConfig, u8),
 }
 
@@ -330,19 +323,19 @@ macro_rules! fields {
     };
 }
 
-const PRESETS: [(Preset, WebPPreset); 6] = [
-    (Preset::Default, WebPPreset::WEBP_PRESET_DEFAULT),
-    (Preset::Picture, WebPPreset::WEBP_PRESET_PICTURE),
-    (Preset::Photo, WebPPreset::WEBP_PRESET_PHOTO),
-    (Preset::Drawing, WebPPreset::WEBP_PRESET_DRAWING),
-    (Preset::Icon, WebPPreset::WEBP_PRESET_ICON),
-    (Preset::Text, WebPPreset::WEBP_PRESET_TEXT),
+const PRESETS: [WebPPreset; 6] = [
+    WebPPreset::WEBP_PRESET_DEFAULT,
+    WebPPreset::WEBP_PRESET_PICTURE,
+    WebPPreset::WEBP_PRESET_PHOTO,
+    WebPPreset::WEBP_PRESET_DRAWING,
+    WebPPreset::WEBP_PRESET_ICON,
+    WebPPreset::WEBP_PRESET_TEXT,
 ];
 
-static FIELDS: [Field; 20] = fields!(
+static FIELDS: [Field; 19] = fields!(
     [segments sns_strength filter_strength filter_sharpness alpha_quality preprocessing
      partitions partition_limit near_lossless qmin qmax]
-    [autofilter alpha_compression emulate_jpeg_size low_memory exact show_compressed]
+    [autofilter alpha_compression emulate_jpeg_size low_memory exact]
     Field {
         name: "filter_type",
         ours: |config, value| {
@@ -354,9 +347,9 @@ static FIELDS: [Field; 20] = fields!(
         name: "alpha_filtering",
         ours: |config, value| {
             config.alpha_filtering = match value {
-                0 => AlphaFiltering::None,
-                1 => AlphaFiltering::Fast,
-                _ => AlphaFiltering::Best,
+                0 => AlphaFilter::None,
+                1 => AlphaFilter::Fast,
+                _ => AlphaFilter::Best,
             };
         },
         libwebp: |config, value| config.alpha_filtering = value.into(),
@@ -364,19 +357,9 @@ static FIELDS: [Field; 20] = fields!(
     // Not a field: it changes several of them, and those set later win.
     Field {
         name: "preset",
-        ours: |config, value| {
-            let (preset, _) = PRESETS[usize::from(value) % PRESETS.len()];
-            if let Ok(preset) = EncoderConfig::preset(preset, config.quality) {
-                config.sns_strength = preset.sns_strength;
-                config.filter_strength = preset.filter_strength;
-                config.filter_sharpness = preset.filter_sharpness;
-                config.filter_type = preset.filter_type;
-                config.preprocessing = preset.preprocessing;
-                config.segments = preset.segments;
-            }
-        },
+        ours: |config, value| config.set_preset(PRESETS[usize::from(value) % PRESETS.len()]),
         libwebp: |config, value| {
-            let (_, preset) = PRESETS[usize::from(value) % PRESETS.len()];
+            let preset = PRESETS[usize::from(value) % PRESETS.len()];
             let preset = libwebp_oracle::config_preset(preset, config.quality);
             config.sns_strength = preset.sns_strength;
             config.filter_strength = preset.filter_strength;
@@ -438,9 +421,7 @@ fn encode(
     let (width, height) = (header.width, header.height);
     match library {
         Library::Ours => {
-            let mut file = Vec::new();
-            let mut encoder = WebPEncoder::new(&mut file);
-            let mut config = EncoderConfig {
+            let mut config = Config {
                 lossless: settings.lossless,
                 quality: settings.quality.into(),
                 method: settings.method,
@@ -449,20 +430,15 @@ fn encode(
                 target_psnr: settings.target_psnr.into(),
                 use_sharp_yuv: settings.sharp_yuv,
                 thread_level: settings.threads,
-                ..EncoderConfig::default()
+                ..Config::default()
             };
             for (field, value) in &settings.fields {
                 (field.ours)(&mut config, *value);
             }
-            encoder.set_config(config);
-            let color = if header.has_alpha {
-                ColorType::Rgba8
-            } else {
-                ColorType::Rgb8
-            };
-            encoder
-                .encode(pixels, width, height, color)
-                .map_err(|e| e.to_string())?;
+            let channels = if header.has_alpha { 4 } else { 3 };
+            let pixels = webp_bench::pixels(pixels, width, height, channels);
+            let file = webp_turbo::encode(pixels, &config.options())
+                .map_err(|e| webp_bench::describe(&e))?;
             Ok(black_box(file).len() as u64)
         }
         Library::Libwebp => {

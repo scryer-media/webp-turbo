@@ -36,12 +36,12 @@ pub(crate) use bit_reader::ChunkData;
 pub(crate) use incremental::LosslessImage;
 
 use super::{CODE_LENGTH_CODE_ORDER, CODE_LENGTH_CODES};
-use crate::decoder::DecodingError;
-use crate::decoder::format::{Output, Window};
-use crate::decoder::memory::Budget;
+use crate::decode::format::{Output, Window};
+use crate::decode::memory::{Budget, filled};
 use crate::dsp::dec::yuv::PixelLayout;
 use crate::dsp::lossless::{self as dsp, Source, Transform, TransformType};
 use crate::dsp::picture::alpha;
+use crate::error::{DecodeError, LosslessError, Malformed};
 use bit_reader::{BitPosition, BitReader, Lookahead};
 use color_cache::{Cache, ColorCache, GreenCache, MAX_CACHE_BITS, NoCache};
 use huffman::{
@@ -117,7 +117,7 @@ pub(crate) struct LosslessDecoder<'a> {
 impl<'a> LosslessDecoder<'a> {
     /// Creates a decoder for the contents of a chunk.
     ///
-    /// It fails with [`DecodingError::MemoryLimitExceeded`] instead of
+    /// It fails with [`DecodeError::TooMuchMemory`] instead of
     /// allocating more than `memory`. That happens before any pixels are written.
     pub(crate) const fn new(data: &'a [u8], memory: Budget) -> Self {
         Self { data, memory }
@@ -131,7 +131,7 @@ impl<'a> LosslessDecoder<'a> {
         height: u32,
         output: Output,
         buf: &mut [u8],
-    ) -> Result<(), DecodingError> {
+    ) -> Result<(), DecodeError> {
         match output.layout.bytes() {
             3 => self.decode_to::<3>(width, height, output, buf, |_| {}),
             _ => self.decode_to::<4>(width, height, output, buf, |_| {}),
@@ -146,7 +146,7 @@ impl<'a> LosslessDecoder<'a> {
         height: u32,
         layout: PixelLayout,
         buf: &mut [u8],
-    ) -> Result<bool, DecodingError> {
+    ) -> Result<bool, DecodeError> {
         let mut opaque = true;
         let output = Output::new(layout, Window::full(width, height));
         self.decode_to::<3>(width, height, output, buf, |rows| {
@@ -168,12 +168,13 @@ impl<'a> LosslessDecoder<'a> {
         output: Output,
         buf: &mut [u8],
         mut inspect: impl FnMut(Rows<'_, BYTES>),
-    ) -> Result<(), DecodingError> {
+    ) -> Result<(), DecodeError> {
         num_pixels(width, height)?;
-        let buf = output_rows(buf, &output)?;
-        let is_full = output.window == Window::full(width, height);
+        let buf = output.part_of(buf)?;
+        // Some ways to decode need all the bytes of the output for themselves.
+        let is_whole = output.window == Window::full(width, height) && output.is_contiguous();
         let (width, height) = (width as usize, height as usize);
-        let (mut br, mut dec) = if is_full {
+        let (mut br, mut dec) = if is_whole {
             let decoded =
                 self.decode_indexed(width, height, output.layout, buf, |palette, packed| {
                     inspect(Rows::Indices(palette, packed));
@@ -185,7 +186,7 @@ impl<'a> LosslessDecoder<'a> {
         } else {
             self.read_headers(width, height)?
         };
-        if is_full && BYTES == 4 && dec.can_be_in_place(width, height) {
+        if is_whole && BYTES == 4 && dec.can_be_in_place(width, height) {
             // Unless the buffer is not aligned.
             if let Some(pixels) = dsp::as_pixels(buf) {
                 return dec.decode_in_place(&mut br, width, height, output.layout, pixels);
@@ -212,7 +213,7 @@ impl<'a> LosslessDecoder<'a> {
         layout: PixelLayout,
         buf: &mut [u8],
         inspect: impl FnMut(&dsp::Palette<BYTES>, &[u8]),
-    ) -> Result<Option<(BitReader<'a>, Decoder)>, DecodingError> {
+    ) -> Result<Option<(BitReader<'a>, Decoder)>, DecodeError> {
         let (mut br, mut dec) = self.read_headers(width, height)?;
         if !dec.hdr.has_only_green() {
             return Ok(Some((br, dec)));
@@ -228,7 +229,7 @@ impl<'a> LosslessDecoder<'a> {
             return Ok(Some((br, dec)));
         }
         match dec.decode_indices(&mut br, height, &palette, buf, inspect) {
-            Err(DecodingError::BitStreamError) if can_miss => {
+            Err(DecodeError::Malformed(Malformed::Lossless(LosslessError::Data))) if can_miss => {
                 drop(dec);
                 self.read_headers(width, height).map(Some)
             }
@@ -241,9 +242,9 @@ impl<'a> LosslessDecoder<'a> {
         &self,
         width: usize,
         height: usize,
-    ) -> Result<(BitReader<'a>, Decoder), DecodingError> {
+    ) -> Result<(BitReader<'a>, Decoder), DecodeError> {
         if self.data.len() < FRAME_HEADER_SIZE {
-            return Err(DecodingError::BitStreamError);
+            return Err(LosslessError::Data.into());
         }
         let mut br = BitReader::new(self.data);
         read_image_info(&mut br, width, height)?;
@@ -280,7 +281,7 @@ impl AlphaImage {
         height: u32,
         bottom: usize,
         memory: Budget,
-    ) -> Result<Self, DecodingError> {
+    ) -> Result<Self, DecodeError> {
         num_pixels(width, height)?;
         let (width, height) = (width as usize, height as usize);
         let mut br = BitReader::new(data);
@@ -323,7 +324,7 @@ impl AlphaImage {
         data: &[u8],
         stop_row: usize,
         emit: &mut dyn FnMut(usize, &mut [u8]),
-    ) -> Result<(), DecodingError> {
+    ) -> Result<(), DecodeError> {
         let (width, alpha) = (self.width, &mut self.alpha);
         let data = ChunkData::whole(data);
         let mut br = self.position.reader(&data);
@@ -375,36 +376,25 @@ fn put_rows(output: &Output, width: usize, first_row: usize, rows: &[u32], buf: 
         return;
     }
     let rows = &rows[above * width..][..rows_in * width];
-    let out = &mut buf[(first_row + above - window.top) * output.stride()..];
-    if window.width == width {
+    let out = &mut buf[(first_row + above - window.top) * output.stride..];
+    if window.width == width && output.is_contiguous() {
         return dsp::convert_bgra(kernels, output.layout, rows, out);
     }
-    for (row, out) in rows
-        .chunks_exact(width)
-        .zip(out.chunks_exact_mut(output.stride()))
-    {
+    for (row, out) in rows.chunks_exact(width).zip(out.chunks_mut(output.stride)) {
         let row = &row[window.left..window.right()];
         dsp::convert_bgra(kernels, output.layout, row, out);
     }
 }
 
 /// The size of an image whose sides the format allows.
-fn num_pixels(width: u32, height: u32) -> Result<usize, DecodingError> {
+fn num_pixels(width: u32, height: u32) -> Result<usize, DecodeError> {
     if width == 0 || height == 0 {
-        return Err(DecodingError::InconsistentImageSizes);
+        return Err(Malformed::ZeroSize.into());
     }
     if width > MAX_DIMENSION || height > MAX_DIMENSION {
-        return Err(DecodingError::ImageTooLarge);
+        return Err(Malformed::ImageSize.into());
     }
     Ok(width as usize * height as usize)
-}
-
-/// The part of `buf` that is written.
-fn output_rows<'b>(buf: &'b mut [u8], output: &Output) -> Result<&'b mut [u8], DecodingError> {
-    output
-        .len()
-        .and_then(|len| buf.get_mut(..len))
-        .ok_or(DecodingError::ImageTooLarge)
 }
 
 //------------------------------------------------------------------------------
@@ -445,7 +435,7 @@ impl Metadata {
     /// The codes for a pixel: `GetHtreeGroupForPos`. There always are some
     /// for a pixel of the image.
     #[inline(always)]
-    fn htree_group_for_pos(&self, x: usize, y: usize) -> Result<&HTreeGroup, DecodingError> {
+    fn htree_group_for_pos(&self, x: usize, y: usize) -> Result<&HTreeGroup, LosslessError> {
         let bits = self.huffman_subsample_bits;
         let meta_index = if bits == 0 {
             Some(0)
@@ -455,7 +445,7 @@ impl Metadata {
         };
         meta_index
             .and_then(|index| self.htree_groups.get(index))
-            .ok_or(DecodingError::HuffmanError)
+            .ok_or(LosslessError::HuffmanCode)
     }
 
     /// The longest distance that a copy can have in an image of this width.
@@ -508,24 +498,20 @@ impl Metadata {
 }
 
 /// `ReadImageInfo`, and that the image has the size expected.
-fn read_image_info(
-    br: &mut BitReader<'_>,
-    width: usize,
-    height: usize,
-) -> Result<(), DecodingError> {
+fn read_image_info(br: &mut BitReader<'_>, width: usize, height: usize) -> Result<(), DecodeError> {
     let signature = br.read_bits(8);
     if signature != MAGIC_BYTE {
-        return Err(DecodingError::LosslessSignatureInvalid(signature as u8));
+        return Err(LosslessError::Signature.into());
     }
     let image_width = br.read_bits(IMAGE_SIZE_BITS) + 1;
     let image_height = br.read_bits(IMAGE_SIZE_BITS) + 1;
     if (image_width as usize, image_height as usize) != (width, height) {
-        return Err(DecodingError::InconsistentImageSizes);
+        return Err(Malformed::ImageSize.into());
     }
     let _has_alpha = br.read_flag();
     let version = br.read_bits(VERSION_BITS);
     if version != 0 {
-        return Err(DecodingError::VersionNumberInvalid(version as u8));
+        return Err(LosslessError::Version.into());
     }
     Ok(())
 }
@@ -559,7 +545,7 @@ impl Decoder {
         memory: Budget,
         width: usize,
         height: usize,
-    ) -> Result<Self, DecodingError> {
+    ) -> Result<Self, DecodeError> {
         let mut dec = Self {
             transforms: Vec::new(),
             width,
@@ -574,11 +560,7 @@ impl Decoder {
     }
 
     /// `ReadTransform`.
-    fn read_transform(
-        &mut self,
-        br: &mut BitReader<'_>,
-        ysize: usize,
-    ) -> Result<(), DecodingError> {
+    fn read_transform(&mut self, br: &mut BitReader<'_>, ysize: usize) -> Result<(), DecodeError> {
         let memory = &mut self.memory;
         let kind = match br.read_bits(2) {
             0 => TransformType::Predictor,
@@ -588,7 +570,7 @@ impl Decoder {
         };
         // Each transform can only be present once.
         if self.transforms.iter().any(|t| t.kind == kind) {
-            return Err(DecodingError::TransformError);
+            return Err(LosslessError::Transform.into());
         }
         let xsize = self.width;
         let (bits, data) = match kind {
@@ -658,7 +640,7 @@ impl Decoder {
         final_width: usize,
         height: usize,
         bottom: usize,
-    ) -> Result<PixelRows, DecodingError> {
+    ) -> Result<PixelRows, DecodeError> {
         let window_len = self.hdr.window_len(self.width, bottom);
         let pixels = self.memory.zeros::<u32>(window_len)?;
         let argb_cache = if self.transforms.is_empty() {
@@ -686,7 +668,7 @@ impl Decoder {
         stop_row: usize,
         may_suspend: bool,
         emit: &mut dyn FnMut(usize, &[u32]),
-    ) -> Result<bool, DecodingError> {
+    ) -> Result<bool, DecodeError> {
         let (width, transforms) = (self.width, &self.transforms);
         let PixelRows {
             final_width,
@@ -726,7 +708,7 @@ impl Decoder {
         palette: &dsp::Palette<BYTES>,
         out: &mut [u8],
         mut inspect: impl FnMut(&dsp::Palette<BYTES>, &[u8]),
-    ) -> Result<(), DecodingError> {
+    ) -> Result<(), DecodeError> {
         let width = self.width;
         let mut batch = self
             .memory
@@ -763,7 +745,7 @@ impl Decoder {
         height: usize,
         layout: PixelLayout,
         out: &mut [u32],
-    ) -> Result<(), DecodingError> {
+    ) -> Result<(), DecodeError> {
         let width = self.width;
         let longest_distance = self.hdr.longest_distance(width);
         let mut argb_cache = argb_cache(&mut self.memory, final_width, height)?;
@@ -808,7 +790,7 @@ impl Decoder {
 
 /// Room for the rows being transformed, after one that holds the last of the
 /// batch before them for the predictor transform.
-fn argb_cache(memory: &mut Budget, width: usize, height: usize) -> Result<Vec<u32>, DecodingError> {
+fn argb_cache(memory: &mut Budget, width: usize, height: usize) -> Result<Vec<u32>, DecodeError> {
     memory.zeros(argb_cache_len(width, height))
 }
 
@@ -853,7 +835,7 @@ fn expand_color_map(
     mut colors: Vec<u32>,
     bits: u32,
     memory: &mut Budget,
-) -> Result<Vec<u32>, DecodingError> {
+) -> Result<Vec<u32>, DecodeError> {
     let num_colors = colors.len();
     let mut previous = [0u8; 4];
     for color in &mut colors {
@@ -877,7 +859,7 @@ fn decode_sub_image(
     memory: &mut Budget,
     xsize: usize,
     ysize: usize,
-) -> Result<Vec<u32>, DecodingError> {
+) -> Result<Vec<u32>, DecodeError> {
     // All but the pixels is freed at the end.
     let mut inner = *memory;
     let mut hdr = read_metadata(br, &mut inner, xsize, ysize, false)?;
@@ -902,12 +884,12 @@ fn read_metadata(
     xsize: usize,
     ysize: usize,
     is_level0: bool,
-) -> Result<Metadata, DecodingError> {
+) -> Result<Metadata, DecodeError> {
     let mut color_cache = None;
     if br.read_flag() {
         let bits = br.read_bits(4);
         if !(1..=MAX_CACHE_BITS).contains(&bits) {
-            return Err(DecodingError::InvalidColorCacheBits(bits as u8));
+            return Err(LosslessError::ColorCache.into());
         }
         color_cache = Some(ColorCache::new(bits, memory)?);
     }
@@ -944,7 +926,7 @@ fn read_huffman_codes(
     xsize: usize,
     ysize: usize,
     allow_recursion: bool,
-) -> Result<(), DecodingError> {
+) -> Result<(), DecodeError> {
     let mut num_htree_groups_max = 1;
     let mut num_stored = 1;
     // The place each group is stored at, when not its own number.
@@ -971,7 +953,7 @@ fn read_huffman_codes(
         num_stored = num_htree_groups_max;
         if num_htree_groups_max > 1000 || num_htree_groups_max > xsize * ysize {
             memory.take::<u32>(num_htree_groups_max)?;
-            let mut places = vec![UNMAPPED; num_htree_groups_max];
+            let mut places = filled(UNMAPPED, num_htree_groups_max)?;
             let mut num_htree_groups = 0;
             for group in &mut huffman_image {
                 let place = &mut places[*group as usize];
@@ -989,7 +971,7 @@ fn read_huffman_codes(
 
     // Nothing is allocated for groups that the data is too short for.
     if br.eos() || br.num_bits_left() < num_htree_groups_max as u64 * MIN_GROUP_BITS {
-        return Err(DecodingError::BitStreamError);
+        return Err(LosslessError::Data.into());
     }
 
     let color_cache_size = hdr.color_cache.as_ref().map_or(0, ColorCache::size);
@@ -1036,7 +1018,7 @@ fn read_htree_group(
     memory: &mut Budget,
     tables: &mut HuffmanTables,
     code: &mut CodeReader,
-) -> Result<HTreeGroup, DecodingError> {
+) -> Result<HTreeGroup, DecodeError> {
     tables.reserve_group(memory)?;
     let mut group = HTreeGroup::EMPTY;
     let mut max_bits = 0;
@@ -1073,7 +1055,7 @@ fn read_huffman_code(
     br: &mut BitReader<'_>,
     j: usize,
     code: &mut CodeReader,
-) -> Result<(), DecodingError> {
+) -> Result<(), DecodeError> {
     let alphabet_size = match j {
         GREEN => code.max_symbols(),
         _ => ALPHABET_SIZE[j],
@@ -1103,9 +1085,9 @@ fn read_huffman_code(
         })?
     };
     if br.eos() {
-        return Err(DecodingError::BitStreamError);
+        return Err(LosslessError::Data.into());
     }
-    valid.ok_or(DecodingError::HuffmanError)
+    Ok(valid.ok_or(LosslessError::HuffmanCode)?)
 }
 
 /// `ReadHuffmanCodeLengths`. `code_lengths` starts out all zero.
@@ -1113,16 +1095,16 @@ fn read_huffman_code_lengths(
     br: &mut BitReader<'_>,
     code_length_code_lengths: &[u8; CODE_LENGTH_CODES],
     code_lengths: &mut [u8],
-) -> Result<(), DecodingError> {
+) -> Result<(), DecodeError> {
     let num_symbols = code_lengths.len();
-    let table = LengthsTable::new(code_length_code_lengths).ok_or(DecodingError::HuffmanError)?;
+    let table = LengthsTable::new(code_length_code_lengths).ok_or(LosslessError::HuffmanCode)?;
 
     let mut max_symbol = num_symbols;
     if br.read_flag() {
         let length_nbits = 2 + 2 * br.read_bits(3);
         max_symbol = 2 + br.read_bits(length_nbits) as usize;
         if max_symbol > num_symbols {
-            return Err(DecodingError::BitStreamError);
+            return Err(LosslessError::Data.into());
         }
     }
 
@@ -1157,7 +1139,7 @@ fn read_huffman_code_lengths(
             };
             code_lengths
                 .get_mut(symbol..symbol + repeat)
-                .ok_or(DecodingError::BitStreamError)?
+                .ok_or(LosslessError::Data)?
                 .fill(length);
             symbol += repeat;
         }
@@ -1253,7 +1235,7 @@ trait Pixel: Copy {
         group: &HTreeGroup,
         tables: &HuffmanTables,
         ahead: &mut Lookahead<'_>,
-    ) -> Result<usize, DecodingError>;
+    ) -> Result<usize, DecodeError>;
 
     /// Reads pixels for `out` until it is full or there is a green symbol that
     /// is not a literal. Gives the number of pixels and that symbol. Can also
@@ -1277,7 +1259,7 @@ impl Pixel for u32 {
         group: &HTreeGroup,
         tables: &HuffmanTables,
         ahead: &mut Lookahead<'_>,
-    ) -> Result<usize, DecodingError> {
+    ) -> Result<usize, DecodeError> {
         if group.is_trivial_code {
             run.data[run.pos..run.run_end].fill(group.literal_arb);
             if let Some(mut cache) = run.color_cache.and_then(ColorCache::as_small) {
@@ -1288,7 +1270,7 @@ impl Pixel for u32 {
         if group.use_packed_table {
             return run.decode(group, tables, ahead, Packed(group));
         }
-        let codes = Codes::new(group, tables).ok_or(DecodingError::HuffmanError)?;
+        let codes = Codes::new(group, tables).ok_or(LosslessError::HuffmanCode)?;
         // Most images are opaque, and their alpha takes no bits.
         let alpha = codes.alpha[0];
         let opaque = alpha.bits() == 0;
@@ -1417,7 +1399,7 @@ impl Run<'_, u32> {
         tables: &HuffmanTables,
         ahead: &mut Lookahead<'_>,
         literals: impl Literals<u32>,
-    ) -> Result<usize, DecodingError> {
+    ) -> Result<usize, DecodeError> {
         match self.color_cache.take() {
             Some(cache) => match cache.as_small() {
                 Some(mut small) => self.decode_with(&mut small, group, tables, ahead, literals),
@@ -1432,9 +1414,9 @@ impl Run<'_, u32> {
 /// to end in the image.
 #[cold]
 #[inline(never)]
-const fn clip_copy(length: usize, wanted: usize, rest: usize) -> Result<usize, DecodingError> {
+const fn clip_copy(length: usize, wanted: usize, rest: usize) -> Result<usize, LosslessError> {
     if rest < length {
-        return Err(DecodingError::BitStreamError);
+        return Err(LosslessError::Data);
     }
     Ok(wanted)
 }
@@ -1454,7 +1436,7 @@ impl<P: Pixel> Run<'_, P> {
         tables: &HuffmanTables,
         ahead: &mut Lookahead<'_>,
         literals: impl Literals<P>,
-    ) -> Result<usize, DecodingError> {
+    ) -> Result<usize, DecodeError> {
         let Run {
             data,
             mut pos,
@@ -1467,7 +1449,7 @@ impl<P: Pixel> Run<'_, P> {
         } = self;
         let distances = tables
             .root(group.htrees[DIST])
-            .ok_or(DecodingError::HuffmanError)?;
+            .ok_or(LosslessError::HuffmanCode)?;
         while pos < run_end {
             let mut other = None;
             let mut num_pixels = 0;
@@ -1493,7 +1475,7 @@ impl<P: Pixel> Run<'_, P> {
                         // Not `ok_or`: dropping its error for every colour is
                         // slow.
                         let Some(value) = cache.get(code - LEN_CODE_LIMIT) else {
-                            return Err(DecodingError::BitStreamError);
+                            return Err(LosslessError::Data.into());
                         };
                         cache.insert(value);
                         value
@@ -1516,7 +1498,7 @@ impl<P: Pixel> Run<'_, P> {
                 // The first cached colour after a copy.
                 cache.insert_all(data[*last_cached..pos].iter().copied());
                 let Some(value) = cache.get(code - LEN_CODE_LIMIT) else {
-                    return Err(DecodingError::BitStreamError);
+                    return Err(LosslessError::Data.into());
                 };
                 cache.insert(value);
                 data[pos] = value;
@@ -1535,7 +1517,7 @@ impl<P: Pixel> Run<'_, P> {
             let dist_code = get_copy_distance_ahead(dist_symbol, ahead);
             let dist = plane_code_to_distance(width, dist_code);
             if pos < dist {
-                return Err(DecodingError::BitStreamError);
+                return Err(LosslessError::Data.into());
             }
             let mut length = length;
             if end - pos < length {
@@ -1772,8 +1754,8 @@ impl Pixel for u8 {
         group: &HTreeGroup,
         tables: &HuffmanTables,
         ahead: &mut Lookahead<'_>,
-    ) -> Result<usize, DecodingError> {
-        let codes = Codes::new(group, tables).ok_or(DecodingError::HuffmanError)?;
+    ) -> Result<usize, DecodeError> {
+        let codes = Codes::new(group, tables).ok_or(LosslessError::HuffmanCode)?;
         if let Some(table) = &group.pixel_table {
             let literals = OnlyGreen(OnlyPairs(Pairs { codes, table }));
             return run.decode_with(&mut NoCache, group, tables, ahead, literals);
@@ -1896,7 +1878,7 @@ fn decode_image_data<P: Pixel>(
     data: &mut [P],
     progress: &mut Progress,
     process_rows: &mut dyn FnMut(usize, &mut [P]),
-) -> Result<bool, DecodingError> {
+) -> Result<bool, DecodeError> {
     let Progress {
         width,
         height,
@@ -2004,7 +1986,7 @@ fn decode_image_data<P: Pixel>(
                 }
                 if let Some((length, dist)) = copy {
                     if pos < dist || image_end - pos < length {
-                        return Err(DecodingError::BitStreamError);
+                        return Err(LosslessError::Data.into());
                     }
                     let length = length.min(end - pos);
                     copy_block(data, pos, dist, length);
@@ -2017,11 +1999,11 @@ fn decode_image_data<P: Pixel>(
                     data[pos] = color_cache
                         .as_mut()
                         .and_then(|cache| P::lookup(cache, code - LEN_CODE_LIMIT))
-                        .ok_or(DecodingError::BitStreamError)?;
+                        .ok_or(LosslessError::Data)?;
                     pos += 1;
                 }
                 if reader.is_end_of_stream() && (pos < image_end || !may_end_late) {
-                    return Err(DecodingError::BitStreamError);
+                    return Err(LosslessError::Data.into());
                 }
             }
         }

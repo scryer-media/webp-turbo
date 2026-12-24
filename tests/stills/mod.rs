@@ -3,7 +3,10 @@
 use std::path::Path;
 
 use libwebp_oracle::decode::Mode;
-use webp_turbo::{AlphaFiltering, ColorType, EncoderConfig, FilterType, OutputFormat, WebPEncoder};
+use webp_turbo::{
+    AlphaFilter, AlphaOutput, Coding, DecodeOptions, EncodeOptions, LoopFilter, Lossless, Lossy,
+    PixelFormat, encode_rgba8,
+};
 
 /// Numbers with a fixed seed.
 pub struct Rng(pub u32);
@@ -17,16 +20,24 @@ impl Rng {
     }
 }
 
-/// Every layout, with libwebp's name for it.
-pub const FORMATS: [(OutputFormat, Mode); 8] = [
-    (OutputFormat::Rgb, Mode::Rgb),
-    (OutputFormat::Rgba, Mode::Rgba),
-    (OutputFormat::Bgr, Mode::Bgr),
-    (OutputFormat::Bgra, Mode::Bgra),
-    (OutputFormat::Argb, Mode::Argb),
-    (OutputFormat::RgbaPremultiplied, Mode::RgbaPremultiplied),
-    (OutputFormat::BgraPremultiplied, Mode::BgraPremultiplied),
-    (OutputFormat::ArgbPremultiplied, Mode::ArgbPremultiplied),
+const fn straight(format: PixelFormat) -> DecodeOptions {
+    DecodeOptions::new(format)
+}
+
+const fn premultiplied(format: PixelFormat) -> DecodeOptions {
+    DecodeOptions::new(format).with_alpha(AlphaOutput::Premultiplied)
+}
+
+/// The options for every layout, with libwebp's name for it.
+pub const FORMATS: [(DecodeOptions, Mode); 8] = [
+    (straight(PixelFormat::Rgb8), Mode::Rgb),
+    (straight(PixelFormat::Rgba8), Mode::Rgba),
+    (straight(PixelFormat::Bgr8), Mode::Bgr),
+    (straight(PixelFormat::Bgra8), Mode::Bgra),
+    (straight(PixelFormat::Argb8), Mode::Argb),
+    (premultiplied(PixelFormat::Rgba8), Mode::RgbaPremultiplied),
+    (premultiplied(PixelFormat::Bgra8), Mode::BgraPremultiplied),
+    (premultiplied(PixelFormat::Argb8), Mode::ArgbPremultiplied),
 ];
 
 /// The still images among the test files.
@@ -70,46 +81,30 @@ fn picture(width: u32, height: u32, colors: Option<u32>, alphas: u32) -> Vec<u8>
     data
 }
 
-fn encode(rgba: &[u8], width: u32, height: u32, config: EncoderConfig) -> Vec<u8> {
-    let mut file = Vec::new();
-    let mut encoder = WebPEncoder::new(&mut file);
-    encoder.set_config(config);
-    encoder
-        .encode(rgba, width, height, ColorType::Rgba8)
-        .unwrap();
-    file
+fn encode(rgba: &[u8], width: u32, height: u32, coding: impl Into<Coding>) -> Vec<u8> {
+    encode_rgba8(rgba, width, height, &EncodeOptions::new(coding)).unwrap()
 }
 
 /// Small images that use what the format has: filters, partitions, palettes,
 /// kinds of alpha.
 pub fn encoded() -> Vec<(String, Vec<u8>)> {
     let mut files = Vec::new();
-    let default = EncoderConfig {
-        method: 3,
-        ..EncoderConfig::default()
-    };
+    let lossy = Lossy::new(75.0).with_method(3);
     for (width, height) in [(1, 1), (17, 50), (75, 61)] {
-        for (name, filter_strength, filter_type, partitions) in [
-            ("no filter", 0, FilterType::Strong, 0),
-            ("simple filter", 60, FilterType::Simple, 1),
-            ("strong filter", 60, FilterType::Strong, 3),
+        for (name, filter, partitions) in [
+            ("no filter", LoopFilter::OFF, 1),
+            ("simple filter", LoopFilter::new(60).with_luma_only(true), 2),
+            ("strong filter", LoopFilter::new(60), 8),
         ] {
-            let config = EncoderConfig {
-                filter_strength,
-                filter_type,
-                partitions,
-                ..default.clone()
-            };
+            let config = lossy.with_loop_filter(filter).with_partitions(partitions);
             let rgba = picture(width, height, None, 1);
             let file = encode(&rgba, width, height, config);
             files.push((format!("lossy {width}x{height}, {name}"), file));
         }
         for (alphas, alpha_compression) in [(2, true), (5, true), (200, true), (200, false)] {
-            let config = EncoderConfig {
-                alpha_compression,
-                alpha_filtering: AlphaFiltering::None,
-                ..default.clone()
-            };
+            let config = lossy
+                .with_raw_alpha(!alpha_compression)
+                .with_alpha_filter(AlphaFilter::None);
             let rgba = picture(width, height, None, alphas);
             let file = encode(&rgba, width, height, config);
             // The filter is a number in the first byte of the chunk. Another
@@ -139,12 +134,7 @@ pub fn encoded() -> Vec<(String, Vec<u8>)> {
             (None, 256),
         ] {
             for method in [0, 4] {
-                let config = EncoderConfig {
-                    lossless: true,
-                    exact: true,
-                    method,
-                    ..default.clone()
-                };
+                let config = Lossless::new().with_method(method).with_exact(true);
                 let rgba = picture(width, height, colors, alphas);
                 let file = encode(&rgba, width, height, config);
                 files.push((

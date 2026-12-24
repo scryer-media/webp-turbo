@@ -318,11 +318,11 @@ fn a_short_buffer_or_a_wrong_size_is_an_error() {
     assert!(decode(17, 9, 17 * 9 * 4).is_ok());
     assert!(matches!(
         decode(17, 9, 17 * 9 * 4 - 1),
-        Err(DecodingError::ImageTooLarge)
+        Err(DecodeError::BufferLength { .. })
     ));
     assert!(matches!(
         decode(9, 17, 17 * 9 * 4),
-        Err(DecodingError::InconsistentImageSizes)
+        Err(DecodeError::Malformed(Malformed::ImageSize))
     ));
     let data = &payload[..4];
     assert!(matches!(
@@ -332,7 +332,9 @@ fn a_short_buffer_or_a_wrong_size_is_an_error() {
             whole(17, 9),
             &mut [0; 17 * 9 * 4]
         ),
-        Err(DecodingError::BitStreamError)
+        Err(DecodeError::Malformed(Malformed::Lossless(
+            LosslessError::Data
+        )))
     ));
 }
 

@@ -221,7 +221,10 @@ pub fn assemble(parts: &Parts) -> Result<Vec<u8>, WebPMuxError> {
 /// Reads a file with `WebPMuxCreate` and writes it with `WebPMuxAssemble`.
 /// `None` when it cannot be read.
 pub fn remux(file: &[u8]) -> Option<Result<Vec<u8>, WebPMuxError>> {
-    Some(Mux::read(file)?.assemble())
+    // SAFETY: `file` is valid until after the object is gone, and its data is
+    // borrowed. A copy of an empty chunk counts as none, and the file is refused.
+    let mux = unsafe { sys::WebPMuxCreateInternal(&data(file), 0, sys::WebPGetMuxABIVersion()) };
+    (!mux.is_null()).then(|| Mux(mux).assemble())
 }
 
 /// Reads a file with `WebPMuxCreate`. `None` when libwebp refuses it.

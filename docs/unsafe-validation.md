@@ -228,6 +228,7 @@ CPU. Its `unsafe` calls the kernels it has selected, after the length checks.
 
 | Kernel file | Instruction set | Implements | Equals | Test |
 | --- | --- | --- | --- | --- |
+| `alloc.rs` | None | Zeros straight from the allocator, or nothing if it has no memory (`zeroed`) | `vec![0; len]` | `portable_zeros_are_zero`, `portable_too_many_zeros_are_refused` |
 | `sse_on_wasm.rs` | WebAssembly `simd128` | The functions of `std::arch` for SSE2, SSSE3 and SSE4.1 that the kernels use | Those functions, but for the two described [above](#webassembly) | Those of every directory below, on WebAssembly |
 
 ### `src/dsp/anim`

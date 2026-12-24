@@ -20,7 +20,7 @@ use self::{
     bit_writer::BitWriter,
     palette::{MAX_PALETTE_SIZE, get_color_palette},
 };
-use super::{Config, EncodeError, ImageHint, Picture};
+use super::{Config, EncodeError, Picture};
 
 mod backward_refs;
 mod backward_refs_cost;
@@ -126,7 +126,7 @@ const VP8L_MAGIC_BYTE: u8 = 0x2F;
 const CHUNK_START: usize = 20;
 
 /// Refuses a picture that cannot be coded or that lacks ARGB samples.
-fn check(config: &Config, picture: &Picture) -> Result<(), EncodeError> {
+fn check(config: &Config, picture: &Picture<'_>) -> Result<(), EncodeError> {
     config.validate()?;
     let dimensions = 1..=WEBP_MAX_DIMENSION;
     if !dimensions.contains(&picture.width) || !dimensions.contains(&picture.height) {
@@ -146,20 +146,19 @@ fn check(config: &Config, picture: &Picture) -> Result<(), EncodeError> {
 ///
 /// Unless the configuration is exact, the colour of fully transparent pixels
 /// is not kept, as in `WebPEncode`.
-pub(crate) fn encode(config: &Config, picture: Cow<'_, Picture>) -> Result<Vec<u8>, EncodeError> {
+pub(crate) fn encode(
+    config: &Config,
+    picture: Cow<'_, Picture<'_>>,
+) -> Result<Vec<u8>, EncodeError> {
     check(config, &picture)?;
     let has_alpha = Source::new(&picture, false)
         .stored_rows()
         .any(|row| row.iter().fold(!0, |all, pixel| all & pixel) >> 24 != 0xFF);
     let clear_transparent = has_alpha && !config.exact;
 
-    // The size expected of photographs is 16 bits per pixel, and 8 of graphics.
-    // Memory that is not written to takes no space.
-    let pixels = picture.width * picture.height;
-    let expected = match config.image_hint {
-        ImageHint::Graph => pixels,
-        _ => 2 * pixels,
-    };
+    // The size expected is 16 bits per pixel. Memory that is not written to takes
+    // no space.
+    let expected = 2 * picture.width * picture.height;
     let mut file = Vec::new();
     file.try_reserve_exact(CHUNK_START + expected)
         .map_err(|_| EncodeError::OutOfMemory)?;
@@ -198,7 +197,7 @@ pub(crate) fn encode(config: &Config, picture: Cow<'_, Picture>) -> Result<Vec<u
 /// replaced beforehand.
 pub(crate) fn encode_stream(
     config: &Config,
-    picture: Cow<'_, Picture>,
+    picture: Cow<'_, Picture<'_>>,
     out: &mut Vec<u8>,
 ) -> Result<(), EncodeError> {
     check(config, &picture)?;
