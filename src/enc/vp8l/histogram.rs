@@ -7,7 +7,9 @@
 //
 // Changes from the original: translated to Rust; the histograms of the clusters
 // use the counts of the tiles until they have some of their own, where the
-// original started with a copy of all tiles.
+// original started with a copy of all tiles; pairs of histograms whose sum costs
+// too much are recognised by lower bounds of its cost, before its entropy is
+// computed.
 
 //! Histograms of the symbols of a tile, and their clustering.
 
@@ -19,8 +21,9 @@ use super::{
 };
 use crate::{
     dsp::lossless_enc::{
-        BitEntropy, LOG_2_PRECISION_BITS, NON_TRIVIAL_SYM, Streaks, bits_entropy_unrefined,
-        div_round, dsp, prefix_encode_bits, sub_sample_size,
+        BitEntropy, HAS_FAST_STREAKS, LOG_2_PRECISION_BITS, NON_TRIVIAL_SYM, Streaks,
+        approximate_slog2, bits_entropy_unrefined, combined_streaks, div_round, dsp,
+        prefix_encode_bits, sub_sample_size,
     },
     enc::EncodeError,
 };
@@ -63,6 +66,26 @@ fn num_counts(cache_bits: u32) -> usize {
     LITERAL_START + histogram_num_codes(cache_bits)
 }
 
+/// What the symbols of a population cost.
+#[derive(Clone, Copy, Debug, Default)]
+struct PopulationCost {
+    bits: u64,
+    /// Less than the entropy alone, by more than what the approximation of the
+    /// logarithms can make up in a [lower bound](min_combined_entropy).
+    min_entropy: i64,
+}
+
+/// Where the groups of the values of a colour start. The values are mostly
+/// small differences, of either sign.
+const COLOR_GROUPS: [usize; 16] = [
+    0, 1, 2, 3, 5, 9, 17, 33, 128, 224, 240, 248, 252, 254, 255, 256,
+];
+/// The groups of a colour, those of red and blue first. The literals have more:
+/// one for the lengths, and those for the parts of the colour cache.
+const NUM_COLOR_GROUPS: usize = COLOR_GROUPS.len() - 1;
+const NUM_CACHE_GROUPS: usize = 8;
+const NUM_GROUPS: usize = 3 * NUM_COLOR_GROUPS + 1 + NUM_CACHE_GROUPS;
+
 /// A simple container for histograms of data.
 #[derive(Clone, Debug)]
 pub(super) struct Histogram<'a> {
@@ -73,8 +96,13 @@ pub(super) struct Histogram<'a> {
     /// Cached value of total bit cost.
     bit_cost: u64,
     /// Cached values of entropy costs.
-    costs: [u64; 5],
+    costs: [PopulationCost; 5],
     is_used: [bool; 5],
+    /// The sums of groups of counts.
+    groups: [u32; NUM_GROUPS],
+    /// The part of the least entropy of each population that is within its
+    /// groups.
+    entropy_in_groups: [i64; 5],
     /// Entropy bin index.
     bin_id: u16,
 }
@@ -130,9 +158,11 @@ impl<'a> Histogram<'a> {
             counts,
             trivial_symbol: [NON_TRIVIAL_SYM; 5],
             bit_cost: 0,
-            costs: [0; 5],
+            costs: [PopulationCost::default(); 5],
             // By default, the histogram is assumed to be used.
             is_used: [true; 5],
+            groups: [0; NUM_GROUPS],
+            entropy_in_groups: [0; 5],
             bin_id: 0,
         }
     }
@@ -196,19 +226,47 @@ impl<'a> Histogram<'a> {
             (self.costs[i], self.trivial_symbol[i], self.is_used[i]) =
                 population_cost(self.population(i));
         }
-        self.bit_cost = self.costs.iter().sum();
+        self.bit_cost = self.costs.iter().map(|cost| cost.bits).sum();
+        self.update_groups();
     }
 
-    fn update_cost(&mut self, bit_cost: u64, costs: [u64; 5]) {
+    /// Sums the counts of each group, once the costs are known.
+    fn update_groups(&mut self) {
+        let sum = |counts: &[u32]| counts.iter().fold(0u32, |sum, &n| sum.wrapping_add(n));
+        let mut groups = [0; NUM_GROUPS];
+        for index in [RED, BLUE, LITERAL] {
+            let counts = self.population(index);
+            let groups = &mut groups[group_range(index)];
+            for (group, range) in groups.iter_mut().zip(COLOR_GROUPS.windows(2)) {
+                *group = sum(&counts[range[0]..range[1]]);
+            }
+        }
+        let (lengths, cache) =
+            self.population(LITERAL)[NUM_LITERAL_CODES..].split_at(NUM_LENGTH_CODES);
+        let others = &mut groups[group_range(LITERAL)][NUM_COLOR_GROUPS..];
+        others[0] = sum(lengths);
+        let cache = cache.chunks(cache.len().div_ceil(NUM_CACHE_GROUPS).max(1));
+        for (group, counts) in others[1..].iter_mut().zip(cache) {
+            *group = sum(counts);
+        }
+        self.groups = groups;
+        for index in 0..5 {
+            self.entropy_in_groups[index] = self.costs[index].min_entropy
+                - entropy_of_groups(self.groups[group_range(index)].iter().copied());
+        }
+    }
+
+    fn update_cost(&mut self, bit_cost: u64, costs: [PopulationCost; 5]) {
         self.bit_cost = bit_cost;
         self.costs = costs;
+        self.update_groups();
     }
 
     /// Estimates the Entropy + Huffman + other block overhead size cost.
     pub(super) fn estimate_bits(&self) -> u64 {
         let mut cost = 0;
         for i in 0..5 {
-            cost += population_cost(self.population(i)).0;
+            cost += population_cost(self.population(i)).0.bits;
         }
         let lengths = &self.population(LITERAL)[NUM_LITERAL_CODES..][..NUM_LENGTH_CODES];
         let extra_cost = dsp().extra_cost;
@@ -219,6 +277,42 @@ impl<'a> Histogram<'a> {
 
 // -----------------------------------------------------------------------------
 // Entropy-related functions.
+
+/// The groups of a population. Those with few symbols have none.
+#[inline]
+fn group_range(index: usize) -> Range<usize> {
+    match index {
+        RED => 0..NUM_COLOR_GROUPS,
+        BLUE => NUM_COLOR_GROUPS..2 * NUM_COLOR_GROUPS,
+        LITERAL => 2 * NUM_COLOR_GROUPS..NUM_GROUPS,
+        _ => 0..0,
+    }
+}
+
+/// The entropy of which group each symbol is in.
+#[inline]
+fn entropy_of_groups(groups: impl Iterator<Item = u32>) -> i64 {
+    let mut sum = 0u32;
+    let mut entropy = 0i64;
+    for count in groups {
+        sum = sum.wrapping_add(count);
+        entropy = entropy.wrapping_sub(approximate_slog2(count) as i64);
+    }
+    entropy.wrapping_add(approximate_slog2(sum) as i64)
+}
+
+/// The sum of a population of two histograms has at least this entropy.
+///
+/// Mixing two sets of symbols adds no less entropy to them than mixing the sets
+/// of the groups the symbols are in adds to those.
+#[inline]
+fn min_combined_entropy(h1: &Histogram<'_>, h2: &Histogram<'_>, index: usize) -> i64 {
+    let groups = group_range(index);
+    let groups = h1.groups[groups.clone()].iter().zip(&h2.groups[groups]);
+    h1.entropy_in_groups[index]
+        + h2.entropy_in_groups[index]
+        + entropy_of_groups(groups.map(|(&n1, &n2)| n1.wrapping_add(n2)))
+}
 
 fn bits_entropy_refine(entropy: &BitEntropy) -> u64 {
     let mix = match entropy.nonzeros {
@@ -283,9 +377,22 @@ fn final_huffman_cost(stats: &Streaks) -> u64 {
     initial_huffman_cost() + (u64::from(retval_extra as u32) << (LOG_2_PRECISION_BITS - 10))
 }
 
+impl PopulationCost {
+    fn new(entropy: &BitEntropy, stats: &Streaks) -> PopulationCost {
+        // An approximate logarithm times its argument is off by less than the
+        // argument / 2^14, so an entropy by less than the sum / 2^14. A bound
+        // consists of two for each population and is compared with a third.
+        let error = u64::from(entropy.sum) << (LOG_2_PRECISION_BITS - 12);
+        PopulationCost {
+            bits: bits_entropy_refine(entropy) + final_huffman_cost(stats),
+            min_entropy: entropy.entropy.wrapping_sub(error) as i64,
+        }
+    }
+}
+
 /// The entropy of a population, its only symbol if there is just one, and
 /// whether it has any.
-fn population_cost(population: &[u32]) -> (u64, u32, bool) {
+fn population_cost(population: &[u32]) -> (PopulationCost, u32, bool) {
     let mut bit_entropy = BitEntropy::default();
     let mut stats = Streaks::default();
     (dsp().get_entropy_unrefined)(population, &mut bit_entropy, &mut stats);
@@ -297,30 +404,36 @@ fn population_cost(population: &[u32]) -> (u64, u32, bool) {
     // The histogram is used if there is at least one non-zero streak.
     let is_used = stats.streaks[1] != [0, 0];
     (
-        bits_entropy_refine(&bit_entropy) + final_huffman_cost(&stats),
+        PopulationCost::new(&bit_entropy, &stats),
         trivial_symbol,
         is_used,
     )
 }
 
-/// The entropy of the sum of a population of two histograms.
+/// The cost of the sum of a population of two histograms if it is that of one of
+/// them.
 #[inline]
-fn get_combined_entropy(h1: &Histogram<'_>, h2: &Histogram<'_>, index: usize) -> u64 {
-    let is_h1_used = h1.is_used[index];
-    let is_h2_used = h2.is_used[index];
+fn known_combined_cost(
+    h1: &Histogram<'_>,
+    h2: &Histogram<'_>,
+    index: usize,
+) -> Option<PopulationCost> {
     // Both populations have only one element that is non-zero: both the zero-th
     // one, or both the last one.
     let is_trivial = h1.trivial_symbol[index] != NON_TRIVIAL_SYM
         && h1.trivial_symbol[index] == h2.trivial_symbol[index];
-
-    if is_trivial || !is_h1_used || !is_h2_used {
-        return if is_h1_used {
-            h1.costs[index]
-        } else {
-            h2.costs[index]
-        };
+    if !h1.is_used[index] {
+        Some(h2.costs[index])
+    } else if is_trivial || !h2.is_used[index] {
+        Some(h1.costs[index])
+    } else {
+        None
     }
+}
 
+/// The cost of the sum of a population of two histograms.
+#[inline]
+fn get_combined_entropy(h1: &Histogram<'_>, h2: &Histogram<'_>, index: usize) -> PopulationCost {
     let mut bit_entropy = BitEntropy::default();
     let mut stats = Streaks::default();
     (dsp().get_combined_entropy_unrefined)(
@@ -329,7 +442,7 @@ fn get_combined_entropy(h1: &Histogram<'_>, h2: &Histogram<'_>, index: usize) ->
         &mut bit_entropy,
         &mut stats,
     );
-    bits_entropy_refine(&bit_entropy) + final_huffman_cost(&stats)
+    PopulationCost::new(&bit_entropy, &stats)
 }
 
 // -----------------------------------------------------------------------------
@@ -351,19 +464,52 @@ fn get_combined_histogram_entropy(
     a: &Histogram<'_>,
     b: &Histogram<'_>,
     cost_threshold: i64,
-) -> Option<(u64, [u64; 5])> {
+) -> Option<(u64, [PopulationCost; 5])> {
     if cost_threshold <= 0 {
         return None;
     }
-    let mut costs = [0; 5];
+    let mut costs = [PopulationCost::default(); 5];
+    // The least each population can cost, which becomes what it does cost one
+    // after another. Most pairs are above the threshold early on.
     let mut cost = 0u64;
+    let mut min_costs = [None; 5];
     // No need to add the extra cost for length and distance as it is a constant
     // that does not influence the histograms.
-    for (i, symbol_cost) in costs.iter_mut().enumerate() {
-        *symbol_cost = get_combined_entropy(a, b, i);
-        cost = cost.wrapping_add(*symbol_cost);
+    for (i, population_cost) in costs.iter_mut().enumerate() {
+        if let Some(known) = known_combined_cost(a, b, i) {
+            *population_cost = known;
+            cost += known.bits;
+        } else {
+            let min_entropy = min_combined_entropy(a, b, i).max(0) as u64;
+            let min_cost = min_entropy + initial_huffman_cost();
+            min_costs[i] = Some(min_cost);
+            cost += min_cost;
+        }
         if cost >= cost_threshold as u64 {
             return None;
+        }
+    }
+    if HAS_FAST_STREAKS {
+        // What the code lengths take, without the logarithms of the counts.
+        for i in [LITERAL, RED, BLUE] {
+            if let Some(min_cost) = &mut min_costs[i] {
+                let streaks = combined_streaks(a.population(i), b.population(i));
+                let more = final_huffman_cost(&streaks) - initial_huffman_cost();
+                *min_cost += more;
+                cost += more;
+                if cost >= cost_threshold as u64 {
+                    return None;
+                }
+            }
+        }
+    }
+    for (i, min_cost) in min_costs.into_iter().enumerate() {
+        if let Some(min_cost) = min_cost {
+            costs[i] = get_combined_entropy(a, b, i);
+            cost = cost - min_cost + costs[i].bits;
+            if cost >= cost_threshold as u64 {
+                return None;
+            }
         }
     }
     Some((cost, costs))
@@ -493,19 +639,19 @@ fn histogram_analyze_entropy_bin(image_histo: &mut [Histogram<'_>], low_effort: 
     let mut cost_range = [(u64::MAX, 0u64); 3];
     for histo in &*image_histo {
         for (index, range) in cost_range.iter_mut().enumerate() {
-            range.0 = range.0.min(histo.costs[index]);
-            range.1 = range.1.max(histo.costs[index]);
+            range.0 = range.0.min(histo.costs[index].bits);
+            range.1 = range.1.max(histo.costs[index].bits);
         }
     }
 
     // bin-hash histograms on three of the dominant (literal, red and blue)
     // symbol costs and store the resulting bin_id for each histogram.
     for histo in image_histo.iter_mut() {
-        let mut bin_id = get_bin_id_for_entropy(cost_range[LITERAL], histo.costs[LITERAL]);
+        let mut bin_id = get_bin_id_for_entropy(cost_range[LITERAL], histo.costs[LITERAL].bits);
         if !low_effort {
             for index in [RED, BLUE] {
                 bin_id = bin_id * NUM_PARTITIONS
-                    + get_bin_id_for_entropy(cost_range[index], histo.costs[index]);
+                    + get_bin_id_for_entropy(cost_range[index], histo.costs[index].bits);
             }
         }
         histo.bin_id = bin_id as u16;
@@ -597,7 +743,7 @@ struct HistogramPair {
     idx2: usize,
     cost_diff: i64,
     cost_combo: u64,
-    costs: [u64; 5],
+    costs: [PopulationCost; 5],
 }
 
 /// A queue of pairs, the best of which is the first.
@@ -643,7 +789,7 @@ impl HistoQueue {
             idx2: idx1.max(idx2),
             cost_diff: 0,
             cost_combo: 0,
-            costs: [0; 5],
+            costs: [PopulationCost::default(); 5],
         };
         // Do not even consider the pair if it does not improve the entropy.
         if !pair.update(histograms, threshold) {
@@ -992,4 +1138,69 @@ pub(super) fn get_histo_image_symbols(
 
     // Find the optimal map from original histograms to the final ones.
     histogram_remap(&orig_histo, image_histo, histogram_symbols, cache_bits)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A histogram of a tile whose values are up to about `spread` from zero.
+    fn histogram(seed: &mut u32, cache_bits: u32, spread: u32) -> Histogram<'static> {
+        let mut histo = Histogram::new(cache_bits).unwrap();
+        for _ in 0..my_rand(seed) % 5000 {
+            for index in [RED, BLUE, ALPHA, LITERAL] {
+                let value = my_rand(seed) % spread * (my_rand(seed) % spread) / spread;
+                let value = if my_rand(seed) & 1 == 0 {
+                    value
+                } else {
+                    value.wrapping_neg()
+                };
+                let value = if index == ALPHA { 255 } else { value % 256 };
+                histo.population_mut(index)[value as usize] += 1;
+            }
+            let literals = histo.population_mut(LITERAL);
+            let rest = literals.len() as u32 - 256;
+            literals[256 + (my_rand(seed) % rest * (my_rand(seed) % spread) / 256) as usize] += 1;
+            histo.population_mut(DISTANCE)[(my_rand(seed) % spread / 8) as usize] += 1;
+        }
+        histo.compute_cost();
+        histo
+    }
+
+    #[test]
+    fn pairs_are_rejected_by_their_cost_only() {
+        let mut seed = 1;
+        for round in 0..300 {
+            let cache_bits = [0, 1, 4, 10][round % 4];
+            let spread = |seed: &mut u32| [2, 9, 40, 200][(my_rand(seed) % 4) as usize];
+            let (spread1, spread2) = (spread(&mut seed), spread(&mut seed));
+            let a = histogram(&mut seed, cache_bits, spread1);
+            let mut b = histogram(&mut seed, cache_bits, spread2);
+            // Some have large counts.
+            if round % 5 == 0 {
+                for index in 0..5 {
+                    b.population_mut(index).iter_mut().for_each(|n| *n *= 300);
+                }
+                b.compute_cost();
+            }
+            let (cost, costs) = get_combined_histogram_entropy(&a, &b, i64::MAX).unwrap();
+            let mut sum = Histogram::new(cache_bits).unwrap();
+            for index in 0..5 {
+                let counts = a.population(index).iter().zip(b.population(index));
+                let out = sum.population_mut(index).iter_mut();
+                out.zip(counts).for_each(|(out, (n1, n2))| *out = n1 + n2);
+                let entropy = bits_entropy_unrefined(sum.population(index)).entropy;
+                assert!(min_combined_entropy(&a, &b, index) <= entropy as i64);
+            }
+            sum.compute_cost();
+            assert_eq!(cost, sum.bit_cost);
+            for (cost, expected) in costs.iter().zip(&sum.costs) {
+                assert_eq!(cost.bits, expected.bits);
+            }
+            for threshold in [cost / 2, cost - cost / 100, cost] {
+                assert!(get_combined_histogram_entropy(&a, &b, threshold as i64).is_none());
+            }
+            assert!(get_combined_histogram_entropy(&a, &b, cost as i64 + 1).is_some());
+        }
+    }
 }

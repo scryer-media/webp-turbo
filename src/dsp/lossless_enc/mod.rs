@@ -216,7 +216,7 @@ pub(crate) fn vector_mismatch(array1: &[u32], array2: &[u32]) -> usize {
     target_endian = "little",
     target_feature = "neon"
 ))]
-pub(crate) use neon_more::{closest_tag, find_last_tag};
+pub(crate) use neon_more::{closest_tag, combined_streaks, find_last_tag};
 
 /// The compiler makes good vector code of the portable kernels for the others.
 #[cfg(not(all(
@@ -224,7 +224,7 @@ pub(crate) use neon_more::{closest_tag, find_last_tag};
     target_endian = "little",
     target_feature = "neon"
 )))]
-pub(crate) use portable::{closest_tag, find_last_tag};
+pub(crate) use portable::{closest_tag, combined_streaks, find_last_tag};
 
 /// Where every CPU has a good kernel, there is nothing to look up.
 #[cfg(all(
@@ -304,6 +304,24 @@ pub(crate) fn fast_slog2(v: u32) -> u64 {
     } else {
         portable::fast_slog2_slow(v)
     }
+}
+
+/// Whether [`combined_streaks`] takes much less time than the kernel that finds
+/// the entropy as well.
+pub(crate) const HAS_FAST_STREAKS: bool = cfg!(all(
+    target_arch = "aarch64",
+    target_endian = "little",
+    target_feature = "neon"
+));
+
+/// `v * log2(v)` in fixed point, less up to `v / 2^14`.
+#[inline]
+pub(crate) fn approximate_slog2(v: u32) -> u64 {
+    // As in `fast_slog2_slow`, whatever the size.
+    let shift = 24u32.saturating_sub(v.leading_zeros());
+    let log2 = tables::LOG2_TABLE[(v >> shift) as usize % 256] + (shift << LOG_2_PRECISION_BITS);
+    let rest = v & ((1 << shift) - 1);
+    u64::from(v) * u64::from(log2) + portable::LOG_2_RECIPROCAL_FIXED * u64::from(rest)
 }
 
 /// `v / (1 << shift)`, rounded.

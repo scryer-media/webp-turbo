@@ -59,7 +59,7 @@ pub(super) const PREDICTORS_SUB: [super::PredictorSub; 16] = [
 const APPROX_LOG_WITH_CORRECTION_MAX: u32 = 65536;
 const APPROX_LOG_MAX: u32 = 4096;
 /// `1 / ln(2)` in fixed point.
-const LOG_2_RECIPROCAL_FIXED: u64 = 12_102_203;
+pub(super) const LOG_2_RECIPROCAL_FIXED: u64 = 12_102_203;
 const LOG_2_RECIPROCAL_FIXED_DOUBLE: f64 = 12_102_203.161_561_486;
 
 /// `a * b + 0.5`, rounded once or twice as the C compiler for this target
@@ -221,6 +221,19 @@ fn get_combined_entropy_unrefined(
         bit_entropy,
         stats,
     );
+}
+
+/// The runs of the sums of two populations, as
+/// [`get_combined_entropy_unrefined`] counts them.
+#[inline]
+#[cfg_attr(
+    all(target_arch = "aarch64", target_endian = "little", not(test)),
+    allow(dead_code, reason = "the twin of the NEON kernel")
+)]
+pub(crate) fn combined_streaks(x: &[u32], y: &[u32]) -> Streaks {
+    let mut stats = Streaks::default();
+    get_combined_entropy_unrefined(x, y, &mut BitEntropy::default(), &mut stats);
+    stats
 }
 
 //------------------------------------------------------------------------------
