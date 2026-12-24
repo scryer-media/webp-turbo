@@ -23,6 +23,8 @@ pub(crate) mod yuv;
 mod neon;
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+mod avx2;
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 mod sse2;
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 mod sse41;
@@ -304,6 +306,9 @@ impl DecDsp {
             }
             if features.sse41 {
                 sse41::init(&mut dsp);
+            }
+            if features.avx2 {
+                avx2::init(&mut dsp);
             }
         }
         let _ = features;

@@ -185,8 +185,9 @@ fn add_row(pixels: __m128i, row: __m128i) -> __m128i {
     _mm_packus_epi16(sum, sum)
 }
 
+#[inline]
 #[target_feature(enable = "sse2")]
-unsafe fn transform_one(coeffs: &[i16; 16], dst: &mut [u8], off: usize) {
+pub(super) unsafe fn transform_one(coeffs: &[i16; 16], dst: &mut [u8], off: usize) {
     let p = coeffs.as_ptr();
     // SAFETY: four times four of the sixteen coefficients are loaded, and
     // `TransformFn` promises the four rows of four bytes at `off`.
@@ -638,22 +639,25 @@ unsafe fn simple_h_edge16(p: *mut u8, stride: isize, thresh: i32) {
     }
 }
 
+#[inline]
 #[target_feature(enable = "sse2")]
-unsafe fn simple_v_filter16(buf: &mut [u8], off: usize, stride: usize, thresh: i32) {
+pub(super) unsafe fn simple_v_filter16(buf: &mut [u8], off: usize, stride: usize, thresh: i32) {
     // SAFETY: `SimpleFilterFn` promises four rows of sixteen bytes on each side
     // of `off`.
     unsafe { simple_v_edge16(buf.as_mut_ptr().add(off), stride as isize, thresh) }
 }
 
+#[inline]
 #[target_feature(enable = "sse2")]
-unsafe fn simple_h_filter16(buf: &mut [u8], off: usize, stride: usize, thresh: i32) {
+pub(super) unsafe fn simple_h_filter16(buf: &mut [u8], off: usize, stride: usize, thresh: i32) {
     // SAFETY: `SimpleFilterFn` promises four bytes before `off` and sixteen
     // rows of sixteen bytes from it.
     unsafe { simple_h_edge16(buf.as_mut_ptr().add(off), stride as isize, thresh) }
 }
 
+#[inline]
 #[target_feature(enable = "sse2")]
-unsafe fn simple_v_filter16i(buf: &mut [u8], off: usize, stride: usize, thresh: i32) {
+pub(super) unsafe fn simple_v_filter16i(buf: &mut [u8], off: usize, stride: usize, thresh: i32) {
     for k in 1..4 {
         // SAFETY: the edges are at rows 4, 8 and 12 of the sixteen
         // `SimpleFilterFn` promises, and two rows on each side are touched.
@@ -667,8 +671,9 @@ unsafe fn simple_v_filter16i(buf: &mut [u8], off: usize, stride: usize, thresh: 
     }
 }
 
+#[inline]
 #[target_feature(enable = "sse2")]
-unsafe fn simple_h_filter16i(buf: &mut [u8], off: usize, stride: usize, thresh: i32) {
+pub(super) unsafe fn simple_h_filter16i(buf: &mut [u8], off: usize, stride: usize, thresh: i32) {
     for k in 1..4 {
         // SAFETY: the edges are at columns 4, 8 and 12 of the sixteen
         // `SimpleFilterFn` promises, and two columns on each side are touched.
@@ -701,8 +706,9 @@ fn complex_mask(p: [__m128i; 4], q: [__m128i; 4], thresh: i32, ithresh: i32) -> 
 
 // on macroblock edges
 
+#[inline]
 #[target_feature(enable = "sse2")]
-unsafe fn v_filter16(
+pub(super) unsafe fn v_filter16(
     buf: &mut [u8],
     off: usize,
     stride: usize,
@@ -752,8 +758,9 @@ unsafe fn h_edge(
     }
 }
 
+#[inline]
 #[target_feature(enable = "sse2")]
-unsafe fn h_filter16(
+pub(super) unsafe fn h_filter16(
     buf: &mut [u8],
     off: usize,
     stride: usize,
@@ -772,8 +779,9 @@ unsafe fn h_filter16(
 
 // on three inner edges
 
+#[inline]
 #[target_feature(enable = "sse2")]
-unsafe fn v_filter16i(
+pub(super) unsafe fn v_filter16i(
     buf: &mut [u8],
     off: usize,
     stride: usize,
@@ -800,8 +808,9 @@ unsafe fn v_filter16i(
     }
 }
 
+#[inline]
 #[target_feature(enable = "sse2")]
-unsafe fn h_filter16i(
+pub(super) unsafe fn h_filter16i(
     buf: &mut [u8],
     off: usize,
     stride: usize,
@@ -831,8 +840,9 @@ unsafe fn h_filter16i(
 
 // 8-pixels wide variant, for chroma filtering
 
+#[inline]
 #[target_feature(enable = "sse2")]
-unsafe fn v_filter8(
+pub(super) unsafe fn v_filter8(
     u: &mut [u8],
     v: &mut [u8],
     off: usize,
@@ -857,8 +867,9 @@ unsafe fn v_filter8(
     }
 }
 
+#[inline]
 #[target_feature(enable = "sse2")]
-unsafe fn h_filter8(
+pub(super) unsafe fn h_filter8(
     u: &mut [u8],
     v: &mut [u8],
     off: usize,
@@ -882,8 +893,9 @@ unsafe fn h_filter8(
     }
 }
 
+#[inline]
 #[target_feature(enable = "sse2")]
-unsafe fn v_filter8i(
+pub(super) unsafe fn v_filter8i(
     u: &mut [u8],
     v: &mut [u8],
     off: usize,
@@ -907,8 +919,9 @@ unsafe fn v_filter8i(
     }
 }
 
+#[inline]
 #[target_feature(enable = "sse2")]
-unsafe fn h_filter8i(
+pub(super) unsafe fn h_filter8i(
     u: &mut [u8],
     v: &mut [u8],
     off: usize,
@@ -1087,8 +1100,9 @@ unsafe fn true_motion_base(dst: *const u8, y: usize) -> __m128i {
     _mm_set1_epi16(i16::from(left) - i16::from(top_left))
 }
 
+#[inline]
 #[target_feature(enable = "sse2")]
-unsafe fn tm4(buf: &mut [u8], off: usize) {
+pub(super) unsafe fn tm4(buf: &mut [u8], off: usize) {
     let zero = _mm_setzero_si128();
     // SAFETY: `PredictFn` promises the row above and the byte before it, the
     // byte before each row, and four bytes in each row.
@@ -1102,8 +1116,9 @@ unsafe fn tm4(buf: &mut [u8], off: usize) {
     }
 }
 
+#[inline]
 #[target_feature(enable = "sse2")]
-unsafe fn tm8uv(buf: &mut [u8], off: usize) {
+pub(super) unsafe fn tm8uv(buf: &mut [u8], off: usize) {
     let zero = _mm_setzero_si128();
     // SAFETY: as in `tm4`, for eight rows of eight bytes.
     unsafe {
