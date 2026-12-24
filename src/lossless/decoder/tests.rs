@@ -380,6 +380,48 @@ fn the_longest_codes_are_read_up_to_the_end_of_the_data() {
     }
 }
 
+/// Images large enough for tables of green and red together, whole and cut near
+/// the end and elsewhere.
+#[test]
+fn large_images_are_read_like_libwebp() {
+    let (width, height) = (230, 190);
+    for kind in 0..KINDS {
+        for (method, quality) in [(0, 0.), (4, 75.)] {
+            let payload = vp8l_payload(&encode(kind, width, height, method, quality));
+            let what = format!("image {kind}, method {method}");
+            assert!(check(&payload, width, height, &what));
+            for cut in [1, 9, 26, payload.len() / 2] {
+                let len = payload.len().saturating_sub(cut).max(FRAME_HEADER_SIZE + 1);
+                check(
+                    &payload[..len],
+                    width,
+                    height,
+                    &format!("{what}, {len} bytes"),
+                );
+            }
+        }
+    }
+
+    // Codes of every length, some too long for such a table.
+    let lengths: Vec<u32> = (1..=15).chain([15]).collect();
+    for alpha in [false, true] {
+        let mut w = BitWriter::header(width, height);
+        w.put(0, 3)
+            .put_code(&lengths)
+            .put_code(&lengths)
+            .put_code(&lengths);
+        if alpha {
+            w.put_code(&lengths);
+        } else {
+            w.put_simple_code(&[255]);
+        }
+        w.put_simple_code(&[0]);
+        w.put_noise(12 * (width * height) as usize);
+        let what = format!("codes of every length, alpha {alpha}");
+        assert!(check(&w.bytes(), width, height, &what));
+    }
+}
+
 /// Copies from before the image and past its end are refused, and those that
 /// repeat a pattern are as in libwebp.
 #[test]

@@ -37,18 +37,50 @@ impl ColorCache {
     pub(super) fn size(&self) -> usize {
         1 << self.hash_bits
     }
+}
+
+/// What the loop over the pixels does with the cache of an image, or without
+/// one.
+pub(super) trait Cache<P: Copy> {
+    /// The colour for a key, which is below the cache's size.
+    fn get(&self, key: usize) -> Option<P>;
+
+    fn insert(&mut self, pixel: P);
 
     #[inline(always)]
-    pub(super) fn insert_all(&mut self, pixels: &[u32]) {
-        let hash_shift = 32 - self.hash_bits;
-        for &argb in pixels {
-            let key = argb.wrapping_mul(HASH_MUL) >> (hash_shift & 31);
-            self.colors[key as usize & (MAX_SIZE - 1)] = argb;
+    fn insert_all(&mut self, pixels: &[P]) {
+        for &pixel in pixels {
+            self.insert(pixel);
         }
     }
+}
+
+impl Cache<u32> for ColorCache {
+    #[inline(always)]
+    fn get(&self, key: usize) -> Option<u32> {
+        Some(self.colors[key & (MAX_SIZE - 1)])
+    }
 
     #[inline(always)]
-    pub(super) fn lookup(&self, key: usize) -> u32 {
-        self.colors[key & (MAX_SIZE - 1)]
+    fn insert(&mut self, argb: u32) {
+        let hash_shift = 32 - self.hash_bits;
+        let key = argb.wrapping_mul(HASH_MUL) >> (hash_shift & 31);
+        self.colors[key as usize & (MAX_SIZE - 1)] = argb;
     }
+}
+
+/// The cache of an image that has none.
+pub(super) struct NoCache;
+
+impl<P: Copy> Cache<P> for NoCache {
+    #[inline(always)]
+    fn get(&self, _: usize) -> Option<P> {
+        None
+    }
+
+    #[inline(always)]
+    fn insert(&mut self, _: P) {}
+
+    #[inline(always)]
+    fn insert_all(&mut self, _: &[P]) {}
 }

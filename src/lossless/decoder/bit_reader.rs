@@ -235,6 +235,15 @@ impl<'a> Lookahead<'a> {
         self.val
     }
 
+    /// Reads at most as many bits as are available, up to 24.
+    #[inline(always)]
+    pub(super) fn read_bits(&mut self, n_bits: u32) -> u32 {
+        debug_assert!(n_bits <= MAX_NUM_BIT_READ);
+        let val = self.val as u32 & ((1 << (n_bits & 31)) - 1);
+        self.skip_bits(n_bits);
+        val
+    }
+
     /// Steps over at most as many bits as are available, fewer than 64.
     #[inline(always)]
     pub(super) fn skip_bits(&mut self, n_bits: u32) {

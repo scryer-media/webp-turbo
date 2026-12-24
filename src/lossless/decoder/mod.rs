@@ -10,8 +10,9 @@
 // point they are found instead of a status; storage for Huffman codes grows as
 // they are read; alpha comes out unfiltered; the pixels are decoded in a window
 // as long as the longest copy distance instead of a whole image; the loop over
-// them is split into runs of literals and what ends them; most literals are
-// read with a `Lookahead`.
+// them is split into runs of literals and what ends them; all but the end of the
+// data is read with a `Lookahead`, a tile's row at a time, where a table gives
+// green and red together.
 
 //! Decoding of lossless WebP images
 //!
@@ -28,11 +29,11 @@ use crate::decoder::DecodingError;
 use crate::dsp::lossless::{self as dsp, Kernels, Source, Transform, TransformType};
 use crate::dsp::picture::alpha;
 use bit_reader::{BitReader, Lookahead};
-use color_cache::{ColorCache, MAX_CACHE_BITS};
+use color_cache::{Cache, ColorCache, MAX_CACHE_BITS, NoCache};
 use huffman::{
     ALPHA, BLUE, CodeReader, DIST, GREEN, HTreeGroup, HUFFMAN_CODES_PER_META_CODE,
-    HUFFMAN_PACKED_BITS, HuffmanTables, LengthsTable, NUM_LITERAL_CODES, PackedSymbol, RED,
-    root_entry,
+    HUFFMAN_PACKED_BITS, HuffmanTables, LengthsTable, NUM_LITERAL_CODES, PackedSymbol, PairTable,
+    RED, RootTable, root_entry,
 };
 
 /// Rows transformed and output at a time.
@@ -65,6 +66,11 @@ const FRAME_HEADER_SIZE: usize = 5;
 const IMAGE_SIZE_BITS: u32 = 14;
 const VERSION_BITS: u32 = 3;
 const MAX_DIMENSION: u32 = 1 << IMAGE_SIZE_BITS;
+
+/// No image gets more tables of green and red together.
+const MAX_PAIR_TABLES: usize = 8;
+/// How many pixels make up for the time to build one.
+const MIN_PIXELS_PER_PAIR_TABLE: usize = 1 << 14;
 
 /// Row (high four bits) and column (8 minus the low four) distance of the
 /// pixel each short distance code stands for.
@@ -484,6 +490,17 @@ fn read_metadata(
         ..Metadata::EMPTY
     };
     read_huffman_codes(br, &mut hdr, xsize, ysize, is_level0)?;
+    // Only for tables that are used often and stay in the first-level cache.
+    // With a colour cache, most pixels are in that and have no red to read.
+    let num_groups = hdr.htree_groups.len();
+    if hdr.color_cache.is_none()
+        && num_groups <= MAX_PAIR_TABLES
+        && xsize * ysize >= num_groups * MIN_PIXELS_PER_PAIR_TABLE
+    {
+        for group in &mut hdr.htree_groups {
+            group.build_pair_table(&hdr.huffman_tables);
+        }
+    }
     Ok(hdr)
 }
 
@@ -708,6 +725,18 @@ fn get_copy_distance(distance_symbol: usize, br: &mut BitReader<'_>) -> usize {
     offset + br.read_bits(extra_bits) as usize + 1
 }
 
+/// [`get_copy_distance`] without a branch, which would be hard to predict.
+#[inline(always)]
+fn get_copy_distance_ahead(distance_symbol: usize, ahead: &mut Lookahead<'_>) -> usize {
+    let extra_bits = (distance_symbol.saturating_sub(2) >> 1) as u32;
+    let offset = if distance_symbol < 2 {
+        distance_symbol
+    } else {
+        (2 + (distance_symbol & 1)) << extra_bits
+    };
+    offset + ahead.read_bits(extra_bits) as usize + 1
+}
+
 /// `PlaneCodeToDistance`. `plane_code` is 1 or more.
 #[inline(always)]
 fn plane_code_to_distance(xsize: usize, plane_code: usize) -> usize {
@@ -770,6 +799,14 @@ trait Pixel: Copy {
     /// Whether the last pixels may take more bits than there are.
     const MAY_END_LATE: bool;
 
+    /// Decodes up to the end of `run` or near the end of the data.
+    fn decode_ahead(
+        run: Run<'_, Self>,
+        group: &HTreeGroup,
+        tables: &HuffmanTables,
+        ahead: &mut Lookahead<'_>,
+    ) -> Result<usize, DecodingError>;
+
     /// Reads pixels for `out` until it is full or there is a green symbol that
     /// is not a literal. Gives the number of pixels and that symbol. Can also
     /// stop at the end of the data.
@@ -782,12 +819,53 @@ trait Pixel: Copy {
 
     fn insert_all(cache: &mut ColorCache, pixels: &[Self]);
 
-    fn lookup(cache: &ColorCache, key: usize) -> Self;
+    fn lookup(cache: &ColorCache, key: usize) -> Option<Self>;
 }
 
 /// All four channels.
 impl Pixel for u32 {
     const MAY_END_LATE: bool = false;
+
+    fn decode_ahead(
+        run: Run<'_, u32>,
+        group: &HTreeGroup,
+        tables: &HuffmanTables,
+        ahead: &mut Lookahead<'_>,
+    ) -> Result<usize, DecodingError> {
+        if group.is_trivial_code {
+            run.data[run.pos..run.run_end].fill(group.literal_arb);
+            return Ok(run.run_end);
+        }
+        if group.use_packed_table {
+            return run.decode(group, tables, ahead, Packed(group));
+        }
+        let codes = Codes::new(group, tables).ok_or(DecodingError::HuffmanError)?;
+        // Most images are opaque, and their alpha takes no bits.
+        let alpha = codes.alpha[0];
+        let opaque = alpha.bits() == 0;
+        let only_alpha = (alpha.value() as u32) << 24;
+        // An image with a colour cache has no pair tables.
+        if let Some(pairs) = &group.pair_table {
+            let first = Pairs { codes, pairs };
+            return if group.is_trivial_literal {
+                let literals = Green(first, group.literal_arb);
+                run.decode_with(&mut NoCache, group, tables, ahead, literals)
+            } else if opaque {
+                let literals = Opaque(first, codes, only_alpha);
+                run.decode_with(&mut NoCache, group, tables, ahead, literals)
+            } else {
+                let literals = Full(first, codes);
+                run.decode_with(&mut NoCache, group, tables, ahead, literals)
+            };
+        }
+        if group.is_trivial_literal {
+            run.decode(group, tables, ahead, Green(codes, group.literal_arb))
+        } else if opaque {
+            run.decode(group, tables, ahead, Opaque(codes, codes, only_alpha))
+        } else {
+            run.decode(group, tables, ahead, Full(codes, codes))
+        }
+    }
 
     #[inline(always)]
     fn read_literals(
@@ -818,11 +896,7 @@ impl Pixel for u32 {
                 *pixel = group.literal_arb | ((code as u32) << 8);
             }
         } else {
-            let (done, code) = read_literals_ahead(group, tables, br, out);
-            if code.is_some() {
-                return (done, code);
-            }
-            for (i, pixel) in out.iter_mut().enumerate().skip(done) {
+            for (i, pixel) in out.iter_mut().enumerate() {
                 br.fill_bit_window();
                 let code = tables.read_symbol(group.htrees[GREEN], br);
                 if code >= NUM_LITERAL_CODES {
@@ -841,77 +915,306 @@ impl Pixel for u32 {
         (out.len(), None)
     }
 
-    #[inline(always)]
     fn insert_all(cache: &mut ColorCache, pixels: &[u32]) {
         cache.insert_all(pixels);
     }
 
-    #[inline(always)]
-    fn lookup(cache: &ColorCache, key: usize) -> u32 {
-        cache.lookup(key)
+    fn lookup(cache: &ColorCache, key: usize) -> Option<u32> {
+        cache.get(key)
     }
 }
 
-/// The part of [`Pixel::read_literals`] that is far from the end of the data,
-/// for groups with a code for each channel.
-#[inline(always)]
-fn read_literals_ahead(
-    group: &HTreeGroup,
-    tables: &HuffmanTables,
-    br: &mut BitReader<'_>,
-    out: &mut [u32],
-) -> (usize, Option<usize>) {
-    let [green, red, blue, alpha, _] = group.htrees;
-    let (Some(greens), Some(reds), Some(blues), Some(alphas)) = (
-        tables.root(green),
-        tables.root(red),
-        tables.root(blue),
-        tables.root(alpha),
-    ) else {
-        return (0, None);
-    };
-    let Some(mut ahead) = Lookahead::new(br) else {
-        return (0, None);
-    };
-    // Most images are opaque, and their alpha takes no bits.
-    let only_alpha = (alphas[0].bits() == 0).then(|| (alphas[0].value() as u32) << 24);
+/// The rest of a tile's row, with what [`Pixel::decode_ahead`] needs to know
+/// about the image.
+struct Run<'a, P> {
+    data: &'a mut [P],
+    /// Places in `data`: the next pixel, the end of the run and the end of the
+    /// image.
+    pos: usize,
+    run_end: usize,
+    end: usize,
+    width: usize,
+    /// Has all pixels before `pos`.
+    color_cache: Option<&'a mut ColorCache>,
+}
 
-    let mut done = 0;
-    let mut non_literal = None;
-    for pixel in out {
-        if !ahead.can_refill() {
-            break;
+/// How to read the literals of a group.
+trait Literals<P> {
+    /// Reads a pixel, or gives a green symbol that is not a literal back as an
+    /// error.
+    ///
+    /// There are 11 bits or more, and `ahead` can be refilled twice. There have
+    /// to be as many bits left after a literal; for another symbol there can
+    /// have been one refill, and only that symbol read since.
+    fn read(&self, ahead: &mut Lookahead<'_>) -> Result<P, usize>;
+}
+
+impl Run<'_, u32> {
+    /// [`Self::decode_with`] the colour cache there is, if any.
+    #[inline(always)]
+    fn decode(
+        mut self,
+        group: &HTreeGroup,
+        tables: &HuffmanTables,
+        ahead: &mut Lookahead<'_>,
+        literals: impl Literals<u32>,
+    ) -> Result<usize, DecodingError> {
+        match self.color_cache.take() {
+            Some(cache) => self.decode_with(cache, group, tables, ahead, literals),
+            None => self.decode_with(&mut NoCache, group, tables, ahead, literals),
         }
-        // The last pixel left 11 bits or more, so that the entry can be loaded
-        // while more bits are.
-        let code = root_entry(greens, &ahead);
-        ahead.refill();
-        let code = tables.finish_symbol(green, code, &mut ahead);
-        if code >= NUM_LITERAL_CODES {
-            non_literal = Some(code);
-            break;
-        }
-        let entry = root_entry(reds, &ahead);
-        let red = tables.finish_symbol(red, entry, &mut ahead);
-        if only_alpha.is_none() {
-            ahead.refill();
-        }
-        let entry = root_entry(blues, &ahead);
-        let blue = tables.finish_symbol(blue, entry, &mut ahead);
-        let alpha = only_alpha.unwrap_or_else(|| {
-            let entry = root_entry(alphas, &ahead);
-            (tables.finish_symbol(alpha, entry, &mut ahead) as u32) << 24
-        });
-        *pixel = alpha | ((red as u32) << 16) | ((code as u32) << 8) | (blue as u32);
-        done += 1;
     }
-    ahead.finish(br);
-    (done, non_literal)
+}
+
+impl<P: Pixel> Run<'_, P> {
+    /// Decodes literals, and what is between them. Gives the place after the
+    /// last pixel, which is past the end of the run if a copy goes over it, and
+    /// before it only near the end of the data.
+    ///
+    /// Out of line, so that each kind of literal gets a loop with the registers
+    /// to itself.
+    #[inline(never)]
+    fn decode_with(
+        self,
+        cache: &mut impl Cache<P>,
+        group: &HTreeGroup,
+        tables: &HuffmanTables,
+        ahead: &mut Lookahead<'_>,
+        literals: impl Literals<P>,
+    ) -> Result<usize, DecodingError> {
+        let Run {
+            data,
+            mut pos,
+            run_end,
+            end,
+            width,
+            ..
+        } = self;
+        let distances = tables
+            .root(group.htrees[DIST])
+            .ok_or(DecodingError::HuffmanError)?;
+        while pos < run_end {
+            let mut length_symbol = None;
+            let mut num_pixels = 0;
+            for pixel in &mut data[pos..run_end] {
+                if !ahead.can_refill() {
+                    return Ok(pos + num_pixels);
+                }
+                *pixel = match literals.read(ahead) {
+                    Ok(value) => value,
+                    Err(code) if code < LEN_CODE_LIMIT => {
+                        length_symbol = Some(code - NUM_LITERAL_CODES);
+                        break;
+                    }
+                    Err(code) => cache
+                        .get(code - LEN_CODE_LIMIT)
+                        .ok_or(DecodingError::BitStreamError)?,
+                };
+                cache.insert(*pixel);
+                num_pixels += 1;
+            }
+            pos += num_pixels;
+            let Some(length_symbol) = length_symbol else {
+                break;
+            };
+
+            // A copy of earlier pixels. The length takes at most 10 bits and
+            // the distance's symbol 15, after 15 for green.
+            let length = get_copy_distance_ahead(length_symbol, ahead);
+            let entry = root_entry(distances, ahead);
+            let dist_symbol = tables.finish_symbol(group.htrees[DIST], entry, ahead);
+            ahead.refill();
+            let dist_code = get_copy_distance_ahead(dist_symbol, ahead);
+            let dist = plane_code_to_distance(width, dist_code);
+            if pos < dist || end - pos < length {
+                return Err(DecodingError::BitStreamError);
+            }
+            copy_block(data, pos, dist, length);
+            cache.insert_all(&data[pos..pos + length]);
+            pos += length;
+        }
+        Ok(pos)
+    }
+}
+
+/// The first levels of a group's tables.
+#[derive(Clone, Copy)]
+struct Codes<'a> {
+    htrees: [u32; HUFFMAN_CODES_PER_META_CODE],
+    tables: &'a HuffmanTables,
+    green: &'a RootTable,
+    red: &'a RootTable,
+    blue: &'a RootTable,
+    alpha: &'a RootTable,
+}
+
+impl<'a> Codes<'a> {
+    #[inline(always)]
+    fn new(group: &HTreeGroup, tables: &'a HuffmanTables) -> Option<Self> {
+        Some(Self {
+            htrees: group.htrees,
+            tables,
+            green: tables.root(group.htrees[GREEN])?,
+            red: tables.root(group.htrees[RED])?,
+            blue: tables.root(group.htrees[BLUE])?,
+            alpha: tables.root(group.htrees[ALPHA])?,
+        })
+    }
+
+    #[inline(always)]
+    fn read_blue(&self, ahead: &mut Lookahead<'_>) -> u32 {
+        let entry = root_entry(self.blue, ahead);
+        self.tables.finish_symbol(self.htrees[BLUE], entry, ahead) as u32
+    }
+
+    #[inline(always)]
+    fn read_alpha(&self, ahead: &mut Lookahead<'_>) -> u32 {
+        let entry = root_entry(self.alpha, ahead);
+        (self.tables.finish_symbol(self.htrees[ALPHA], entry, ahead) as u32) << 24
+    }
+}
+
+/// Reads the start of a pixel. Each function refills once, after loading an
+/// entry, and gives a green symbol that is not a literal back as an error.
+trait First {
+    /// Green, in its place in the pixel. If red takes no bits, it can be there
+    /// too.
+    fn green(&self, ahead: &mut Lookahead<'_>) -> Result<u32, usize>;
+
+    /// Green and red, in their places.
+    fn green_and_red(&self, ahead: &mut Lookahead<'_>) -> Result<u32, usize>;
+}
+
+/// One after the other.
+impl First for Codes<'_> {
+    #[inline(always)]
+    fn green(&self, ahead: &mut Lookahead<'_>) -> Result<u32, usize> {
+        let entry = root_entry(self.green, ahead);
+        ahead.refill();
+        let code = self.tables.finish_symbol(self.htrees[GREEN], entry, ahead);
+        if code >= NUM_LITERAL_CODES {
+            return Err(code);
+        }
+        Ok((code as u32) << 8)
+    }
+
+    #[inline(always)]
+    fn green_and_red(&self, ahead: &mut Lookahead<'_>) -> Result<u32, usize> {
+        let green = self.green(ahead)?;
+        let entry = root_entry(self.red, ahead);
+        let red = self.tables.finish_symbol(self.htrees[RED], entry, ahead) as u32;
+        Ok((red << 16) | green)
+    }
+}
+
+/// Both from one entry, if they are short enough.
+#[derive(Clone, Copy)]
+struct Pairs<'a> {
+    codes: Codes<'a>,
+    pairs: &'a PairTable,
+}
+
+impl First for Pairs<'_> {
+    #[inline(always)]
+    fn green(&self, ahead: &mut Lookahead<'_>) -> Result<u32, usize> {
+        self.green_and_red(ahead)
+    }
+
+    #[inline(always)]
+    fn green_and_red(&self, ahead: &mut Lookahead<'_>) -> Result<u32, usize> {
+        let entry = self.pairs.get(ahead.bits());
+        if entry.is_pair() {
+            ahead.refill();
+            ahead.skip_bits(entry.bits());
+            return Ok(entry.pixel());
+        }
+        if let Some(code) = entry.non_literal() {
+            ahead.refill();
+            ahead.skip_bits(entry.bits());
+            return Err(code);
+        }
+        self.codes.green_and_red(ahead)
+    }
+}
+
+/// Whole pixels from one table: [`HTreeGroup::use_packed_table`].
+struct Packed<'a>(&'a HTreeGroup);
+
+impl Literals<u32> for Packed<'_> {
+    #[inline(always)]
+    fn read(&self, ahead: &mut Lookahead<'_>) -> Result<u32, usize> {
+        ahead.refill();
+        let (symbol, bits) = self.0.packed_symbol(ahead.bits() as u32);
+        ahead.skip_bits(bits);
+        match symbol {
+            PackedSymbol::Literal(argb) => Ok(argb),
+            PackedSymbol::NonLiteral(code) => Err(code),
+        }
+    }
+}
+
+/// Pixels where only green takes bits, with the rest of them.
+struct Green<F>(F, u32);
+
+impl<F: First> Literals<u32> for Green<F> {
+    #[inline(always)]
+    fn read(&self, ahead: &mut Lookahead<'_>) -> Result<u32, usize> {
+        Ok(self.0.green(ahead)? | self.1)
+    }
+}
+
+/// The same, without the rest.
+struct OnlyGreen<F>(F);
+
+impl<F: First> Literals<u8> for OnlyGreen<F> {
+    #[inline(always)]
+    fn read(&self, ahead: &mut Lookahead<'_>) -> Result<u8, usize> {
+        Ok((self.0.green(ahead)? >> 8) as u8)
+    }
+}
+
+/// Pixels where alpha takes no bits, with that alpha in its place.
+struct Opaque<'a, F>(F, Codes<'a>, u32);
+
+impl<F: First> Literals<u32> for Opaque<'_, F> {
+    #[inline(always)]
+    fn read(&self, ahead: &mut Lookahead<'_>) -> Result<u32, usize> {
+        let pixel = self.0.green_and_red(ahead)?;
+        Ok(pixel | self.1.read_blue(ahead) | self.2)
+    }
+}
+
+/// Pixels with a code for each channel.
+struct Full<'a, F>(F, Codes<'a>);
+
+impl<F: First> Literals<u32> for Full<'_, F> {
+    #[inline(always)]
+    fn read(&self, ahead: &mut Lookahead<'_>) -> Result<u32, usize> {
+        let pixel = self.0.green_and_red(ahead)?;
+        ahead.refill();
+        Ok(pixel | self.1.read_blue(ahead) | self.1.read_alpha(ahead))
+    }
 }
 
 /// Only green, for images where [`Metadata::is_8b_optimizable`].
 impl Pixel for u8 {
     const MAY_END_LATE: bool = true;
+
+    fn decode_ahead(
+        run: Run<'_, u8>,
+        group: &HTreeGroup,
+        tables: &HuffmanTables,
+        ahead: &mut Lookahead<'_>,
+    ) -> Result<usize, DecodingError> {
+        let codes = Codes::new(group, tables).ok_or(DecodingError::HuffmanError)?;
+        match &group.pair_table {
+            Some(pairs) => {
+                let literals = OnlyGreen(Pairs { codes, pairs });
+                run.decode_with(&mut NoCache, group, tables, ahead, literals)
+            }
+            None => run.decode_with(&mut NoCache, group, tables, ahead, OnlyGreen(codes)),
+        }
+    }
 
     #[inline(always)]
     fn read_literals(
@@ -938,8 +1241,8 @@ impl Pixel for u8 {
     // There is no cache with these pixels.
     fn insert_all(_: &mut ColorCache, _: &[u8]) {}
 
-    fn lookup(_: &ColorCache, _: usize) -> u8 {
-        0
+    fn lookup(_: &ColorCache, _: usize) -> Option<u8> {
+        None
     }
 }
 
@@ -961,7 +1264,6 @@ fn decode_image_data<P: Pixel>(
     let mut color_cache = hdr.color_cache.take();
     let hdr = &*hdr;
     let tables = &hdr.huffman_tables;
-    let color_cache_limit = LEN_CODE_LIMIT + color_cache.as_ref().map_or(0, ColorCache::size);
     let mask = hdr.huffman_mask;
     let mut row = 0;
     let mut col = 0;
@@ -971,11 +1273,8 @@ fn decode_image_data<P: Pixel>(
     let mut end = num_pixels;
     // Where the rows not processed yet start.
     let mut unprocessed = 0;
-    // Pixels from here on are not in the colour cache yet.
-    let mut last_cached = 0;
     // A copy, so that it can stay in registers.
     let mut reader = *br;
-    let mut htree_group = hdr.htree_group_for_pos(0, 0)?;
 
     let mut process = |data: &[P], unprocessed: &mut usize, row: usize| {
         let first_row = row.saturating_sub(1) / NUM_ARGB_CACHE_ROWS * NUM_ARGB_CACHE_ROWS;
@@ -987,64 +1286,68 @@ fn decode_image_data<P: Pixel>(
     };
 
     while pos < end {
-        // Only look the group up when changing tile.
-        if col & mask == 0 {
-            htree_group = hdr.htree_group_for_pos(col, row)?;
-        }
+        let htree_group = hdr.htree_group_for_pos(col, row)?;
         // To the end of the tile or of the row.
-        let run = (col | mask).min(width - 1) - col + 1;
-        let out = &mut data[pos..pos + run];
-        let (num_literals, code) = P::read_literals(htree_group, tables, &mut reader, out);
-        pos += num_literals;
-        col += num_literals;
-
-        let mut length = 0;
-        if let Some(code) = code {
-            if code < LEN_CODE_LIMIT {
-                // A copy of earlier pixels.
-                length = get_copy_distance(code - NUM_LITERAL_CODES, &mut reader);
-                let dist_symbol = tables.read_symbol(htree_group.htrees[DIST], &mut reader);
-                reader.fill_bit_window();
-                let dist_code = get_copy_distance(dist_symbol, &mut reader);
-                let dist = plane_code_to_distance(width, dist_code);
-                if pos < dist || end - pos < length {
-                    return Err(DecodingError::BitStreamError);
+        let run_end = pos + (col | mask).min(width - 1) - col + 1;
+        let start = pos;
+        if let Some(mut ahead) = Lookahead::new(&reader) {
+            let run = Run {
+                data,
+                pos,
+                run_end,
+                end,
+                width,
+                color_cache: color_cache.as_mut(),
+            };
+            pos = P::decode_ahead(run, htree_group, tables, &mut ahead)?;
+            ahead.finish(&mut reader);
+        }
+        if pos < run_end {
+            // Close to the end of the data, up to the next symbol that is not
+            // a literal.
+            let out = &mut data[pos..run_end];
+            let (num_literals, code) = P::read_literals(htree_group, tables, &mut reader, out);
+            if let Some(color_cache) = &mut color_cache {
+                P::insert_all(color_cache, &data[pos..pos + num_literals]);
+            }
+            pos += num_literals;
+            let new = pos;
+            if let Some(code) = code {
+                if code < LEN_CODE_LIMIT {
+                    // A copy of earlier pixels.
+                    let length = get_copy_distance(code - NUM_LITERAL_CODES, &mut reader);
+                    let dist_symbol = tables.read_symbol(htree_group.htrees[DIST], &mut reader);
+                    reader.fill_bit_window();
+                    let dist_code = get_copy_distance(dist_symbol, &mut reader);
+                    let dist = plane_code_to_distance(width, dist_code);
+                    if pos < dist || end - pos < length {
+                        return Err(DecodingError::BitStreamError);
+                    }
+                    copy_block(data, pos, dist, length);
+                    pos += length;
+                } else {
+                    data[pos] = color_cache
+                        .as_ref()
+                        .and_then(|cache| P::lookup(cache, code - LEN_CODE_LIMIT))
+                        .ok_or(DecodingError::BitStreamError)?;
+                    pos += 1;
                 }
-                copy_block(data, pos, dist, length);
-            } else if code < color_cache_limit
-                && let Some(color_cache) = &mut color_cache
-            {
-                P::insert_all(color_cache, &data[last_cached..pos]);
-                last_cached = pos;
-                data[pos] = P::lookup(color_cache, code - LEN_CODE_LIMIT);
-                length = 1;
-            } else {
+                if let Some(color_cache) = &mut color_cache {
+                    P::insert_all(color_cache, &data[new..pos]);
+                }
+            }
+            if reader.is_end_of_stream() && (pos < end || !P::MAY_END_LATE) {
                 return Err(DecodingError::BitStreamError);
             }
         }
-        pos += length;
-        col += length;
-        if reader.is_end_of_stream() && (pos < end || !P::MAY_END_LATE) {
-            return Err(DecodingError::BitStreamError);
-        }
+        col += pos - start;
 
-        let new_row = col >= width;
         while col >= width {
             col -= width;
             row += 1;
             if row % NUM_ARGB_CACHE_ROWS == 0 {
                 process(data, &mut unprocessed, row);
             }
-        }
-        // A single pixel does not leave the tile without `col` showing it.
-        if length > 1 && col & mask != 0 {
-            htree_group = hdr.htree_group_for_pos(col, row)?;
-        }
-        if (new_row || length > 1)
-            && let Some(color_cache) = &mut color_cache
-        {
-            P::insert_all(color_cache, &data[last_cached..pos]);
-            last_cached = pos;
         }
 
         // Make room for a row of literals and a copy.
@@ -1054,10 +1357,6 @@ fn decode_image_data<P: Pixel>(
             pos -= start;
             end -= start;
             unprocessed -= start;
-            if let Some(color_cache) = &mut color_cache {
-                P::insert_all(color_cache, &data[last_cached - start..pos]);
-            }
-            last_cached = pos;
         }
     }
 
