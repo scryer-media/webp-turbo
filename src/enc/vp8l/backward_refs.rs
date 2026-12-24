@@ -749,18 +749,18 @@ fn tag_limit(length: usize) -> u32 {
 const LONGEST_MATCH: [usize; 5] = [0, 2, 3, 4, MAX_LENGTH];
 
 impl Segment {
-    /// A segment of up to `len` positions. The memory for them is only used
-    /// as far as a segment needs it.
-    fn new(len: usize) -> Result<Segment, EncodeError> {
+    /// A segment with room for `capacity` positions, or none if that is zero.
+    /// The memory for them is only used as far as a segment needs it.
+    fn new(capacity: usize) -> Result<Segment, EncodeError> {
         let with_capacity = || -> Result<Vec<u32>, EncodeError> {
             let mut vec = Vec::new();
-            vec.try_reserve_exact(len + len.min(HASH_SIZE))
+            vec.try_reserve_exact(capacity + capacity.min(HASH_SIZE))
                 .map_err(|_| EncodeError::OutOfMemory)?;
             Ok(vec)
         };
         Ok(Segment {
             start: 0,
-            buckets: try_vec(if len == 0 { 0 } else { HASH_SIZE }, Bucket::default())?,
+            buckets: try_vec(if capacity == 0 { 0 } else { HASH_SIZE }, Bucket::default())?,
             positions: with_capacity()?,
             tags: with_capacity()?,
         })
@@ -881,15 +881,20 @@ type Candidates<'a> = (&'a [u32], &'a [u32]);
 
 impl Buckets {
     /// Writes the places of the last positions to `chain`. The segments have
-    /// `len` positions.
-    fn new(argb: &[u32], chain: &mut [u32], len: usize) -> Result<Buckets, EncodeError> {
+    /// `len` positions, and room for `capacity`.
+    fn new(
+        argb: &[u32],
+        chain: &mut [u32],
+        len: usize,
+        capacity: usize,
+    ) -> Result<Buckets, EncodeError> {
         // The last position has no pair.
         let end = argb.len() - 1;
         let start = (end - 1) / len * len;
         let mut buckets = Buckets {
             len,
-            current: Segment::new(if start == 0 { 0 } else { len })?,
-            before: Segment::new(len)?,
+            current: Segment::new(if start == 0 { 0 } else { capacity })?,
+            before: Segment::new(capacity)?,
             run: 0,
         };
         let Buckets {
@@ -1483,6 +1488,7 @@ impl HashChain {
         let window_size = get_window_size_for_hash_chain(quality, xsize);
         // It has what helps to find the candidates first. The matches replace
         // that from the end, where it is no longer needed.
+        let max_size = self.offset_length.capacity();
         let chain = self.first(size);
 
         if size <= 2 {
@@ -1497,6 +1503,9 @@ impl HashChain {
             && has_many_candidates(argb, xsize, window_size, iter_max, low_effort)?
         {
             let len = window_size.max(HASH_SIZE);
+            // The same for each way to code an image, whether it packs pixels or
+            // not, so that the allocator can use the memory of one for the next.
+            let capacity = max_size.min(len + len / 2);
             // No second segment for a few positions: it has a table of buckets
             // as large as that of the first.
             let len = if size - 1 <= len + len / 2 {
@@ -1504,7 +1513,7 @@ impl HashChain {
             } else {
                 len
             };
-            let buckets = Buckets::new(argb, chain, len)?;
+            let buckets = Buckets::new(argb, chain, len, capacity)?;
             find_matches(argb, chain, settings, buckets);
         } else if let Some(links) = GreenLinks::new(argb, chain, window_size)? {
             find_matches(argb, chain, settings, links);
@@ -2362,7 +2371,7 @@ mod tests {
                     let links = Links::new(&argb, &mut expected).unwrap();
                     find_matches(&argb, &mut expected, settings, links);
                     let mut chain = vec![0; size];
-                    let buckets = Buckets::new(&argb, &mut chain, len).unwrap();
+                    let buckets = Buckets::new(&argb, &mut chain, len, len).unwrap();
                     find_matches(&argb, &mut chain, settings, buckets);
                     assert!(chain == expected);
                 }
@@ -2499,7 +2508,7 @@ mod tests {
                 assert!(chain == expected, "links, width {xsize}");
                 // The window reaches into one other segment at most.
                 let len = window_size.max(argb.len() / 3).min(argb.len() - 1);
-                let buckets = Buckets::new(&argb, &mut chain, len).unwrap();
+                let buckets = Buckets::new(&argb, &mut chain, len, len).unwrap();
                 find_matches(&argb, &mut chain, settings, buckets);
                 assert!(chain == expected, "buckets, width {xsize}");
 

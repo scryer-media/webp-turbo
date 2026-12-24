@@ -136,7 +136,8 @@ Memory:
    tables by what the image needs, and transforms a picture in place when it
    can. At method 0 images with a palette take less.
  - The match search of the lossless encoder uses one table where a second one
-   would hold only a few pixels.
+   would hold only a few pixels, and buffers of one size for all the ways it
+   tries to code an image, so that the allocator can reuse them.
  - An alpha plane that is stored uncompressed is kept in memory only once.
  - A lossless animation is encoded with one canvas less.
 
