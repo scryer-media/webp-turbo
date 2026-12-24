@@ -9,7 +9,8 @@
 // use the counts of the tiles until they have some of their own, where the
 // original started with a copy of all tiles; pairs of histograms whose sum costs
 // too much are recognised by lower bounds of its cost, before its entropy is
-// computed; the symbols of a tile are counted in pieces of a row.
+// computed, and that starts with the populations of the fewest symbols; the
+// symbols of a tile are counted in pieces of a row.
 
 //! Histograms of the symbols of a tile, and their clustering.
 
@@ -573,8 +574,9 @@ fn get_combined_histogram_entropy(
             }
         }
     }
-    for (i, min_cost) in min_costs.into_iter().enumerate() {
-        if let Some(min_cost) = min_cost {
+    // Those with the fewest symbols first: they may tell without the others.
+    for i in [DISTANCE, ALPHA, RED, BLUE, LITERAL] {
+        if let Some(min_cost) = min_costs[i] {
             costs[i] = get_combined_entropy(a, b, i);
             cost = cost - min_cost + costs[i].bits;
             if cost >= cost_threshold as u64 {

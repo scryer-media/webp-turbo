@@ -91,6 +91,9 @@ Encoding, which still writes the files libwebp writes:
    and predictions that are the same are tried once.
  - The lossless encoder rejects candidates for a match earlier, and chooses how
    to look for them by the content of the image.
+ - The lossless encoder compares palette indices and alpha values eight at a
+   time when it looks for matches, and measures a pair of histograms from
+   its small groups of symbols first.
  - The lossless encoder counts and writes the symbols of a tile together, and
    passes over the pixels of long copies in flat images when it looks for the
    cheapest symbols.
