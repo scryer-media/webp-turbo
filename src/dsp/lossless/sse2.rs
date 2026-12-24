@@ -11,8 +11,8 @@
 // calls are here; predictors 5 to 7, 10 and 13 keep the left pixel in a
 // register, inverted; predictor 11 looks ahead; predictors 12 and 13 work on
 // bytes; the conversion to RGBA does four pixels at a time, not eight;
-// predictors 6, 7 and 11 to 13 for several rows are new; predictor 11 measures
-// distances in a way of its own on WebAssembly.
+// predictors 6, 7 and 11 to 13 for several rows are new; predictor 11 for one row
+// measures distances in a way of its own on WebAssembly.
 
 //! SSE2 kernels. Each does blocks of pixels and leaves the rest of the row to
 //! the portable version.
@@ -555,7 +555,6 @@ macro_rules! predictor_rows {
 
 /// Whether each pixel of `a` is farther from that of `c` than the one of `b` is,
 /// by the sum of the absolute differences of the bytes.
-#[cfg(not(target_arch = "wasm32"))]
 #[inline]
 #[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn is_farther(a: __m128i, b: __m128i, c: __m128i) -> __m128i {
@@ -568,13 +567,6 @@ fn is_farther(a: __m128i, b: __m128i, c: __m128i) -> __m128i {
     let more = _mm_sub_epi16(distances(a), distances(b));
     let more = _mm_madd_epi16(more, _mm_set1_epi16(1));
     _mm_cmpgt_epi32(more, _mm_setzero_si128())
-}
-
-/// The same with sums of neighbours, which WebAssembly has an instruction for.
-#[cfg(target_arch = "wasm32")]
-#[inline(always)]
-fn is_farther(a: __m128i, b: __m128i, c: __m128i) -> __m128i {
-    _mm_cmpgt_epi32(pixel_distances(a, c), pixel_distances(b, c))
 }
 
 /// Half of each byte, rounded down.

@@ -220,3 +220,43 @@ pub(super) fn sample_row<F: Format>(y: &[u8], u: &[u8], v: &[u8], dst: &mut [u8]
         }
     }
 }
+
+/// Makes the first pixel of each row, which has no chroma to its left.
+#[cfg(any(
+    target_arch = "x86",
+    target_arch = "x86_64",
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
+#[inline(always)]
+pub(super) fn first_pixels<F: Format>(
+    top: &mut RowPair<'_>,
+    bottom: &mut Option<RowPair<'_>>,
+    uv: ChromaRows<'_>,
+) {
+    let diag = |a: u8, b: u8| ((u32::from(a) + u32::from(b)) >> 1) + 1;
+    let near = |a: u8, diag: u32| ((u32::from(a) + diag) >> 1) as u8;
+    let u_diag = diag(uv.top_u[0], uv.cur_u[0]);
+    let v_diag = diag(uv.top_v[0], uv.cur_v[0]);
+    let (u0, v0) = (near(uv.top_u[0], u_diag), near(uv.top_v[0], v_diag));
+    F::put(top.y[0], u0, v0, top.dst);
+    if let Some(bottom) = bottom {
+        let (u0, v0) = (near(uv.cur_u[0], u_diag), near(uv.cur_v[0], v_diag));
+        F::put(bottom.y[0], u0, v0, bottom.dst);
+    }
+}
+
+/// The last block's samples, with the last one repeated up to seventeen.
+#[cfg(any(
+    target_arch = "x86",
+    target_arch = "x86_64",
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
+#[inline]
+pub(super) fn last_block(samples: &[u8]) -> [u8; 17] {
+    let last = samples.last().copied().unwrap_or(0);
+    let mut block = [last; 17];
+    for (out, &sample) in block.iter_mut().zip(samples) {
+        *out = sample;
+    }
+    block
+}

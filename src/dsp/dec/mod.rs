@@ -40,6 +40,9 @@ mod sse2;
 ))]
 mod sse41;
 
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+mod wasm;
+
 #[cfg(test)]
 mod tests;
 
@@ -379,7 +382,8 @@ impl DecDsp {
         if features.simd128 {
             sse2::init(&mut dsp);
             sse41::init(&mut dsp);
-            dsp.blocks = Some(blocks::sse41::KERNELS);
+            wasm::init(&mut dsp);
+            dsp.blocks = Some(blocks::wasm::KERNELS);
         }
         let _ = features;
         dsp

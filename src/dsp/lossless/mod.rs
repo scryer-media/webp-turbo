@@ -48,6 +48,8 @@ mod sse2;
 mod sse41;
 #[cfg(test)]
 mod tests;
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+mod wasm;
 
 /// What the predictors are made of, which the encoder shares.
 pub(super) use portable::{
@@ -216,7 +218,7 @@ impl Kernels {
         }
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
         if features.simd128 {
-            return Kernels::SSE41;
+            return Kernels::WASM;
         }
         Kernels::PORTABLE
     }
@@ -297,6 +299,17 @@ impl Kernels {
         look_up_rgb: sse41::look_up_rgb,
         look_up_rgba: sse41::look_up_rgba,
         ..Kernels::SSE2
+    };
+
+    /// The palettes, the green and the predictors for one row are those for x86.
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    const WASM: Kernels = Kernels {
+        predictor_blocks: wasm::PREDICTOR_BLOCKS,
+        transform_color_inverse: wasm::transform_color_inverse,
+        convert_bgra_to_rgb: wasm::convert_bgra_to_rgb,
+        convert_bgra_to_bgr: wasm::convert_bgra_to_bgr,
+        convert_bgra_to_rgba: wasm::convert_bgra_to_rgba,
+        ..Kernels::SSE41
     };
 
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
