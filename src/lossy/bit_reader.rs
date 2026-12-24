@@ -7,9 +7,12 @@
 // the root of this crate.
 //
 // Changes from the original: translated to Rust; bytes come from a slice that is
-// shortened as they are read; only the variant with 56 bits at a time is here.
+// shortened as they are read; only the variant with 56 bits at a time is here;
+// the range is held shifted to the top of its integer.
 
 //! The boolean decoder (Section 7 of RFC 6386).
+
+use std::hint::select_unpredictable;
 
 /// Bits read at a time.
 const BITS: i32 = 56;
@@ -24,7 +27,7 @@ const BITS: i32 = 56;
 pub(super) struct BitReader<'a> {
     /// Current value.
     value: u64,
-    /// Current range minus 1. In [127, 254] interval.
+    /// Current range, in [128, 255], in the high eight bits.
     range: u32,
     /// Number of valid bits left.
     bits: i32,
@@ -34,11 +37,14 @@ pub(super) struct BitReader<'a> {
     buf: &'a [u8],
 }
 
+/// The place of [`BitReader::range`] in its integer.
+const RANGE_SHIFT: u32 = 24;
+
 impl<'a> BitReader<'a> {
     pub(super) fn new(buf: &'a [u8]) -> Self {
         let mut br = BitReader {
             value: 0,
-            range: 255 - 1,
+            range: 255 << RANGE_SHIFT,
             bits: -8, // to load the very first 8bits
             eof: false,
             buf,
@@ -62,14 +68,15 @@ impl<'a> BitReader<'a> {
             self.value = bits | (self.value << BITS);
             self.bits += BITS;
         } else {
-            self.load_final_bytes(); // no need to be inlined
+            *self = self.load_final_bytes(); // no need to be inlined
         }
     }
 
-    /// Special case for the tail byte-reading.
+    /// Special case for the tail byte-reading. By value, so that the reader can
+    /// stay in registers around the call.
     #[cold]
     #[inline(never)]
-    fn load_final_bytes(&mut self) {
+    fn load_final_bytes(mut self) -> Self {
         // Only read 8bits at a time
         if let Some((&byte, rest)) = self.buf.split_first() {
             self.bits += 8;
@@ -82,51 +89,51 @@ impl<'a> BitReader<'a> {
         } else {
             self.bits = 0; // This is to avoid undefined behaviour with shifts.
         }
+        self
     }
 
     /// Read a bit with proba 'prob'. Speed-critical function!
     #[inline(always)]
     pub(super) fn get_bit(&mut self, prob: u8) -> bool {
-        let mut range = self.range;
         if self.bits < 0 {
             self.load_new_bytes();
         }
         // `bits` is in [0, BITS] here, so the shifts are in range.
         let pos = self.bits as u32;
-        let split = (range * u32::from(prob)) >> 8;
-        let value = (self.value >> pos) as u32;
-        let bit = value > split;
-        if bit {
-            range -= split;
-            self.value = self.value.wrapping_sub(u64::from(split + 1) << pos);
+        // 1 + (((range - 1) * prob) >> 8)
+        let below = u64::from(self.range - (1 << RANGE_SHIFT)) * u64::from(prob);
+        let split = (below >> (8 + RANGE_SHIFT)) + 1;
+        let bit = (self.value >> pos) >= split;
+        let range = if bit {
+            self.value = self.value.wrapping_sub(split << pos);
+            (self.range >> RANGE_SHIFT).wrapping_sub(split as u32)
         } else {
-            range = split + 1;
-        }
-        // `range` is in [1, 255]: 7 ^ BitsLog2Floor(range)
-        let shift = range.leading_zeros() & 7;
-        range <<= shift;
-        self.bits -= shift as i32;
-        self.range = range - 1;
+            split as u32
+        };
+        // `range` is in [1, 255].
+        let shift = range.leading_zeros();
+        self.range = range << (shift & 31);
+        self.bits -= shift as i32 - RANGE_SHIFT as i32;
         bit
     }
 
-    /// Simplified version of `get_bit()` for prob=0x80 (note shift is always 1
-    /// here), giving `v` or `-v`.
+    /// Simplified version of `get_bit()` for prob=0x80, giving `v` or `-v`.
+    /// Cannot be used for the very first bit: only after another one is the
+    /// range below 255 and moves by one place here.
     #[inline(always)]
     pub(super) fn get_signed(&mut self, v: i32) -> i32 {
         if self.bits < 0 {
             self.load_new_bytes();
         }
         let pos = self.bits as u32;
-        let split = self.range >> 1;
-        let value = (self.value >> pos) as u32;
-        let mask = (split.wrapping_sub(value) as i32) >> 31; // -1 or 0
+        let range = self.range >> RANGE_SHIFT;
+        let split = (range + 1) >> 1;
+        let bit = (self.value >> pos) >= u64::from(split);
+        let above = self.value.wrapping_sub(u64::from(split) << pos);
+        self.value = select_unpredictable(bit, above, self.value);
+        self.range = select_unpredictable(bit, range - split, split) << (RANGE_SHIFT + 1);
         self.bits -= 1;
-        self.range = self.range.wrapping_add(mask as u32) | 1;
-        self.value = self
-            .value
-            .wrapping_sub(u64::from((split + 1) & mask as u32) << pos);
-        (v ^ mask) - mask
+        select_unpredictable(bit, -v, v)
     }
 
     /// A bit as likely to be set as not.

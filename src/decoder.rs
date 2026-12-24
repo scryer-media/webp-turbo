@@ -1,13 +1,12 @@
 use byteorder_lite::{LittleEndian, ReadBytesExt};
 use quick_error::quick_error;
 
-use std::collections::HashMap;
 use std::io::{self, BufRead, Cursor, Read, Seek};
 use std::num::NonZeroU16;
 use std::ops::Range;
 
 use crate::dsp::dec::yuv::PixelFormat;
-use crate::extended::{self, WebPExtendedInfo, read_alpha_chunk};
+use crate::extended::{self, WebPExtendedInfo, decode_alpha_chunk};
 
 use super::lossless::LosslessDecoder;
 use super::lossy::{decode_pixels, decode_pixels_into};
@@ -170,7 +169,7 @@ quick_error! {
 
 /// All possible RIFF chunks in a WebP image file
 #[allow(clippy::upper_case_acronyms)]
-#[derive(Debug, Clone, Copy, PartialEq, Hash, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WebPRiffChunk {
     RIFF,
     WEBP,
@@ -226,6 +225,30 @@ impl WebPRiffChunk {
     }
 }
 
+/// Where the first chunk of each known kind is in the file. A list, because
+/// there are few kinds and most files have only one or two.
+#[derive(Default)]
+struct ChunkRanges(Vec<(WebPRiffChunk, Range<u64>)>);
+
+impl ChunkRanges {
+    /// Notes a chunk, unless it is of an unknown kind or there was one of its
+    /// kind before.
+    fn insert_first(&mut self, chunk: WebPRiffChunk, range: Range<u64>) {
+        if !chunk.is_unknown() && !self.contains(chunk) {
+            self.0.push((chunk, range));
+        }
+    }
+
+    fn get(&self, chunk: WebPRiffChunk) -> Option<Range<u64>> {
+        let entry = self.0.iter().find(|(kind, _)| *kind == chunk);
+        entry.map(|(_, range)| range.clone())
+    }
+
+    fn contains(&self, chunk: WebPRiffChunk) -> bool {
+        self.get(chunk).is_some()
+    }
+}
+
 // enum WebPImage {
 //     Lossy(VP8Frame),
 //     Lossless(LosslessFrame),
@@ -247,6 +270,8 @@ struct AnimationState {
     previous_frame_x_offset: u32,
     previous_frame_y_offset: u32,
     canvas: Option<Vec<u8>>,
+    /// The pixels of the last frame, kept for their allocation.
+    frame: Vec<u8>,
 }
 impl Default for AnimationState {
     fn default() -> Self {
@@ -259,6 +284,7 @@ impl Default for AnimationState {
             previous_frame_x_offset: 0,
             previous_frame_y_offset: 0,
             canvas: None,
+            frame: Vec::new(),
         }
     }
 }
@@ -326,7 +352,7 @@ pub struct WebPDecoder<R> {
     loop_count: LoopCount,
     loop_duration: u64,
 
-    chunks: HashMap<WebPRiffChunk, Range<u64>>,
+    chunks: ChunkRanges,
 
     webp_decode_options: WebPDecodeOptions,
 }
@@ -350,7 +376,7 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
             height: 0,
             num_frames: 0,
             kind: ImageKind::Lossy,
-            chunks: HashMap::new(),
+            chunks: ChunkRanges::default(),
             animation: Default::default(),
             memory_limit: usize::MAX,
             is_lossy: false,
@@ -403,7 +429,7 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
                 }
 
                 self.chunks
-                    .insert(WebPRiffChunk::VP8, start..start + chunk_size);
+                    .insert_first(WebPRiffChunk::VP8, start..start + chunk_size);
                 self.kind = ImageKind::Lossy;
                 self.is_lossy = true;
             }
@@ -422,7 +448,7 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
                 self.width = (header & 0x3FFF) + 1;
                 self.height = ((header >> 14) & 0x3FFF) + 1;
                 self.chunks
-                    .insert(WebPRiffChunk::VP8L, start..start + chunk_size);
+                    .insert_first(WebPRiffChunk::VP8L, start..start + chunk_size);
                 self.kind = ImageKind::Lossless;
                 self.has_alpha = (header >> 28) & 1 != 0;
             }
@@ -441,9 +467,7 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
                             let range = position + 8..position + 8 + chunk_size;
                             position += 8 + chunk_size_rounded;
 
-                            if !chunk.is_unknown() {
-                                self.chunks.entry(chunk).or_insert(range);
-                            }
+                            self.chunks.insert_first(chunk, range);
 
                             if chunk == WebPRiffChunk::ANMF {
                                 self.num_frames += 1;
@@ -484,18 +508,18 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
                         Err(e) => return Err(e),
                     }
                 }
-                self.is_lossy = self.is_lossy || self.chunks.contains_key(&WebPRiffChunk::VP8);
+                self.is_lossy = self.is_lossy || self.chunks.contains(WebPRiffChunk::VP8);
 
                 // NOTE: We allow malformed images that have `info.icc_profile` set without a ICCP chunk,
                 // because this is relatively common.
                 if info.animation
-                    && (!self.chunks.contains_key(&WebPRiffChunk::ANIM)
-                        || !self.chunks.contains_key(&WebPRiffChunk::ANMF))
-                    || info.exif_metadata && !self.chunks.contains_key(&WebPRiffChunk::EXIF)
-                    || info.xmp_metadata && !self.chunks.contains_key(&WebPRiffChunk::XMP)
+                    && (!self.chunks.contains(WebPRiffChunk::ANIM)
+                        || !self.chunks.contains(WebPRiffChunk::ANMF))
+                    || info.exif_metadata && !self.chunks.contains(WebPRiffChunk::EXIF)
+                    || info.xmp_metadata && !self.chunks.contains(WebPRiffChunk::XMP)
                     || !info.animation
-                        && self.chunks.contains_key(&WebPRiffChunk::VP8)
-                            == self.chunks.contains_key(&WebPRiffChunk::VP8L)
+                        && self.chunks.contains(WebPRiffChunk::VP8)
+                            == self.chunks.contains(WebPRiffChunk::VP8L)
                 {
                     return Err(DecodingError::ChunkMissing);
                 }
@@ -511,7 +535,7 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
                                 n => LoopCount::Times(NonZeroU16::new(n).unwrap()),
                             };
                             self.animation.next_frame_start =
-                                self.chunks.get(&WebPRiffChunk::ANMF).unwrap().start - 8;
+                                self.chunks.get(WebPRiffChunk::ANMF).unwrap().start - 8;
                         }
                         Ok(None) => return Err(DecodingError::ChunkMissing),
                         Err(DecodingError::MemoryLimitExceeded) => {
@@ -522,16 +546,16 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
                 }
 
                 // If the image is animated, the image data chunk will be inside the ANMF chunks. We
-                // store the ALPH, VP8, and VP8L chunks (as applicable) of the first frame in the
-                // hashmap so that we can read them later.
-                if let Some(range) = self.chunks.get(&WebPRiffChunk::ANMF).cloned() {
+                // store the ALPH, VP8, and VP8L chunks (as applicable) of the first frame so that we
+                // can read them later.
+                if let Some(range) = self.chunks.get(WebPRiffChunk::ANMF) {
                     let mut position = range.start + 16;
                     self.r.seek(io::SeekFrom::Start(position))?;
                     for _ in 0..2 {
                         let (subchunk, subchunk_size, subchunk_size_rounded) =
                             read_chunk_header(&mut self.r)?;
                         let subrange = position + 8..position + 8 + subchunk_size;
-                        self.chunks.entry(subchunk).or_insert(subrange.clone());
+                        self.chunks.insert_first(subchunk, subrange);
 
                         position += 8 + subchunk_size_rounded;
                         if position + 8 > range.end {
@@ -625,7 +649,7 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
         chunk: WebPRiffChunk,
         max_size: usize,
     ) -> Result<Option<Vec<u8>>, DecodingError> {
-        match self.chunks.get(&chunk) {
+        match self.chunks.get(chunk) {
             Some(range) => {
                 if range.end - range.start > max_size as u64 {
                     return Err(DecodingError::MemoryLimitExceeded);
@@ -675,43 +699,44 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
         if self.is_animated() {
             let saved = std::mem::take(&mut self.animation);
             self.animation.next_frame_start =
-                self.chunks.get(&WebPRiffChunk::ANMF).unwrap().start - 8;
+                self.chunks.get(WebPRiffChunk::ANMF).unwrap().start - 8;
             let result = self.read_frame(buf);
             self.animation = saved;
             result?;
-        } else if let Some(range) = self.chunks.get(&WebPRiffChunk::VP8L) {
-            let mut decoder = LosslessDecoder::new(range_reader(&mut self.r, range.clone())?);
-
-            if self.has_alpha {
-                decoder.decode_frame(self.width, self.height, false, buf)?;
-            } else {
-                decoder.decode_frame_rgb(self.width, self.height, buf)?;
-            }
+        } else if let Some(range) = self.chunks.get(WebPRiffChunk::VP8L) {
+            let (width, height, has_alpha) = (self.width, self.height, self.has_alpha);
+            with_range(&mut self.r, range, |data| {
+                let mut decoder = LosslessDecoder::new(data);
+                if has_alpha {
+                    decoder.decode_frame(width, height, false, buf)
+                } else {
+                    decoder.decode_frame_rgb(width, height, buf)
+                }
+            })?;
         } else {
             let range = self
                 .chunks
-                .get(&WebPRiffChunk::VP8)
+                .get(WebPRiffChunk::VP8)
                 .ok_or(DecodingError::ChunkMissing)?;
-            let reader = range_reader(&mut self.r, range.start..range.end)?;
             let method = self.webp_decode_options.lossy_upsampling;
             let (width, height) = (self.width, self.height);
+            let format = if self.has_alpha {
+                PixelFormat::Rgba
+            } else {
+                PixelFormat::Rgb
+            };
+            with_range(&mut self.r, range, |data| {
+                decode_pixels_into(data, width, height, format, method, buf)
+            })?;
 
             if self.has_alpha {
-                decode_pixels_into(reader, width, height, PixelFormat::Rgba, method, buf)?;
-
                 let range = self
                     .chunks
-                    .get(&WebPRiffChunk::ALPH)
-                    .ok_or(DecodingError::ChunkMissing)?
-                    .clone();
-                let alpha_chunk = read_alpha_chunk(
-                    &mut range_reader(&mut self.r, range)?,
-                    width as u16,
-                    height as u16,
-                )?;
-                alpha_chunk.apply(width as usize, buf);
-            } else {
-                decode_pixels_into(reader, width, height, PixelFormat::Rgb, method, buf)?;
+                    .get(WebPRiffChunk::ALPH)
+                    .ok_or(DecodingError::ChunkMissing)?;
+                with_range(&mut self.r, range, |data| {
+                    decode_alpha_chunk(data, width, height, buf)
+                })?;
             }
         }
 
@@ -769,53 +794,46 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
             return Err(DecodingError::ChunkHeaderInvalid(chunk.to_fourcc()));
         }
 
-        let (frame, frame_has_alpha): (Vec<u8>, bool) = match chunk {
+        let method = self.webp_decode_options.lossy_upsampling;
+        let frame = &mut self.animation.frame;
+        let frame_has_alpha = match chunk {
             WebPRiffChunk::VP8 => {
-                let reader = (&mut self.r).take(chunk_size);
-                let rgb_frame = decode_pixels(
-                    reader,
-                    frame_width,
-                    frame_height,
-                    PixelFormat::Rgb,
-                    self.webp_decode_options.lossy_upsampling,
-                )?;
-                (rgb_frame, false)
+                with_data(&mut self.r, chunk_size, |data| {
+                    let format = PixelFormat::Rgb;
+                    decode_pixels(data, frame_width, frame_height, format, method, frame)
+                })?;
+                false
             }
             WebPRiffChunk::VP8L => {
-                let reader = (&mut self.r).take(chunk_size);
-                let mut lossless_decoder = LosslessDecoder::new(reader);
-                let mut rgba_frame = vec![0; frame_width as usize * frame_height as usize * 4];
-                lossless_decoder.decode_frame(frame_width, frame_height, false, &mut rgba_frame)?;
-                (rgba_frame, true)
+                with_data(&mut self.r, chunk_size, |data| {
+                    set_len(frame, frame_width as usize * frame_height as usize * 4);
+                    LosslessDecoder::new(data).decode_frame(frame_width, frame_height, false, frame)
+                })?;
+                true
             }
             WebPRiffChunk::ALPH => {
                 if chunk_size_rounded + 32 > anmf_size {
                     return Err(DecodingError::ChunkHeaderInvalid(chunk.to_fourcc()));
                 }
-
-                // read alpha
-                let next_chunk_start = self.r.stream_position()? + chunk_size_rounded;
-                let mut reader = (&mut self.r).take(chunk_size);
-                let alpha_chunk =
-                    read_alpha_chunk(&mut reader, frame_width as u16, frame_height as u16)?;
+                let alpha_start = self.r.stream_position()?;
 
                 // read opaque
-                self.r.seek(io::SeekFrom::Start(next_chunk_start))?;
+                self.r
+                    .seek(io::SeekFrom::Start(alpha_start + chunk_size_rounded))?;
                 let (next_chunk, next_chunk_size, _) = read_chunk_header(&mut self.r)?;
                 if chunk_size + next_chunk_size + 32 > anmf_size {
                     return Err(DecodingError::ChunkHeaderInvalid(next_chunk.to_fourcc()));
                 }
+                with_data(&mut self.r, next_chunk_size, |data| {
+                    let format = PixelFormat::Rgba;
+                    decode_pixels(data, frame_width, frame_height, format, method, frame)
+                })?;
 
-                let mut rgba_frame = decode_pixels(
-                    (&mut self.r).take(next_chunk_size),
-                    frame_width,
-                    frame_height,
-                    PixelFormat::Rgba,
-                    self.webp_decode_options.lossy_upsampling,
-                )?;
-                alpha_chunk.apply(frame_width as usize, &mut rgba_frame);
-
-                (rgba_frame, true)
+                // read alpha
+                with_range(&mut self.r, alpha_start..alpha_start + chunk_size, |data| {
+                    decode_alpha_chunk(data, frame_width, frame_height, frame)
+                })?;
+                true
             }
             _ => return Err(DecodingError::ChunkHeaderInvalid(chunk.to_fourcc())),
         };
@@ -831,7 +849,7 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
         // fill starting canvas with clear color
         if self.animation.canvas.is_none() {
             self.animation.canvas = {
-                let mut canvas = vec![0; (self.width * self.height * 4) as usize];
+                let mut canvas = vec![0; self.width as usize * self.height as usize * 4];
                 if let Some(color) = info.background_color.as_ref() {
                     canvas
                         .chunks_exact_mut(4)
@@ -845,7 +863,7 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
             self.width,
             self.height,
             clear_color,
-            &frame,
+            frame,
             frame_x,
             frame_y,
             frame_width,
@@ -866,6 +884,9 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
         self.animation.dispose_next_frame = dispose;
         self.animation.next_frame_start += anmf_size + 8;
         self.animation.next_frame += 1;
+        if self.animation.next_frame == self.num_frames {
+            self.animation.frame = Vec::new();
+        }
 
         if self.has_alpha() {
             buf.copy_from_slice(self.animation.canvas.as_ref().unwrap());
@@ -892,7 +913,7 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
         // Discard the composited canvas and the previous frame's rectangle so that
         // the first frame is decoded onto a freshly initialized canvas again.
         self.animation = AnimationState {
-            next_frame_start: self.chunks.get(&WebPRiffChunk::ANMF).unwrap().start - 8,
+            next_frame_start: self.chunks.get(WebPRiffChunk::ANMF).unwrap().start - 8,
             ..Default::default()
         };
     }
@@ -903,12 +924,49 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
     }
 }
 
-pub(crate) fn range_reader<R: BufRead + Seek>(
-    mut r: R,
+/// Calls `decode` with the part of the file in `range`, or as much of it as
+/// there is.
+fn with_range<R: BufRead + Seek, T>(
+    r: &mut R,
     range: Range<u64>,
-) -> Result<impl BufRead, DecodingError> {
+    decode: impl FnOnce(&[u8]) -> Result<T, DecodingError>,
+) -> Result<T, DecodingError> {
     r.seek(io::SeekFrom::Start(range.start))?;
-    Ok(r.take(range.end - range.start))
+    with_data(r, range.end - range.start, decode)
+}
+
+/// Calls `decode` with the next `len` bytes, or as many as there are. Where `r`
+/// is after that is not specified.
+///
+/// The bytes are not copied if the reader has them all in its buffer, as one
+/// over a file in memory does.
+fn with_data<R: BufRead, T>(
+    r: &mut R,
+    len: u64,
+    decode: impl FnOnce(&[u8]) -> Result<T, DecodingError>,
+) -> Result<T, DecodingError> {
+    // An error here comes again when reading, unless it is worth a retry.
+    if let Ok(buffered) = r.fill_buf()
+        && let Ok(len) = usize::try_from(len)
+        && let Some(data) = buffered.get(..len)
+    {
+        return decode(data);
+    }
+    // The length is not to be trusted, so the buffer grows with what is read.
+    let mut data = Vec::new();
+    r.take(len).read_to_end(&mut data)?;
+    decode(&data)
+}
+
+/// Sets the length of a buffer whose contents do not matter.
+pub(crate) fn set_len(buf: &mut Vec<u8>, len: usize) {
+    if buf.capacity() < len {
+        // Frees the old one first. Zeros come cheaper from the allocator.
+        *buf = Vec::new();
+        *buf = vec![0; len];
+    } else {
+        buf.resize(len, 0);
+    }
 }
 
 pub(crate) fn read_fourcc<R: BufRead>(mut r: R) -> Result<WebPRiffChunk, DecodingError> {
@@ -930,6 +988,31 @@ pub(crate) fn read_chunk_header<R: BufRead>(
 mod tests {
     use super::*;
     const RGB_BPP: usize = 3;
+
+    /// What `with_data` gives does not depend on the reader's buffer.
+    #[test]
+    fn data_is_the_same_borrowed_and_read() {
+        let file: Vec<u8> = (0..200).collect();
+        for capacity in [1, 7, 64, 500] {
+            for (range, expected) in [
+                (0..200, &file[..]),
+                (30..90, &file[30..90]),
+                (150..u64::from(u32::MAX), &file[150..]),
+                (200..260, &[]),
+                (500..510, &[]),
+                (20..20, &[]),
+            ] {
+                let same = |data: &[u8]| {
+                    assert_eq!(data, expected);
+                    Ok(())
+                };
+                let mut memory = Cursor::new(&file);
+                with_range(&mut memory, range.clone(), same).unwrap();
+                let mut reader = io::BufReader::with_capacity(capacity, Cursor::new(&file));
+                with_range(&mut reader, range, same).unwrap();
+            }
+        }
+    }
 
     #[test]
     fn add_with_overflow_size() {

@@ -9,15 +9,15 @@
 // single thread; no cropping, dithering or alpha; the cache of each plane is
 // an allocation of its own.
 
-//! Frame-reconstruction function: prediction, transforms and loop filter, one
-//! row of macroblocks at a time.
+//! Frame-reconstruction functions: prediction and transforms, one macroblock at
+//! a time, and the loop filter, one row of them at a time.
 
 use crate::dsp::dec::{BPS, DecDsp};
 
 use super::common::MAX_SEGMENTS;
 use super::io::{RowSink, Rows};
 use super::tree::DC_PRED;
-use super::vp8::{FilterHeader, FilterType, MbData, SegmentHeader};
+use super::vp8::{Coeffs, FilterHeader, FilterType, MbData, SegmentHeader};
 
 // YUV-cache parameters. Constraint is: a macroblock and the samples above and
 // to the left of it are next to each other, `BPS` bytes between rows.
@@ -277,20 +277,8 @@ impl FrameBuffers {
         self.f_info[mb_x] = finfo;
     }
 
-    /// Reconstructs and filters a row of macroblocks, and hands what is
-    /// finished to `sink`.
-    pub(super) fn process_row(
-        &mut self,
-        dsp: &DecDsp,
-        mb_y: usize,
-        mb_data: &[MbData],
-        sink: &mut impl RowSink,
-    ) {
-        self.reconstruct_row(dsp, mb_y, mb_data);
-        self.finish_row(dsp, mb_y, sink);
-    }
-
-    fn reconstruct_row(&mut self, dsp: &DecDsp, mb_y: usize, mb_data: &[MbData]) {
+    /// Has to be called before the first macroblock of a row is reconstructed.
+    pub(super) fn start_row(&mut self, mb_y: usize) {
         let yuv_b = &mut self.yuv_b;
 
         // Initialize left-most block.
@@ -314,90 +302,99 @@ impl FrameBuffers {
             yuv_b[U_OFF - BPS - 1..][..8 + 1].fill(127);
             yuv_b[V_OFF - BPS - 1..][..8 + 1].fill(127);
         }
+    }
 
-        // Reconstruct one row.
-        for (mb_x, block) in mb_data.iter().enumerate() {
-            // Rotate in the left samples from previously decoded block. We move four
-            // pixels at a time for alignment reason, and because of in-loop filter.
-            if mb_x > 0 {
-                for row in 0..17 {
-                    let src = Y_OFF - BPS + row * BPS + 12;
-                    yuv_b.copy_within(src..src + 4, src - 16);
-                }
-                for row in 0..9 {
-                    for off in [U_OFF, V_OFF] {
-                        let src = off - BPS + row * BPS + 4;
-                        yuv_b.copy_within(src..src + 4, src - 8);
-                    }
+    /// Reconstructs a macroblock. Those of a row have to come in turn.
+    pub(super) fn reconstruct(
+        &mut self,
+        dsp: &DecDsp,
+        mb_x: usize,
+        mb_y: usize,
+        block: &MbData,
+        coeffs: &Coeffs,
+    ) {
+        let yuv_b = &mut self.yuv_b;
+
+        // Rotate in the left samples from previously decoded block. We move four
+        // pixels at a time for alignment reason, and because of in-loop filter.
+        if mb_x > 0 {
+            for row in 0..17 {
+                let src = Y_OFF - BPS + row * BPS + 12;
+                yuv_b.copy_within(src..src + 4, src - 16);
+            }
+            for row in 0..9 {
+                for off in [U_OFF, V_OFF] {
+                    let src = off - BPS + row * BPS + 4;
+                    yuv_b.copy_within(src..src + 4, src - 8);
                 }
             }
+        }
 
-            // bring top samples into the cache
+        // bring top samples into the cache
+        if mb_y > 0 {
+            let top_yuv = &self.yuv_t[mb_x];
+            yuv_b[Y_OFF - BPS..][..16].copy_from_slice(&top_yuv.y);
+            yuv_b[U_OFF - BPS..][..8].copy_from_slice(&top_yuv.u);
+            yuv_b[V_OFF - BPS..][..8].copy_from_slice(&top_yuv.v);
+        }
+
+        // predict and add residuals
+        let (y_coeffs, _) = coeffs.y.as_chunks::<16>();
+        let mut bits = block.non_zero_y;
+        if block.is_i4x4 {
+            // 4x4
+            const TOP_RIGHT: usize = Y_OFF - BPS + 16;
             if mb_y > 0 {
-                let top_yuv = &self.yuv_t[mb_x];
-                yuv_b[Y_OFF - BPS..][..16].copy_from_slice(&top_yuv.y);
-                yuv_b[U_OFF - BPS..][..8].copy_from_slice(&top_yuv.u);
-                yuv_b[V_OFF - BPS..][..8].copy_from_slice(&top_yuv.v);
+                let top_right = match self.yuv_t.get(mb_x + 1) {
+                    Some(next) => [next.y[0], next.y[1], next.y[2], next.y[3]],
+                    // on rightmost border
+                    None => [self.yuv_t[mb_x].y[15]; 4],
+                };
+                yuv_b[TOP_RIGHT..][..4].copy_from_slice(&top_right);
+            }
+            // replicate the top-right pixels below
+            for row in [4, 8, 12] {
+                yuv_b.copy_within(TOP_RIGHT..TOP_RIGHT + 4, TOP_RIGHT + row * BPS);
             }
 
-            // predict and add residuals
-            let (coeffs, _) = block.y_coeffs.as_chunks::<16>();
-            let mut bits = block.non_zero_y;
-            if block.is_i4x4 {
-                // 4x4
-                const TOP_RIGHT: usize = Y_OFF - BPS + 16;
-                if mb_y > 0 {
-                    let top_right = match self.yuv_t.get(mb_x + 1) {
-                        Some(next) => [next.y[0], next.y[1], next.y[2], next.y[3]],
-                        // on rightmost border
-                        None => [self.yuv_t[mb_x].y[15]; 4],
-                    };
-                    yuv_b[TOP_RIGHT..][..4].copy_from_slice(&top_right);
-                }
-                // replicate the top-right pixels below
-                for row in [4, 8, 12] {
-                    yuv_b.copy_within(TOP_RIGHT..TOP_RIGHT + 4, TOP_RIGHT + row * BPS);
-                }
-
-                // predict and add residuals for all 4x4 blocks in turn.
-                for ((&mode, src), scan) in block.imodes.iter().zip(coeffs).zip(SCAN) {
-                    let dst = Y_OFF + scan;
-                    dsp.pred_luma4(usize::from(mode), yuv_b, dst);
-                    do_transform(dsp, bits, src, yuv_b, dst);
+            // predict and add residuals for all 4x4 blocks in turn.
+            for ((&mode, src), scan) in block.imodes.iter().zip(y_coeffs).zip(SCAN) {
+                let dst = Y_OFF + scan;
+                dsp.pred_luma4(usize::from(mode), yuv_b, dst);
+                do_transform(dsp, bits, src, yuv_b, dst);
+                bits <<= 2;
+            }
+        } else {
+            // 16x16
+            dsp.pred_luma16(check_mode(mb_x, mb_y, block.imodes[0]), yuv_b, Y_OFF);
+            if bits != 0 {
+                for (src, scan) in y_coeffs.iter().zip(SCAN) {
+                    do_transform(dsp, bits, src, yuv_b, Y_OFF + scan);
                     bits <<= 2;
                 }
-            } else {
-                // 16x16
-                dsp.pred_luma16(check_mode(mb_x, mb_y, block.imodes[0]), yuv_b, Y_OFF);
-                if bits != 0 {
-                    for (src, scan) in coeffs.iter().zip(SCAN) {
-                        do_transform(dsp, bits, src, yuv_b, Y_OFF + scan);
-                        bits <<= 2;
-                    }
-                }
             }
-
-            // Chroma
-            let bits_uv = block.non_zero_uv;
-            let pred_func = check_mode(mb_x, mb_y, block.uvmode);
-            dsp.pred_chroma8(pred_func, yuv_b, U_OFF);
-            dsp.pred_chroma8(pred_func, yuv_b, V_OFF);
-            do_uv_transform(dsp, bits_uv, &block.uv_coeffs[0], yuv_b, U_OFF);
-            do_uv_transform(dsp, bits_uv >> 8, &block.uv_coeffs[1], yuv_b, V_OFF);
-
-            // stash away top samples for next block
-            if mb_y + 1 < self.mb_h {
-                let top_yuv = &mut self.yuv_t[mb_x];
-                top_yuv.y.copy_from_slice(&yuv_b[Y_OFF + 15 * BPS..][..16]);
-                top_yuv.u.copy_from_slice(&yuv_b[U_OFF + 7 * BPS..][..8]);
-                top_yuv.v.copy_from_slice(&yuv_b[V_OFF + 7 * BPS..][..8]);
-            }
-
-            // Transfer reconstructed samples from yuv_b cache to final destination.
-            self.cache_y.store::<16>(mb_x, yuv_b, Y_OFF);
-            self.cache_u.store::<8>(mb_x, yuv_b, U_OFF);
-            self.cache_v.store::<8>(mb_x, yuv_b, V_OFF);
         }
+
+        // Chroma
+        let bits_uv = block.non_zero_uv;
+        let pred_func = check_mode(mb_x, mb_y, block.uvmode);
+        dsp.pred_chroma8(pred_func, yuv_b, U_OFF);
+        dsp.pred_chroma8(pred_func, yuv_b, V_OFF);
+        do_uv_transform(dsp, bits_uv, &coeffs.uv[0], yuv_b, U_OFF);
+        do_uv_transform(dsp, bits_uv >> 8, &coeffs.uv[1], yuv_b, V_OFF);
+
+        // stash away top samples for next block
+        if mb_y + 1 < self.mb_h {
+            let top_yuv = &mut self.yuv_t[mb_x];
+            top_yuv.y.copy_from_slice(&yuv_b[Y_OFF + 15 * BPS..][..16]);
+            top_yuv.u.copy_from_slice(&yuv_b[U_OFF + 7 * BPS..][..8]);
+            top_yuv.v.copy_from_slice(&yuv_b[V_OFF + 7 * BPS..][..8]);
+        }
+
+        // Transfer reconstructed samples from yuv_b cache to final destination.
+        self.cache_y.store::<16>(mb_x, yuv_b, Y_OFF);
+        self.cache_u.store::<8>(mb_x, yuv_b, U_OFF);
+        self.cache_v.store::<8>(mb_x, yuv_b, V_OFF);
     }
 
     //--------------------------------------------------------------------------
@@ -458,7 +455,7 @@ impl FrameBuffers {
     /// decoded. Meanwhile, we must preserve them by rotating them in the cache
     /// area. This doesn't hold for the very bottom row of the picture of
     /// course.
-    fn finish_row(&mut self, dsp: &DecDsp, mb_y: usize, sink: &mut impl RowSink) {
+    pub(super) fn finish_row(&mut self, dsp: &DecDsp, mb_y: usize, sink: &mut impl RowSink) {
         let extra_y_rows = filter_extra_rows(self.filter_type);
         let is_last_row = mb_y + 1 >= self.mb_h;
 

@@ -7,7 +7,8 @@
 //
 // Changes from the original: translated to Rust; the header is parsed
 // before the decoder is made; only whole keyframes are decoded, on one thread;
-// a colour space other than 0 is refused.
+// a colour space other than 0 is refused; a macroblock is reconstructed as soon
+// as its coefficients are read, instead of a row at a time.
 
 //! The main loop: frame header, residuals and the walk over macroblocks.
 
@@ -256,13 +257,17 @@ struct Mb {
     nz_dc: u8,
 }
 
-/// Dequantized macroblock.
+/// The dequantized coefficients of a macroblock.
+pub(super) struct Coeffs {
+    /// Sixteen blocks of sixteen luma coefficients.
+    pub(super) y: [i16; 256],
+    /// Four blocks of sixteen coefficients, for U and for V.
+    pub(super) uv: [[i16; 64]; 2],
+}
+
+/// How a macroblock is predicted, and what coefficients it has.
 #[derive(Clone)]
 pub(super) struct MbData {
-    /// Sixteen blocks of sixteen luma coefficients.
-    pub(super) y_coeffs: [i16; 256],
-    /// Four blocks of sixteen coefficients, for U and for V.
-    pub(super) uv_coeffs: [[i16; 64]; 2],
     /// True if intra4x4.
     pub(super) is_i4x4: bool,
     /// One 16x16 mode (#0) or sixteen 4x4 modes.
@@ -285,8 +290,6 @@ pub(super) struct MbData {
 
 impl MbData {
     const EMPTY: MbData = MbData {
-        y_coeffs: [0; 256],
-        uv_coeffs: [[0; 64]; 2],
         is_i4x4: false,
         imodes: [0; 16],
         uvmode: 0,
@@ -307,6 +310,7 @@ const CAT6: [u8; 11] = [254, 254, 243, 230, 196, 177, 153, 140, 133, 130, 129];
 const CAT3456: [&[u8]; 4] = [&CAT3, &CAT4, &CAT5, &CAT6];
 
 /// See section 13-2 of RFC 6386.
+#[inline(always)]
 fn get_large_value(br: &mut BitReader<'_>, p: &[u8; 11]) -> i32 {
     if !br.get_bit(p[3]) {
         if !br.get_bit(p[4]) {
@@ -336,23 +340,26 @@ fn get_large_value(br: &mut BitReader<'_>, p: &[u8; 11]) -> i32 {
 /// Returns the position of the last non-zero coeff plus one.
 #[inline]
 fn get_coeffs(
-    br: &mut BitReader<'_>,
+    token_br: &mut BitReader<'_>,
     prob: &[BandProbas; 16 + 1],
     ctx: usize,
     dq: [i32; 2],
     mut n: usize,
     out: &mut [i16; 16],
 ) -> usize {
+    // A copy, so that it can stay in registers.
+    let mut br = *token_br;
     let mut p = &prob[n][ctx];
     while n < 16 {
         if !br.get_bit(p[0]) {
-            return n; // previous coeff was last non-zero coeff
+            break; // previous coeff was last non-zero coeff
         }
         while !br.get_bit(p[1]) {
             // sequence of zero coeffs
             n += 1;
             p = &prob[n][0];
             if n == 16 {
+                *token_br = br;
                 return 16;
             }
         }
@@ -362,7 +369,7 @@ fn get_coeffs(
             p = &p_ctx[1];
             1
         } else {
-            let v = get_large_value(br, p);
+            let v = get_large_value(&mut br, p);
             p = &p_ctx[2];
             v
         };
@@ -371,7 +378,8 @@ fn get_coeffs(
         out[usize::from(ZIGZAG[n] & 15)] = (br.get_signed(v) * dq[usize::from(n > 0)]) as i16;
         n += 1;
     }
-    16
+    *token_br = br;
+    n
 }
 
 #[inline]
@@ -394,11 +402,12 @@ fn parse_residuals(
     mb: &mut Mb,
     left_mb: &mut Mb,
     block: &mut MbData,
+    coeffs: &mut Coeffs,
     token_br: &mut BitReader<'_>,
 ) -> bool {
     let bands = &proba.bands;
-    block.y_coeffs = [0; 256];
-    block.uv_coeffs = [[0; 64]; 2];
+    coeffs.y = [0; 256];
+    coeffs.uv = [[0; 64]; 2];
 
     let (first, ac_proba) = if !block.is_i4x4 {
         // parse DC
@@ -409,11 +418,11 @@ fn parse_residuals(
         left_mb.nz_dc = mb.nz_dc;
         if nz > 1 {
             // more than just the DC -> perform the full transform
-            dsp.transform_wht(&dc, &mut block.y_coeffs);
+            dsp.transform_wht(&dc, &mut coeffs.y);
         } else {
             // only DC is non-zero -> inlined simplified transform
             let dc0 = ((i32::from(dc[0]) + 3) >> 3) as i16;
-            for dst in block.y_coeffs.as_chunks_mut::<16>().0 {
+            for dst in coeffs.y.as_chunks_mut::<16>().0 {
                 dst[0] = dc0;
             }
         }
@@ -425,7 +434,7 @@ fn parse_residuals(
     let mut non_zero_y = 0;
     let mut tnz = mb.nz & 0x0f;
     let mut lnz = left_mb.nz & 0x0f;
-    for row in block.y_coeffs.as_chunks_mut::<64>().0 {
+    for row in coeffs.y.as_chunks_mut::<64>().0 {
         let mut l = lnz & 1;
         let mut nz_coeffs = 0;
         for dst in row.as_chunks_mut::<16>().0 {
@@ -443,7 +452,7 @@ fn parse_residuals(
     let mut out_l_nz = lnz >> 4;
 
     let mut non_zero_uv = 0;
-    for (ch, plane) in [0, 2].into_iter().zip(&mut block.uv_coeffs) {
+    for (ch, plane) in [0, 2].into_iter().zip(&mut coeffs.uv) {
         let mut nz_coeffs = 0;
         let mut tnz = mb.nz >> (4 + ch);
         let mut lnz = left_mb.nz >> (4 + ch);
@@ -484,12 +493,13 @@ fn decode_mb(
     mb: &mut Mb,
     left: &mut Mb,
     block: &mut MbData,
+    coeffs: &mut Coeffs,
     token_br: &mut BitReader<'_>,
 ) -> bool {
     if !block.skip {
         // The segment number is made of two bits.
         let q = &headers.dqm[usize::from(block.segment & 3)];
-        parse_residuals(dsp, &headers.proba, q, mb, left, block, token_br)
+        parse_residuals(dsp, &headers.proba, q, mb, left, block, coeffs, token_br)
     } else {
         left.nz = 0;
         mb.nz = 0;
@@ -522,6 +532,10 @@ pub(super) fn parse_frame(
     };
     let mut mb_info = vec![Mb::default(); mb_w];
     let mut mb_data = vec![MbData::EMPTY; mb_w];
+    let mut coeffs = Coeffs {
+        y: [0; 256],
+        uv: [[0; 64]; 2],
+    };
     let mut buffers = FrameBuffers::new(segments, &headers.filter_hdr, mb_w, mb_h);
 
     for mb_y in 0..mb_h {
@@ -532,16 +546,18 @@ pub(super) fn parse_frame(
         }
         let token_br = &mut parts[mb_y & headers.num_parts_minus_one];
         let mut left = Mb::default();
+        buffers.start_row(mb_y);
         for (mb_x, (block, mb)) in mb_data.iter_mut().zip(&mut mb_info).enumerate() {
-            let skip = decode_mb(dsp, &headers, mb, &mut left, block, token_br);
+            let skip = decode_mb(dsp, &headers, mb, &mut left, block, &mut coeffs, token_br);
             if token_br.eof() {
                 return Err(DecodingError::BitStreamError);
             }
             buffers.store_filter_info(mb_x, block, skip);
+            buffers.reconstruct(dsp, mb_x, mb_y, block, &coeffs);
         }
 
-        // Reconstruct, filter and emit the row.
-        buffers.process_row(dsp, mb_y, &mb_data, sink);
+        // Filter and emit the row.
+        buffers.finish_row(dsp, mb_y, sink);
     }
     Ok(())
 }

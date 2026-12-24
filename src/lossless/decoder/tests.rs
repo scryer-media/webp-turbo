@@ -102,7 +102,9 @@ fn check(payload: &[u8], width: u32, height: u32, what: &str) -> bool {
     // The same stream without its header is that of an alpha chunk.
     let mut alpha = vec![0; num_pixels];
     LosslessDecoder::new(&payload[FRAME_HEADER_SIZE..])
-        .decode_alpha(width, height, &mut alpha)
+        .decode_alpha(width, height, &mut |first_row, rows| {
+            alpha[first_row * width as usize..][..rows.len()].copy_from_slice(rows);
+        })
         .unwrap();
     assert!(
         alpha.iter().eq(rgba.iter().skip(1).step_by(4)),
@@ -262,4 +264,43 @@ fn a_short_buffer_or_a_wrong_size_is_an_error() {
         LosslessDecoder::new(&mut data).decode_frame(17, 9, false, &mut [0; 17 * 9 * 4]),
         Err(DecodingError::BitStreamError)
     ));
+}
+
+/// Copies from as far back as the format allows, in an image with more pixels
+/// than are kept while decoding.
+#[test]
+fn far_copies_in_a_large_image() {
+    let (width, height) = (1000, 2300);
+    assert!(window_len(width * height) < width * height);
+    let mut rng = 0x1234_5678;
+    // Noise that is repeated 1040 rows further down, except for some pixels.
+    let mut pixels: Vec<[u8; 4]> = Vec::new();
+    for i in 0..width * height {
+        let noise = xorshift(&mut rng);
+        let pixel = if i >= 1040 * width && noise % 1000 != 0 {
+            pixels[i - 1040 * width]
+        } else {
+            let [r, g, b, _] = (noise & 0x0007_0f07).to_le_bytes();
+            [r * 30, g * 16, b * 20, 255]
+        };
+        pixels.push(pixel);
+    }
+    let mut config = libwebp::config();
+    config.lossless = 1;
+    config.method = 0;
+    config.quality = 100.;
+    let encode_rows = |rows: usize| {
+        let pixels = Pixels::Rgba(pixels[..rows * width].as_flattened());
+        libwebp::encode(&config, width as u32, rows as u32, pixels).unwrap()
+    };
+    let file = encode_rows(height);
+    // The repeated rows take next to no space, so they are far copies.
+    let noise_len = encode_rows(1040).len();
+    assert!(
+        file.len() < noise_len / 10 * 11,
+        "{} {noise_len}",
+        file.len()
+    );
+    let (width, height) = (width as u32, height as u32);
+    assert!(check(&vp8l_payload(&file), width, height, "far copies"));
 }

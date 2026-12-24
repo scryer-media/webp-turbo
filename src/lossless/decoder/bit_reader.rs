@@ -7,7 +7,8 @@
 // the root of this crate.
 //
 // Changes from the original: translated to Rust; the unread bytes are a slice
-// that shrinks instead of a buffer and a position.
+// that shrinks instead of a buffer and a position; `ShiftBytes` takes all its
+// bytes at once when 8 are left.
 
 //! The bit reader for lossless images.
 
@@ -101,9 +102,26 @@ impl<'a> BitReader<'a> {
         self
     }
 
-    /// Reloads byte by byte: `ShiftBytes`.
+    /// Reloads the bytes used up: `ShiftBytes`.
     #[inline]
     fn shift_bytes(&mut self) {
+        let used = self.bit_pos >> 3;
+        if used < 8
+            && let Some(next) = self.rest.first_chunk::<8>()
+        {
+            let next = u64::from_le_bytes(*next);
+            // In two steps, for a shift by 64 when nothing is used up.
+            self.val = (self.val >> (8 * used)) | ((next << (LBITS - 1 - 8 * used)) << 1);
+            self.rest = &self.rest[used as usize..];
+            self.bit_pos &= 7;
+            return;
+        }
+        self.shift_last_bytes();
+    }
+
+    /// [`Self::shift_bytes`] byte by byte.
+    #[inline(never)]
+    fn shift_last_bytes(&mut self) {
         while self.bit_pos >= 8
             && let Some((&byte, rest)) = self.rest.split_first()
         {

@@ -2,7 +2,7 @@ use std::default::Default;
 use std::io::Read;
 use std::marker::PhantomData;
 
-use crate::decoder::{DecodingError, UpsamplingMethod};
+use crate::decoder::{DecodingError, UpsamplingMethod, set_len};
 use crate::dsp::dec::yuv::PixelFormat;
 
 #[cfg(test)]
@@ -63,8 +63,10 @@ pub struct Vp8Decoder<R> {
 
 impl<R: Read> Vp8Decoder<R> {
     /// Decodes the current frame
-    pub fn decode_frame(r: R) -> Result<Frame, DecodingError> {
-        let data = read_all(r)?;
+    pub fn decode_frame(mut r: R) -> Result<Frame, DecodingError> {
+        // There can be less than the chunk's header claims.
+        let mut data = Vec::new();
+        r.read_to_end(&mut data)?;
         let headers = vp8::get_headers(&data)?;
         let mut frame = Frame {
             width: headers.width,
@@ -83,23 +85,23 @@ impl<R: Read> Vp8Decoder<R> {
     }
 }
 
-/// Decodes a frame of `width` by `height` pixels.
+/// Decodes a frame of `width` by `height` pixels into `buf`, whatever its
+/// length was.
 ///
 /// Fails if the frame has another size. The pixels are allocated once the
 /// frame's header has been found good.
 pub(crate) fn decode_pixels(
-    r: impl Read,
+    data: &[u8],
     width: u32,
     height: u32,
     format: PixelFormat,
     method: UpsamplingMethod,
-) -> Result<Vec<u8>, DecodingError> {
-    let data = read_all(r)?;
-    let headers = get_headers_for(&data, width, height)?;
+    buf: &mut Vec<u8>,
+) -> Result<(), DecodingError> {
+    let headers = get_headers_for(data, width, height)?;
     let len = usize::from(headers.width) * usize::from(headers.height) * format.bytes();
-    let mut buf = vec![0; len];
-    decode_rows(headers, format, method, &mut buf)?;
-    Ok(buf)
+    set_len(buf, len);
+    decode_rows(headers, format, method, buf)
 }
 
 /// Decodes a frame of `width` by `height` pixels into `buf`.
@@ -108,23 +110,15 @@ pub(crate) fn decode_pixels(
 /// `buf` is not exactly large enough. The first rows can have been written when
 /// a later error is found.
 pub(crate) fn decode_pixels_into(
-    r: impl Read,
+    data: &[u8],
     width: u32,
     height: u32,
     format: PixelFormat,
     method: UpsamplingMethod,
     buf: &mut [u8],
 ) -> Result<(), DecodingError> {
-    let data = read_all(r)?;
-    let headers = get_headers_for(&data, width, height)?;
+    let headers = get_headers_for(data, width, height)?;
     decode_rows(headers, format, method, buf)
-}
-
-/// Reads what there is, which can be less than the chunk's header claims.
-fn read_all(mut r: impl Read) -> Result<Vec<u8>, DecodingError> {
-    let mut data = Vec::new();
-    r.read_to_end(&mut data)?;
-    Ok(data)
 }
 
 fn get_headers_for(

@@ -153,4 +153,41 @@ mod tests {
             }
         }
     }
+    /// Rows with few errors, small and large, below rows of all kinds: some
+    /// predictions are clipped and some long stretches have none that is.
+    #[test]
+    fn gradients_with_little_clipping_are_undone_like_libwebp_does() {
+        let mut random = Random::new(2);
+        for round in 0..400 {
+            for &width in WIDTHS {
+                let noise = random.bytes(3 * width);
+                let (value, noise) = noise.split_at(width);
+                let (kind, error) = noise.split_at(width);
+                let base = [0, 255, value[0]][round % 3];
+                let step = [0, 1, 2, 255][round % 4];
+                let prev: Vec<u8> = (0..width)
+                    .map(|x| base.wrapping_add((x as u8).wrapping_mul(step)))
+                    .zip(value)
+                    .zip(kind)
+                    .map(|((ramp, &value), &kind)| if kind < 4 { value } else { ramp })
+                    .collect();
+                let row: Vec<u8> = error
+                    .iter()
+                    .zip(kind)
+                    .map(|(&error, &kind)| match kind {
+                        250.. => error,
+                        220..250 => (error % 3).wrapping_sub(1),
+                        _ => 0,
+                    })
+                    .collect();
+                let filter = FilterType::Gradient;
+                let expected = oracle::unfilter(filter as usize, Some(&prev), &row);
+                for table in [&portable::KERNELS, select(cpu::features())] {
+                    let mut row = row.clone();
+                    table.unfilter(filter, Some(&prev), &mut row);
+                    assert_eq!(row, expected, "width {width}, round {round}");
+                }
+            }
+        }
+    }
 }
