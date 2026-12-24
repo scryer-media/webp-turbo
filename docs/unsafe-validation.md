@@ -316,6 +316,7 @@ damaged stream has, to the portable kernel.
 | `avx2.rs` | AVX2 | What `sse2.rs` has | `portable.rs` | As for `sse2.rs` |
 | `avx2_more.rs` | AVX2, and POPCNT for `combined_streaks` | What `sse2_more.rs` has, less `prefetch`, `same_tags` and `short_mismatch` | `portable.rs` | As for `sse2_more.rs` |
 | `avx512.rs` | AVX-512 | What `sse2.rs` has, with `get_entropy_unrefined`, `get_combined_entropy_unrefined` and `shannon_entropy` | `portable.rs` | As for `sse2.rs` |
+| `wasm.rs` | WebAssembly `simd128` | `vector_mismatch`, `closest_tag`, `get_combined_entropy_unrefined`, the predictors 5, 10, 11 and 13 of `predictors_sub` | `portable.rs` | `vector_helpers_match_libwebp`, `vector_helpers_match_plain_code`, `tag_searches_match_plain_code`, `entropies_match_libwebp`, `entropies_match_plain_code`, `predictors_match_libwebp`, `pixel_kernels_match_plain_code` |
 
 ### `src/dsp/picture`
 
