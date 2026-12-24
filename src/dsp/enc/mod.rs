@@ -38,6 +38,10 @@ pub(crate) mod filter;
 #[cfg(target_arch = "aarch64")]
 mod neon;
 mod portable;
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+mod sse2;
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+mod sse41;
 pub(crate) mod ssim;
 #[cfg(test)]
 pub(crate) mod tests;
@@ -200,6 +204,7 @@ pub(crate) struct EncDsp {
     pub(crate) mean16x4: MeanMetricFn,
     pub(crate) quantize_block: QuantizeBlockFn,
     pub(crate) quantize2_blocks: Quantize2BlocksFn,
+    /// For the second-order luma block, whose `sharpen` must be zero.
     pub(crate) quantize_block_wht: QuantizeBlockFn,
     pub(crate) collect_histogram: CHistoFn,
     pub(crate) get_residual_cost: ResidualCostFn,
@@ -243,6 +248,12 @@ pub(crate) fn dsp() -> &'static EncDsp {
         #[cfg(target_arch = "aarch64")]
         if features.neon {
             return neon::TABLE;
+        }
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if features.sse41 {
+            return sse41::TABLE;
+        } else if features.sse2 {
+            return sse2::TABLE;
         }
         PORTABLE
     })

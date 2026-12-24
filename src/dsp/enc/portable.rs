@@ -253,7 +253,7 @@ pub(super) fn intra16_preds(dst: &mut [u8], left: Option<&[u8]>, top: Option<&[u
 // top ones `edge[5..9]` and the top-right ones `edge[9..13]`.
 
 #[inline(always)]
-fn avg3(a: i32, b: i32, c: i32) -> u8 {
+pub(super) fn avg3(a: i32, b: i32, c: i32) -> u8 {
     ((a + 2 * b + c + 2) >> 2) as u8
 }
 
@@ -285,7 +285,7 @@ fn ve4(dst: &mut [u8], edge: &[u8]) {
 }
 
 // horizontal
-fn he4(dst: &mut [u8], edge: &[u8]) {
+pub(super) fn he4(dst: &mut [u8], edge: &[u8]) {
     let [l, k, j, i, x] = [0, 1, 2, 3, 4].map(|at| i32::from(edge[at]));
     dst[0..][..4].fill(avg3(x, i, j));
     dst[BPS..][..4].fill(avg3(i, j, k));
@@ -293,7 +293,7 @@ fn he4(dst: &mut [u8], edge: &[u8]) {
     dst[3 * BPS..][..4].fill(avg3(k, l, l));
 }
 
-fn dc4(dst: &mut [u8], edge: &[u8]) {
+pub(super) fn dc4(dst: &mut [u8], edge: &[u8]) {
     let mut dc = 4u32;
     for i in 0..4 {
         dc += u32::from(edge[5 + i]) + u32::from(edge[i]);
@@ -389,7 +389,7 @@ fn vl4(dst: &mut [u8], edge: &[u8]) {
     put(dst, &[(3, 3)], avg3(f, g, h));
 }
 
-fn hu4(dst: &mut [u8], edge: &[u8]) {
+pub(super) fn hu4(dst: &mut [u8], edge: &[u8]) {
     let i = i32::from(edge[3]);
     let j = i32::from(edge[2]);
     let k = i32::from(edge[1]);
@@ -407,7 +407,7 @@ fn hu4(dst: &mut [u8], edge: &[u8]) {
     );
 }
 
-fn hd4(dst: &mut [u8], edge: &[u8]) {
+pub(super) fn hd4(dst: &mut [u8], edge: &[u8]) {
     let x = i32::from(edge[4]);
     let i = i32::from(edge[3]);
     let j = i32::from(edge[2]);

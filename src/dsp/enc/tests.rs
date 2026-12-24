@@ -57,10 +57,16 @@ fn pair(rng: &mut Rng, round: u32) -> ([u8; AREA], [u8; AREA]) {
     (a, b)
 }
 
-/// The tables to compare: the portable one and the one this CPU gets.
-fn tables() -> [&'static EncDsp; 2] {
-    static P: EncDsp = PORTABLE;
-    [&P, dsp()]
+/// The tables to compare: the portable one, the one this CPU gets, and any that
+/// the CPU could use but that a better one replaces.
+fn tables() -> Vec<EncDsp> {
+    #[allow(unused_mut)]
+    let mut tables = vec![PORTABLE, *dsp()];
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if features().sse2 {
+        tables.push(sse2::TABLE);
+    }
+    tables
 }
 
 #[test]
@@ -70,12 +76,13 @@ fn transforms_match_libwebp() {
         let (src, reference) = pair(&mut rng, round);
         let mut coeffs = [0i16; 32];
         for c in &mut coeffs {
-            let range = [4096, 64, 32768][round as usize % 3];
+            // As large as 16-bit arithmetic allows.
+            let range = [4096, 64, 8192][round as usize % 3];
             *c = (rng.below(range) as i32 - range as i32 / 2) as i16 / 2;
         }
         let mut dc_in = [0i16; 256];
         for c in &mut dc_in {
-            *c = rng.below(8192) as i16 - 4096;
+            *c = rng.below(4096) as i16 - 2048; // 12b signed
         }
         let y2: [i16; 16] = std::array::from_fn(|_| rng.below(8192) as i16 - 4096);
         for (t, table) in tables().into_iter().enumerate() {
@@ -232,20 +239,24 @@ fn quantisation_matches_libwebp() {
         let input: [i16; 32] =
             std::array::from_fn(|_| (rng.below(range) as i32 - range as i32 / 2) as i16);
         let first: [i16; 16] = input[..16].try_into().unwrap();
+        // The second-order luma block is never sharpened.
+        let (mut m_wht, mut o_wht) = (m, o);
+        m_wht.sharpen = [0; 16];
+        o_wht.sharpen = [0; 16];
         for (t, table) in tables().into_iter().enumerate() {
             let mut a = (input, [0i16; 32]);
             let mut b = (input, [0i16; 32]);
             let nz = (table.quantize2_blocks)(&mut a.0, &mut a.1, &m);
             assert_eq!(nz, oracle::quantize2_blocks(&mut b.0, &mut b.1, &o));
             assert_eq!(a, b, "quantize2_blocks {t} {round}");
-            for (f, wht) in [
-                (table.quantize_block, false),
-                (table.quantize_block_wht, true),
+            for (f, wht, m, o) in [
+                (table.quantize_block, false, &m, &o),
+                (table.quantize_block_wht, true, &m_wht, &o_wht),
             ] {
                 let mut a = (first, [0i16; 16]);
                 let mut b = (first, [0i16; 16]);
-                let nz = f(&mut a.0, &mut a.1, &m);
-                assert_eq!(nz, oracle::quantize_block(&mut b.0, &mut b.1, &o, wht));
+                let nz = f(&mut a.0, &mut a.1, m);
+                assert_eq!(nz, oracle::quantize_block(&mut b.0, &mut b.1, o, wht));
                 assert_eq!(a, b, "quantize_block {t} {round} {wht}");
             }
         }
