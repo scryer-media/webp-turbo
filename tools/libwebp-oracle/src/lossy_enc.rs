@@ -176,21 +176,43 @@ pub fn pred_luma4(dst: &mut [u8; PRED_SIZE], edge: &[u8; 16]) {
     unsafe { f(dst.as_mut_ptr(), edge.as_ptr().add(5)) }
 }
 
+/// Bytes aligned as `WEBP_ALIGN` aligns the encoder's own buffers.
+#[repr(C, align(32))]
+struct Aligned<const N: usize>([u8; N]);
+
+/// The offset of `left[0]` in its aligned buffer, which leaves room for
+/// `left[-1]`.
+const LEFT: usize = 32;
+
+/// Calls `f` with `dst`, `left[0]` and `top` aligned. libwebp's encoder aligns
+/// all three to at least 16 bytes, and its SSE2 predictions use aligned loads
+/// and stores on them. The caller's arrays can lie anywhere, so this works on
+/// copies.
 fn intra(
     f: IntraPreds,
     dst: &mut [u8; PRED_SIZE],
     left: Option<&[u8; 32]>,
     top: Option<&[u8; 32]>,
 ) {
-    // SAFETY: the predictions stay inside the prediction buffer; `left[-1]` is
-    // the first byte, and at most 16 samples of `top` and 25 of `left` are read.
+    let mut pred = Aligned(*dst);
+    let left = left.map(|l| {
+        let mut copy = Aligned([0; 2 * LEFT]);
+        copy.0[LEFT - 1..][..l.len()].copy_from_slice(l);
+        copy
+    });
+    let top = top.map(|t| Aligned(*t));
+    // SAFETY: the predictions stay inside the prediction buffer; from `left`,
+    // the bytes from -1 to at most 23 are read, and at most 16 of `top`, all
+    // of them inside the copies. `Aligned` and the offset `LEFT` give the three
+    // pointers the alignment libwebp's vector code relies on.
     unsafe {
         f(
-            dst.as_mut_ptr(),
-            left.map_or(null(), |l| l.as_ptr().add(1)),
-            top.map_or(null(), |t| t.as_ptr()),
+            pred.0.as_mut_ptr(),
+            left.as_ref().map_or(null(), |l| l.0.as_ptr().add(LEFT)),
+            top.as_ref().map_or(null(), |t| t.0.as_ptr()),
         );
     }
+    *dst = pred.0;
 }
 
 /// `VP8EncPredLuma16`. `left[0]` is the top-left sample.
