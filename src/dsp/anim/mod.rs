@@ -1,19 +1,26 @@
 //! Kernels for putting the frames of an animation on its canvas.
-//!
-//! Only NEON has versions of its own. Other CPUs use the portable ones.
 
 use std::sync::OnceLock;
 
 use crate::dsp::cpu::{self, CpuFeatures};
 
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+mod avx2;
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+mod avx512;
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 mod neon;
 mod portable;
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+mod sse2;
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+mod sse41;
 
 /// The kernels for one instruction set. The two arguments of each hold the same
 /// number of pixels.
 pub(crate) struct AnimKernels {
-    /// Blends RGBA pixels over others, neither multiplied by alpha.
+    /// Blends RGBA pixels over others, neither multiplied by alpha, with
+    /// libwebp's rounding.
     pub(crate) blend_row: fn(frame: &[u8], canvas: &mut [u8]),
     /// Copies RGB pixels, making them opaque.
     pub(crate) rgb_to_rgba: fn(rgb: &[u8], rgba: &mut [u8]),
@@ -32,6 +39,21 @@ fn select(features: CpuFeatures) -> &'static AnimKernels {
     if features.neon {
         return &neon::KERNELS;
     }
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        if features.avx512 {
+            return &avx512::KERNELS;
+        }
+        if features.avx2 {
+            return &avx2::KERNELS;
+        }
+        if features.sse41 {
+            return &sse41::KERNELS;
+        }
+        if features.sse2 {
+            return &sse2::KERNELS;
+        }
+    }
     let _ = features;
     &portable::KERNELS
 }
@@ -42,9 +64,29 @@ mod tests {
     use crate::alpha_blending::do_alpha_blending;
     use crate::dsp::picture::test_util::{Random, WIDTHS};
 
-    /// The portable kernels and those that the CPU gets.
-    fn tables() -> [&'static AnimKernels; 2] {
-        [&portable::KERNELS, kernels()]
+    /// The kernels of every level the CPU has, with their names.
+    fn tables() -> Vec<(&'static str, &'static AnimKernels)> {
+        let features = cpu::features();
+        let mut tables = vec![("portable", &portable::KERNELS)];
+        let mut add = |name, has, only| {
+            if has {
+                tables.push((name, select(only)));
+            }
+        };
+        let mut only = CpuFeatures {
+            neon: features.neon,
+            ..CpuFeatures::default()
+        };
+        add("neon", features.neon, only);
+        only.sse2 = true;
+        add("sse2", features.sse2, only);
+        only.sse41 = true;
+        add("sse4.1", features.sse41, only);
+        only.avx2 = true;
+        add("avx2", features.avx2, only);
+        only.avx512 = true;
+        add("avx512", features.avx512, only);
+        tables
     }
 
     /// Every pair of alphas, with colours that change from pair to pair.
@@ -62,10 +104,10 @@ mod tests {
                 .zip(canvas.as_chunks().0)
                 .flat_map(|(&input, &output)| do_alpha_blending(input, output))
                 .collect();
-            for kernels in tables() {
+            for (name, kernels) in tables() {
                 let mut canvas = canvas.clone();
                 (kernels.blend_row)(&frame, &mut canvas);
-                assert!(canvas == expected, "alpha {alpha}");
+                assert!(canvas == expected, "{name}, alpha {alpha}");
             }
         }
     }
@@ -74,7 +116,7 @@ mod tests {
     #[test]
     fn a_row_is_blended_as_its_pixels() {
         let mut random = Random::new(3);
-        for width in (0..70).chain([200]) {
+        for width in (0..200).chain([255]) {
             for kind in 0..16 {
                 // Fully transparent, fully opaque, or anything.
                 let mut pixels = |kind| -> Vec<u8> {
@@ -95,11 +137,40 @@ mod tests {
                     .flat_map(|(&input, &output)| do_alpha_blending(input, output))
                     .collect();
                 let before = canvas.clone();
-                for kernels in tables() {
+                for (name, kernels) in tables() {
                     canvas.copy_from_slice(&before);
                     (kernels.blend_row)(&frame, &mut canvas);
-                    assert!(canvas == expected, "width {width}, kind {kind}");
+                    assert!(canvas == expected, "{name}, width {width}, kind {kind}");
                 }
+            }
+        }
+    }
+
+    /// Pixels worked out by hand from libwebp's formula.
+    #[test]
+    fn rounding_is_that_of_libwebp() {
+        for (frame, canvas, expected) in [
+            // Equal colours come out one lower, but black does not.
+            ([9, 0, 255, 128], [9, 0, 255, 255], [8, 0, 254, 255]),
+            // Weights of 1 and (254 * 255) >> 8 = 253.
+            ([0, 254, 1, 1], [254, 0, 1, 254], [252, 0, 0, 254]),
+            // Weights that add up to a power of two divide exactly.
+            ([7, 0, 255, 64], [1, 2, 3, 0], [7, 0, 255, 64]),
+            // The same over an empty canvas, with any other alpha.
+            ([7, 0, 255, 65], [1, 2, 3, 0], [6, 0, 254, 65]),
+            // Pixels that are taken whole.
+            ([7, 0, 255, 255], [1, 2, 3, 4], [7, 0, 255, 255]),
+            ([7, 0, 255, 0], [1, 2, 3, 4], [1, 2, 3, 4]),
+            ([7, 0, 255, 0], [1, 2, 3, 0], [1, 2, 3, 0]),
+        ] {
+            for (name, kernels) in tables() {
+                let mut out = canvas.repeat(67);
+                (kernels.blend_row)(&frame.repeat(67), &mut out);
+                assert_eq!(
+                    out,
+                    expected.repeat(67),
+                    "{name}, {frame:?} over {canvas:?}"
+                );
             }
         }
     }
@@ -112,17 +183,17 @@ mod tests {
             let expected: Vec<u8> = (rgb.as_chunks().0.iter())
                 .flat_map(|&[r, g, b]| [r, g, b, 255])
                 .collect();
-            for kernels in tables() {
+            for (name, kernels) in tables() {
                 let mut rgba = vec![7; 4 * width];
                 (kernels.rgb_to_rgba)(&rgb, &mut rgba);
-                assert!(rgba == expected, "width {width}");
+                assert!(rgba == expected, "{name}, width {width}");
 
                 for alpha in rgba.iter_mut().skip(3).step_by(4) {
                     *alpha = random.below(256) as u8;
                 }
                 let mut back = vec![7; 3 * width];
                 (kernels.rgba_to_rgb)(&rgba, &mut back);
-                assert!(back == rgb, "width {width}");
+                assert!(back == rgb, "{name}, width {width}");
             }
         }
     }

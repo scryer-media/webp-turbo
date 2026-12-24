@@ -41,63 +41,89 @@ fn divide_by_255([low, high]: [uint16x8_t; 2]) -> uint8x16_t {
     vuzp2q_u8(vreinterpretq_u8_u16(low), vreinterpretq_u8_u16(high))
 }
 
-/// `sum / divisor`, rounded down, where that is below 256.
+/// `blended` but for the pixels that are opaque or fully transparent, which are
+/// those of `src` and `dst`.
 #[inline]
 #[target_feature(enable = "neon")]
-fn divide(sum: [uint16x8_t; 2], divisor: [float32x4_t; 4]) -> uint8x16_t {
-    // Single precision has the exact values, and is far finer than the
-    // 1 / 255 that a quotient is at least below the next integer. The
-    // portable version's multiplication gives the same.
-    let quotient =
-        |sum: uint16x4_t, divisor| vcvtq_u32_f32(vdivq_f32(vcvtq_f32_u32(vmovl_u16(sum)), divisor));
-    let [low, high] = sum;
-    let low = vuzp1q_u16(
-        vreinterpretq_u16_u32(quotient(vget_low_u16(low), divisor[0])),
-        vreinterpretq_u16_u32(quotient(vget_high_u16(low), divisor[1])),
+fn keep_whole(src: uint8x16x4_t, dst: uint8x16x4_t, blended: uint8x16x4_t) -> uint8x16x4_t {
+    let opaque = vceqq_u8(src.3, vdupq_n_u8(255));
+    let transparent = vceqzq_u8(src.3);
+    let pick = |s, d, b| vbslq_u8(opaque, s, vbslq_u8(transparent, d, b));
+    uint8x16x4_t(
+        pick(src.0, dst.0, blended.0),
+        pick(src.1, dst.1, blended.1),
+        pick(src.2, dst.2, blended.2),
+        pick(src.3, dst.3, blended.3),
+    )
+}
+
+/// Blends pixels over opaque ones.
+#[inline]
+#[target_feature(enable = "neon")]
+fn blend_over_opaque(src: uint8x16x4_t, dst: uint8x16x4_t) -> uint8x16x4_t {
+    let rest = vmvnq_u8(src.3);
+    let one = vdupq_n_u16(1);
+    // The scale for a sum of 255 is rounded down, which turns the exact
+    // quotients into the next lower ones.
+    let blend = |s, d| {
+        let [low, high] = weigh(s, src.3, d, rest);
+        divide_by_255([vqsubq_u16(low, one), vqsubq_u16(high, one)])
+    };
+    let blended = uint8x16x4_t(
+        blend(src.0, dst.0),
+        blend(src.1, dst.1),
+        blend(src.2, dst.2),
+        dst.3,
     );
-    let high = vuzp1q_u16(
-        vreinterpretq_u16_u32(quotient(vget_low_u16(high), divisor[2])),
-        vreinterpretq_u16_u32(quotient(vget_high_u16(high), divisor[3])),
-    );
-    vuzp1q_u8(vreinterpretq_u8_u16(low), vreinterpretq_u8_u16(high))
+    keep_whole(src, dst, blended)
 }
 
 /// Blends pixels over others that are not all opaque.
 #[inline]
 #[target_feature(enable = "neon")]
 fn blend_over_any(src: uint8x16x4_t, dst: uint8x16x4_t) -> uint8x16x4_t {
-    let (src_alpha, dst_alpha) = (src.3, dst.3);
-    // dst_alpha * (255 - src_alpha) / 255, rounded to nearest.
-    let rest = vmvnq_u8(src_alpha);
-    let low = vmull_u8(vget_low_u8(dst_alpha), vget_low_u8(rest));
-    let high = vmull_high_u8(dst_alpha, rest);
-    let dst_factor = vraddhn_high_u16(
-        vraddhn_u16(low, vrshrq_n_u16::<8>(low)),
-        high,
-        vrshrq_n_u16::<8>(high),
-    );
-    let alpha = vaddq_u8(src_alpha, dst_factor);
+    // dst_alpha * (256 - src_alpha) / 256, rounded down.
+    let rest = vmvnq_u8(src.3);
+    let low = vmull_u8(vget_low_u8(dst.3), vget_low_u8(rest));
+    let high = vmull_high_u8(dst.3, rest);
+    let low = vaddw_u8(low, vget_low_u8(dst.3));
+    let high = vaddw_high_u8(high, dst.3);
+    let dst_factor = vuzp2q_u8(vreinterpretq_u8_u16(low), vreinterpretq_u8_u16(high));
+    let alpha = vaddq_u8(src.3, dst_factor);
 
+    // 2^24 / alpha, rounded down. The quotient in single precision is never
+    // rounded up to a whole number, which the test over every alpha shows. An
+    // alpha of 0 is only found where the canvas is kept.
+    let unit = vdupq_n_f32(16_777_216.);
+    let scale = |alpha| vcvtq_u32_f32(vdivq_f32(unit, vcvtq_f32_u32(alpha)));
     let (low, high) = (vmovl_u8(vget_low_u8(alpha)), vmovl_high_u8(alpha));
-    let divisor = [
-        vcvtq_f32_u32(vmovl_u16(vget_low_u16(low))),
-        vcvtq_f32_u32(vmovl_high_u16(low)),
-        vcvtq_f32_u32(vmovl_u16(vget_low_u16(high))),
-        vcvtq_f32_u32(vmovl_high_u16(high)),
+    let scales = [
+        scale(vmovl_u16(vget_low_u16(low))),
+        scale(vmovl_high_u16(low)),
+        scale(vmovl_u16(vget_low_u16(high))),
+        scale(vmovl_high_u16(high)),
     ];
-    // Nothing is blended where there is nothing to blend, which is also the
-    // only place where the divisor can be 0.
-    let keep = vceqzq_u8(src_alpha);
-    let blend = |src, dst| {
-        let blended = divide(weigh(src, src_alpha, dst, dst_factor), divisor);
-        vbslq_u8(keep, dst, blended)
+    // The top byte of each product.
+    let blend = |s, d| {
+        let [low, high] = weigh(s, src.3, d, dst_factor);
+        let products = [
+            vmulq_u32(vmovl_u16(vget_low_u16(low)), scales[0]),
+            vmulq_u32(vmovl_high_u16(low), scales[1]),
+            vmulq_u32(vmovl_u16(vget_low_u16(high)), scales[2]),
+            vmulq_u32(vmovl_high_u16(high), scales[3]),
+        ]
+        .map(|product| vreinterpretq_u16_u32(product));
+        let low = vuzp2q_u16(products[0], products[1]);
+        let high = vuzp2q_u16(products[2], products[3]);
+        vuzp2q_u8(vreinterpretq_u8_u16(low), vreinterpretq_u8_u16(high))
     };
-    uint8x16x4_t(
+    let blended = uint8x16x4_t(
         blend(src.0, dst.0),
         blend(src.1, dst.1),
         blend(src.2, dst.2),
-        vbslq_u8(keep, dst_alpha, alpha),
-    )
+        alpha,
+    );
+    keep_whole(src, dst, blended)
 }
 
 #[target_feature(enable = "neon")]
@@ -117,14 +143,7 @@ fn blend_row(frame: &[u8], canvas: &mut [u8]) {
         // SAFETY: `canvas` is 64 bytes.
         let dst = unsafe { vld4q_u8(canvas.as_ptr()) };
         let blended = if vminvq_u8(dst.3) == 255 {
-            let rest = vmvnq_u8(src.3);
-            let blend = |s, d| divide_by_255(weigh(s, src.3, d, rest));
-            uint8x16x4_t(
-                blend(src.0, dst.0),
-                blend(src.1, dst.1),
-                blend(src.2, dst.2),
-                dst.3,
-            )
+            blend_over_opaque(src, dst)
         } else {
             blend_over_any(src, dst)
         };
