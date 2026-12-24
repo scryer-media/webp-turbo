@@ -187,12 +187,12 @@ pub(crate) fn plane_distortion(
     Ok((sum, metric.to_db(sum.into(), size)))
 }
 
-impl Picture {
+impl Picture<'_> {
     /// `WebPPictureDistortion`: how far this picture is from `reference`,
     /// which has the same size. It is always measured in ARGB.
     pub(crate) fn distortion(
         &self,
-        reference: &Picture,
+        reference: &Picture<'_>,
         metric: Metric,
     ) -> Result<Distortion, EncodeError> {
         let (width, height) = (self.width, self.height);
@@ -230,7 +230,7 @@ impl Picture {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
 mod tests {
     use libwebp_oracle::picture as oracle;
 
@@ -240,7 +240,7 @@ mod tests {
         enc::picture::test_util::{SIZES, argb, pixels, yuva},
     };
 
-    fn check(src: &Picture, reference: &Picture) {
+    fn check(src: &Picture<'_>, reference: &Picture<'_>) {
         for (number, metric) in [Metric::Psnr, Metric::Ssim, Metric::Lsim]
             .into_iter()
             .enumerate()

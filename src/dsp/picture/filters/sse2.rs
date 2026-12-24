@@ -9,10 +9,7 @@
 // in place. The gradient's inverse is written new: the original goes through the
 // samples one after the other.
 
-#[cfg(target_arch = "x86")]
-use std::arch::x86::*;
-#[cfg(target_arch = "x86_64")]
-use std::arch::x86_64::*;
+use crate::dsp::sse::*;
 
 use super::{
     FilterKernels,
@@ -70,7 +67,7 @@ pub(super) static KERNELS: FilterKernels = FilterKernels {
     gradient_unfilter: |prev, row| unsafe { gradient_unfilter(prev, row) },
 };
 
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn predict_line(src: &[u8], pred: &[u8], dst: &mut [u8]) {
     let length = dst.len();
     let mut i = 0;
@@ -84,7 +81,7 @@ fn predict_line(src: &[u8], pred: &[u8], dst: &mut [u8]) {
     portable::predict_line(&src[i..], &pred[i..], &mut dst[i..]);
 }
 
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn gradient_predict_direct(row: &[u8], top: &[u8], out: &mut [u8]) {
     let width = out.len();
     let zero = _mm_setzero_si128();
@@ -106,7 +103,7 @@ fn gradient_predict_direct(row: &[u8], top: &[u8], out: &mut [u8]) {
     }
 }
 
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn horizontal_unfilter(prev: Option<&[u8]>, row: &mut [u8]) {
     row[0] = row[0].wrapping_add(prev.map_or(0, |prev| prev[0]));
     let mut last = _mm_cvtsi32_si128(row[0].into());
@@ -127,7 +124,7 @@ fn horizontal_unfilter(prev: Option<&[u8]>, row: &mut [u8]) {
     }
 }
 
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn vertical_unfilter(prev: Option<&[u8]>, row: &mut [u8]) {
     let Some(prev) = prev else {
         return horizontal_unfilter(None, row);
@@ -145,7 +142,7 @@ fn vertical_unfilter(prev: Option<&[u8]>, row: &mut [u8]) {
 
 /// Each byte plus all those before it.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn running_sum(a: __m128i) -> __m128i {
     // By adding ever longer shifts.
     let a = _mm_add_epi8(a, _mm_slli_si128::<1>(a));
@@ -156,7 +153,7 @@ fn running_sum(a: __m128i) -> __m128i {
 
 /// The last byte, in every byte.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn broadcast_last(a: __m128i) -> __m128i {
     let last = _mm_unpackhi_epi8(a, a); // Twice, in the last word.
     let last = _mm_shufflehi_epi16::<0xff>(last);
@@ -175,7 +172,7 @@ fn broadcast_last(a: __m128i) -> __m128i {
 /// is out of range, there was nothing to clip. Otherwise the first one that is
 /// follows from samples that are right, so that it always shows.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn try_gradient_16(
     prev: &[u8],
     row: &mut [u8],
@@ -208,7 +205,7 @@ fn try_gradient_16(
 
 /// Restores the samples `i` to `i + 15` under the gradient. `i` is not zero.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 pub(super) fn restore_gradient_16(prev: &[u8], row: &mut [u8], i: usize) {
     let sample = row[i - 1];
     let diff = _mm_set1_epi8(sample.wrapping_sub(prev[i - 1]) as i8);
@@ -218,7 +215,7 @@ pub(super) fn restore_gradient_16(prev: &[u8], row: &mut [u8], i: usize) {
     }
 }
 
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn gradient_unfilter(prev: Option<&[u8]>, row: &mut [u8]) {
     let Some(prev) = prev else {
         return horizontal_unfilter(None, row);

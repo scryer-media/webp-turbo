@@ -1,15 +1,12 @@
 //! Loads and stores the x86 kernels share. Each takes a slice and an offset
 //! and checks the range before touching memory.
 
-#[cfg(target_arch = "x86")]
-use std::arch::x86::*;
-#[cfg(target_arch = "x86_64")]
-use std::arch::x86_64::*;
+use crate::dsp::sse::*;
 
 macro_rules! access {
     ($load:ident, $store:ident, $elem:ty, $lanes:expr, $loader:ident, $storer:ident) => {
         #[inline]
-        #[target_feature(enable = "sse2")]
+        #[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
         pub(super) fn $load(src: &[$elem], at: usize) -> __m128i {
             let src: &[$elem] = &src[at..at + $lanes];
             // SAFETY: `src` was just sliced to the number of bytes the
@@ -18,7 +15,7 @@ macro_rules! access {
         }
 
         #[inline]
-        #[target_feature(enable = "sse2")]
+        #[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
         pub(super) fn $store(dst: &mut [$elem], at: usize, value: __m128i) {
             let dst: &mut [$elem] = &mut dst[at..at + $lanes];
             // SAFETY: `dst` was just sliced to the number of bytes the

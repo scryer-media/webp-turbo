@@ -8,7 +8,7 @@
 //
 // Changes from the original: translated to Rust; the unread bytes are a slice
 // that shrinks instead of a buffer and a position; `ShiftBytes` takes all its
-// bytes at once when 8 are left; `Lookahead` is new.
+// bytes at once when 8 are left; `Lookahead` and `BitPosition` are new.
 
 //! The bit reader for lossless images.
 
@@ -166,6 +166,82 @@ impl<'a> BitReader<'a> {
     }
 }
 
+/// The part of a chunk's data that is there, without a start that is not needed
+/// any more.
+#[derive(Clone, Copy)]
+pub(crate) struct ChunkData<'a> {
+    pub(crate) bytes: &'a [u8],
+    /// Where `bytes` starts in the chunk.
+    pub(crate) base: usize,
+}
+
+impl<'a> ChunkData<'a> {
+    /// All of a chunk.
+    pub(crate) const fn whole(bytes: &'a [u8]) -> Self {
+        Self { bytes, base: 0 }
+    }
+
+    /// Where `bytes` ends in the chunk.
+    pub(crate) const fn end(&self) -> usize {
+        self.base + self.bytes.len()
+    }
+
+    /// What is there between two places in the chunk.
+    pub(crate) fn range(&self, start: usize, end: usize) -> &'a [u8] {
+        let end = end.saturating_sub(self.base).min(self.bytes.len());
+        let start = start.saturating_sub(self.base).min(end);
+        &self.bytes[start..end]
+    }
+}
+
+/// Where a [`BitReader`] is in a chunk, to go on when there is more of it.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct BitPosition {
+    /// The bits that were read.
+    bits: u64,
+    /// Whether it has read past the end.
+    is_past_end: bool,
+}
+
+impl BitPosition {
+    /// The position of a reader that was made for `data`.
+    pub(super) fn of(br: &BitReader<'_>, data: &ChunkData<'_>) -> Self {
+        let num_taken = data.end() - br.rest.len();
+        // The bits in `val` are the last ones taken, up to the highest, unless
+        // the whole chunk has fewer.
+        let before = 8 * num_taken.saturating_sub(8) as u64;
+        Self {
+            bits: before + u64::from(br.bit_pos),
+            is_past_end: br.is_end_of_stream(),
+        }
+    }
+
+    /// The first byte that is still needed.
+    ///
+    /// It leaves 1 to 8 bits used, so that a [`Lookahead`] can start there.
+    pub(super) const fn first_byte(&self) -> usize {
+        (self.bits.saturating_sub(1) / 8) as usize
+    }
+
+    /// A reader of the same data, or of more of it, that goes on from here. It
+    /// notices the end where one would that had read everything.
+    pub(super) fn reader<'a>(&self, data: &ChunkData<'a>) -> BitReader<'a> {
+        let is_short = data.end() < 8;
+        let start = if is_short { 0 } else { self.first_byte() };
+        let rest = data.range(start, usize::MAX);
+        let missing = if is_short {
+            0
+        } else {
+            8 * (8 - rest.len().min(8)) as u32
+        };
+        let mut br = BitReader::new(rest);
+        br.val = br.val.checked_shl(missing).unwrap_or(0);
+        br.bit_pos = (self.bits - 8 * start as u64) as u32 + missing;
+        br.eos = self.is_past_end;
+        br
+    }
+}
+
 /// Bytes a [`Lookahead`] needs to have left for its next refills.
 const LOOKAHEAD_BYTES: usize = 24;
 
@@ -257,7 +333,7 @@ impl<'a> Lookahead<'a> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
 mod tests {
     use libwebp_oracle::lossless_dec as oracle;
 
@@ -273,6 +349,39 @@ mod tests {
         assert_eq!(br.read_bits(10), 0b0000101000);
         assert_eq!(br.read_bits(3), 0b111);
         assert!(!br.is_end_of_stream());
+    }
+
+    #[test]
+    fn a_reader_goes_on_as_if_it_never_stopped() {
+        let data: Vec<u8> = (0..40u32).map(|i| (i * 151 + 17) as u8).collect();
+        for len in 0..data.len() {
+            for first in 1..=MAX_NUM_BIT_READ {
+                let sizes = (0..40).map(|i| (first + i * 7) % 25);
+                let mut br = BitReader::new(&data[..len]);
+                let mut chunk = ChunkData::whole(&data[..len]);
+                let mut position = BitPosition::of(&br, &chunk);
+                for n in sizes {
+                    let mut resumed = position.reader(&chunk);
+                    let (expected, actual) = (br.read_bits(n), resumed.read_bits(n));
+                    let is_past_end = br.is_end_of_stream();
+                    assert_eq!(resumed.is_end_of_stream(), is_past_end, "{len} bytes");
+                    if is_past_end {
+                        // What was read is not used.
+                        break;
+                    }
+                    assert_eq!(actual, expected, "{len} bytes, {position:?}");
+                    position = BitPosition::of(&resumed, &chunk);
+                    if len >= 8 {
+                        // What was read is not needed.
+                        let start = position.first_byte().min(len);
+                        chunk = ChunkData {
+                            bytes: &data[start..len],
+                            base: start,
+                        };
+                    }
+                }
+            }
+        }
     }
 
     #[test]

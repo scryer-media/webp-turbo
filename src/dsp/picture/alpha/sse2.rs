@@ -9,10 +9,7 @@
 // into packed pixels with a load and a store in place of a masked store;
 // `pack_rgb24` is new.
 
-#[cfg(target_arch = "x86")]
-use std::arch::x86::*;
-#[cfg(target_arch = "x86_64")]
-use std::arch::x86_64::*;
+use crate::dsp::sse::*;
 
 use super::{AlphaKernels, portable};
 use crate::dsp::picture::x86::*;
@@ -56,7 +53,7 @@ pub(super) static KERNELS: AlphaKernels = AlphaKernels {
 /// Opaque pixels out of the first 12 bytes, which are R, G, B four times. In
 /// memory a result is B, G, R, A.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn argb_from_rgb(rgb: __m128i) -> __m128i {
     // Two pixels in each half, then one in each of its halves.
     let pairs = _mm_unpacklo_epi64(rgb, _mm_srli_si128::<6>(rgb));
@@ -73,7 +70,7 @@ fn argb_from_rgb(rgb: __m128i) -> __m128i {
 }
 
 /// Not in libwebp, which has this loop in C only.
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn pack_rgb24(rgb: &[u8], out: &mut [u32]) {
     let width = out.len();
     let rgb = &rgb[..3 * width];
@@ -93,12 +90,12 @@ fn pack_rgb24(rgb: &[u8], out: &mut [u32]) {
 
 /// Whether every byte is 0xff.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 pub(super) fn all_ones(v: __m128i) -> bool {
     _mm_movemask_epi8(_mm_cmpeq_epi8(v, _mm_set1_epi8(-1))) == 0xFFFF
 }
 
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn dispatch_alpha(
     alpha: &[u8],
     alpha_stride: usize,
@@ -143,7 +140,7 @@ fn dispatch_alpha(
     mask != 0xFF || !all_ones(mask16)
 }
 
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn dispatch_alpha_to_green(
     alpha: &[u8],
     alpha_stride: usize,
@@ -171,7 +168,7 @@ fn dispatch_alpha_to_green(
     }
 }
 
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn extract_alpha(
     argb: &[u8],
     argb_stride: usize,
@@ -206,7 +203,7 @@ fn extract_alpha(
 
 /// The green channel of 8 pixels, as 16-bit values.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn green_16b(argb: &[u32], at: usize) -> __m128i {
     let mask = _mm_set1_epi32(0xFF);
     let b0 = _mm_srli_epi32::<8>(load_u32x4(argb, at));
@@ -214,7 +211,7 @@ fn green_16b(argb: &[u32], at: usize) -> __m128i {
     _mm_packs_epi32(_mm_and_si128(b0, mask), _mm_and_si128(b1, mask))
 }
 
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn extract_green(argb: &[u32], alpha: &mut [u8]) {
     let size = alpha.len();
     let argb = &argb[..size];
@@ -236,7 +233,7 @@ fn extract_green(argb: &[u32], alpha: &mut [u8]) {
 /// colour channels, and moves a 0xff from the unused half of `k_mask` to its
 /// own place.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn apply_alpha<const SHUFFLE: i32>(argb0: __m128i) -> __m128i {
     let zero = _mm_setzero_si128();
     let k_mult = _mm_set1_epi16(0x8081_u16 as i16);
@@ -264,7 +261,7 @@ const ALPHA_LAST: i32 = 0b10_11_11_11;
 /// Takes alpha from the first word of each pixel: `_MM_SHUFFLE(0, 0, 0, 1)`.
 const ALPHA_FIRST: i32 = 0b00_00_00_01;
 
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn apply_alpha_multiply(
     rgba: &mut [u8],
     alpha_first: bool,
@@ -289,7 +286,7 @@ fn apply_alpha_multiply(
     }
 }
 
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn has_alpha_8b(src: &[u8]) -> bool {
     let mut i = 0;
     while i + 16 <= src.len() {
@@ -303,7 +300,7 @@ fn has_alpha_8b(src: &[u8]) -> bool {
 
 /// The first byte of each of 8 pixels, as 16-bit values.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn alpha_16b(src: &[u8], at: usize) -> __m128i {
     let alpha_mask = _mm_set1_epi32(0xFF);
     let b0 = _mm_and_si128(load_u8x16(src, at), alpha_mask);
@@ -311,7 +308,7 @@ fn alpha_16b(src: &[u8], at: usize) -> __m128i {
     _mm_packs_epi32(b0, b1)
 }
 
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn has_alpha_32b(src: &[u8], length: usize) -> bool {
     let mut i = 0;
     // The three bytes after the last alpha value may be past the end of `src`,
@@ -334,7 +331,7 @@ fn has_alpha_32b(src: &[u8], length: usize) -> bool {
     i < length && portable::has_alpha_32b(&src[4 * i..], length - i)
 }
 
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn alpha_replace(row: &mut [u32], color: u32) {
     let m_color = _mm_set1_epi32(color as i32);
     let zero = _mm_setzero_si128();
@@ -350,7 +347,7 @@ fn alpha_replace(row: &mut [u32], color: u32) {
     portable::alpha_replace(&mut row[i..], color);
 }
 
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn mult_argb_row(row: &mut [u32], inverse: bool) {
     let mut i = 0;
     if !inverse {
@@ -378,7 +375,7 @@ fn mult_argb_row(row: &mut [u32], inverse: bool) {
 }
 
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 pub(super) fn mult_row(row: &mut [u8], alpha: &[u8], inverse: bool) {
     let width = row.len();
     let alpha = &alpha[..width];

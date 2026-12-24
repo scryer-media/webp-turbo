@@ -45,7 +45,54 @@ fn decode(file: &[u8]) -> Result<(u32, u32, Vec<u8>), DecodingError> {
 }
 ```
 
-The reader is anything that is `BufRead` and `Seek`. If
+`set_output_format` chooses another order of the bytes: BGR, BGRA or ARGB, and
+RGBA, BGRA or ARGB with the colours multiplied by alpha. `set_crop` decodes a
+part of a still image. The pixels are then written that way as they are decoded:
+
+```rust
+use std::io::Cursor;
+use webp_turbo::{CropRect, DecodingError, OutputFormat, WebPDecoder};
+
+/// The left upper quarter, as a browser's or toolkit's surface needs it.
+fn decode_quarter(file: &[u8]) -> Result<Vec<u8>, DecodingError> {
+    let mut decoder = WebPDecoder::new(Cursor::new(file))?;
+    let (width, height) = decoder.dimensions();
+    decoder.set_output_format(Some(OutputFormat::BgraPremultiplied))?;
+    decoder.set_crop(Some(CropRect::new(0, 0, width.div_ceil(2), height.div_ceil(2))))?;
+    let size = decoder.output_buffer_size().ok_or(DecodingError::ImageTooLarge)?;
+    let mut pixels = vec![0; size];
+    decoder.read_image(&mut pixels)?;
+    Ok(pixels)
+}
+```
+
+`IncrementalDecoder` decodes a still image while its file arrives. The rows that
+are finished can be shown before the rest is there:
+
+```rust
+use std::io::Read;
+use webp_turbo::{DecodingError, IncrementalDecoder, IncrementalStatus};
+
+fn decode_stream(mut source: impl Read) -> Result<Vec<u8>, DecodingError> {
+    let mut decoder = IncrementalDecoder::new();
+    let mut piece = [0; 4096];
+    loop {
+        let len = source.read(&mut piece)?;
+        if len == 0 {
+            // An error, unless the image is complete.
+            decoder.finish()?;
+            break;
+        }
+        if decoder.append(&piece[..len])? == IncrementalStatus::Complete {
+            break;
+        }
+        // `decoder.rows()` has the first `decoder.num_rows()` rows.
+    }
+    Ok(decoder.into_pixels())
+}
+```
+
+The reader of a `WebPDecoder` is anything that is `BufRead` and `Seek`. If
 `decoder.is_animated()`, each call of `read_frame` gives the next canvas and
 how long to show it, in milliseconds.
 
@@ -98,8 +145,23 @@ checks them.
 
 For tests and comparisons, the environment variable `WEBP_TURBO_CPU` limits
 what is used: `portable` for no vector kernels, or the newest set to allow,
-one of `sse2`, `sse41`, `avx2`, `avx512`, `neon` and `dotprod`. Any other value
+one of `sse2`, `sse41`, `avx2`, `avx512`, `neon`, `dotprod` and `simd128`. Any other value
 limits nothing. It is read once for each process.
+
+### WebAssembly
+
+WebAssembly has no way to ask the machine what it supports, so there the kernels
+are chosen when the crate is compiled. To use the vector instructions, build with
+`simd128`:
+
+```sh
+RUSTFLAGS="-C target-feature=+simd128" cargo build --release --target wasm32-unknown-unknown
+```
+
+Without the flag the module holds only the portable code, which gives the same results
+and runs on engines without vector instructions.
+
+### Measuring
 
 `tools/webp-bench` measures this crate against libwebp on a directory of WebP
 files of your own:

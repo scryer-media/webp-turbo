@@ -3,10 +3,7 @@
 //! The lookups to linear light stay scalar, as in `convert_rows`. Those of the
 //! way back are done with shuffles where there are any.
 
-#[cfg(target_arch = "x86")]
-use std::arch::x86::*;
-#[cfg(target_arch = "x86_64")]
-use std::arch::x86_64::*;
+use crate::dsp::sse::*;
 
 use super::{GammaTables, gamma::ALPHA_FIX, portable, rows_sse41::FromLinear};
 use crate::dsp::picture::x86::*;
@@ -15,7 +12,7 @@ use crate::dsp::picture::x86::*;
 const STEP: usize = 8;
 
 /// See `YuvKernels::accumulate_rgba`.
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 pub(super) fn accumulate_rgba_sse2(
     rows: [&[u8]; 2],
     channels: [usize; 4],
@@ -42,7 +39,7 @@ pub(super) fn accumulate_rgba_sse2(
 }
 
 /// See `YuvKernels::accumulate_rgba`.
-#[target_feature(enable = "sse4.1")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse4.1"))]
 pub(super) fn accumulate_rgba_sse41(
     rows: [&[u8]; 2],
     channels: [usize; 4],
@@ -69,7 +66,7 @@ fn step_rows(rows: [&[u8]; 2], i: usize) -> [&[[u8; 4]]; 2] {
 
 /// Stores the four values of 8 blocks side by side.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn store_sums([r, g, b]: [__m128i; 3], a: __m128i, sums: &mut [u16; 4 * STEP]) {
     let (rg_lo, rg_hi) = (_mm_unpacklo_epi16(r, g), _mm_unpackhi_epi16(r, g));
     let (ba_lo, ba_hi) = (_mm_unpacklo_epi16(b, a), _mm_unpackhi_epi16(b, a));
@@ -82,7 +79,7 @@ fn store_sums([r, g, b]: [__m128i; 3], a: __m128i, sums: &mut [u16; 4 * STEP]) {
 /// Four times the average of R, G and B in linear light, and the sum of alpha,
 /// for the 8 blocks in 16 pixels of two rows.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn linear_sums(
     rows: [&[[u8; 4]]; 2],
     [r, g, b, a]: [usize; 4],

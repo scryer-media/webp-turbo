@@ -11,17 +11,27 @@ mod avx512;
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 mod neon;
 mod portable;
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(any(
+    target_arch = "x86",
+    target_arch = "x86_64",
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
 mod sse2;
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(any(
+    target_arch = "x86",
+    target_arch = "x86_64",
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
 mod sse41;
 
 /// The kernels for one instruction set. The two arguments of each hold the same
 /// number of pixels.
 pub(crate) struct AnimKernels {
-    /// Blends RGBA pixels over others, neither multiplied by alpha, with
+    /// Blends pixels with alpha last over others, neither multiplied by alpha, with
     /// libwebp's rounding.
     pub(crate) blend_row: fn(frame: &[u8], canvas: &mut [u8]),
+    /// The same for pixels that are multiplied by alpha.
+    pub(crate) blend_row_premultiplied: fn(frame: &[u8], canvas: &mut [u8]),
     /// Copies RGB pixels, making them opaque.
     pub(crate) rgb_to_rgba: fn(rgb: &[u8], rgba: &mut [u8]),
     /// Copies RGBA pixels without their alpha.
@@ -54,6 +64,10 @@ fn select(features: CpuFeatures) -> &'static AnimKernels {
             return &sse2::KERNELS;
         }
     }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    if features.simd128 {
+        return &sse41::KERNELS;
+    }
     let _ = features;
     &portable::KERNELS
 }
@@ -61,7 +75,7 @@ fn select(features: CpuFeatures) -> &'static AnimKernels {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::alpha_blending::do_alpha_blending;
+    use crate::alpha_blending::{do_alpha_blending, do_alpha_blending_premultiplied};
     use crate::dsp::picture::test_util::{Random, WIDTHS};
 
     /// The kernels of every level the CPU has, with their names.
@@ -75,9 +89,11 @@ mod tests {
         };
         let mut only = CpuFeatures {
             neon: features.neon,
+            simd128: features.simd128,
             ..CpuFeatures::default()
         };
         add("neon", features.neon, only);
+        add("simd128", features.simd128, only);
         only.sse2 = true;
         add("sse2", features.sse2, only);
         only.sse41 = true;
@@ -109,6 +125,43 @@ mod tests {
                 (kernels.blend_row)(&frame, &mut canvas);
                 assert!(canvas == expected, "{name}, alpha {alpha}");
             }
+        }
+    }
+
+    /// Every pair of alphas, with every colour that a pixel of it can have.
+    #[test]
+    fn premultiplied_pixels_blend_as_single_ones_do() {
+        for alpha in 0..=255_u8 {
+            let mut frame = Vec::new();
+            let mut canvas = Vec::new();
+            for below in 0..=255_u8 {
+                let color = |i: u8| i.wrapping_mul(below).wrapping_add(i);
+                let of = |alpha: u8, i| (u32::from(color(i)) * u32::from(alpha) / 255) as u8;
+                frame.extend([of(alpha, 7), of(alpha, 255), of(alpha, 90), alpha]);
+                canvas.extend([of(below, 31), of(below, 1), of(below, 255), below]);
+            }
+            let expected: Vec<u8> = (frame.as_chunks().0.iter())
+                .zip(canvas.as_chunks().0)
+                .flat_map(|(&input, &output)| do_alpha_blending_premultiplied(input, output))
+                .collect();
+            for (name, kernels) in tables() {
+                for width in [1, 15, 17, 256] {
+                    let mut out = canvas.clone();
+                    let (frame, row) = (&frame[..4 * width], &mut out[..4 * width]);
+                    (kernels.blend_row_premultiplied)(frame, row);
+                    assert!(row == &expected[..4 * width], "{name}, alpha {alpha}");
+                }
+            }
+        }
+        // An opaque pixel replaces one, and an empty one leaves it.
+        for (frame, expected) in [
+            ([1, 2, 3, 255], [1, 2, 3, 255]),
+            ([0; 4], [9, 8, 7, 100]),
+            // 9 * 128 / 256 is 4.
+            ([5, 6, 7, 128], [9, 10, 10, 178]),
+        ] {
+            let blended = do_alpha_blending_premultiplied(frame, [9, 8, 7, 100]);
+            assert_eq!(blended, expected);
         }
     }
 

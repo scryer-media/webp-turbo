@@ -3,7 +3,8 @@
 use std::arch::aarch64::*;
 
 use super::super::BPS;
-use super::{EDGE, Kernels, Modes, PICKS, Residual};
+use super::modes::{EDGE, Modes, PICKS};
+use super::{Kernels, Residual};
 
 pub(in super::super) const KERNELS: Kernels = Kernels {
     luma4,

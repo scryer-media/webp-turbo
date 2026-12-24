@@ -1,5 +1,6 @@
 //! The kernels against libwebp's own.
 
+#[cfg(not(target_family = "wasm"))]
 use libwebp_oracle::lossless_enc as oracle;
 
 use super::*;
@@ -92,6 +93,7 @@ fn tables() -> Vec<LosslessEncDsp> {
     sets.into_iter().map(LosslessEncDsp::select).collect()
 }
 
+#[cfg(not(target_family = "wasm"))]
 fn same_entropy(ours: (BitEntropy, Streaks), theirs: (oracle::BitEntropy, oracle::Streaks)) {
     assert_eq!(entropy_fields(ours.0), theirs.0);
     assert_eq!(
@@ -100,6 +102,7 @@ fn same_entropy(ours: (BitEntropy, Streaks), theirs: (oracle::BitEntropy, oracle
     );
 }
 
+#[cfg(not(target_family = "wasm"))]
 fn entropy_fields(ours: BitEntropy) -> oracle::BitEntropy {
     oracle::BitEntropy {
         entropy: ours.entropy,
@@ -110,6 +113,7 @@ fn entropy_fields(ours: BitEntropy) -> oracle::BitEntropy {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 #[test]
 fn logarithms_match_libwebp() {
     let mut rng = Rng(0x1234_5678);
@@ -121,6 +125,7 @@ fn logarithms_match_libwebp() {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 #[test]
 fn prefix_codes_match_libwebp() {
     for distance in 0..512 {
@@ -138,6 +143,7 @@ fn prefix_codes_match_libwebp() {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 #[test]
 fn entropies_match_libwebp() {
     let mut rng = Rng(0xABCD_EF01);
@@ -179,6 +185,7 @@ fn entropies_match_libwebp() {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 #[test]
 fn colour_transforms_match_libwebp() {
     let mut rng = Rng(0x0BAD_CAFE);
@@ -240,6 +247,7 @@ fn colour_transforms_match_libwebp() {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 #[test]
 fn predictors_match_libwebp() {
     let mut rng = Rng(0x5EED_5EED);
@@ -263,6 +271,7 @@ fn predictors_match_libwebp() {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 #[test]
 fn vector_helpers_match_libwebp() {
     let mut rng = Rng(0xF00D);

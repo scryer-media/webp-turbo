@@ -1,13 +1,11 @@
 //! The kernels for whole macroblocks for x86 SSE4.1, and the same compiled for
 //! AVX2, where they get the three-operand instructions.
 
-#[cfg(target_arch = "x86")]
-use std::arch::x86::*;
-#[cfg(target_arch = "x86_64")]
-use std::arch::x86_64::*;
+use crate::dsp::sse::*;
 
 use super::super::BPS;
-use super::{AVG2, AVG3, DC, EDGE, Kernels, Modes, PICKS, Residual, TRUE_MOTION};
+use super::modes::{AVG2, AVG3, DC, EDGE, Modes, PICKS, TRUE_MOTION};
+use super::{Kernels, Residual};
 
 /// The kernels at the end of this file, compiled for an instruction set.
 macro_rules! compile_for {

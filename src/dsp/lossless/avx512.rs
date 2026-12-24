@@ -248,13 +248,17 @@ pub(super) unsafe fn transform_color_inverse(
 
 /// # Safety
 ///
-/// As for [`super::Convert`], with three bytes per pixel.
+/// As for [`super::Convert`], with three bytes per pixel: red first, or else
+/// blue.
+#[inline]
 #[target_feature(enable = "avx512f,avx512bw")]
-pub(super) unsafe fn convert_bgra_to_rgb(src: *const u32, num_pixels: usize, dst: *mut u8) {
+unsafe fn convert_bgra_to_24b<const RGB: bool>(src: *const u32, num_pixels: usize, dst: *mut u8) {
     // Four pixels are the first three dwords of a lane.
-    let shuffle = _mm512_broadcast_i32x4(_mm_setr_epi8(
-        2, 1, 0, 6, 5, 4, 10, 9, 8, 14, 13, 12, -1, -1, -1, -1,
-    ));
+    let shuffle = _mm512_broadcast_i32x4(if RGB {
+        _mm_setr_epi8(2, 1, 0, 6, 5, 4, 10, 9, 8, 14, 13, 12, -1, -1, -1, -1)
+    } else {
+        _mm_setr_epi8(0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, -1, -1, -1, -1)
+    });
     // Dwords 3, 7, 11 and 15 of each register are to be left out. In the
     // orders, those from 16 on are of the second register.
     let order0 = _mm512_setr_epi32(0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 16, 17, 18, 20);
@@ -267,10 +271,10 @@ pub(super) unsafe fn convert_bgra_to_rgb(src: *const u32, num_pixels: usize, dst
         // SAFETY: a block is pixels `i..i + 64` with `i + 64 <= num_pixels`:
         // four registers of `src` and three of `dst`, inside both ranges.
         unsafe {
-            let rgb = |at: usize| {
+            let pack = |at: usize| {
                 _mm512_shuffle_epi8(_mm512_loadu_si512(src.add(i + at).cast()), shuffle)
             };
-            let (a0, a1, a2, a3) = (rgb(0), rgb(16), rgb(32), rgb(48));
+            let (a0, a1, a2, a3) = (pack(0), pack(16), pack(32), pack(48));
             let out = dst.add(3 * i);
             _mm512_storeu_si512(out.cast(), _mm512_permutex2var_epi32(a0, order0, a1));
             _mm512_storeu_si512(
@@ -297,6 +301,24 @@ pub(super) unsafe fn convert_bgra_to_rgb(src: *const u32, num_pixels: usize, dst
         }
         i += 16;
     }
+}
+
+/// # Safety
+///
+/// As for [`super::Convert`], with three bytes per pixel.
+#[target_feature(enable = "avx512f,avx512bw")]
+pub(super) unsafe fn convert_bgra_to_rgb(src: *const u32, num_pixels: usize, dst: *mut u8) {
+    // SAFETY: the caller's promise is the same.
+    unsafe { convert_bgra_to_24b::<true>(src, num_pixels, dst) }
+}
+
+/// # Safety
+///
+/// As for [`super::Convert`], with three bytes per pixel.
+#[target_feature(enable = "avx512f,avx512bw")]
+pub(super) unsafe fn convert_bgra_to_bgr(src: *const u32, num_pixels: usize, dst: *mut u8) {
+    // SAFETY: the caller's promise is the same.
+    unsafe { convert_bgra_to_24b::<false>(src, num_pixels, dst) }
 }
 
 /// # Safety

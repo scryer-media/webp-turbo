@@ -22,7 +22,7 @@ const MAX_DIMENSION: usize = 16383;
 
 /// `WebPEncode`: the complete WebP file of a picture. It is converted first
 /// when it is not in the form the configuration needs.
-pub(crate) fn encode(config: &Config, picture: &Picture) -> Result<Vec<u8>, EncodeError> {
+pub(crate) fn encode(config: &Config, picture: &Picture<'_>) -> Result<Vec<u8>, EncodeError> {
     encode_cow(config, Cow::Borrowed(picture))
 }
 
@@ -32,7 +32,7 @@ pub(crate) fn encode_owned(config: &Config, picture: Picture) -> Result<Vec<u8>,
     encode_cow(config, Cow::Owned(picture))
 }
 
-fn encode_cow(config: &Config, mut picture: Cow<'_, Picture>) -> Result<Vec<u8>, EncodeError> {
+fn encode_cow(config: &Config, mut picture: Cow<'_, Picture<'_>>) -> Result<Vec<u8>, EncodeError> {
     config.validate()?;
     if !(1..=MAX_DIMENSION).contains(&picture.width)
         || !(1..=MAX_DIMENSION).contains(&picture.height)
@@ -98,7 +98,7 @@ impl Config {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
 mod tests {
     use std::ops::RangeInclusive;
 
@@ -107,7 +107,7 @@ mod tests {
     use super::*;
     use crate::enc::picture::PixelLayout;
     use crate::enc::test_util::{Alpha, SIZES, rgb, rgba, to_libwebp};
-    use crate::enc::{AlphaFiltering, FilterType, Preset};
+    use crate::enc::{AlphaFilter, FilterType, Preset};
 
     fn assert_same(ours: &[u8], theirs: &[u8], name: &str) {
         let first = ours.iter().zip(theirs).position(|(a, b)| a != b);
@@ -204,8 +204,7 @@ mod tests {
         }
     }
 
-    const PRESETS: [Preset; 6] = [
-        Preset::Default,
+    const PRESETS: [Preset; 5] = [
         Preset::Picture,
         Preset::Photo,
         Preset::Drawing,
@@ -217,12 +216,12 @@ mod tests {
     fn lossy_presets_match_libwebp() {
         for preset in PRESETS {
             for quality in [10.0, 75.0, 100.0] {
-                let config = Config::preset(preset, quality).unwrap();
+                let config = Config::preset(preset, quality);
                 check_opaque(&config, &format!("{preset:?} at {quality}"));
             }
             let config = Config {
                 alpha_compression: false,
-                ..Config::preset(preset, 75.0).unwrap()
+                ..Config::preset(preset, 75.0)
             };
             check_transparent(&config, &format!("{preset:?}"));
         }
@@ -291,11 +290,7 @@ mod tests {
     #[test]
     fn raw_alpha_matches_libwebp() {
         for exact in [false, true] {
-            for alpha_filtering in [
-                AlphaFiltering::None,
-                AlphaFiltering::Fast,
-                AlphaFiltering::Best,
-            ] {
+            for alpha_filtering in [AlphaFilter::None, AlphaFilter::Fast, AlphaFilter::Best] {
                 for alpha_quality in [30, 100] {
                     let config = Config {
                         exact,
@@ -312,7 +307,7 @@ mod tests {
 
     #[test]
     fn other_lossy_settings_match_libwebp() {
-        let edits: [fn(&mut Config); 8] = [
+        let edits: [fn(&mut Config); 7] = [
             |c| c.method = 0,
             |c| c.method = 6,
             |c| (c.target_size, c.pass) = (900, 6),
@@ -320,8 +315,6 @@ mod tests {
             |c| (c.filter_type, c.autofilter) = (FilterType::Simple, true),
             |c| (c.partitions, c.low_memory) = (3, true),
             |c| c.emulate_jpeg_size = true,
-            // Accepted, and without effect on the file.
-            |c| c.show_compressed = true,
         ];
         for (index, edit) in edits.iter().enumerate() {
             let mut config = Config::default();
@@ -333,11 +326,7 @@ mod tests {
     #[test]
     fn compressed_alpha_matches_libwebp() {
         for exact in [false, true] {
-            for alpha_filtering in [
-                AlphaFiltering::None,
-                AlphaFiltering::Fast,
-                AlphaFiltering::Best,
-            ] {
+            for alpha_filtering in [AlphaFilter::None, AlphaFilter::Fast, AlphaFilter::Best] {
                 for (method, alpha_quality) in [(0, 100), (4, 100), (4, 30), (6, 100)] {
                     let config = Config {
                         exact,
@@ -363,7 +352,8 @@ mod tests {
                 near_lossless,
                 ..Config::default()
             };
-            config.lossless_preset(level).unwrap();
+            (config.method, config.quality) = Config::lossless_level(level).unwrap();
+            config.lossless = true;
             let name = format!("level {level} exact {exact} near {near_lossless}");
             check_opaque(&config, &name);
             check_transparent(&config, &name);
@@ -419,10 +409,10 @@ mod tests {
                 let planes = Yuva {
                     width,
                     height,
-                    y: picture.y.clone(),
-                    u: picture.u.clone(),
-                    v: picture.v.clone(),
-                    a: picture.has_alpha_plane().then(|| picture.a.clone()),
+                    y: picture.y.to_vec(),
+                    u: picture.u.to_vec(),
+                    v: picture.v.to_vec(),
+                    a: picture.has_alpha_plane().then(|| picture.a.to_vec()),
                 };
                 let source = Source::Yuva(&planes);
                 let theirs = to_libwebp(&config);
@@ -534,7 +524,8 @@ mod tests {
         }
         let lossless = [8, 9].map(|level| {
             let mut config = Config::default();
-            config.lossless_preset(level).unwrap();
+            (config.method, config.quality) = Config::lossless_level(level).unwrap();
+            config.lossless = true;
             config
         });
         for config in lossy.iter().chain(&lossless) {

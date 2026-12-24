@@ -1,61 +1,59 @@
 #![no_main]
 
-use std::io::{BufRead, BufReader, Cursor, Seek};
-
 use libfuzzer_sys::fuzz_target;
-use webp_turbo::{UpsamplingMethod, WebPDecoder};
+use webp_turbo::{Animation, DecodeLimits, DecodeOptions, Rgba, Upsampling, read};
 
 /// Larger canvases are not decoded, and an animation no further than this many
 /// pixels: they only take the fuzzer's time.
-const MAX_PIXELS: usize = 1 << 20;
+const MAX_PIXELS: u64 = 1 << 20;
 /// The same for animations that are decoded with a memory limit.
-const MAX_PIXELS_LIMITED: usize = 1 << 22;
+const MAX_PIXELS_LIMITED: u64 = 1 << 22;
 
 /// The memory limit for an input: small, enough for most images, or none.
-fn memory_limit(input: &[u8]) -> Option<usize> {
-    [Some(1 << 20), Some(64 << 20), None][input.len() % 3]
+fn limits(input: &[u8]) -> DecodeLimits {
+    match input.len() % 3 {
+        0 => DecodeLimits::new(MAX_PIXELS_LIMITED).with_max_memory(1 << 20),
+        1 => DecodeLimits::new(MAX_PIXELS_LIMITED).with_max_memory(64 << 20),
+        _ => DecodeLimits::new(MAX_PIXELS),
+    }
 }
 
-fn decode<R: BufRead + Seek>(decoder: &mut WebPDecoder<R>, max_pixels: usize) {
-    let (width, height) = decoder.dimensions();
-    let canvas = width as usize * height as usize;
-    if canvas > max_pixels {
-        return;
-    }
-    let mut pixels = vec![0; decoder.output_buffer_size().expect("a small canvas")];
+fn decode(animation: &mut Animation<'_>, max_pixels: u64) {
+    let size = animation.output_size();
+    let canvas = u64::from(size.width) * u64::from(size.height);
+    let mut pixels = vec![0; size.len];
     for _ in 0..(max_pixels / canvas).min(64) {
-        if decoder.read_frame(&mut pixels).is_err() {
+        if !matches!(animation.next_frame(&mut pixels), Ok(Some(_))) {
             break;
         }
     }
-    // The first frame alone, which leaves the animation where it is.
-    let _ = decoder.read_image(&mut pixels);
-    let _ = decoder.read_frame(&mut pixels);
+    let _ = animation.next_frame(&mut pixels);
 }
 
 fuzz_target!(|input: &[u8]| {
-    let Ok(mut decoder) = WebPDecoder::new(Cursor::new(input)) else {
+    let Ok(image) = read(input, MAX_PIXELS_LIMITED) else {
         return;
     };
-    if !decoder.is_animated() {
+    let options = DecodeOptions::new(image.native_format());
+    let Ok(mut animation) = image.animation(&options) else {
         return;
+    };
+    if u64::from(image.width()) * u64::from(image.height()) <= MAX_PIXELS {
+        decode(&mut animation, MAX_PIXELS);
+        // The first frame alone.
+        let _ = image.to_pixels(&options);
     }
-    decode(&mut decoder, MAX_PIXELS);
 
-    // Again on a background color, with a memory limit for some, the other upsampling,
-    // and a reader that never has a whole chunk in its buffer.
-    let reader = BufReader::with_capacity(16, Cursor::new(input));
-    let mut decoder = WebPDecoder::new(reader).expect("the file was read before");
-    let mut max_pixels = MAX_PIXELS;
-    if let Some(limit) = memory_limit(input) {
-        decoder.set_memory_limit(limit);
-        max_pixels = MAX_PIXELS_LIMITED;
-    }
-    decoder.set_lossy_upsampling(UpsamplingMethod::Simple);
-    decoder
-        .set_background_color([10, 20, 30, 128])
-        .expect("an animation has a background");
-    decode(&mut decoder, max_pixels);
-    decoder.reset_animation();
-    decode(&mut decoder, max_pixels);
+    // Again on a background color, with a memory limit for some, and the other
+    // upsampling.
+    let limits = limits(input);
+    let Ok(image) = read(input, limits) else {
+        return;
+    };
+    let options = options.with_upsampling(Upsampling::Nearest);
+    let animation = image.animation(&options).expect("it was one before");
+    let mut animation = animation.with_background(Rgba::new(10, 20, 30, 128));
+    decode(&mut animation, limits.max_pixels());
+    animation.rewind();
+    decode(&mut animation, limits.max_pixels());
 });

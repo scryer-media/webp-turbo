@@ -3,7 +3,10 @@
 
 use super::*;
 use crate::dsp::dec::DecDsp;
+#[cfg(not(target_family = "wasm"))]
 use libwebp_oracle::lossy_enc as oracle;
+#[cfg(target_family = "wasm")]
+mod oracle;
 
 /// A small generator with a fixed seed (xorshift).
 pub(crate) struct Rng(u32);
@@ -62,7 +65,7 @@ fn pair(rng: &mut Rng, round: u32) -> ([u8; AREA], [u8; AREA]) {
 /// NEON without dot products before NEON with them.
 fn tables() -> Vec<EncDsp> {
     #[allow(unused_mut)]
-    let mut tables = vec![PORTABLE, *dsp()];
+    let mut tables = vec![PORTABLE_LANES, PORTABLE_BLOCKS, *dsp()];
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
         if features().sse2 {
@@ -299,7 +302,18 @@ fn metrics_match_libwebp() {
     }
 }
 
-fn matrix(rng: &mut Rng) -> (Vp8Matrix, oracle::Matrix) {
+/// The matrix as libwebp's own.
+fn to_libwebp(m: &Vp8Matrix) -> oracle::Matrix {
+    oracle::Matrix {
+        q: m.q,
+        iq: m.iq,
+        bias: m.bias,
+        zthresh: m.zthresh,
+        sharpen: m.sharpen,
+    }
+}
+
+fn matrix(rng: &mut Rng) -> Vp8Matrix {
     let mut m = Vp8Matrix::default();
     let (q0, q1) = (4 + rng.below(153), 4 + rng.below(436));
     let bias = [96, 110, 115][rng.below(3) as usize];
@@ -311,21 +325,15 @@ fn matrix(rng: &mut Rng) -> (Vp8Matrix, oracle::Matrix) {
         m.zthresh[i] = ((1 << QFIX) - 1 - m.bias[i]) / u32::from(m.iq[i]);
         m.sharpen[i] = ((rng.below(91) * q) >> 11) as u16;
     }
-    let o = oracle::Matrix {
-        q: m.q,
-        iq: m.iq,
-        bias: m.bias,
-        zthresh: m.zthresh,
-        sharpen: m.sharpen,
-    };
-    (m, o)
+    m
 }
 
 #[test]
 fn quantisation_matches_libwebp() {
     let mut rng = Rng::new(4);
     for round in 0..4 * ROUNDS {
-        let (m, o) = matrix(&mut rng);
+        let m = matrix(&mut rng);
+        let o = to_libwebp(&m);
         let range = [16, 256, 4096, 24000][round as usize % 4];
         let input: [i16; 32] =
             std::array::from_fn(|_| (rng.below(range) as i32 - range as i32 / 2) as i16);
@@ -448,7 +456,7 @@ fn trellis_quantisation_matches_the_reference() {
     let mut rng = Rng::new(9);
     let mut coded = 0;
     for round in 0..32 * ROUNDS {
-        let (mut m, _) = matrix(&mut rng);
+        let mut m = matrix(&mut rng);
         // Now and then the smallest quantiser and the largest coefficients, whose
         // levels are cut off.
         let largest = round % 16 == 15;
@@ -520,7 +528,8 @@ fn trials_of_4x4_predictions_match_libwebp() {
     let mut rng = Rng::new(8);
     for round in 0..4 * ROUNDS {
         let (src, preds) = pair(&mut rng, round);
-        let (m, o) = matrix(&mut rng);
+        let m = matrix(&mut rng);
+        let o = to_libwebp(&m);
         let weights = (round % 3 != 0).then_some(&weights);
         for (t, table) in tables().into_iter().enumerate() {
             let mut coeffs = [[7; 16]; NUM_BMODES];
@@ -635,7 +644,7 @@ fn avx2_quantises_the_full_range() {
     }
     let mut rng = Rng::new(7);
     for round in 0..16 * ROUNDS {
-        let (m, _) = matrix(&mut rng);
+        let m = matrix(&mut rng);
         let input: [i16; 16] = std::array::from_fn(|_| match rng.below(8) {
             0 => i16::MIN,
             1 => i16::MAX,
@@ -849,7 +858,11 @@ fn residual_costs_match_libwebp() {
 /// without libwebp.
 #[test]
 fn the_portable_kernels_agree_with_each_other() {
-    let dsp = &PORTABLE;
+    check_kernels(&PORTABLE_LANES);
+    check_kernels(&PORTABLE_BLOCKS);
+}
+
+fn check_kernels(dsp: &EncDsp) {
     let mut rng = Rng::new(7);
     let (a, b) = pair(&mut rng, 0);
 
@@ -968,13 +981,17 @@ fn the_portable_kernels_agree_with_each_other() {
 /// without libwebp.
 #[test]
 fn the_portable_trials_and_costs_agree_with_single_kernels() {
+    check_trials_and_costs(&PORTABLE_LANES);
+    check_trials_and_costs(&PORTABLE_BLOCKS);
+}
+
+fn check_trials_and_costs(dsp: &EncDsp) {
     const OFFSETS: [usize; NUM_BMODES] = [
         I4DC4, I4TM4, I4VE4, I4HE4, I4RD4, I4VR4, I4LD4, I4VL4, I4HD4, I4HU4,
     ];
-    let dsp = &PORTABLE;
     let mut rng = Rng::new(11);
     let (src, preds) = pair(&mut rng, 1);
-    let (m, _) = matrix(&mut rng);
+    let m = matrix(&mut rng);
     // The buffers end where the last block does.
     let (src, preds) = (&src[..3 * BPS + 4], &preds[..I4HU4 - I4DC4 + 3 * BPS + 4]);
     let weights = [1; 16];

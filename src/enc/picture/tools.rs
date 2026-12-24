@@ -77,7 +77,7 @@ pub(crate) fn replace_transparent_pixels<'a>(
     }
 }
 
-impl Picture {
+impl Picture<'_> {
     /// Gives transparent pixels the average luma of the others in the block.
     /// Returns whether the whole block is transparent.
     fn smoothen_block(&mut self, position: (usize, usize), size: (usize, usize)) -> bool {
@@ -108,7 +108,7 @@ impl Picture {
         if count > 0 && count < (size.0 * size.1) as u32 {
             let average = (sum / count) as u8;
             let alpha = block(&self.a, self.a_stride, position, size);
-            let luma = block_mut(&mut self.y, self.y_stride, position, size);
+            let luma = block_mut(self.y.to_mut(), self.y_stride, position, size);
             for (alpha, luma) in alpha.zip(luma) {
                 for (&alpha, luma) in alpha.iter().zip(luma) {
                     if alpha == 0 {
@@ -177,9 +177,9 @@ impl Picture {
                     let uv = uv_y * uv_stride + uv_x;
                     let first = (self.y[y * y_stride + x], self.u[uv], self.v[uv]);
                     let (luma, u, v) = *values.get_or_insert(first);
-                    flatten(&mut self.y, luma, y_stride, (x, y), SIZE);
-                    flatten(&mut self.u, u, uv_stride, (uv_x, uv_y), SIZE_2);
-                    flatten(&mut self.v, v, uv_stride, (uv_x, uv_y), SIZE_2);
+                    flatten(self.y.to_mut(), luma, y_stride, (x, y), SIZE);
+                    flatten(self.u.to_mut(), u, uv_stride, (uv_x, uv_y), SIZE_2);
+                    flatten(self.v.to_mut(), v, uv_stride, (uv_x, uv_y), SIZE_2);
                 } else {
                     values = None;
                 }
@@ -222,7 +222,7 @@ impl Picture {
 
         for y in 0..height {
             let alpha = &self.a[y * self.a_stride..][..width];
-            let luma = &mut self.y[y * self.y_stride..][..width];
+            let luma = &mut self.y.to_mut()[y * self.y_stride..][..width];
             for (luma, &alpha) in luma.iter_mut().zip(alpha) {
                 if alpha < 0xFF {
                     *luma = blend(y0.into(), (*luma).into(), alpha.into()) as u8;
@@ -233,8 +233,8 @@ impl Picture {
                 let next = if y + 1 == height { y } else { y + 1 };
                 let next_alpha = &self.a[next * self.a_stride..][..width];
                 let uv = y / 2 * self.uv_stride;
-                let u = &mut self.u[uv..];
-                let v = &mut self.v[uv..];
+                let u = &mut self.u.to_mut()[uv..];
+                let v = &mut self.v.to_mut()[uv..];
                 let blocks = alpha.chunks(2).zip(next_alpha.chunks(2));
                 for ((blocks, u), v) in blocks.zip(u).zip(v) {
                     let sum = |alpha: &[u8]| -> u32 {
@@ -246,12 +246,12 @@ impl Picture {
                     *v = blend_10_bit(v0, *v, alpha);
                 }
             }
-            self.a[y * self.a_stride..][..width].fill(0xFF);
+            self.a.to_mut()[y * self.a_stride..][..width].fill(0xFF);
         }
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
 mod tests {
     use libwebp_oracle::picture::{self as oracle, Pixels};
 
@@ -286,7 +286,7 @@ mod tests {
     #[test]
     fn cleanup_matches_libwebp() {
         check(
-            Picture::cleanup_transparent_area,
+            |picture| picture.cleanup_transparent_area(),
             oracle::cleanup_transparent_area,
         );
     }

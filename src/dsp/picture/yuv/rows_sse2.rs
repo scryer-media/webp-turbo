@@ -3,10 +3,7 @@
 //!
 //! The table lookups stay scalar: SSE2 has no byte shuffle to do them with.
 
-#[cfg(target_arch = "x86")]
-use std::arch::x86::*;
-#[cfg(target_arch = "x86_64")]
-use std::arch::x86_64::*;
+use crate::dsp::sse::*;
 
 use super::{
     GammaTables, PixelBytes,
@@ -18,7 +15,7 @@ use crate::dsp::picture::x86::*;
 pub(super) const STEP_PIXELS: usize = 32;
 
 /// See `YuvKernels::convert_rows`. Rows of under 32 pixels are left alone.
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 pub(super) fn convert_rows(
     rows: [&[u8]; 2],
     bytes: PixelBytes,
@@ -35,7 +32,7 @@ pub(super) fn convert_rows(
     }
 }
 
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn convert<const STEP: usize, const BGR: bool>(
     rows: [&[u8]; 2],
     gamma: &GammaTables,
@@ -69,7 +66,7 @@ fn convert<const STEP: usize, const BGR: bool>(
 /// Unpacks the 32 pixels at byte `at` to two registers of each channel in
 /// turn, in the order of memory.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn planes<const STEP: usize>(row: &[u8], at: usize) -> [__m128i; 6] {
     if STEP == 3 {
         return rgb24_packed_to_planar(row, at);
@@ -102,7 +99,7 @@ pub(super) fn block_sums<const STEP: usize>(
 /// Converts 16 sums of four values, two registers for each channel, and stores
 /// their chroma at `at`.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 pub(super) fn store_chroma<const BGR: bool>(
     [c0, c1, c2]: [[__m128i; 2]; 3],
     u: &mut [u8],

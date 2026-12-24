@@ -1281,7 +1281,7 @@ fn encode_configs(
 /// pixels are taken to be zero.
 pub(super) fn encode_stream(
     config: &Config,
-    picture: Cow<'_, Picture>,
+    picture: Cow<'_, Picture<'_>>,
     clear_transparent: bool,
     bw: &mut BitWriter,
 ) -> Result<(), EncodeError> {

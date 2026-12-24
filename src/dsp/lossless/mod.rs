@@ -13,7 +13,8 @@
 // for the pixel to the left are done in several rows at once;
 // unpacking colour indices is a function for each number of pixels per byte, and
 // reads indices that are not packed two at a time; those of alpha are looked up
-// a byte at a time.
+// a byte at a time; palettes are looked up in the layout of the output, which is
+// premultiplied for a whole run of pixels at once.
 
 //! Decoder kernels for lossless images: the inverse predictor, colour and
 //! colour-indexing transforms, and the conversions out of packed pixels.
@@ -23,6 +24,8 @@
 use std::sync::OnceLock;
 
 use super::cpu::{self, CpuFeatures};
+use super::dec::yuv::{PixelFormat, PixelLayout};
+use super::picture::alpha;
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 mod avx2;
@@ -31,12 +34,22 @@ mod avx512;
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 mod neon;
 mod portable;
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(any(
+    target_arch = "x86",
+    target_arch = "x86_64",
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
 mod sse2;
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(any(
+    target_arch = "x86",
+    target_arch = "x86_64",
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
 mod sse41;
 #[cfg(test)]
 mod tests;
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+mod wasm;
 
 /// What the predictors are made of, which the encoder shares.
 pub(super) use portable::{
@@ -117,15 +130,19 @@ type Convert = unsafe fn(src: *const u32, num_pixels: usize, dst: *mut u8);
 type LookUp = unsafe fn(colors: &Colors, src: *const u8, num_pixels: usize, dst: *mut u8);
 
 /// The most colours that the x86 kernels look up in tables of 16.
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(any(
+    target_arch = "x86",
+    target_arch = "x86_64",
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
 const MAX_COLORS_X86: usize = 64;
 
 /// A colour for each byte.
 pub(crate) struct Colors {
-    /// Red in the lowest byte, then green, blue and alpha, which is 0 if the
-    /// pixels have none.
+    /// The first byte of the pixel in the lowest one, and so on. The last is 0
+    /// if the pixels have three.
     colors: [u32; 256],
-    /// The same by channel.
+    /// The same by byte.
     channels: [[u8; 256]; 4],
     /// All from here on are 0.
     len: usize,
@@ -141,6 +158,7 @@ pub(crate) struct Kernels {
     add_green_to_blue_and_red: AddGreen,
     transform_color_inverse: TransformColorInverse,
     convert_bgra_to_rgb: Convert,
+    convert_bgra_to_bgr: Convert,
     convert_bgra_to_rgba: Convert,
     look_up_rgb: LookUp,
     look_up_rgba: LookUp,
@@ -170,6 +188,7 @@ impl Kernels {
         add_green_to_blue_and_red: portable::add_green_to_blue_and_red,
         transform_color_inverse: portable::transform_color_inverse,
         convert_bgra_to_rgb: portable::convert_bgra_to_rgb,
+        convert_bgra_to_bgr: portable::convert_bgra_to_bgr,
         convert_bgra_to_rgba: portable::convert_bgra_to_rgba,
         look_up_rgb: portable::look_up_rgb,
         look_up_rgba: portable::look_up_rgba,
@@ -196,6 +215,10 @@ impl Kernels {
         #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
         if features.neon {
             return Kernels::NEON;
+        }
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        if features.simd128 {
+            return Kernels::WASM;
         }
         Kernels::PORTABLE
     }
@@ -224,12 +247,17 @@ impl Kernels {
         add_green_to_blue_and_red: neon::add_green_to_blue_and_red,
         transform_color_inverse: neon::transform_color_inverse,
         convert_bgra_to_rgb: neon::convert_bgra_to_rgb,
+        convert_bgra_to_bgr: neon::convert_bgra_to_bgr,
         convert_bgra_to_rgba: neon::convert_bgra_to_rgba,
         look_up_rgb: neon::look_up_rgb,
         look_up_rgba: neon::look_up_rgba,
     };
 
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[cfg(any(
+        target_arch = "x86",
+        target_arch = "x86_64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    ))]
     const SSE2: Kernels = Kernels {
         predictors_add: [
             sse2::predictor_add0,
@@ -253,18 +281,35 @@ impl Kernels {
         add_green_to_blue_and_red: sse2::add_green_to_blue_and_red,
         transform_color_inverse: sse2::transform_color_inverse,
         convert_bgra_to_rgb: sse2::convert_bgra_to_rgb,
+        convert_bgra_to_bgr: sse2::convert_bgra_to_bgr,
         convert_bgra_to_rgba: sse2::convert_bgra_to_rgba,
         look_up_rgb: portable::look_up_rgb,
         look_up_rgba: portable::look_up_rgba,
     };
 
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[cfg(any(
+        target_arch = "x86",
+        target_arch = "x86_64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    ))]
     const SSE41: Kernels = Kernels {
         transform_color_inverse: sse41::transform_color_inverse,
         convert_bgra_to_rgb: sse41::convert_bgra_to_rgb,
+        convert_bgra_to_bgr: sse41::convert_bgra_to_bgr,
         look_up_rgb: sse41::look_up_rgb,
         look_up_rgba: sse41::look_up_rgba,
         ..Kernels::SSE2
+    };
+
+    /// The palettes, the green and the predictors for one row are those for x86.
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    const WASM: Kernels = Kernels {
+        predictor_blocks: wasm::PREDICTOR_BLOCKS,
+        transform_color_inverse: wasm::transform_color_inverse,
+        convert_bgra_to_rgb: wasm::convert_bgra_to_rgb,
+        convert_bgra_to_bgr: wasm::convert_bgra_to_bgr,
+        convert_bgra_to_rgba: wasm::convert_bgra_to_rgba,
+        ..Kernels::SSE41
     };
 
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
@@ -291,6 +336,7 @@ impl Kernels {
         add_green_to_blue_and_red: avx2::add_green_to_blue_and_red,
         transform_color_inverse: avx2::transform_color_inverse,
         convert_bgra_to_rgb: sse41::convert_bgra_to_rgb,
+        convert_bgra_to_bgr: sse41::convert_bgra_to_bgr,
         convert_bgra_to_rgba: avx2::convert_bgra_to_rgba,
         look_up_rgb: avx2::look_up_rgb,
         look_up_rgba: avx2::look_up_rgba,
@@ -320,6 +366,7 @@ impl Kernels {
         add_green_to_blue_and_red: avx512::add_green_to_blue_and_red,
         transform_color_inverse: avx512::transform_color_inverse,
         convert_bgra_to_rgb: avx512::convert_bgra_to_rgb,
+        convert_bgra_to_bgr: avx512::convert_bgra_to_bgr,
         convert_bgra_to_rgba: avx512::convert_bgra_to_rgba,
         look_up_rgb: avx2::look_up_rgb,
         look_up_rgba: avx2::look_up_rgba,
@@ -796,8 +843,9 @@ pub(crate) struct Palette<const BYTES: usize> {
 }
 
 impl<const BYTES: usize> Palette<BYTES> {
-    /// Nothing if there are other transforms.
-    pub(crate) fn new(transforms: &[Transform]) -> Option<Self> {
+    /// Nothing if there are other transforms. The pixels of `layout` have
+    /// `BYTES` bytes.
+    pub(crate) fn new(transforms: &[Transform], layout: PixelLayout) -> Option<Self> {
         let [transform] = transforms else {
             return None;
         };
@@ -805,7 +853,11 @@ impl<const BYTES: usize> Palette<BYTES> {
             return None;
         }
         assert!(transform.bits <= 3 && transform.xsize > 0);
-        assert!(BYTES == 3 || BYTES == 4);
+        assert!((BYTES == 3 || BYTES == 4) && BYTES == layout.bytes());
+        // At most 256, and one for each index of the bits a pixel has.
+        let mut pixels = vec![0; BYTES * transform.data.len()];
+        convert_bgra(kernels(), layout, &transform.data, &mut pixels);
+        let (pixels, _) = pixels.as_chunks::<BYTES>();
         let bits_per_pixel = 8 >> transform.bits;
         let bit_mask = (1usize << bits_per_pixel) - 1;
         let mut palette = Self {
@@ -815,17 +867,16 @@ impl<const BYTES: usize> Palette<BYTES> {
             colors: Colors::new(|_| [0; 4]),
             opaque: [true; 256],
         };
-        for (packed, pixels) in palette.unpacked.iter_mut().enumerate() {
-            for (x, pixel) in pixels
+        for (packed, unpacked) in palette.unpacked.iter_mut().enumerate() {
+            for (x, pixel) in unpacked
                 .chunks_exact_mut(BYTES)
                 .take(1 << transform.bits)
                 .enumerate()
             {
                 let index = (packed >> (x * bits_per_pixel)) & bit_mask;
                 let argb = transform.data.get(index).copied().unwrap_or_default();
-                let [b, g, r, a] = argb.to_le_bytes();
-                pixel.copy_from_slice(&[r, g, b, a][..BYTES]);
-                palette.opaque[packed] &= a == 0xff;
+                pixel.copy_from_slice(pixels.get(index).unwrap_or(&[0; BYTES]));
+                palette.opaque[packed] &= argb >> 24 == 0xff;
             }
         }
         if transform.bits == 0 {
@@ -884,7 +935,8 @@ impl<const BYTES: usize> Palette<BYTES> {
 }
 
 impl Colors {
-    /// `color` gives the red, green, blue and alpha for a byte.
+    /// `color` gives the bytes of a pixel for an index, with 0 for a fourth that
+    /// it does not have.
     fn new(color: impl Fn(usize) -> [u8; 4]) -> Self {
         let mut colors = Self {
             colors: [0; 256],
@@ -919,31 +971,55 @@ impl Colors {
     }
 }
 
-/// `VP8LConvertBGRAToRGB`: three bytes per pixel, alpha dropped.
-pub(crate) fn convert_bgra_to_rgb(kernels: &Kernels, src: &[u32], dst: &mut [u8]) {
-    let dst = &mut dst[..3 * src.len()];
-    // SAFETY: `dst` has the three bytes per pixel, the slices cannot overlap,
+/// `VP8LConvertFromBGRA`: writes pixels in a certain layout. They have the
+/// transformed values, whatever the image's header says of its alpha.
+pub(crate) fn convert_bgra(kernels: &Kernels, layout: PixelLayout, src: &[u32], dst: &mut [u8]) {
+    let dst = &mut dst[..layout.bytes() * src.len()];
+    let convert = match layout.format {
+        PixelFormat::Rgb => kernels.convert_bgra_to_rgb,
+        PixelFormat::Bgr => kernels.convert_bgra_to_bgr,
+        PixelFormat::Rgba => kernels.convert_bgra_to_rgba,
+        // The compiler makes these as wide as the registers it can use.
+        PixelFormat::Bgra => {
+            for (bytes, &argb) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src) {
+                *bytes = argb.to_le_bytes();
+            }
+            return premultiply(layout, dst);
+        }
+        PixelFormat::Argb => {
+            for (bytes, &argb) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src) {
+                *bytes = argb.to_be_bytes();
+            }
+            return premultiply(layout, dst);
+        }
+    };
+    // SAFETY: `dst` has the bytes for each pixel, the slices cannot overlap,
     // and the kernel was chosen for this CPU.
-    unsafe { (kernels.convert_bgra_to_rgb)(src.as_ptr(), src.len(), dst.as_mut_ptr()) }
+    unsafe { convert(src.as_ptr(), src.len(), dst.as_mut_ptr()) }
+    premultiply(layout, dst);
 }
 
-/// `VP8LConvertBGRAToRGBA`.
-pub(crate) fn convert_bgra_to_rgba(kernels: &Kernels, src: &[u32], dst: &mut [u8]) {
-    let dst = &mut dst[..4 * src.len()];
-    // SAFETY: `dst` has the four bytes per pixel, the slices cannot overlap,
-    // and the kernel was chosen for this CPU.
-    unsafe { (kernels.convert_bgra_to_rgba)(src.as_ptr(), src.len(), dst.as_mut_ptr()) }
-}
-
-/// [`convert_bgra_to_rgba`] for as many pixels as `dst` has, whose bytes in
-/// memory become the RGBA ones.
-pub(crate) fn convert_bgra_to_rgba_pixels(kernels: &Kernels, src: &[u32], dst: &mut [u32]) {
-    let src = &src[..dst.len()];
-    // SAFETY: `dst` has the four bytes per pixel, any of which are a `u32`, the
-    // slices cannot overlap, and the kernel was chosen for this CPU.
-    unsafe {
-        (kernels.convert_bgra_to_rgba)(src.as_ptr(), src.len(), dst.as_mut_ptr().cast::<u8>());
+/// Multiplies the colours of pixels by their alpha, if they are to be.
+fn premultiply(layout: PixelLayout, pixels: &mut [u8]) {
+    if layout.premultiplied && !pixels.is_empty() {
+        let len = pixels.len();
+        (alpha::kernels().apply_alpha_multiply)(pixels, layout.alpha_first(), len / 4, 1, len);
     }
+}
+
+/// [`convert_bgra`] for as many pixels as `dst` has, whose bytes in memory
+/// become the ones of the layout. That has four of them.
+pub(crate) fn convert_bgra_pixels(
+    kernels: &Kernels,
+    layout: PixelLayout,
+    src: &[u32],
+    dst: &mut [u32],
+) {
+    let src = &src[..dst.len()];
+    // SAFETY: any four bytes are a `u32`, and the other way around, and bytes
+    // need no alignment.
+    let (_, dst, _) = unsafe { dst.align_to_mut::<u8>() };
+    convert_bgra(kernels, layout, src, dst);
 }
 
 /// The same memory as pixels, if it is aligned for that and there is nothing

@@ -47,6 +47,7 @@ process.
 | `avx512` | Nothing newer than AVX-512 (F, BW, DQ and VL); NEON off |
 | `neon` | NEON without dot product; every x86 set off |
 | `dotprod` | Nothing newer than the dot product extension; every x86 set off |
+| `simd128` | On WebAssembly built with `simd128`, its kernels; every set of other architectures off |
 | unset, or any other value | Everything the CPU has |
 
 A cap never turns on what the CPU lacks, so a capped run needs a CPU that has
@@ -63,6 +64,53 @@ them, `portable` included:
   `combined_streaks` are selected like any other kernel.
 - In an x86 build for AVX2, `closest_tag`, `find_last_tag`, `combined_streaks` and
   the match length are the AVX2 ones.
+- In a WebAssembly build with `simd128`, `closest_tag`, `find_last_tag`, `same_tags`,
+  `combined_streaks` and the match length are those for `simd128`.
+
+## WebAssembly
+
+A WebAssembly module cannot ask what the machine it runs on supports, and one that
+holds a `v128` instruction is refused by an engine without them. What it uses is
+therefore fixed when it is built: with `-C target-feature=+simd128` the tables hold
+the kernels for `simd128`, and without it the portable ones. The setting is for the
+whole crate, so nothing that a kernel calls is compiled without the instructions,
+and the kernels carry no `#[target_feature]` there.
+
+The kernels that take the most time are written for WebAssembly, in the files named
+`wasm.rs` in the [inventory](#kernel-inventory). The others are those for SSE2, SSSE3
+and SSE4.1, compiled for WebAssembly: a table takes what its `wasm.rs` does not have
+from its `sse41.rs` or `sse2.rs`. `src/dsp/sse_on_wasm.rs` defines the `_mm_` functions that they use with the
+instructions of `simd128`, by the same names and with the same results. Kernels use
+these functions by way of `dsp::sse`, which is `std::arch` on x86. Two results differ,
+and are described at the functions:
+
+- `_mm_shuffle_epi8` gives 0 for an index from 16 to 127, for which SSSE3 takes the
+  index modulo 16.
+- `_mm_cvttps_epi32` clamps values that no 32-bit integer holds.
+
+A kernel that would see the difference has a form of its own for WebAssembly beside
+it. Most functions of the file are safe there; those that load and store through a
+pointer are not, and the rules above hold for them.
+
+A cap works where a module has an environment, as with WASI: `portable`, and the name
+of any set but `simd128`, choose the portable kernels. On `wasm32-unknown-unknown`
+there is no environment to read, so nothing is capped. The portable kernels of a
+build for `simd128` are not those of a build without it, since the compiler may
+use the instructions in both.
+
+The tests run under Wasmtime. The C library is not built for WebAssembly, so the tests
+that call it for whole images are left out. Those of the kernels put a module
+`oracle` in its place, with the same functions, that calls the portable kernels; the
+builds for other targets compare these with libwebp. `tests/checksums.rs` ties whole
+files and pictures to libwebp: every target must give the recorded checksums, and
+the targets with the C library also compare the data itself with libwebp's.
+
+Miri does not run the instructions of WebAssembly, and AddressSanitizer is not
+available for it. The portable kernels are run by Miri. The SSE kernels are the same
+code on x86-64, where AddressSanitizer checks their loads and stores. Those of the
+encoder's `wasm.rs` load and store through a few functions that take slices and check
+their length; those of the decoders' do so through pointers, by the promise of the
+kernel's type like on any other target. The tests under Wasmtime require the output of the portable kernels from both.
 
 ## What checks what
 
@@ -70,8 +118,9 @@ them, `portable` included:
 | --- | --- | --- | --- |
 | `test` | The whole workspace, no cap | Linux, macOS and Windows, each on x86-64 and AArch64 | The kernels a user of that machine gets agree with libwebp and with the portable versions |
 | `cpu-cap` | The whole workspace under one cap | `portable` on the six platforms above; `sse2`, `sse41` and `avx2` on the three x86-64 ones and `avx512` on Linux; `neon` on the three AArch64 ones and `dotprod` on Linux | The older kernels, which a modern CPU would never choose, give the same results |
-| `kernels` | The release library for Linux and macOS, on x86-64 and AArch64, as `cargo xtask kernels` builds it | Linux x86-64 | The kernels above what the target always has are made of instructions of their set |
+| `kernels` | The release library for Linux and macOS, on x86-64 and AArch64, as `cargo xtask kernels` builds it, and for `wasm32-unknown-unknown` | Linux x86-64 | The kernels above what the target always has are made of instructions of their set |
 | `unsafe-address` | Library tests under `dsp`, AddressSanitizer, instrumented std | Linux x86-64 and AArch64 | Vector loads and stores stay inside their allocations |
+| `wasm` | The library tests and `tests/checksums.rs` and `tests/decode.rs`, built with and without `simd128` | WebAssembly (`wasm32-wasip1`) under Wasmtime | The `simd128` kernels agree with the portable ones, and both builds give the files and pictures that native builds give |
 | `unsafe-miri` | Library tests under `dsp` with `portable` in the function's name, `WEBP_TURBO_CPU=portable`, strict provenance | Linux x86-64 | The portable versions have no undefined behaviour |
 | `fuzz` | Decoding, encoding and container targets | Linux x86-64 | Hostile input neither panics nor reads out of bounds, under cargo-fuzz's AddressSanitizer |
 
@@ -79,10 +128,12 @@ them, `portable` included:
 cancelled or is skipped, and `ci-complete` requires it.
 
 The `fuzz` lane is short: a fixed seed and a number of runs that take a minute
-or two. The three targets that read files, `decode_still`, `decode_animated` and
-`mux_read`, start from the images under `tests/images/` and the tags in
-`fuzz/webp.dict`; random bytes do not get past the headers. The two that decode
-do it twice: from memory, then through a reader with a small buffer, with the
+or two. The four targets that read files, `decode_still`, `decode_incremental`,
+`decode_animated` and `mux_read`, start from the images under `tests/images/` and
+the tags in `fuzz/webp.dict`; random bytes do not get past the headers.
+`decode_incremental` gives the file to the decoder in pieces of random sizes and
+compares the result with decoding it at once. `decode_still` and
+`decode_animated` decode twice: from memory, then through a reader with a small buffer, with the
 other upsampling and, for two inputs in three, a memory limit and larger images.
 The animations are then also put on a background color. For a longer run:
 
@@ -127,6 +178,11 @@ Kernels of a set that the target always has, such as NEON on AArch64, are not
 checked. On `aarch64-apple-darwin`, which always has the dot product extension too,
 that leaves none.
 
+For a WebAssembly target the library is built with `simd128`. All of it then has the
+instructions, so calls need no check, and the IR does not tell which functions are
+kernels. They are the functions of the modules for SSE, and each has to have an
+instruction on vectors.
+
 ## Naming tests
 
 Miri cannot run libwebp, which is C, and is slow. The Miri lane therefore
@@ -160,10 +216,20 @@ names the file or function whose output it must match, and **Test** the tests
 that show it. A test named after libwebp runs the portable kernels and the
 vector ones the CPU has on the same input and requires libwebp's output from
 each. File names are relative to the directory in the heading. AVX-512 means
-its F, BW, DQ and VL extensions.
+its F, BW, DQ and VL extensions. A file for SSE2 or SSE4.1 is also a kernel file
+for WebAssembly's `simd128`, by way of `src/dsp/sse_on_wasm.rs`, and is checked there
+by the same tests, but for the kernels that a `wasm.rs` beside it has. Those of
+`src/dsp/dec/blocks` and `src/dsp/dec/yuv` are for x86 only, as `wasm.rs` has all.
 
 The `mod.rs` of each directory builds the table of kernels for the detected
 CPU. Its `unsafe` calls the kernels it has selected, after the length checks.
+
+### `src/dsp`
+
+| Kernel file | Instruction set | Implements | Equals | Test |
+| --- | --- | --- | --- | --- |
+| `alloc.rs` | None | Zeros straight from the allocator, or nothing if it has no memory (`zeroed`) | `vec![0; len]` | `portable_zeros_are_zero`, `portable_too_many_zeros_are_refused` |
+| `sse_on_wasm.rs` | WebAssembly `simd128` | The functions of `std::arch` for SSE2, SSSE3 and SSE4.1 that the kernels use | Those functions, but for the two described [above](#webassembly) | Those of every directory below, on WebAssembly |
 
 ### `src/dsp/anim`
 
@@ -172,11 +238,11 @@ CPU. Its `unsafe` calls the kernels it has selected, after the length checks.
 | `neon.rs` | NEON | Blending of a row (`blend_row`), `rgb_to_rgba`, `rgba_to_rgb` | `portable.rs`; for blending, `do_alpha_blending` in `src/alpha_blending.rs` | `every_pair_of_alphas_blends_as_single_pixels_do`, `a_row_is_blended_as_its_pixels`, `rounding_is_that_of_libwebp`, `alpha_is_added_and_dropped` |
 | `sse2.rs` | SSE2 | The same | As above | As above |
 | `sse41.rs` | SSE4.1 | `rgb_to_rgba`, `rgba_to_rgb` | `portable.rs` | `alpha_is_added_and_dropped` |
-| `avx2.rs` | AVX2 | What `sse2.rs` has | As for `neon.rs` | As for `neon.rs` |
-| `avx512.rs` | AVX-512 | What `sse2.rs` has | As for `neon.rs` | As for `neon.rs` |
+| `avx2.rs` | AVX2 | What `sse2.rs` has. `blend_row_premultiplied` is the portable one compiled for AVX2 | As for `neon.rs` | As for `neon.rs`, `premultiplied_pixels_blend_as_single_ones_do` |
+| `avx512.rs` | AVX-512 | What `avx2.rs` has, with the portable `blend_row_premultiplied` compiled for AVX-512 | As for `neon.rs` | As for `avx2.rs` |
 
-`tests/anim_dec.rs` compares whole composed canvases with those of libwebp's
-`WebPAnimDecoder`.
+`tests/anim_dec.rs` and `tests/output.rs` compare whole composed canvases with
+those of libwebp's `WebPAnimDecoder`.
 
 ### `src/dsp/dec`
 
@@ -186,6 +252,7 @@ CPU. Its `unsafe` calls the kernels it has selected, after the length checks.
 | `sse2.rs` | SSE2 | All transforms (`transform_one`, `transform_two`, `transform_ac3`, `transform_dc`, `transform_wht`) and loop filters, with those of all vertical edges in one; 16x16 and chroma prediction, `he8uv` included; 4x4 prediction modes 0 (`dc4`) to 2 and 4 to 7 | `portable.rs` | As above |
 | `sse41.rs` | SSE4.1 | 16x16 prediction mode 3 (`he16`) | `portable.rs` | `vector_kernels_match_the_portable_ones`, `predictors_match_libwebp`, `kernels_stay_within_the_smallest_buffers` |
 | `avx2.rs` | AVX2 | `transform_one`, `transform_two` and all loop filters, which are the kernels of `sse2.rs` compiled for AVX2 | `portable.rs` | As for `sse2.rs` |
+| `wasm.rs` | WebAssembly `simd128` | The loop filters but for the simple ones (`v_filter16` to `h_filter8i`), with those of all vertical edges in one | `portable.rs` | `vector_kernels_match_the_portable_ones`, `loop_filters_match_libwebp`, `kernels_stay_within_the_smallest_buffers`, `filters_of_all_vertical_edges_match_those_of_each` |
 | `scalar.rs` | BMI1, BMI2 and LZCNT, on a CPU with AVX2 | No code of its own: the reading of modes and coefficients in `src/lossy`, compiled again | The same code compiled for any CPU | `tests/lossy_dec.rs`, with and without `WEBP_TURBO_CPU` |
 
 The kernels for `transform_one` and `transform_two` work in 16 bits and equal
@@ -199,16 +266,18 @@ damaged stream has, to the portable kernel.
 | --- | --- | --- | --- | --- |
 | `neon.rs` | NEON | Prediction and inverse transforms of the sixteen 4x4 luma blocks of a macroblock (`luma4`); inverse transforms of sixteen luma blocks (`add_luma`) and of eight chroma blocks (`add_chroma`) | The predictors and transforms for single blocks in `../portable.rs`, for coefficients from -2048 to 2047. Others go to the kernels for single blocks | `blocks_of_4x4_match_the_portable_kernels`, `residuals_match_the_portable_transform`, `large_coefficients_are_left_to_the_single_kernels` |
 | `sse41.rs` | SSE4.1, and compiled again for AVX2 | The same | As above | As above |
+| `wasm.rs` | WebAssembly `simd128` | The same | As above | As above |
 
 ### `src/dsp/dec/yuv`
 
 | Kernel file | Instruction set | Implements | Equals | Test |
 | --- | --- | --- | --- | --- |
-| `neon.rs` | NEON | Upsampling and sampling to RGB, RGBA and BGRA | `upsample_line_pair` and `sample_row` in `portable.rs` | `rows_of_every_length_match_libwebp`, `every_colour_converts_as_in_libwebp` |
+| `neon.rs` | NEON | Upsampling and sampling to RGB, RGBA, BGR, BGRA and ARGB | `upsample_line_pair` and `sample_row` in `portable.rs` | `rows_of_every_length_match_libwebp`, `every_colour_converts_as_in_libwebp` |
 | `sse2.rs` | SSE2 | The same | As above | As above |
-| `sse41.rs` | SSE4.1 | Upsampling and sampling to RGB | As above | As above |
+| `sse41.rs` | SSE4.1 | Upsampling and sampling to RGB and BGR | As above | As above |
 | `avx2.rs` | AVX2 | What `sse2.rs` has | As above | As above |
 | `avx512.rs` | AVX-512 | What `sse2.rs` has | As above | As above |
+| `wasm.rs` | WebAssembly `simd128` | What `neon.rs` has | As above | As above |
 
 ### `src/dsp/enc`
 
@@ -220,18 +289,20 @@ damaged stream has, to the portable kernel.
 | `sse2.rs` | SSE2 | What `neon.rs` has, with `mean16x4`, `ssim_get` and `accumulate_sse` | As for `neon.rs`; `ssim_get` and `accumulate_sse` in `ssim.rs` | As for `neon.rs` |
 | `sse41.rs` | SSE4.1 | 4x4 prediction (`intra4_preds`); spectral distortion; quantisation; `trellis_quantize_block`; `quantize_modes` and `score_modes`; coefficient histogram. `bound_modes` is the portable one compiled for SSE4.1 | `portable.rs`; `trellis_quantize_block` in `trellis.rs` | `predictions_match_libwebp`, `metrics_match_libwebp`, `quantisation_matches_libwebp`, `trellis_quantisation_matches_the_reference`, `trials_of_4x4_predictions_match_libwebp`, `kernels_stay_within_the_smallest_slices` |
 | `avx2.rs` | AVX2 | What `sse2.rs` has, but for `quantize_modes` and `collect_histogram`, which are those of `sse41.rs`; the bounds of the scores of the 4x4 modes (`bound_modes`); the other kernels that gain nothing from the width, `intra4_preds` among them, are those of `sse2.rs` and `sse41.rs` compiled for AVX2 | As for `sse2.rs` | As for `sse2.rs`, `avx2_quantises_the_full_range`, `bounds_of_4x4_modes_match_a_plain_loop` |
+| `wasm.rs` | WebAssembly `simd128` | Transforms of two blocks (`itransform`, `ftransform2`); chroma prediction; `sse16x16`, `sse16x8`; `tdisto16x16`; quantisation; the trials of all 4x4 predictions (`transform_modes`, `quantize_modes`, `score_modes`, `sse_modes`); coefficient histogram | `portable.rs` | `transforms_match_libwebp`, `forward_transforms_round_like_libwebp`, `predictions_match_libwebp`, `metrics_match_libwebp`, `quantisation_matches_libwebp`, `trials_of_4x4_predictions_match_libwebp`, `kernels_stay_within_the_smallest_slices` |
 
 ### `src/dsp/lossless`
 
 | Kernel file | Instruction set | Implements | Equals | Test |
 | --- | --- | --- | --- | --- |
 | `mod.rs` | None | The loops over rows, blocks of rows and tiles of the inverse transforms, colour indexing among them, through pointers; aligned bytes as pixels (`as_pixels`), RGBA output to pixels and the calls that give each byte its colour | libwebp; for the output, `convert_bgra_to_rgba` | `row_transforms_match_libwebp`, `predictors_in_blocks_match_libwebp`, `color_indexing_matches_libwebp`, `palettes_match_two_steps_of_libwebp`, `the_portable_kernels_give_known_pixels`, `pixel_kernels_match_libwebp`, `bytes_are_pixels_if_they_are_aligned` |
-| `portable.rs` | None | Predictors 0 to 13, subtract-green and colour transform inverses, RGB and RGBA output, the RGB or RGBA colour of each byte, all through pointers | libwebp | `predictors_match_libwebp`, `pixel_kernels_match_libwebp`, `row_transforms_match_libwebp`, `palettes_match_two_steps_of_libwebp`, `the_portable_kernels_give_known_pixels` |
+| `portable.rs` | None | Predictors 0 to 13, subtract-green and colour transform inverses, RGB, BGR and RGBA output, the colour of 3 or 4 bytes of each byte, all through pointers | libwebp | `predictors_match_libwebp`, `pixel_kernels_match_libwebp`, `row_transforms_match_libwebp`, `palettes_match_two_steps_of_libwebp`, `the_portable_kernels_give_known_pixels` |
 | `neon.rs` | NEON | What `portable.rs` has, with colours looked up only among up to 128, and predictors 6, 7 and 11 to 13 for blocks of 4, 8 and 16 rows. The sum of absolute differences in predictor 11 is one instruction in assembly, without memory | `portable.rs`; the blocks, the same predictors row by row | `predictors_match_libwebp`, `pixel_kernels_match_libwebp`, `row_transforms_match_libwebp`, `predictors_in_blocks_match_libwebp`, `colours_are_looked_up_as_by_the_portable_kernel` |
 | `sse2.rs` | SSE2 | What `portable.rs` has, but for looking up colours. Predictors 5 to 7 and 10 to 13 are used at every x86 level. Predictors 6, 7 and 11 to 13 for blocks of 4 and 8 rows | `portable.rs`; the blocks, the same predictors row by row | As above, `predictors_12_and_13_work_on_bytes`, `averages_work_on_inverted_bytes` |
-| `sse41.rs` | SSE4.1 | Colour transform inverse, RGB output, the RGB or RGBA colour of each byte among up to 64 | `portable.rs` | `pixel_kernels_match_libwebp`, `row_transforms_match_libwebp`, `colours_are_looked_up_as_by_the_portable_kernel` |
+| `sse41.rs` | SSE4.1 | Colour transform inverse, RGB and BGR output, the RGB or RGBA colour of each byte among up to 64 | `portable.rs` | `pixel_kernels_match_libwebp`, `row_transforms_match_libwebp`, `colours_are_looked_up_as_by_the_portable_kernel` |
 | `avx2.rs` | AVX2 | Predictors 0 to 4, 8 and 9, subtract-green and colour transform inverses, RGBA output; the RGB or RGBA colour of each byte among up to 64 and predictors 6, 7 and 11 to 13 for blocks of 8 and 16 rows, both used with AVX-512 too | `portable.rs`; the blocks, the same predictors row by row | `predictors_match_libwebp`, `pixel_kernels_match_libwebp`, `row_transforms_match_libwebp`, `predictors_in_blocks_match_libwebp`, `colours_are_looked_up_as_by_the_portable_kernel` |
 | `avx512.rs` | AVX-512 | Predictors 0 to 4, 8 and 9, subtract-green and colour transform inverses, RGB and RGBA output | `portable.rs` | As above |
+| `wasm.rs` | WebAssembly `simd128` | Predictors 6, 7 and 11 to 13 for blocks of 4, 8 and 16 rows, colour transform inverse, RGB, BGR and RGBA output | `portable.rs`; the blocks, the same predictors row by row | `pixel_kernels_match_libwebp`, `row_transforms_match_libwebp`, `predictors_in_blocks_match_libwebp` |
 
 ### `src/dsp/lossless_enc`
 
@@ -304,3 +375,4 @@ sums up blocks of pixels weighted by alpha.
 | `sse41.rs`, `rows_sse41.rs`, `alpha_x86.rs` | SSE4.1 | The same | `portable.rs` | As above |
 | `avx2.rs`, `rows_avx2.rs` | AVX2 | The same without `accumulate_rgba`, which is that of SSE4.1 | `portable.rs` | As above |
 | `avx512.rs`, `rows_avx512.rs` | AVX-512 | The same without `accumulate_rgba`, which is that of SSE4.1 | `portable.rs` | As above |
+| `wasm.rs` | WebAssembly `simd128` | `convert_rows` | `portable.rs` | `pairs_of_rows_match_single_kernels` |

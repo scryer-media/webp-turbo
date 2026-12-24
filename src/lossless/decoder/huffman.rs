@@ -19,8 +19,8 @@
 
 use super::bit_reader::{BitReader, Lookahead};
 use super::color_cache::MAX_CACHE_BITS;
-use crate::decoder::DecodingError;
-use crate::decoder::memory::Budget;
+use crate::decode::memory::Budget;
+use crate::error::{DecodeError, LosslessError};
 
 /// Longest code the format allows.
 pub(super) const MAX_ALLOWED_CODE_LENGTH: usize = 15;
@@ -98,7 +98,7 @@ struct SortedCode {
 
 impl CodeReader {
     /// For alphabets of up to `max_symbols`.
-    pub(super) fn new(max_symbols: usize, memory: &mut Budget) -> Result<Self, DecodingError> {
+    pub(super) fn new(max_symbols: usize, memory: &mut Budget) -> Result<Self, DecodeError> {
         Ok(Self {
             lengths: memory.zeros(max_symbols)?,
             symbols: memory.zeros(max_symbols)?,
@@ -275,13 +275,13 @@ impl HuffmanTables {
     }
 
     /// Makes room for the smallest tables of a group, which are to be read next.
-    pub(super) fn reserve_group(&mut self, memory: &mut Budget) -> Result<(), DecodingError> {
+    pub(super) fn reserve_group(&mut self, memory: &mut Budget) -> Result<(), DecodeError> {
         self.reserve(MIN_GROUP_SIZE, memory)
     }
 
     /// Makes room for `additional` entries, and for more to come: up to twice as
     /// many while that is no more than it takes, and then some at a time.
-    fn reserve(&mut self, additional: usize, memory: &mut Budget) -> Result<(), DecodingError> {
+    fn reserve(&mut self, additional: usize, memory: &mut Budget) -> Result<(), DecodeError> {
         let capacity = self.entries.capacity();
         let room = if capacity < self.min_len {
             self.min_len.min(capacity.saturating_mul(2))
@@ -349,12 +349,12 @@ impl HuffmanTables {
         &mut self,
         code: &CodeReader,
         memory: &mut Budget,
-    ) -> Result<u32, DecodingError> {
+    ) -> Result<u32, DecodeError> {
         const ROOT_SIZE: usize = 1 << HUFFMAN_TABLE_BITS;
         const ROOT_BITS: usize = HUFFMAN_TABLE_BITS as usize;
 
         let start = self.entries.len();
-        let index = u32::try_from(start).map_err(|_| DecodingError::HuffmanError)?;
+        let index = u32::try_from(start).map_err(|_| LosslessError::HuffmanCode)?;
         self.reserve(ROOT_SIZE, memory)?;
         self.entries
             .resize(start + ROOT_SIZE, HuffmanCode::default());
@@ -735,7 +735,7 @@ impl HTreeGroup {
         &mut self,
         tables: &HuffmanTables,
         memory: &mut Budget,
-    ) -> Result<(), DecodingError> {
+    ) -> Result<(), DecodeError> {
         if !self.is_trivial_code && !self.use_packed_table {
             let [green, red, blue, alpha, _] = self.htrees;
             let opaque = tables.get(alpha as usize).bits() == 0;
@@ -770,7 +770,7 @@ impl HTreeGroup {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
 mod tests {
     use libwebp_oracle::lossless_dec as oracle;
 

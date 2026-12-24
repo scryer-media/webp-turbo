@@ -23,10 +23,7 @@
 //! and make the AVX2 kernel a jump to that. So are the larger functions the kernels
 //! are made of; the small ones cost less than a call and are always inlined.
 
-#[cfg(target_arch = "x86")]
-use std::arch::x86::*;
-#[cfg(target_arch = "x86_64")]
-use std::arch::x86_64::*;
+use crate::dsp::sse::*;
 
 use super::portable::{transform_ac3_mul1, transform_ac3_mul2};
 use super::{BPS, DecDsp};
@@ -89,7 +86,7 @@ const SIGN_BIT: i8 = -0x80;
 ///
 /// Four bytes are readable at `p`.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 unsafe fn load_4(p: *const u8) -> __m128i {
     // SAFETY: the caller guarantees four readable bytes; the read is
     // unaligned.
@@ -102,7 +99,7 @@ unsafe fn load_4(p: *const u8) -> __m128i {
 ///
 /// Four bytes are writable at `p`.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 unsafe fn store_4(p: *mut u8, v: __m128i) {
     // SAFETY: the caller guarantees four writable bytes; the write is
     // unaligned.
@@ -114,7 +111,7 @@ unsafe fn store_4(p: *mut u8, v: __m128i) {
 
 /// Transposes two 4x4 matrices of 16-bit values, side by side.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn transpose_2_4x4_16b(rows: [__m128i; 4]) -> [__m128i; 4] {
     let [in0, in1, in2, in3] = rows;
     // a00 a01 a02 a03   b00 b01 b02 b03
@@ -151,7 +148,7 @@ fn transpose_2_4x4_16b(rows: [__m128i; 4]) -> [__m128i; 4] {
 ///   variable and the multiplication of that variable by the associated
 ///   constant: (x * K) >> 16 = ((x * k) >> 16) + x
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn transform_pass(rows: [__m128i; 4]) -> [__m128i; 4] {
     let [in0, in1, in2, in3] = rows;
     let k1 = _mm_set1_epi16(20091);
@@ -197,7 +194,7 @@ unsafe fn transform(coeffs: [__m128i; 4]) -> [__m128i; 4] {
 
 /// Adds a row of the transform to pixels.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn add_row(pixels: __m128i, row: __m128i) -> __m128i {
     let sum = _mm_add_epi16(_mm_unpacklo_epi8(pixels, _mm_setzero_si128()), row);
     _mm_packus_epi16(sum, sum)
@@ -252,7 +249,7 @@ pub(super) unsafe fn transform_two(coeffs: &[i16; 32], dst: &mut [u8], off: usiz
 ///
 /// Four bytes are readable in each of four rows, `BPS` apart, from `dst`.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 unsafe fn load_block(dst: *const u8) -> __m128i {
     // SAFETY: the caller guarantees rows 0 to 3.
     unsafe {
@@ -264,7 +261,7 @@ unsafe fn load_block(dst: *const u8) -> __m128i {
 
 /// The transform when only coefficients 0, 1 and 4 are non-zero. Equal to the
 /// portable one for every coefficient.
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 unsafe fn transform_ac3(coeffs: &[i16; 16], dst: &mut [u8], off: usize) {
     let a = i32::from(coeffs[0]) + 4;
     let c4 = transform_ac3_mul2(i32::from(coeffs[4]));
@@ -287,7 +284,7 @@ unsafe fn transform_ac3(coeffs: &[i16; 16], dst: &mut [u8], off: usize) {
 }
 
 /// The transform when only the first coefficient is non-zero.
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 unsafe fn transform_dc(coeffs: &[i16; 16], dst: &mut [u8], off: usize) {
     // Within 4096, so that it has an opposite.
     let dc = _mm_set1_epi16(((i32::from(coeffs[0]) + 4) >> 3) as i16);
@@ -307,7 +304,7 @@ unsafe fn transform_dc(coeffs: &[i16; 16], dst: &mut [u8], off: usize) {
 /// Spreads the second-order luma block over the first coefficient of the
 /// sixteen luma blocks. With sums of 32 bits, of which the low half is kept, as
 /// in the portable version.
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 unsafe fn transform_wht(coeffs: &[i16; 16], out: &mut [i16; 256]) {
     // One pass over four columns, without the last sums' order.
     let pass = |[v0, v1, v2, v3]: [__m128i; 4]| {
@@ -355,14 +352,14 @@ unsafe fn transform_wht(coeffs: &[i16; 16], out: &mut [i16; 256]) {
 
 /// abs(p - q) = subs(p - q) OR subs(q - p)
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn abs_diff(p: __m128i, q: __m128i) -> __m128i {
     _mm_or_si128(_mm_subs_epu8(q, p), _mm_subs_epu8(p, q))
 }
 
 /// Shifts each signed byte right by 3 bits.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn signed_shift_8b(x: __m128i) -> __m128i {
     let zero = _mm_setzero_si128();
     let lo = _mm_srai_epi16::<{ 3 + 8 }>(_mm_unpacklo_epi8(zero, x));
@@ -372,7 +369,7 @@ fn signed_shift_8b(x: __m128i) -> __m128i {
 
 /// Unsigned to signed bytes, or back.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn flip_sign(v: __m128i) -> __m128i {
     _mm_xor_si128(v, _mm_set1_epi8(SIGN_BIT))
 }
@@ -380,7 +377,7 @@ fn flip_sign(v: __m128i) -> __m128i {
 /// Set where neither `abs(p1 - p0)` nor `abs(q1 - q0)` is above `hev_thresh`.
 /// The pixels are unsigned.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn get_not_hev(p1: __m128i, p0: __m128i, q0: __m128i, q1: __m128i, hev_thresh: i32) -> __m128i {
     let t_max = _mm_max_epu8(abs_diff(p1, p0), abs_diff(q1, q0));
     let t_max_h = _mm_subs_epu8(t_max, _mm_set1_epi8(hev_thresh as i8));
@@ -389,7 +386,7 @@ fn get_not_hev(p1: __m128i, p0: __m128i, q0: __m128i, q1: __m128i, hev_thresh: i
 
 /// `p1 - q1 + 3 * (q0 - p0)`, on signed pixels.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn get_base_delta(p1: __m128i, p0: __m128i, q0: __m128i, q1: __m128i) -> __m128i {
     // beware of addition order, for saturation!
     let p1_q1 = _mm_subs_epi8(p1, q1); // p1 - q1
@@ -401,7 +398,7 @@ fn get_base_delta(p1: __m128i, p0: __m128i, q0: __m128i, q1: __m128i) -> __m128i
 
 /// The new p0 and q0, on signed pixels.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn do_simple_filter(p0: __m128i, q0: __m128i, fl: __m128i) -> (__m128i, __m128i) {
     let v3 = signed_shift_8b(_mm_adds_epi8(fl, _mm_set1_epi8(3)));
     let v4 = signed_shift_8b(_mm_adds_epi8(fl, _mm_set1_epi8(4)));
@@ -412,7 +409,7 @@ fn do_simple_filter(p0: __m128i, q0: __m128i, fl: __m128i) -> (__m128i, __m128i)
 /// q = q - delta and p = p + delta; where delta = [(a_hi >> 7), (a_lo >> 7)].
 /// The pixels are signed on input and unsigned on output.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn update_2_pixels(p: __m128i, q: __m128i, a0_lo: __m128i, a0_hi: __m128i) -> (__m128i, __m128i) {
     let a1_lo = _mm_srai_epi16::<7>(a0_lo);
     let a1_hi = _mm_srai_epi16::<7>(a0_hi);
@@ -607,7 +604,7 @@ unsafe fn load_16x4(r0: *const u8, r8: *const u8, stride: isize) -> [__m128i; 4]
 ///
 /// Four bytes are writable in each of the four rows from `dst`.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 unsafe fn store_4x4(x: __m128i, dst: *mut u8, stride: isize) {
     // SAFETY: the caller guarantees rows 0 to 3.
     unsafe {
@@ -665,7 +662,7 @@ unsafe fn store_16x4(columns: [__m128i; 4], r0: *mut u8, r8: *mut u8, stride: is
 ///
 /// Sixteen bytes are readable in each of the four rows from `p`.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 unsafe fn load_rows(p: *const u8, stride: isize) -> [__m128i; 4] {
     // SAFETY: the caller guarantees rows 0 to 3.
     unsafe {
@@ -697,7 +694,7 @@ unsafe fn store_rows<const N: usize>(rows: [__m128i; N], p: *mut u8, stride: isi
 ///
 /// Eight bytes are readable in each of the four rows from `u` and from `v`.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 unsafe fn load_uv_rows(u: *const u8, v: *const u8, stride: isize) -> [__m128i; 4] {
     let mut rows = [_mm_setzero_si128(); 4];
     for (y, row) in rows.iter_mut().enumerate() {
@@ -808,7 +805,7 @@ pub(super) unsafe fn simple_h_filter16i(buf: &mut [u8], off: usize, stride: usiz
 
 /// The largest difference between neighbours among four pixels.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn max_diff(p3: __m128i, p2: __m128i, p1: __m128i, p0: __m128i) -> __m128i {
     let m = _mm_max_epu8(abs_diff(p1, p0), abs_diff(p3, p2));
     _mm_max_epu8(m, abs_diff(p2, p1))
@@ -1221,7 +1218,7 @@ pub(super) unsafe fn h_filter8i(
 /// `(a + 2 * b + c + 2) >> 2`, as `(AC + b + 1) >> 1` where
 /// `AC = (a + c) >> 1 = [(a + c + 1) >> 1] - [(a^c) & 1]`.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn avg3(a: __m128i, b: __m128i, c: __m128i) -> __m128i {
     let lsb = _mm_and_si128(_mm_xor_si128(a, c), _mm_set1_epi8(1));
     let ac = _mm_subs_epu8(_mm_avg_epu8(a, c), lsb);
@@ -1229,7 +1226,7 @@ fn avg3(a: __m128i, b: __m128i, c: __m128i) -> __m128i {
 }
 
 /// Vertical.
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 unsafe fn dc4(buf: &mut [u8], off: usize) {
     // SAFETY: `PredictFn` promises the row above, the column to the left and
     // four rows of four bytes.
@@ -1243,7 +1240,7 @@ unsafe fn dc4(buf: &mut [u8], off: usize) {
     }
 }
 
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 unsafe fn ve4(buf: &mut [u8], off: usize) {
     // SAFETY: `PredictFn` promises the row above and the byte before it, and
     // four bytes in each row.
@@ -1260,7 +1257,7 @@ unsafe fn ve4(buf: &mut [u8], off: usize) {
 }
 
 /// Down-Left.
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 unsafe fn ld4(buf: &mut [u8], off: usize) {
     // SAFETY: the row above holds more than the eight bytes read from it, and
     // `PredictFn` promises four bytes in each row.
@@ -1280,7 +1277,7 @@ unsafe fn ld4(buf: &mut [u8], off: usize) {
 }
 
 /// Vertical-Right.
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 unsafe fn vr4(buf: &mut [u8], off: usize) {
     // SAFETY: `PredictFn` promises the row above and the byte before it, the
     // byte before each row, and four bytes in each row.
@@ -1307,7 +1304,7 @@ unsafe fn vr4(buf: &mut [u8], off: usize) {
 }
 
 /// Vertical-Left.
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 unsafe fn vl4(buf: &mut [u8], off: usize) {
     // SAFETY: the row above holds more than the eight bytes read from it, and
     // `PredictFn` promises four bytes in each row.
@@ -1341,7 +1338,7 @@ unsafe fn vl4(buf: &mut [u8], off: usize) {
 }
 
 /// Down-right.
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 unsafe fn rd4(buf: &mut [u8], off: usize) {
     // SAFETY: `PredictFn` promises the row above and the byte before it, the
     // byte before each row, and four bytes in each row.
@@ -1373,7 +1370,7 @@ unsafe fn rd4(buf: &mut [u8], off: usize) {
 /// The byte before the row above `dst` and the one before row `y` are
 /// readable.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 unsafe fn true_motion_base(dst: *const u8, y: usize) -> __m128i {
     // SAFETY: the caller guarantees both bytes.
     let (left, top_left) = unsafe { (dst.add(y * BPS).sub(1).read(), dst.sub(BPS + 1).read()) };
@@ -1381,7 +1378,7 @@ unsafe fn true_motion_base(dst: *const u8, y: usize) -> __m128i {
 }
 
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 unsafe fn tm4(buf: &mut [u8], off: usize) {
     let zero = _mm_setzero_si128();
     // SAFETY: `PredictFn` promises the row above and the byte before it, the
@@ -1397,7 +1394,7 @@ unsafe fn tm4(buf: &mut [u8], off: usize) {
 }
 
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 unsafe fn tm8uv(buf: &mut [u8], off: usize) {
     let zero = _mm_setzero_si128();
     // SAFETY: as in `tm4`, for eight rows of eight bytes.
@@ -1411,7 +1408,7 @@ unsafe fn tm8uv(buf: &mut [u8], off: usize) {
     }
 }
 
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 unsafe fn tm16(buf: &mut [u8], off: usize) {
     let zero = _mm_setzero_si128();
     // SAFETY: as in `tm4`, for sixteen rows of sixteen bytes.
@@ -1439,7 +1436,7 @@ unsafe fn tm16(buf: &mut [u8], off: usize) {
 /// Sixteen bytes are writable in each of sixteen rows, `BPS` apart, from
 /// `dst`.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 unsafe fn put16(values: __m128i, dst: *mut u8) {
     for y in 0..16 {
         // SAFETY: the caller guarantees rows 0 to 15.
@@ -1453,7 +1450,7 @@ unsafe fn put16(values: __m128i, dst: *mut u8) {
 ///
 /// Eight bytes are writable in each of eight rows, `BPS` apart, from `dst`.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 unsafe fn put8x8uv(values: __m128i, dst: *mut u8) {
     for y in 0..8 {
         // SAFETY: the caller guarantees rows 0 to 7.
@@ -1467,7 +1464,7 @@ unsafe fn put8x8uv(values: __m128i, dst: *mut u8) {
 ///
 /// The byte before each of those rows of `dst` is readable.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 unsafe fn sum_left(dst: *const u8, rows: usize) -> i32 {
     let mut sum = 0;
     for y in 0..rows {
@@ -1483,7 +1480,7 @@ unsafe fn sum_left(dst: *const u8, rows: usize) -> i32 {
 ///
 /// The sixteen bytes `BPS` before `dst` are readable.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 unsafe fn sum_top16(dst: *const u8) -> i32 {
     // SAFETY: the caller guarantees the sixteen bytes.
     let top = unsafe { _mm_loadu_si128(dst.sub(BPS).cast()) };
@@ -1498,14 +1495,14 @@ unsafe fn sum_top16(dst: *const u8) -> i32 {
 ///
 /// The eight bytes `BPS` before `dst` are readable.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 unsafe fn sum_top8(dst: *const u8) -> i32 {
     // SAFETY: the caller guarantees the eight bytes.
     let top = unsafe { _mm_loadl_epi64(dst.sub(BPS).cast()) };
     _mm_cvtsi128_si32(_mm_sad_epu8(top, _mm_setzero_si128()))
 }
 
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 unsafe fn ve16(buf: &mut [u8], off: usize) {
     // SAFETY: `PredictFn` promises the row above and sixteen rows of sixteen
     // bytes.
@@ -1515,7 +1512,7 @@ unsafe fn ve16(buf: &mut [u8], off: usize) {
     }
 }
 
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 unsafe fn he16(buf: &mut [u8], off: usize) {
     for y in 0..16 {
         // SAFETY: `PredictFn` promises the byte before each of the sixteen
@@ -1528,7 +1525,7 @@ unsafe fn he16(buf: &mut [u8], off: usize) {
     }
 }
 
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 unsafe fn dc16(buf: &mut [u8], off: usize) {
     // SAFETY: `PredictFn` promises the row above, the column to the left and
     // sixteen rows of sixteen bytes.
@@ -1540,7 +1537,7 @@ unsafe fn dc16(buf: &mut [u8], off: usize) {
 }
 
 /// DC with top samples unavailable.
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 unsafe fn dc16_no_top(buf: &mut [u8], off: usize) {
     // SAFETY: as in `dc16`.
     unsafe {
@@ -1551,7 +1548,7 @@ unsafe fn dc16_no_top(buf: &mut [u8], off: usize) {
 }
 
 /// DC with left samples unavailable.
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 unsafe fn dc16_no_left(buf: &mut [u8], off: usize) {
     // SAFETY: as in `dc16`.
     unsafe {
@@ -1562,7 +1559,7 @@ unsafe fn dc16_no_left(buf: &mut [u8], off: usize) {
 }
 
 /// DC with no top and left samples.
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 unsafe fn dc16_no_top_left(buf: &mut [u8], off: usize) {
     // SAFETY: as in `dc16`.
     unsafe { put16(_mm_set1_epi8(SIGN_BIT), buf.as_mut_ptr().add(off)) }
@@ -1571,7 +1568,7 @@ unsafe fn dc16_no_top_left(buf: &mut [u8], off: usize) {
 //------------------------------------------------------------------------------
 // Chroma
 
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 unsafe fn ve8uv(buf: &mut [u8], off: usize) {
     // SAFETY: `PredictFn` promises the row above and eight rows of eight bytes.
     unsafe {
@@ -1580,7 +1577,7 @@ unsafe fn ve8uv(buf: &mut [u8], off: usize) {
     }
 }
 
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 unsafe fn he8uv(buf: &mut [u8], off: usize) {
     for y in 0..8 {
         // SAFETY: `PredictFn` promises eight rows of eight bytes and the byte
@@ -1593,7 +1590,7 @@ unsafe fn he8uv(buf: &mut [u8], off: usize) {
     }
 }
 
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 unsafe fn dc8uv(buf: &mut [u8], off: usize) {
     // SAFETY: `PredictFn` promises the row above, the column to the left and
     // eight rows of eight bytes.
@@ -1605,7 +1602,7 @@ unsafe fn dc8uv(buf: &mut [u8], off: usize) {
 }
 
 /// DC with no left samples.
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 unsafe fn dc8uv_no_left(buf: &mut [u8], off: usize) {
     // SAFETY: as in `dc8uv`.
     unsafe {
@@ -1616,7 +1613,7 @@ unsafe fn dc8uv_no_left(buf: &mut [u8], off: usize) {
 }
 
 /// DC with no top samples.
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 unsafe fn dc8uv_no_top(buf: &mut [u8], off: usize) {
     // SAFETY: as in `dc8uv`.
     unsafe {
@@ -1627,7 +1624,7 @@ unsafe fn dc8uv_no_top(buf: &mut [u8], off: usize) {
 }
 
 /// DC with nothing.
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 unsafe fn dc8uv_no_top_left(buf: &mut [u8], off: usize) {
     // SAFETY: as in `dc8uv`.
     unsafe { put8x8uv(_mm_set1_epi8(SIGN_BIT), buf.as_mut_ptr().add(off)) }

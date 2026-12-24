@@ -32,17 +32,31 @@ mod portable;
 #[cfg(any(
     target_arch = "x86",
     target_arch = "x86_64",
-    all(target_arch = "aarch64", target_endian = "little")
+    all(target_arch = "aarch64", target_endian = "little"),
+    all(target_arch = "wasm32", target_feature = "simd128")
 ))]
 mod run_counter;
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(any(
+    target_arch = "x86",
+    target_arch = "x86_64",
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
 mod sse2;
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(any(
+    target_arch = "x86",
+    target_arch = "x86_64",
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
 mod sse2_more;
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(any(
+    target_arch = "x86",
+    target_arch = "x86_64",
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
 mod sse41;
 mod tables;
 #[cfg(test)]
+#[cfg_attr(target_family = "wasm", allow(dead_code, unused_imports))]
 mod tests;
 
 pub(crate) use portable::{bits_entropy_unrefined, predict};
@@ -204,6 +218,16 @@ impl LosslessEncDsp {
                 neon_more::init(&mut dsp);
             }
         }
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        if features.simd128 {
+            // SAFETY: the kernels are compiled for `simd128` here, which the
+            // engine had to have to accept the module.
+            unsafe {
+                sse2::init(&mut dsp);
+                sse2_more::init(&mut dsp);
+                sse41::init(&mut dsp);
+            }
+        }
         let _ = features;
         dsp
     }
@@ -261,6 +285,12 @@ pub(crate) use avx2_more::{closest_tag, combined_streaks, find_last_tag};
 ))]
 pub(crate) use sse2_more::{prefetch, same_tags};
 
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+pub(crate) use {
+    portable::prefetch,
+    sse2_more::{closest_tag, combined_streaks, find_last_tag, same_tags},
+};
+
 /// The compiler makes good vector code of the portable kernels for the others.
 #[cfg(not(any(
     all(
@@ -271,7 +301,8 @@ pub(crate) use sse2_more::{prefetch, same_tags};
     all(
         any(target_arch = "x86", target_arch = "x86_64"),
         target_feature = "sse2"
-    )
+    ),
+    all(target_arch = "wasm32", target_feature = "simd128")
 )))]
 pub(crate) use portable::{closest_tag, combined_streaks, find_last_tag, prefetch, same_tags};
 
@@ -342,6 +373,9 @@ use neon_more::vector_mismatch as rest_mismatch;
 ))]
 use avx2::vector_mismatch as rest_mismatch;
 
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+use sse2::vector_mismatch as rest_mismatch;
+
 /// The same with some more pixels compared before the kernel is looked up.
 #[cfg(all(
     any(target_arch = "x86", target_arch = "x86_64"),
@@ -364,7 +398,8 @@ fn rest_mismatch(array1: &[u32], array2: &[u32]) -> usize {
     all(
         any(target_arch = "x86", target_arch = "x86_64"),
         target_feature = "sse2"
-    )
+    ),
+    all(target_arch = "wasm32", target_feature = "simd128")
 )))]
 fn rest_mismatch(array1: &[u32], array2: &[u32]) -> usize {
     (dsp().vector_mismatch)(array1, array2)
@@ -419,7 +454,8 @@ pub(crate) const HAS_FAST_STREAKS: bool = cfg!(any(
     all(
         any(target_arch = "x86", target_arch = "x86_64"),
         target_feature = "sse2"
-    )
+    ),
+    all(target_arch = "wasm32", target_feature = "simd128")
 ));
 
 /// `v * log2(v)` in fixed point, less up to `v / 2^14`.

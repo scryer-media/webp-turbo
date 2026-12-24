@@ -7,18 +7,33 @@
 //
 // Changes from the original: translated to Rust; the clipping table is
 // computed instead of looked up; pointers became slices; the quantisation of
-// two blocks counts their levels; the bounds of the scores of the 4x4 modes
-// (`bound_modes`) come from src/enc/vp8/quant.rs.
+// two blocks counts their levels; coefficients are quantised in the order of the
+// block, without a threshold and without branches; the bounds of the scores of the
+// 4x4 modes (`bound_modes`) come from src/enc/vp8/quant.rs.
 
 //! The portable kernels of the lossy encoder.
 
-use std::hint::select_unpredictable;
+use std::{array, hint::select_unpredictable};
 
 use super::*;
+
+pub(super) mod lanes;
 
 #[inline(always)]
 fn clip_8b(v: i32) -> u8 {
     v.clamp(0, 255) as u8
+}
+
+/// Counts the coefficients of the transformed difference of two blocks in their bins.
+#[inline(always)]
+fn count_bins(reference: &[u8], pred: &[u8], distribution: &mut [i32; MAX_COEFF_THRESH + 1]) {
+    let mut out = [0i16; 16];
+    ftransform(reference, pred, &mut out);
+    // Convert coefficients to bin.
+    for &c in &out {
+        let v = (i32::from(c).abs() >> 3) as usize;
+        distribution[v.min(MAX_COEFF_THRESH)] += 1;
+    }
 }
 
 /// Histogram of the transformed difference of two sets of blocks.
@@ -30,15 +45,17 @@ pub(super) fn collect_histogram(
 ) -> Vp8Histogram {
     let mut distribution = [0i32; MAX_COEFF_THRESH + 1];
     for &scan in &DSP_SCAN[start_block..end_block] {
-        let mut out = [0i16; 16];
-        ftransform(&reference[scan..], &pred[scan..], &mut out);
-        // Convert coefficients to bin.
-        for &c in &out {
-            let v = (i32::from(c).abs() >> 3) as usize;
-            distribution[v.min(MAX_COEFF_THRESH)] += 1;
-        }
+        count_bins(&reference[scan..], &pred[scan..], &mut distribution);
     }
     set_histogram_data(&distribution)
+}
+
+/// The bytes from the first sample to the last of a block of `width` by `height`.
+///
+/// The kernels cut their slices to this length, which is a constant to the compiler.
+/// It then has no positions to check in the loops over the block.
+const fn block_len(width: usize, height: usize) -> usize {
+    (height - 1) * BPS + width
 }
 
 //------------------------------------------------------------------------------
@@ -95,6 +112,8 @@ pub(super) fn itransform(reference: &[u8], input: &[i16], dst: &mut [u8], do_two
 }
 
 pub(super) fn ftransform(src: &[u8], reference: &[u8], out: &mut [i16]) {
+    let src = &src[..block_len(4, 4)];
+    let reference = &reference[..block_len(4, 4)];
     let mut tmp = [0i32; 16];
     for i in 0..4 {
         let s = &src[i * BPS..][..4];
@@ -161,6 +180,7 @@ pub(super) fn ftransform_wht(input: &[i16; 256], out: &mut [i16; 16]) {
 
 #[inline(always)]
 fn fill(dst: &mut [u8], value: u8, size: usize) {
+    let dst = &mut dst[..block_len(size, size)];
     for j in 0..size {
         dst[j * BPS..][..size].fill(value);
     }
@@ -170,8 +190,10 @@ fn fill(dst: &mut [u8], value: u8, size: usize) {
 fn vertical_pred(dst: &mut [u8], top: Option<&[u8]>, size: usize) {
     match top {
         Some(top) => {
+            let top = &top[..size];
+            let dst = &mut dst[..block_len(size, size)];
             for j in 0..size {
-                dst[j * BPS..][..size].copy_from_slice(&top[..size]);
+                dst[j * BPS..][..size].copy_from_slice(top);
             }
         }
         None => fill(dst, 127, size),
@@ -182,6 +204,8 @@ fn vertical_pred(dst: &mut [u8], top: Option<&[u8]>, size: usize) {
 fn horizontal_pred(dst: &mut [u8], left: Option<&[u8]>, size: usize) {
     match left {
         Some(left) => {
+            let left = &left[..1 + size];
+            let dst = &mut dst[..block_len(size, size)];
             for j in 0..size {
                 dst[j * BPS..][..size].fill(left[1 + j]);
             }
@@ -195,6 +219,8 @@ fn true_motion(dst: &mut [u8], left: Option<&[u8]>, top: Option<&[u8]>, size: us
     match (left, top) {
         (Some(left), Some(top)) => {
             let top = &top[..size];
+            let left = &left[..1 + size];
+            let dst = &mut dst[..block_len(size, size)];
             for y in 0..size {
                 let base = i32::from(left[1 + y]) - i32::from(left[0]);
                 for (d, &t) in dst[y * BPS..][..size].iter_mut().zip(top) {
@@ -256,6 +282,8 @@ pub(super) fn intra16_preds(dst: &mut [u8], left: Option<&[u8]>, top: Option<&[u
 // samples are `edge[0..4]` from the bottom up, the top-left one `edge[4]`, the
 // top ones `edge[5..9]` and the top-right ones `edge[9..13]`.
 
+const EDGE_LEN: usize = 13;
+
 #[inline(always)]
 pub(super) fn avg3(a: i32, b: i32, c: i32) -> u8 {
     ((a + 2 * b + c + 2) >> 2) as u8
@@ -275,6 +303,8 @@ fn put(dst: &mut [u8], at: &[(usize, usize)], value: u8) {
 
 // vertical
 fn ve4(dst: &mut [u8], edge: &[u8]) {
+    let dst = &mut dst[..block_len(4, 4)];
+    let edge = &edge[..EDGE_LEN];
     let mut vals = [0u8; 4];
     for (i, v) in vals.iter_mut().enumerate() {
         *v = avg3(
@@ -290,6 +320,8 @@ fn ve4(dst: &mut [u8], edge: &[u8]) {
 
 // horizontal
 pub(super) fn he4(dst: &mut [u8], edge: &[u8]) {
+    let dst = &mut dst[..block_len(4, 4)];
+    let edge = &edge[..EDGE_LEN];
     let [l, k, j, i, x] = [0, 1, 2, 3, 4].map(|at| i32::from(edge[at]));
     dst[0..][..4].fill(avg3(x, i, j));
     dst[BPS..][..4].fill(avg3(i, j, k));
@@ -298,6 +330,8 @@ pub(super) fn he4(dst: &mut [u8], edge: &[u8]) {
 }
 
 pub(super) fn dc4(dst: &mut [u8], edge: &[u8]) {
+    let dst = &mut dst[..block_len(4, 4)];
+    let edge = &edge[..EDGE_LEN];
     let mut dc = 4u32;
     for i in 0..4 {
         dc += u32::from(edge[5 + i]) + u32::from(edge[i]);
@@ -306,6 +340,8 @@ pub(super) fn dc4(dst: &mut [u8], edge: &[u8]) {
 }
 
 fn tm4(dst: &mut [u8], edge: &[u8]) {
+    let dst = &mut dst[..block_len(4, 4)];
+    let edge = &edge[..EDGE_LEN];
     for y in 0..4 {
         let base = i32::from(edge[3 - y]) - i32::from(edge[4]);
         for x in 0..4 {
@@ -315,6 +351,8 @@ fn tm4(dst: &mut [u8], edge: &[u8]) {
 }
 
 fn rd4(dst: &mut [u8], edge: &[u8]) {
+    let dst = &mut dst[..block_len(4, 4)];
+    let edge = &edge[..EDGE_LEN];
     let x = i32::from(edge[4]);
     let i = i32::from(edge[3]);
     let j = i32::from(edge[2]);
@@ -334,6 +372,8 @@ fn rd4(dst: &mut [u8], edge: &[u8]) {
 }
 
 fn ld4(dst: &mut [u8], edge: &[u8]) {
+    let dst = &mut dst[..block_len(4, 4)];
+    let edge = &edge[..EDGE_LEN];
     let a = i32::from(edge[5]);
     let b = i32::from(edge[6]);
     let c = i32::from(edge[7]);
@@ -352,6 +392,8 @@ fn ld4(dst: &mut [u8], edge: &[u8]) {
 }
 
 fn vr4(dst: &mut [u8], edge: &[u8]) {
+    let dst = &mut dst[..block_len(4, 4)];
+    let edge = &edge[..EDGE_LEN];
     let x = i32::from(edge[4]);
     let i = i32::from(edge[3]);
     let j = i32::from(edge[2]);
@@ -373,6 +415,8 @@ fn vr4(dst: &mut [u8], edge: &[u8]) {
 }
 
 fn vl4(dst: &mut [u8], edge: &[u8]) {
+    let dst = &mut dst[..block_len(4, 4)];
+    let edge = &edge[..EDGE_LEN];
     let a = i32::from(edge[5]);
     let b = i32::from(edge[6]);
     let c = i32::from(edge[7]);
@@ -394,6 +438,8 @@ fn vl4(dst: &mut [u8], edge: &[u8]) {
 }
 
 pub(super) fn hu4(dst: &mut [u8], edge: &[u8]) {
+    let dst = &mut dst[..block_len(4, 4)];
+    let edge = &edge[..EDGE_LEN];
     let i = i32::from(edge[3]);
     let j = i32::from(edge[2]);
     let k = i32::from(edge[1]);
@@ -412,6 +458,8 @@ pub(super) fn hu4(dst: &mut [u8], edge: &[u8]) {
 }
 
 pub(super) fn hd4(dst: &mut [u8], edge: &[u8]) {
+    let dst = &mut dst[..block_len(4, 4)];
+    let edge = &edge[..EDGE_LEN];
     let x = i32::from(edge[4]);
     let i = i32::from(edge[3]);
     let j = i32::from(edge[2]);
@@ -450,6 +498,7 @@ pub(super) fn intra4_preds(dst: &mut [u8], edge: &[u8]) {
 
 #[inline(always)]
 fn get_sse(a: &[u8], b: &[u8], w: usize, h: usize) -> i32 {
+    let (a, b) = (&a[..block_len(w, h)], &b[..block_len(w, h)]);
     let mut count = 0;
     for y in 0..h {
         for (&a, &b) in a[y * BPS..][..w].iter().zip(&b[y * BPS..][..w]) {
@@ -473,10 +522,22 @@ pub(super) fn sse8x8(a: &[u8], b: &[u8]) -> i32 {
 }
 
 pub(super) fn sse4x4(a: &[u8], b: &[u8]) -> i32 {
-    get_sse(a, b, 4, 4)
+    // The rows are too short to work on one by one.
+    let block = |samples: &[u8]| -> [u8; 16] {
+        let samples: &[u8; block_len(4, 4)] = samples[..block_len(4, 4)].try_into().unwrap();
+        array::from_fn(|n| samples[n / 4 * BPS + n % 4])
+    };
+    let (a, b) = (block(a), block(b));
+    let mut count = 0;
+    for n in 0..16 {
+        let diff = i32::from(a[n]) - i32::from(b[n]);
+        count += diff * diff;
+    }
+    count
 }
 
 pub(super) fn mean16x4(reference: &[u8], dc: &mut [u32; 4]) {
+    let reference = &reference[..block_len(16, 4)];
     for (k, dc) in dc.iter_mut().enumerate() {
         let mut avg = 0;
         for y in 0..4 {
@@ -547,33 +608,31 @@ pub(super) fn disto16x16(a: &[u8], b: &[u8], w: &[u16; 16]) -> i32 {
 //------------------------------------------------------------------------------
 // Quantization
 
-// Simple quantization
-pub(super) fn quantize_block(input: &mut [i16; 16], out: &mut [i16; 16], mtx: &Vp8Matrix) -> bool {
-    let mut any = false;
-    for (n, out) in out.iter_mut().enumerate() {
-        let j = usize::from(ZIGZAG[n]);
-        let sign = input[j] < 0;
-        let coeff = i32::from(input[j]).unsigned_abs() + u32::from(mtx.sharpen[j]);
-        if coeff > mtx.zthresh[j] {
-            let q = i32::from(mtx.q[j]);
-            let mut level = quantdiv(coeff, u32::from(mtx.iq[j]), mtx.bias[j]).min(MAX_LEVEL);
-            if sign {
-                level = -level;
-            }
-            input[j] = (level * q) as i16;
-            *out = level as i16;
-            any |= level != 0;
-        } else {
-            *out = 0;
-            input[j] = 0;
-        }
+/// Quantises a block and returns the number of levels that are not zero.
+///
+/// Has no branch on a coefficient: the compiler can then work on several at once, and
+/// without vectors a CPU has nothing to guess wrong.
+///
+/// The original looks at `zthresh` first. That is the largest value whose level is 0, so
+/// the result is the same without it.
+#[inline(always)]
+fn quantize(input: &mut [i16; 16], out: &mut [i16; 16], mtx: &Vp8Matrix) -> u8 {
+    let mut levels = [0i16; 16];
+    for j in 0..16 {
+        let sign = input[j] >> 15;
+        let coeff = u32::from(input[j].unsigned_abs()) + u32::from(mtx.sharpen[j]);
+        let level = quantdiv(coeff, mtx.iq[j].into(), mtx.bias[j]).min(MAX_LEVEL) as i16;
+        levels[j] = (level ^ sign) - sign;
+        input[j] = levels[j].wrapping_mul(mtx.q[j] as i16);
     }
-    any
+    for (out, j) in out.iter_mut().zip(ZIGZAG) {
+        *out = levels[usize::from(j) % 16];
+    }
+    levels.iter().map(|&level| u8::from(level != 0)).sum()
 }
 
-/// The number of levels that are not zero.
-fn count_non_zero(levels: &[i16; 16]) -> u8 {
-    levels.iter().map(|&level| u8::from(level != 0)).sum()
+pub(super) fn quantize_block(input: &mut [i16; 16], out: &mut [i16; 16], mtx: &Vp8Matrix) -> bool {
+    quantize(input, out, mtx) != 0
 }
 
 pub(super) fn quantize2_blocks(
@@ -582,14 +641,9 @@ pub(super) fn quantize2_blocks(
     mtx: &Vp8Matrix,
 ) -> [u8; 2] {
     let mut counts = [0; 2];
-    let blocks = input
-        .as_chunks_mut()
-        .0
-        .iter_mut()
-        .zip(out.as_chunks_mut().0);
-    for (count, (input, out)) in counts.iter_mut().zip(blocks) {
-        quantize_block(input, out, mtx);
-        *count = count_non_zero(out);
+    let blocks = input.as_chunks_mut().0.iter_mut();
+    for (count, (input, out)) in counts.iter_mut().zip(blocks.zip(out.as_chunks_mut().0)) {
+        *count = quantize(input, out, mtx);
     }
     counts
 }
@@ -614,10 +668,11 @@ pub(super) fn quantize_modes(
     levels: &mut I4Coeffs,
     mtx: &Vp8Matrix,
 ) -> [u8; NUM_BMODES] {
-    for (coeffs, levels) in coeffs.iter_mut().zip(levels.iter_mut()) {
-        quantize_block(coeffs, levels, mtx);
+    let mut counts = [0; NUM_BMODES];
+    for ((coeffs, levels), count) in coeffs.iter_mut().zip(levels).zip(&mut counts) {
+        *count = quantize(coeffs, levels, mtx);
     }
-    levels.map(|levels| count_non_zero(&levels))
+    counts
 }
 
 pub(super) fn score_modes(
@@ -654,7 +709,7 @@ pub(super) fn bound_modes(
     // The scores fit: the errors are at most 16 * 255^2, the spectral ones a
     // fraction of that, and lambda is below 600.
     let (lambda, tlambda, modes) = (prices.lambda, prices.tlambda, prices.modes);
-    let has_dc: [i32; NUM_BMODES] = std::array::from_fn(|m| (levels[m][0] != 0).into());
+    let has_dc: [i32; NUM_BMODES] = array::from_fn(|m| (levels[m][0] != 0).into());
     for (rate, &nonzero) in out.min_rates.iter_mut().zip(nonzero) {
         *rate = match prices.min_costs.get(usize::from(nonzero)) {
             Some(&cost) => cost.into(),

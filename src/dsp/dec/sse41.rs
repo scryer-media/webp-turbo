@@ -9,10 +9,7 @@
 
 //! The lossy decoder's kernel for x86 SSE4.1. The others are the SSE2 ones.
 
-#[cfg(target_arch = "x86")]
-use std::arch::x86::*;
-#[cfg(target_arch = "x86_64")]
-use std::arch::x86_64::*;
+use crate::dsp::sse::*;
 
 use super::{BPS, DecDsp};
 
@@ -21,7 +18,7 @@ pub(super) fn init(dsp: &mut DecDsp) {
     dsp.pred_luma16[3] = he16;
 }
 
-#[target_feature(enable = "sse4.1")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse4.1"))]
 unsafe fn he16(buf: &mut [u8], off: usize) {
     let shuffle3 = _mm_set1_epi8(3);
     for y in 0..16 {

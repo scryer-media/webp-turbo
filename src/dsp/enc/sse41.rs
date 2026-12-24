@@ -17,10 +17,7 @@
 //! The lossy encoder's kernels for x86 SSE4.1. What is not here comes from
 //! SSE2.
 
-#[cfg(target_arch = "x86")]
-use std::arch::x86::*;
-#[cfg(target_arch = "x86_64")]
-use std::arch::x86_64::*;
+use crate::dsp::sse::*;
 
 use super::sse2::{
     Counts, POSITION_BITS, abs_sums, any_non_zero, compile_for, count_non_zero, ftransform,
@@ -40,7 +37,7 @@ compile_for! { "sse4.1":
 //------------------------------------------------------------------------------
 // Compute susceptibility based on DCT-coeff histograms.
 
-#[target_feature(enable = "sse4.1")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse4.1"))]
 fn collect_histogram(
     reference: &[u8],
     pred: &[u8],
@@ -142,7 +139,7 @@ pub(super) unsafe fn disto4x4_body(a: &[u8], b: &[u8], w: &[u16; 16]) -> i32 {
 }
 
 // The sum of the distortions of 16 blocks, four at a time.
-#[target_feature(enable = "sse4.1")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse4.1"))]
 fn disto16x16(a: &[u8], b: &[u8], w: &[u16; 16]) -> i32 {
     let (a, b) = (&a[..15 * BPS + 16], &b[..15 * BPS + 16]);
     let zero = _mm_setzero_si128();
@@ -176,7 +173,7 @@ fn disto16x16(a: &[u8], b: &[u8], w: &[u16; 16]) -> i32 {
 /// A constant for shuffling 16b words with `_mm_shuffle_epi8`. A lane of -1
 /// becomes zero.
 #[inline]
-#[target_feature(enable = "sse4.1")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse4.1"))]
 fn pshufb_cst(lanes: [i16; 8]) -> __m128i {
     load_s16(&lanes.map(|lane| {
         if lane < 0 {
@@ -189,7 +186,7 @@ fn pshufb_cst(lanes: [i16; 8]) -> __m128i {
 
 /// Puts values in zigzag order.
 #[inline]
-#[target_feature(enable = "sse4.1")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse4.1"))]
 fn zigzag(low: __m128i, high: __m128i) -> [__m128i; 2] {
     // The re-ordering is:
     //    0 1 2 3 4 5 6 7 | 8  9 10 11 12 13 14 15
@@ -209,7 +206,7 @@ fn zigzag(low: __m128i, high: __m128i) -> [__m128i; 2] {
 
 /// The inverse of `zigzag`.
 #[inline]
-#[target_feature(enable = "sse4.1")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse4.1"))]
 fn unzigzag(z0: __m128i, z8: __m128i) -> [__m128i; 2] {
     let cst_lo = pshufb_cst([0, 1, 5, 6, 2, 4, 7, -1]);
     let cst_7 = pshufb_cst([-1, -1, -1, -1, -1, -1, -1, 4]);
@@ -222,14 +219,14 @@ fn unzigzag(z0: __m128i, z8: __m128i) -> [__m128i; 2] {
 }
 
 #[inline]
-#[target_feature(enable = "sse4.1")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse4.1"))]
 fn abs16(v: __m128i) -> __m128i {
     _mm_abs_epi16(v)
 }
 
 /// Gives the levels saturated to bytes, in zigzag order.
 #[inline]
-#[target_feature(enable = "sse4.1")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse4.1"))]
 fn do_quantize_block(
     input: &mut [i16; 16],
     out: &mut [i16; 16],
@@ -263,17 +260,17 @@ fn do_quantize_block(
     _mm_packs_epi16(out_z0, out_z8)
 }
 
-#[target_feature(enable = "sse4.1")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse4.1"))]
 fn quantize_block(input: &mut [i16; 16], out: &mut [i16; 16], mtx: &Vp8Matrix) -> bool {
     any_non_zero(do_quantize_block(input, out, Some(&mtx.sharpen), mtx))
 }
 
-#[target_feature(enable = "sse4.1")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse4.1"))]
 fn quantize_block_wht(input: &mut [i16; 16], out: &mut [i16; 16], mtx: &Vp8Matrix) -> bool {
     any_non_zero(do_quantize_block(input, out, None, mtx))
 }
 
-#[target_feature(enable = "sse4.1")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse4.1"))]
 fn quantize2_blocks(input: &mut [i16; 32], out: &mut [i16; 32], mtx: &Vp8Matrix) -> [u8; 2] {
     let mut counts = [0; 2];
     let blocks = input
@@ -290,12 +287,12 @@ fn quantize2_blocks(input: &mut [i16; 32], out: &mut [i16; 32], mtx: &Vp8Matrix)
 //------------------------------------------------------------------------------
 // All predictions of a 4x4 block
 
-intra4_trials!(#[target_feature(enable = "sse4.1")]);
+intra4_trials!(#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse4.1"))]);
 
 //------------------------------------------------------------------------------
 // Trellis quantisation
 
-trellis_quantizer!(#[target_feature(enable = "sse4.1")]);
+trellis_quantizer!(#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse4.1"))]);
 
 //------------------------------------------------------------------------------
 // Predictions
@@ -428,7 +425,7 @@ pub(super) unsafe fn intra4_preds_body(dst: &mut [u8], edge: &[u8]) {
 //------------------------------------------------------------------------------
 
 /// The portable one, compiled for this instruction set.
-#[target_feature(enable = "sse4.1")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse4.1"))]
 fn bound_modes(
     nonzero: &[u8; NUM_BMODES],
     levels: &I4Coeffs,

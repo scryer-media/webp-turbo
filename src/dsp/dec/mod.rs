@@ -27,10 +27,21 @@ mod neon;
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 mod avx2;
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(any(
+    target_arch = "x86",
+    target_arch = "x86_64",
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
 mod sse2;
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(any(
+    target_arch = "x86",
+    target_arch = "x86_64",
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
 mod sse41;
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+mod wasm;
 
 #[cfg(test)]
 mod tests;
@@ -280,7 +291,7 @@ impl DecDsp {
 
     /// The portable kernels, with the loop filters made for `vectors` or those
     /// made for targets without.
-    fn portable(vectors: bool) -> DecDsp {
+    pub(in crate::dsp) fn portable(vectors: bool) -> DecDsp {
         let mut dsp = DecDsp {
             transform_one: portable::transform_one,
             transform_two: portable::transform_two,
@@ -366,6 +377,13 @@ impl DecDsp {
                 // They came with AVX2, but are extensions of their own.
                 dsp.bmi2 = scalar::has_bmi2();
             }
+        }
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        if features.simd128 {
+            sse2::init(&mut dsp);
+            sse41::init(&mut dsp);
+            wasm::init(&mut dsp);
+            dsp.blocks = Some(blocks::wasm::KERNELS);
         }
         let _ = features;
         dsp

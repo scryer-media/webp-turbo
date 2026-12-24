@@ -1,6 +1,8 @@
 mod decoder;
 
-pub(crate) use decoder::LosslessDecoder;
+pub(crate) use decoder::{
+    AlphaImage, ChunkData, LosslessDecoder, LosslessImage, LosslessOutput, MAX_ROWS,
+};
 
 const CODE_LENGTH_CODES: usize = 19;
 const CODE_LENGTH_CODE_ORDER: [usize; CODE_LENGTH_CODES] = [

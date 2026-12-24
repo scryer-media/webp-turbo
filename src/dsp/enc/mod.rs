@@ -17,7 +17,7 @@
 
 use std::sync::OnceLock;
 
-use crate::dsp::cpu::features;
+use crate::dsp::cpu::{self, features};
 
 /// A kernel that needs instructions beyond the baseline, as a plain function.
 #[allow(unused_macros)]
@@ -43,14 +43,24 @@ mod neon;
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 mod neon_dotprod;
 mod portable;
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(any(
+    target_arch = "x86",
+    target_arch = "x86_64",
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
 mod sse2;
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(any(
+    target_arch = "x86",
+    target_arch = "x86_64",
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
 mod sse41;
 pub(crate) mod ssim;
 #[cfg(test)]
 pub(crate) mod tests;
 mod trellis;
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+mod wasm;
 
 pub(crate) use cost_tables::{ENTROPY_COST, LEVEL_FIXED_COSTS};
 pub(crate) use trellis::{Trellis, TrellisCosts};
@@ -321,7 +331,23 @@ pub(crate) struct EncDsp {
 }
 
 /// The kernels written in portable Rust.
-pub(crate) const PORTABLE: EncDsp = EncDsp {
+pub(crate) const PORTABLE: EncDsp = if cpu::VECTORS {
+    PORTABLE_LANES
+} else {
+    PORTABLE_BLOCKS
+};
+
+/// Those for targets with vectors.
+const PORTABLE_LANES: EncDsp = EncDsp {
+    tdisto16x16: portable::lanes::disto16x16,
+    transform_modes: portable::lanes::transform_modes,
+    score_modes: portable::lanes::score_modes,
+    collect_histogram: portable::lanes::collect_histogram,
+    ..PORTABLE_BLOCKS
+};
+
+/// Those for targets without.
+const PORTABLE_BLOCKS: EncDsp = EncDsp {
     itransform: portable::itransform,
     ftransform: portable::ftransform,
     ftransform2: portable::ftransform2,
@@ -373,6 +399,10 @@ pub(crate) fn dsp() -> &'static EncDsp {
         } else if features.sse2 {
             return sse2::TABLE;
         }
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        if features.simd128 {
+            return wasm::TABLE;
+        }
         let _ = features;
         PORTABLE
     })
@@ -383,13 +413,23 @@ pub(crate) fn dsp() -> &'static EncDsp {
 /// Of a histogram, only the largest count and the last bin that is not empty are
 /// used. Most coefficients are in the first bins. A kernel therefore counts one bin
 /// after the other, until fewer coefficients are left than the largest count.
-#[cfg(any(target_arch = "aarch64", target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(any(
+    target_arch = "aarch64",
+    target_arch = "x86",
+    target_arch = "x86_64",
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
 pub(crate) struct Bins {
     bins: [[u8; 16]; DSP_SCAN.len()],
     len: usize,
 }
 
-#[cfg(any(target_arch = "aarch64", target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(any(
+    target_arch = "aarch64",
+    target_arch = "x86",
+    target_arch = "x86_64",
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
 impl Bins {
     /// What the bytes after the blocks are, which is no bin.
     const NONE: u8 = 0xff;
@@ -449,18 +489,15 @@ impl Bins {
 /// Summarises the distribution of the coefficients.
 pub(crate) fn set_histogram_data(distribution: &[i32; MAX_COEFF_THRESH + 1]) -> Vp8Histogram {
     let mut max_value = 0;
-    let mut last_non_zero = 1;
-    for (k, &value) in distribution.iter().enumerate() {
-        if value > 0 {
-            if value > max_value {
-                max_value = value;
-            }
-            last_non_zero = k as i32;
-        }
+    for &value in distribution {
+        max_value = max_value.max(value);
     }
     Vp8Histogram {
         max_value,
-        last_non_zero,
+        last_non_zero: match distribution.iter().rposition(|&value| value > 0) {
+            Some(last) => last as i32,
+            None => 1,
+        },
     }
 }
 

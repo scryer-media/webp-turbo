@@ -12,6 +12,8 @@
 //! Allocating a picture's buffers.
 
 use crate::dsp::picture::{self, Zeroable};
+use std::borrow::Cow;
+
 use crate::enc::{EncodeError, Picture};
 
 /// A buffer of `len` zeros. `None` stands for a length that overflowed.
@@ -38,9 +40,9 @@ pub(super) fn validate_size(width: usize, height: usize) -> Result<(), EncodeErr
     }
 }
 
-impl Picture {
+impl Picture<'_> {
     /// `WebPPictureAllocARGB`: a picture of transparent black pixels.
-    pub(crate) fn alloc_argb(width: usize, height: usize) -> Result<Picture, EncodeError> {
+    pub(crate) fn alloc_argb(width: usize, height: usize) -> Result<Picture<'static>, EncodeError> {
         validate_size(width, height)?;
         Ok(Picture {
             use_argb: true,
@@ -58,7 +60,7 @@ impl Picture {
         width: usize,
         height: usize,
         has_alpha: bool,
-    ) -> Result<Picture, EncodeError> {
+    ) -> Result<Picture<'static>, EncodeError> {
         validate_size(width, height)?;
         let uv_stride = width.div_ceil(2);
         let uv_len = uv_stride.checked_mul(height.div_ceil(2));
@@ -67,24 +69,42 @@ impl Picture {
             use_argb: false,
             width,
             height,
-            y: zeroed(width.checked_mul(height))?,
-            u: zeroed(uv_len)?,
-            v: zeroed(uv_len)?,
+            y: zeroed(width.checked_mul(height))?.into(),
+            u: zeroed(uv_len)?.into(),
+            v: zeroed(uv_len)?.into(),
             y_stride: width,
             uv_stride,
-            a: zeroed(a_stride.checked_mul(height))?,
+            a: zeroed(a_stride.checked_mul(height))?.into(),
             a_stride,
             ..Picture::default()
         })
     }
 
     /// `WebPPictureAlloc`: a picture in the same form as this one.
-    pub(super) fn alloc_like(&self, width: usize, height: usize) -> Result<Picture, EncodeError> {
+    pub(super) fn alloc_like(
+        &self,
+        width: usize,
+        height: usize,
+    ) -> Result<Picture<'static>, EncodeError> {
         if self.use_argb {
             Picture::alloc_argb(width, height)
         } else {
             Picture::alloc_yuva(width, height, self.has_alpha_plane())
         }
+    }
+
+    /// Copies the luma and chroma of a caller, so that they can be changed.
+    pub(crate) fn own_colors(&mut self) -> Result<(), EncodeError> {
+        for plane in [&mut self.y, &mut self.u, &mut self.v] {
+            if let Cow::Borrowed(samples) = plane {
+                let mut copy = Vec::new();
+                copy.try_reserve_exact(samples.len())
+                    .map_err(|_| EncodeError::OutOfMemory)?;
+                copy.extend_from_slice(samples);
+                *plane = Cow::Owned(copy);
+            }
+        }
+        Ok(())
     }
 
     /// Checks that the buffers hold what the size and strides say.
@@ -126,7 +146,7 @@ mod tests {
         ] {
             assert_eq!(picture.validate(), Ok(()));
             picture.argb.pop();
-            picture.a.pop();
+            picture.a.to_mut().pop();
             assert_eq!(picture.validate(), Err(EncodeError::InvalidConfiguration));
         }
     }

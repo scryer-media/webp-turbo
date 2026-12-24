@@ -14,19 +14,8 @@ use std::arch::x86::*;
 use std::arch::x86_64::*;
 
 use super::avx2::rgb_places;
-use super::portable::{self, Format};
-use super::sse2::first_pixels;
+use super::portable::{self, Format, first_pixels};
 use super::{ChromaRows, RowPair, YuvDsp};
-
-/// Puts every kernel of this file into `dsp`.
-pub(super) fn init(dsp: &mut YuvDsp) {
-    dsp.upsample_rgb = upsample_rgb;
-    dsp.upsample_rgba = upsample_rgba;
-    dsp.upsample_bgra = upsample_bgra;
-    dsp.sample_rgb = sample_rgb;
-    dsp.sample_rgba = sample_rgba;
-    dsp.sample_bgra = sample_bgra;
-}
 
 /// A mask of the first `n` bytes of a register, all of them from 64 on.
 #[inline(always)]
@@ -89,7 +78,7 @@ impl Store for portable::Rgb {
     #[target_feature(enable = "avx512f,avx512bw")]
     unsafe fn store_64(r: __m512i, g: __m512i, b: __m512i, dst: *mut u8, count: usize) {
         // SAFETY: the caller guarantees the bytes.
-        unsafe { store_first(pack_rgb(r, g, b), dst, 3 * count) }
+        unsafe { store_first(pack_3(r, g, b), dst, 3 * count) }
     }
 }
 
@@ -98,7 +87,16 @@ impl Store for portable::Rgba {
     #[target_feature(enable = "avx512f,avx512bw")]
     unsafe fn store_64(r: __m512i, g: __m512i, b: __m512i, dst: *mut u8, count: usize) {
         // SAFETY: the caller guarantees the bytes.
-        unsafe { store_first(pack_4(r, g, b), dst, 4 * count) }
+        unsafe { store_first(pack_4([r, g, b, _mm512_set1_epi8(-1)]), dst, 4 * count) }
+    }
+}
+
+impl Store for portable::Bgr {
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512bw")]
+    unsafe fn store_64(r: __m512i, g: __m512i, b: __m512i, dst: *mut u8, count: usize) {
+        // SAFETY: the caller guarantees the bytes.
+        unsafe { store_first(pack_3(b, g, r), dst, 3 * count) }
     }
 }
 
@@ -107,27 +105,33 @@ impl Store for portable::Bgra {
     #[target_feature(enable = "avx512f,avx512bw")]
     unsafe fn store_64(r: __m512i, g: __m512i, b: __m512i, dst: *mut u8, count: usize) {
         // SAFETY: the caller guarantees the bytes.
-        unsafe { store_first(pack_4(b, g, r), dst, 4 * count) }
+        unsafe { store_first(pack_4([b, g, r, _mm512_set1_epi8(-1)]), dst, 4 * count) }
     }
 }
 
-/// Interleaves three channels in this order with an alpha of 255.
+impl Store for portable::Argb {
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512bw")]
+    unsafe fn store_64(r: __m512i, g: __m512i, b: __m512i, dst: *mut u8, count: usize) {
+        // SAFETY: the caller guarantees the bytes.
+        unsafe { store_first(pack_4([_mm512_set1_epi8(-1), r, g, b]), dst, 4 * count) }
+    }
+}
+
+/// Interleaves four channels in this order.
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw")]
-fn pack_4(c0: __m512i, c1: __m512i, c2: __m512i) -> [__m512i; 4] {
+fn pack_4(channels: [__m512i; 4]) -> [__m512i; 4] {
     // Four pixels of each channel are a dword. An unpack takes its dwords from
     // the same place in each lane, and the four lanes of an output register are
     // to be four dwords that follow each other. So dword `4 * k + lane` goes to
     // place `k` of its lane.
     let order = _mm512_setr_epi32(0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15);
-    let c0 = _mm512_permutexvar_epi32(order, c0);
-    let c1 = _mm512_permutexvar_epi32(order, c1);
-    let c2 = _mm512_permutexvar_epi32(order, c2);
-    let alpha = _mm512_set1_epi8(-1);
+    let [c0, c1, c2, c3] = channels.map(|c| _mm512_permutexvar_epi32(order, c));
     let c01_lo = _mm512_unpacklo_epi8(c0, c1);
     let c01_hi = _mm512_unpackhi_epi8(c0, c1);
-    let c23_lo = _mm512_unpacklo_epi8(c2, alpha);
-    let c23_hi = _mm512_unpackhi_epi8(c2, alpha);
+    let c23_lo = _mm512_unpacklo_epi8(c2, c3);
+    let c23_hi = _mm512_unpackhi_epi8(c2, c3);
     [
         _mm512_unpacklo_epi16(c01_lo, c23_lo), // pixels  0 to 15
         _mm512_unpackhi_epi16(c01_lo, c23_lo), // pixels 16 to 31
@@ -136,30 +140,30 @@ fn pack_4(c0: __m512i, c1: __m512i, c2: __m512i) -> [__m512i; 4] {
     ]
 }
 
-/// Interleaves three channels.
+/// Interleaves three channels in this order.
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw")]
-fn pack_rgb(r: __m512i, g: __m512i, b: __m512i) -> [__m512i; 3] {
-    // As in `store_rgb` of `avx2.rs`: the places `p` of a lane with
+fn pack_3(c0: __m512i, c1: __m512i, c2: __m512i) -> [__m512i; 3] {
+    // As in `store_3` of `avx2.rs`: the places `p` of a lane with
     // `p % 3 == 1` and those with `p % 3 == 2`, for each of the four lanes.
     const EVERY_1: u64 = 0x2492_2492_2492_2492;
     const EVERY_2: u64 = 0x4924_4924_4924_4924;
     const PLACES: [[i8; 16]; 3] = [rgb_places(0), rgb_places(1), rgb_places(2)];
     // SAFETY: each array is the sixteen bytes loaded.
-    let [r_places, g_places, b_places] = PLACES
+    let places = PLACES
         .each_ref()
         .map(|p| _mm512_broadcast_i32x4(unsafe { _mm_loadu_si128(p.as_ptr().cast()) }));
-    let r = _mm512_shuffle_epi8(r, r_places);
-    let g = _mm512_shuffle_epi8(g, g_places);
-    let b = _mm512_shuffle_epi8(b, b_places);
+    let c0 = _mm512_shuffle_epi8(c0, places[0]);
+    let c1 = _mm512_shuffle_epi8(c1, places[1]);
+    let c2 = _mm512_shuffle_epi8(c2, places[2]);
 
-    let merge = |c0: __m512i, c1: __m512i, c2: __m512i| {
-        _mm512_mask_mov_epi8(_mm512_mask_mov_epi8(c0, EVERY_1, c1), EVERY_2, c2)
+    let merge = |at_0: __m512i, at_1: __m512i, at_2: __m512i| {
+        _mm512_mask_mov_epi8(_mm512_mask_mov_epi8(at_0, EVERY_1, at_1), EVERY_2, at_2)
     };
     // Lane `l` of register `n` has bytes `16 * (3 * l + n)` onwards.
-    let n0 = merge(r, g, b); // lanes 0 3 6  9 of the twelve to store
-    let n1 = merge(g, b, r); // lanes 1 4 7 10
-    let n2 = merge(b, r, g); // lanes 2 5 8 11
+    let n0 = merge(c0, c1, c2); // lanes 0 3 6  9 of the twelve to store
+    let n1 = merge(c1, c2, c0); // lanes 1 4 7 10
+    let n2 = merge(c2, c0, c1); // lanes 2 5 8 11
 
     // Two qwords make a lane. Those from 8 on are of the second register.
     let two = |x: __m512i, order: __m512i, y: __m512i| _mm512_permutex2var_epi64(x, order, y);
@@ -422,29 +426,11 @@ unsafe fn sample_row<F: Store>(y: &[u8], u: &[u8], v: &[u8], dst: &mut [u8], len
     }
 }
 
-macro_rules! kernels {
-    ($($upsample:ident, $sample:ident: $format:ty;)*) => {$(
-        #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
-        unsafe fn $upsample(
-            top: RowPair<'_>,
-            bottom: Option<RowPair<'_>>,
-            uv: ChromaRows<'_>,
-            len: usize,
-        ) {
-            // SAFETY: the promise of `UpsampleFn`.
-            unsafe { upsample_line_pair::<$format>(top, bottom, uv, len) }
-        }
-
-        #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
-        unsafe fn $sample(y: &[u8], u: &[u8], v: &[u8], dst: &mut [u8], len: usize) {
-            // SAFETY: the promise of `SampleFn`.
-            unsafe { sample_row::<$format>(y, u, v, dst, len) }
-        }
-    )*};
-}
-
 kernels! {
+    "avx512f,avx512bw,avx512vl";
     upsample_rgb, sample_rgb: portable::Rgb;
     upsample_rgba, sample_rgba: portable::Rgba;
+    upsample_bgr, sample_bgr: portable::Bgr;
     upsample_bgra, sample_bgra: portable::Bgra;
+    upsample_argb, sample_argb: portable::Argb;
 }

@@ -15,10 +15,24 @@ at the commit it was taken from, `9a82a7f` (just after v0.2.5).
 - The encoder is a port of libwebp's, lossy and lossless, in place of
   image-webp's own.
 - Animation frames are composed as libwebp composes them.
-- `WebPDecoder::set_memory_limit` also covers decoding an image or an animation
-  frame. In image-webp it covers metadata only.
-- The `mux` module encodes animations and edits containers.
-- The `_benchmarks` feature is gone. The crate has no features.
+- The public API is another one: `read` and `decode` in place of `WebPDecoder`,
+  `encode_rgba8` and `encode` in place of `WebPEncoder`. "Moving from image-webp"
+  below has the calls side by side.
+- A file is taken as a slice, with limits (`DecodeLimits`) for its size and for
+  memory that every caller states.
+- Errors are values that can be compared, without strings or `std::io::Error`
+  (`DecodeError`, `EncodeError`, `mux::MuxError`). Only `ReadError`, of the two
+  functions that take a reader, has the error of that.
+- The decoder writes other layouts than RGB and RGBA, premultiplied ones among
+  them, rows with padding, and a part of an image.
+- `IncrementalDecoder` decodes a still image while its file arrives, and
+  `decode_from` does so from a reader. `read_from` reads a whole file.
+- A picture can be decoded a few rows at a time (`decode_pixel_rows`), and a lossy one
+  to its planes (`decode_rows`, `decode_planes`).
+- `AnimationEncoder` encodes animations, and the `mux` module edits containers.
+- On WebAssembly, a build with `simd128` has vector kernels.
+- The `_benchmarks` feature is gone. The crate has no features, and no
+  dependencies.
 - The tests compare against libwebp 1.6.0 through `libwebp-sys`, in place of
   the `webp` crate and its libwebp 1.3.1.
 
@@ -36,43 +50,74 @@ Lossless encoder:
  - Replaced by a port of libwebp's, with near-lossless encoding. Its files, too,
    are libwebp's byte for byte.
 
-Settings:
- - Added `EncoderConfig` with libwebp's settings, set with
-   `WebPEncoder::set_config`. `EncoderConfig::preset` and
-   `EncoderConfig::lossless_preset` give libwebp's presets, and `validate` checks
-   the values.
- - Added `Preset`, `FilterType`, `AlphaFiltering`, `ImageHint`, `ConfigField` and
-   `InvalidConfig`.
- - `EncoderParams` still works and is encoded by the new encoder, so its files
-   differ from before. `use_predictor_transform` no longer has an effect. Without
-   any settings an image is still encoded losslessly, with the colour of
-   transparent pixels kept.
- - Added variants to `EncodingError`: `InvalidConfig`, `Unsupported`,
-   `OutOfMemory`, `Partition0Overflow`, `PartitionOverflow`, `FileTooBig` and
-   `Container`.
- - An encode runs on the calling thread. With `EncoderConfig::thread_level` it
-   may use a second one, as libwebp does, and writes the same file.
+Encoding:
+ - Added `encode_rgba8`, for pixels in the common layout, `encode`, for `Pixels` in
+   any layout with or without padding, and `encode_planes`, for a `PlanarImage` of
+   YUV 4:2:0, which is read in place. They return the bytes of the file.
+ - Added `EncodeOptions`, which has the coding, the threads and the metadata. The
+   settings of `Lossy` and `Lossless` coding are types of their own, so that a
+   setting that has no effect cannot be given. `Preset` has libwebp's presets, and
+   `Lossless::with_level` its levels.
+ - Added `EncodeError`. A setting out of range is an error that names it
+   (`Setting`), and is not clamped.
+ - An encode runs on the calling thread. `EncodeOptions::with_threads` lets it use
+   a second one, as libwebp does, for the same file.
 
 Alpha:
  - Lossy images with transparency are written with an alpha plane, compressed
-   and filtered as `EncoderConfig` says.
+   and filtered as `Lossy` says.
 
 Animation:
- - Added `mux::AnimEncoder`, a port of libwebp's `WebPAnimEncoder`, which chooses
+ - Added `AnimationEncoder`, a port of libwebp's `WebPAnimEncoder`, which chooses
    the rectangle, blending and disposal of each frame, key frames, and lossy or
-   lossless encoding if `allow_mixed` is set.
+   lossless coding with `AnimationOptions::with_mixed_coding`.
  - Animation frames are composed exactly as `WebPAnimDecoder` does. Translucent
    frames differ slightly from image-webp, because the blending rounds as
    libwebp's does. On an empty canvas, fully transparent pixels keep the colour
    stored in the file.
- - If a frame is damaged, the buffer given to `read_frame` holds the canvas as it
-   was before that frame.
+ - Background colours are of the new type `Rgba`, in that order.
+ - If a frame is damaged, the buffer given to `Animation::next_frame` holds the
+   canvas as it was before that frame.
 
 Containers:
  - Added `mux::Mux`, which reads a WebP file, changes its image, frames,
-   animation settings and chunks, and writes it again.
+   animation settings and metadata, and writes it again. A change that is refused
+   leaves the container as it was, with a `mux::MuxError` that says why.
 
 Decoding:
+ - Added `read`, which gives an `Image` for the bytes of a file, and `decode`,
+   which gives its RGBA pixels at once. The size, the kind of compression, the
+   metadata and an estimate of the memory (`Image::memory_estimate`) are known
+   before anything is decoded. An animation is decoded to its first frame.
+ - Pixels can be RGB, BGR, RGBA, BGRA or ARGB, and those with alpha multiplied by
+   it. Images are converted straight to the layout, and animations composed in it.
+   ARGB is for still images only.
+ - A part of a still image can be decoded (`Crop`). Rows below it are not decoded,
+   and what is around it is not converted.
+ - Added `DecodeLimits`, which both take: the most pixels, columns, rows and
+   bytes of memory. The default is 100 million pixels.
+ - Added `DecodeOptions` with `PixelFormat`, `AlphaOutput`, `Crop` and
+   `Upsampling`, and a stride: rows can be written into a larger buffer, whose
+   padding is left alone.
+ - Added `Animation`, from `Image::animation`: each frame is written as a whole
+   canvas, with its number, time and duration (`FrameInfo`).
+ - Added `IncrementalDecoder` and `Progress`: a still image is decoded while its
+   file arrives, in pieces (`push`) or in a buffer that grows (`update`), and the
+   rows that are finished can be used at once. It takes the limits and options of
+   an `Image`, and gives the same pixels. Animations are refused.
+ - Added `decode_from`, which decodes from any `std::io::Read`: a still image while
+   it is read, in pieces of 16 KiB, and an animation to its first frame once all of
+   it is there. `read_from` reads a whole file and gives an `OwnedImage`, for the
+   frames of an animation and metadata. Both hold what they read to the limit for
+   memory. `ReadError` keeps the errors of the reader apart from those of the decoder.
+ - Added `Image::decode_pixel_rows`, which hands out finished rows a few at a time, so
+   that the pixels are never held as a whole. `decode_pixel_rows_from` does so from a
+   reader, without holding the file either.
+ - Added `Image::decode_rows`, which hands out rows of the YUV 4:2:0 planes and alpha
+   of a lossy image as they are in the file (`CodedRows`, `PlaneRows`), and
+   `Image::decode_planes`, which gives them whole (`PlanarPicture`), for `encode_planes`
+   too.
+ - Added `write_pixels_from`, which decodes from a reader to a buffer of the caller.
  - The blocks of a lossy macroblock are reconstructed together, and its
    vertical edges are filtered together.
  - The flags for unchanged coefficient probabilities in a lossy frame header
@@ -91,6 +136,9 @@ Encoding, which still writes the files libwebp writes:
    and predictions that are the same are tried once.
  - The lossless encoder rejects candidates for a match earlier, and chooses how
    to look for them by the content of the image.
+ - The portable lossy encoder and RGB to YUV kernels, which run where a CPU
+   has no kernels of its own, work on many blocks at once and without
+   branches.
  - The lossless encoder compares palette indices and alpha values eight at a
    time when it looks for matches, and measures a pair of histograms from
    its small groups of symbols first.
@@ -99,18 +147,28 @@ Encoding, which still writes the files libwebp writes:
    cheapest symbols.
  - Very small pictures are set up with smaller tables, and the costs of their
    levels are computed once for all levels with the same code.
- - `EncoderConfig::autofilter` compares a macroblock for all filter strengths
+ - The search for a filter strength compares a macroblock for all filter strengths
    together, and the source only once.
  - The tokens of small levels come from a table, and bits are written without a
    branch on their value.
  - RGBA import, dithering and the averaging of chroma by alpha work on several
    pixels at a time. Translucent pixels are converted in long runs.
 
+Errors:
+ - Added `DecodeError`, with `Malformed`, `Unsupported`, `Vp8Error` and
+   `LosslessError`: values that can be compared and copied, with the sizes and
+   limits they are about. The decoder works with them inside.
+ - The decoder fails with an error when the system has no memory for an image,
+   where it ended the process.
+
 Memory:
  - A lossless image with alpha is decoded in the caller's buffer if that is
    aligned to four bytes. Otherwise the decoder keeps as many pixels as the
    longest copy in the image can reach back, and at least 16 rows, instead of
    up to 1048576 pixels. Most palette images need neither.
+ - `decode_from` and `write_pixels_from` decode it in the output, too, while the file
+   is read. `IncrementalDecoder` keeps the pixels that can be copied, so that its rows
+   can be used as soon as they are finished.
  - The canvas of an animation is kept only while a later frame needs it, and
    without an alpha channel if no frame says that it has one.
  - The lossless encoder stores only the copies among its matches, sizes its
@@ -120,17 +178,11 @@ Memory:
  - A lossless animation is encoded with one canvas less.
 
 Memory limit:
- - `WebPDecoder::set_memory_limit` now covers `read_image` and `read_frame`.
-   What takes more than the limit is refused with
-   `DecodingError::MemoryLimitExceeded`: a lossy image from its headers, by an
-   estimate that is never too low, and lossless data and compressed alpha
-   before the allocation that would exceed it. The buffers of the caller are
-   not counted. Without a limit nothing is refused.
- - After a refusal `read_image` leaves the buffer as it was, unless the image
-   is animated or it is the alpha of a lossy image that was refused.
-   `read_frame` leaves it as it was, or with the canvas from before the frame,
-   or blank if the limit is too low for decoding that canvas again. The frame
-   can be read after the limit is raised.
+ - `DecodeLimits::with_max_memory` covers images and frames. What takes more than
+   the limit is refused with `DecodeError::TooMuchMemory`: a lossy image from its
+   headers, by an estimate that is never too low, and lossless data and compressed
+   alpha before the allocation that would exceed it. The buffers of the caller are
+   not counted.
 
 Hardening:
  - Lossless data that is too short for the number of Huffman code groups it
@@ -141,13 +193,43 @@ Speed:
  - Added kernels for SSE2, SSE4.1, AVX2, AVX-512, NEON and the AArch64 dot product
    extension, chosen for the running CPU, for decoding and encoding.
    POPCNT is used with SSE4.1 and newer, and BMI1, BMI2 and LZCNT with AVX2.
+ - Added kernels for WebAssembly's `simd128`, for decoding and encoding. They are
+   used in a build with `-C target-feature=+simd128`.
  - The portable loop filters and conversion from YUV have a form that the compiler
    turns into vector instructions on the targets that have them.
+ - The lossy encoder compares the rows of two predictions as numbers, which is
+   faster on targets without a fast `memcmp`, such as WebAssembly.
+ - Added `cpu_level`, which names the instruction set in use, for diagnosis.
  - Added the environment variable `WEBP_TURBO_CPU`, which limits the kernels to
    an instruction set, or to `portable` for none.
 
 Removed:
+ - image-webp's `WebPDecoder`, `WebPDecodeOptions`, `WebPEncoder`, `EncoderParams`,
+   `DecodingError`, `EncodingError` and the `vp8` module, as listed below.
  - The `_benchmarks` feature.
+ - The dependencies on `byteorder-lite` and `quick-error`.
+
+Moving from image-webp:
+
+| image-webp | webp-turbo |
+|---|---|
+| `WebPDecoder::new(Cursor::new(file))` | `read(&file, limits)` |
+| `WebPDecoder::new(reader)` | read it to a `Vec`, then `read` |
+| `dimensions()` | `width()`, `height()` |
+| `output_buffer_size()` | `output_size(&options)?.len` |
+| `read_image(&mut buf)` | `write_rgba8(&mut buf, alpha)`, or `write_pixels(&mut buf, &DecodeOptions::new(image.native_format()))` for the same layout |
+| `set_lossy_upsampling(Bilinear)`, `(Simple)` | `DecodeOptions::with_upsampling(Upsampling::Fancy)`, `(Upsampling::Nearest)` |
+| `set_memory_limit(n)` | `DecodeLimits::default().with_max_memory(n)` |
+| `is_lossy()` | `compression()` |
+| `icc_profile()?`, `exif_metadata()?`, `xmp_metadata()?` | `icc_profile()`, `exif()`, `xmp()` |
+| `read_frame(&mut buf)` until `NoMoreFrames` | `animation(&options)?`, then `next_frame(&mut buf)?` until `None` |
+| `loop_duration()`, `reset_animation()` | `duration_ms()`, `rewind()` |
+| `background_color_hint()`, blue first | `Animation::background()`, red first |
+| `WebPEncoder::new(w).encode(data, w, h, color)` | `encode(Pixels::new(data, w, h, format), &EncodeOptions::lossless())`; to keep the colours of transparent pixels, `Lossless::new().with_exact(true)` |
+| `ColorType::L8`, `ColorType::La8` | `Pixels::luma8`, `Pixels::luma_alpha8` |
+| `EncoderParams { use_lossy: true, lossy_quality, .. }` | `EncodeOptions::lossy(quality)` |
+| `set_icc_profile`, `set_exif_metadata`, `set_xmp_metadata` | `EncodeOptions::with_icc_profile`, `with_exif`, `with_xmp` |
+| `DecodingError`, `EncodingError` | `DecodeError`, `EncodeError` |
 
 ## image-webp releases
 

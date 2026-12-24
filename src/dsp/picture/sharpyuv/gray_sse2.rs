@@ -6,10 +6,7 @@
 //! of each sum add up to one, so the result is 32768 too low as well, and
 //! fits 16 signed bits.
 
-#[cfg(target_arch = "x86")]
-use std::arch::x86::*;
-#[cfg(target_arch = "x86_64")]
-use std::arch::x86_64::*;
+use crate::dsp::sse::*;
 
 use super::portable;
 use crate::dsp::picture::x86::*;
@@ -21,7 +18,7 @@ pub(super) const GREEN_BLUE: i32 = (4732 << 16) | 23435;
 
 /// `portable::gray` of 8 pixels.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn gray_8(rgb: [__m128i; 3]) -> __m128i {
     let bias = _mm_set1_epi16(i16::MIN);
     let [r, g, b] = each!(v in [rgb[0], rgb[1], rgb[2]] => _mm_xor_si128(v, bias));
@@ -39,7 +36,7 @@ fn gray_8(rgb: [__m128i; 3]) -> __m128i {
     _mm_xor_si128(_mm_packs_epi32(lo, hi), bias)
 }
 
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 pub(super) fn gray(rgb: &[u16], y: &mut [u16]) {
     let w = y.len();
     let mut i = 0;
@@ -51,7 +48,7 @@ pub(super) fn gray(rgb: &[u16], y: &mut [u16]) {
     portable::gray_from(rgb, y, i);
 }
 
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 pub(super) fn subtract_gray(rgb: &[u16], dst: &mut [i16]) {
     let w = dst.len() / 3;
     let mut i = 0;
@@ -66,7 +63,7 @@ pub(super) fn subtract_gray(rgb: &[u16], dst: &mut [i16]) {
     portable::subtract_gray_from(rgb, dst, i);
 }
 
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 pub(super) fn average(rows: [&[u16]; 2], out: &mut [u16]) {
     let len = out.len();
     let bias = _mm_set1_epi16(i16::MIN);

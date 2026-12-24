@@ -4,6 +4,7 @@ use std::ffi::{c_char, c_int, c_void};
 use std::marker::PhantomData;
 use std::{ptr, slice};
 
+use crate::decode::Mode;
 use crate::sys::{
     self, WebPAnimDecoder, WebPAnimEncoder, WebPAnimEncoderOptions, WebPChunkId, WebPConfig,
     WebPData, WebPEncodingError, WebPMemoryWriter, WebPMux, WebPMuxAnimBlend, WebPMuxAnimDispose,
@@ -220,7 +221,10 @@ pub fn assemble(parts: &Parts) -> Result<Vec<u8>, WebPMuxError> {
 /// Reads a file with `WebPMuxCreate` and writes it with `WebPMuxAssemble`.
 /// `None` when it cannot be read.
 pub fn remux(file: &[u8]) -> Option<Result<Vec<u8>, WebPMuxError>> {
-    Some(Mux::read(file)?.assemble())
+    // SAFETY: `file` is valid until after the object is gone, and its data is
+    // borrowed. A copy of an empty chunk counts as none, and the file is refused.
+    let mux = unsafe { sys::WebPMuxCreateInternal(&data(file), 0, sys::WebPGetMuxABIVersion()) };
+    (!mux.is_null()).then(|| Mux(mux).assemble())
 }
 
 /// Reads a file with `WebPMuxCreate`. `None` when libwebp refuses it.
@@ -491,9 +495,20 @@ impl Drop for AnimDecoder<'_> {
 impl<'a> AnimDecoder<'a> {
     /// `WebPAnimDecoderNew`. `None` when libwebp refuses the file.
     pub fn new(file: &'a [u8]) -> Option<AnimDecoder<'a>> {
-        // SAFETY: null options stand for the defaults, and `file` outlives the
-        // decoder, which keeps a pointer to it.
-        let decoder = unsafe { sys::WebPAnimDecoderNew(&data(file), ptr::null()) };
+        AnimDecoder::with_mode(file, Mode::Rgba)
+    }
+
+    /// The same with a layout for the canvas. `None` also when libwebp does not
+    /// have it for animations.
+    pub fn with_mode(file: &'a [u8], mode: Mode) -> Option<AnimDecoder<'a>> {
+        let options = sys::WebPAnimDecoderOptions {
+            color_mode: mode.csp(),
+            use_threads: 0,
+            padding: [0; 7],
+        };
+        // SAFETY: the options are read during the call only, and `file`
+        // outlives the decoder, which keeps a pointer to it.
+        let decoder = unsafe { sys::WebPAnimDecoderNew(&data(file), &options) };
         if decoder.is_null() {
             return None;
         }

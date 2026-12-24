@@ -234,9 +234,9 @@ pub(super) struct ModeScore {
 }
 
 /// The encoder.
-pub(super) struct Encoder<'a> {
+pub(super) struct Encoder<'a, 'p> {
     pub(super) config: &'a Config,
-    pub(super) pic: Cow<'a, Picture>,
+    pub(super) pic: Cow<'a, Picture<'p>>,
     pub(super) dsp: &'static EncDsp,
 
     // headers

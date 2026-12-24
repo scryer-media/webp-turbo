@@ -7,28 +7,15 @@
 // the root of this crate.
 //
 // Changes from the original: translated to Rust; the output format is a type
-// parameter instead of a macro argument, and is RGB, RGBA or BGRA only; the
-// SSE4.1 kernels use the same loops with another way of storing RGB.
+// parameter instead of a macro argument, and is never of 16 bits; the SSE4.1
+// kernels use the same loops with another way of storing RGB and BGR.
 
 //! The upsampler and the sampler for x86 SSE2.
 
-#[cfg(target_arch = "x86")]
-use std::arch::x86::*;
-#[cfg(target_arch = "x86_64")]
-use std::arch::x86_64::*;
+use crate::dsp::sse::*;
 
-use super::portable::{self, Format};
+use super::portable::{self, Format, first_pixels, last_block};
 use super::{ChromaRows, RowPair, YuvDsp};
-
-/// Puts every kernel of this file into `dsp`.
-pub(super) fn init(dsp: &mut YuvDsp) {
-    dsp.upsample_rgb = upsample_rgb;
-    dsp.upsample_rgba = upsample_rgba;
-    dsp.upsample_bgra = upsample_bgra;
-    dsp.sample_rgb = sample_rgb;
-    dsp.sample_rgba = sample_rgba;
-    dsp.sample_bgra = sample_bgra;
-}
 
 /// Eight pixels of one channel per register, for 32 pixels.
 type Channel = [__m128i; 4];
@@ -58,7 +45,16 @@ impl Store for portable::Rgba {
     #[target_feature(enable = "sse2")]
     unsafe fn store_32(r: Channel, g: Channel, b: Channel, dst: *mut u8) {
         // SAFETY: the caller guarantees the 128 bytes.
-        unsafe { pack_and_store_4(r, g, b, dst) }
+        unsafe { pack_and_store_4(r, g, b, opaque(), dst) }
+    }
+}
+
+impl Store for portable::Bgr {
+    #[inline]
+    #[target_feature(enable = "sse2")]
+    unsafe fn store_32(r: Channel, g: Channel, b: Channel, dst: *mut u8) {
+        // SAFETY: the caller guarantees the 96 bytes.
+        unsafe { store_24b(planar_to_24b(pack_planar(b, g, r)), dst) }
     }
 }
 
@@ -67,31 +63,45 @@ impl Store for portable::Bgra {
     #[target_feature(enable = "sse2")]
     unsafe fn store_32(r: Channel, g: Channel, b: Channel, dst: *mut u8) {
         // SAFETY: the caller guarantees the 128 bytes.
-        unsafe { pack_and_store_4(b, g, r, dst) }
+        unsafe { pack_and_store_4(b, g, r, opaque(), dst) }
     }
 }
 
-/// Clips three channels to bytes and stores 32 pixels of them, in this order
-/// and followed by an alpha of 255.
+impl Store for portable::Argb {
+    #[inline]
+    #[target_feature(enable = "sse2")]
+    unsafe fn store_32(r: Channel, g: Channel, b: Channel, dst: *mut u8) {
+        // SAFETY: the caller guarantees the 128 bytes.
+        unsafe { pack_and_store_4(opaque(), r, g, b, dst) }
+    }
+}
+
+/// The alpha of 32 opaque pixels.
+#[inline]
+#[target_feature(enable = "sse2")]
+fn opaque() -> Channel {
+    [_mm_set1_epi16(255); 4]
+}
+
+/// Clips four channels to bytes and stores 32 pixels of them, in this order.
 ///
 /// # Safety
 ///
 /// 128 bytes are writable at `dst`.
 #[inline]
 #[target_feature(enable = "sse2")]
-unsafe fn pack_and_store_4(r: Channel, g: Channel, b: Channel, dst: *mut u8) {
-    let alpha = _mm_set1_epi16(255);
-    for (n, ((r, g), b)) in r.into_iter().zip(g).zip(b).enumerate() {
-        let rb = _mm_packus_epi16(r, b);
-        let ga = _mm_packus_epi16(g, alpha);
-        let rg = _mm_unpacklo_epi8(rb, ga);
-        let ba = _mm_unpackhi_epi8(rb, ga);
+unsafe fn pack_and_store_4(c0: Channel, c1: Channel, c2: Channel, c3: Channel, dst: *mut u8) {
+    for n in 0..4 {
+        let c02 = _mm_packus_epi16(c0[n], c2[n]);
+        let c13 = _mm_packus_epi16(c1[n], c3[n]);
+        let c01 = _mm_unpacklo_epi8(c02, c13);
+        let c23 = _mm_unpackhi_epi8(c02, c13);
         // SAFETY: the caller guarantees 128 bytes, and each of the four rounds
         // stores 32.
         unsafe {
             let dst = dst.add(32 * n);
-            _mm_storeu_si128(dst.cast(), _mm_unpacklo_epi16(rg, ba));
-            _mm_storeu_si128(dst.add(16).cast(), _mm_unpackhi_epi16(rg, ba));
+            _mm_storeu_si128(dst.cast(), _mm_unpacklo_epi16(c01, c23));
+            _mm_storeu_si128(dst.add(16).cast(), _mm_unpackhi_epi16(c01, c23));
         }
     }
 }
@@ -348,36 +358,6 @@ unsafe fn upsample_32_pixels(r1: *const u8, r2: *const u8) -> ([u8; 32], [u8; 32
     (pack(a, b, diag1, diag2), pack(c, d, diag2, diag1))
 }
 
-/// Makes the first pixel of each row, which has no chroma to its left.
-#[inline(always)]
-pub(super) fn first_pixels<F: Format>(
-    top: &mut RowPair<'_>,
-    bottom: &mut Option<RowPair<'_>>,
-    uv: ChromaRows<'_>,
-) {
-    let diag = |a: u8, b: u8| ((u32::from(a) + u32::from(b)) >> 1) + 1;
-    let near = |a: u8, diag: u32| ((u32::from(a) + diag) >> 1) as u8;
-    let u_diag = diag(uv.top_u[0], uv.cur_u[0]);
-    let v_diag = diag(uv.top_v[0], uv.cur_v[0]);
-    let (u0, v0) = (near(uv.top_u[0], u_diag), near(uv.top_v[0], v_diag));
-    F::put(top.y[0], u0, v0, top.dst);
-    if let Some(bottom) = bottom {
-        let (u0, v0) = (near(uv.cur_u[0], u_diag), near(uv.cur_v[0], v_diag));
-        F::put(bottom.y[0], u0, v0, bottom.dst);
-    }
-}
-
-/// The last block's samples, with the last one repeated up to seventeen.
-#[inline]
-pub(super) fn last_block(samples: &[u8]) -> [u8; 17] {
-    let last = samples.last().copied().unwrap_or(0);
-    let mut block = [last; 17];
-    for (out, &sample) in block.iter_mut().zip(samples) {
-        *out = sample;
-    }
-    block
-}
-
 /// Converts the last pixels of a row, `start` to `len`, at most 32.
 ///
 /// # Safety
@@ -466,39 +446,6 @@ pub(super) unsafe fn upsample_line_pair<F: Store>(
     }
 }
 
-#[target_feature(enable = "sse2")]
-unsafe fn upsample_rgb(
-    top: RowPair<'_>,
-    bottom: Option<RowPair<'_>>,
-    uv: ChromaRows<'_>,
-    len: usize,
-) {
-    // SAFETY: the promise of `UpsampleFn`; the store needs SSE2 only.
-    unsafe { upsample_line_pair::<portable::Rgb>(top, bottom, uv, len) }
-}
-
-#[target_feature(enable = "sse2")]
-unsafe fn upsample_rgba(
-    top: RowPair<'_>,
-    bottom: Option<RowPair<'_>>,
-    uv: ChromaRows<'_>,
-    len: usize,
-) {
-    // SAFETY: the promise of `UpsampleFn`; the store needs SSE2 only.
-    unsafe { upsample_line_pair::<portable::Rgba>(top, bottom, uv, len) }
-}
-
-#[target_feature(enable = "sse2")]
-unsafe fn upsample_bgra(
-    top: RowPair<'_>,
-    bottom: Option<RowPair<'_>>,
-    uv: ChromaRows<'_>,
-    len: usize,
-) {
-    // SAFETY: the promise of `UpsampleFn`; the store needs SSE2 only.
-    unsafe { upsample_line_pair::<portable::Bgra>(top, bottom, uv, len) }
-}
-
 //------------------------------------------------------------------------------
 // Point sampler
 
@@ -545,20 +492,11 @@ pub(super) unsafe fn sample_row<F: Store>(
     );
 }
 
-#[target_feature(enable = "sse2")]
-unsafe fn sample_rgb(y: &[u8], u: &[u8], v: &[u8], dst: &mut [u8], len: usize) {
-    // SAFETY: the promise of `SampleFn`; the store needs SSE2 only.
-    unsafe { sample_row::<portable::Rgb>(y, u, v, dst, len) }
-}
-
-#[target_feature(enable = "sse2")]
-unsafe fn sample_rgba(y: &[u8], u: &[u8], v: &[u8], dst: &mut [u8], len: usize) {
-    // SAFETY: the promise of `SampleFn`; the store needs SSE2 only.
-    unsafe { sample_row::<portable::Rgba>(y, u, v, dst, len) }
-}
-
-#[target_feature(enable = "sse2")]
-unsafe fn sample_bgra(y: &[u8], u: &[u8], v: &[u8], dst: &mut [u8], len: usize) {
-    // SAFETY: the promise of `SampleFn`; the store needs SSE2 only.
-    unsafe { sample_row::<portable::Bgra>(y, u, v, dst, len) }
+kernels! {
+    "sse2";
+    upsample_rgb, sample_rgb: portable::Rgb;
+    upsample_rgba, sample_rgba: portable::Rgba;
+    upsample_bgr, sample_bgr: portable::Bgr;
+    upsample_bgra, sample_bgra: portable::Bgra;
+    upsample_argb, sample_argb: portable::Argb;
 }

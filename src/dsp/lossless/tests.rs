@@ -3,7 +3,12 @@
 
 use std::slice;
 
-use libwebp_oracle::lossless_dec as oracle;
+#[cfg(not(target_family = "wasm"))]
+use libwebp_oracle::{decode::Mode, lossless_dec as oracle};
+#[cfg(target_family = "wasm")]
+mod oracle;
+#[cfg(target_family = "wasm")]
+use oracle::Mode;
 
 use super::*;
 
@@ -38,25 +43,50 @@ impl Rng {
 /// pixels, after one and after two.
 const LENGTHS: std::ops::Range<usize> = 1..192;
 
+/// Every layout the decoder writes.
+const LAYOUTS: [PixelLayout; 8] = [
+    PixelLayout::straight(PixelFormat::Rgb),
+    PixelLayout::straight(PixelFormat::Bgr),
+    PixelLayout::straight(PixelFormat::Rgba),
+    PixelLayout::straight(PixelFormat::Bgra),
+    PixelLayout::straight(PixelFormat::Argb),
+    PixelLayout::premultiplied(PixelFormat::Rgba),
+    PixelLayout::premultiplied(PixelFormat::Bgra),
+    PixelLayout::premultiplied(PixelFormat::Argb),
+];
+
+/// `VP8LConvertFromBGRA`.
+fn converted_by_libwebp(layout: PixelLayout, pixels: &[u32]) -> Vec<u8> {
+    let mode = match (layout.format, layout.premultiplied) {
+        (PixelFormat::Rgb, _) => Mode::Rgb,
+        (PixelFormat::Bgr, _) => Mode::Bgr,
+        (PixelFormat::Rgba, false) => Mode::Rgba,
+        (PixelFormat::Bgra, false) => Mode::Bgra,
+        (PixelFormat::Argb, false) => Mode::Argb,
+        (PixelFormat::Rgba, true) => Mode::RgbaPremultiplied,
+        (PixelFormat::Bgra, true) => Mode::BgraPremultiplied,
+        (PixelFormat::Argb, true) => Mode::ArgbPremultiplied,
+    };
+    oracle::convert_from_bgra(pixels, mode)
+}
+
 /// Every table this CPU can run, the portable one first.
 fn tables() -> Vec<Kernels> {
     let f = cpu::features();
-    let up_to = |sse2, sse41, avx2, avx512, neon| {
+    let up_to = |sse2, sse41, avx2| {
         Kernels::select(CpuFeatures {
             sse2: f.sse2 && sse2,
             sse41: f.sse41 && sse41,
             avx2: f.avx2 && avx2,
-            avx512: f.avx512 && avx512,
-            neon: f.neon && neon,
             ..CpuFeatures::default()
         })
     };
     vec![
         Kernels::PORTABLE,
-        up_to(true, false, false, false, false),
-        up_to(true, true, false, false, false),
-        up_to(true, true, true, false, false),
-        up_to(true, true, true, true, true),
+        up_to(true, false, false),
+        up_to(true, true, false),
+        up_to(true, true, true),
+        Kernels::select(f),
     ]
 }
 
@@ -169,18 +199,18 @@ fn pixel_kernels_match_libwebp() {
             for flavour in 0..3 {
                 let src = rng.pixels(n, flavour);
 
-                let mut rgb = vec![0; 3 * n];
-                convert_bgra_to_rgb(&kernels, &src, &mut rgb);
-                assert_eq!(rgb, oracle::convert_bgra_to_rgb(&src), "{n} pixels");
+                for layout in LAYOUTS {
+                    let mut out = vec![0; layout.bytes() * n];
+                    convert_bgra(&kernels, layout, &src, &mut out);
+                    assert_eq!(out, converted_by_libwebp(layout, &src), "{n} {layout:?}");
 
-                let mut rgba = vec![0; 4 * n];
-                convert_bgra_to_rgba(&kernels, &src, &mut rgba);
-                assert_eq!(rgba, oracle::convert_bgra_to_rgba(&src), "{n} pixels");
-
-                let mut pixels = vec![0; n];
-                convert_bgra_to_rgba_pixels(&kernels, &src, &mut pixels);
-                let bytes = pixels.iter().flat_map(|pixel| pixel.to_ne_bytes());
-                assert!(bytes.eq(rgba), "{n} pixels");
+                    if layout.bytes() == 4 {
+                        let mut pixels = vec![0; n];
+                        convert_bgra_pixels(&kernels, layout, &src, &mut pixels);
+                        let bytes = pixels.iter().flat_map(|pixel| pixel.to_ne_bytes());
+                        assert!(bytes.eq(out), "{n} {layout:?}");
+                    }
+                }
             }
         }
     }
@@ -351,11 +381,7 @@ fn color_indexing_matches_libwebp() {
 /// Straight from the packed indices to bytes in their final order.
 #[test]
 fn palettes_match_two_steps_of_libwebp() {
-    fn check<const BYTES: usize>(
-        transform: &Transform,
-        packed: &[u32],
-        convert: impl Fn(&[u32]) -> Vec<u8>,
-    ) {
+    fn check<const BYTES: usize>(transform: &Transform, packed: &[u32], layout: PixelLayout) {
         let (bits, width) = (transform.bits, transform.xsize);
         // After room for a row, which only the predictor transform needs.
         let mut pixels = vec![0; width * (1 + transform.ysize)];
@@ -374,12 +400,16 @@ fn palettes_match_two_steps_of_libwebp() {
             &mut pixels,
         );
         let pixels = &pixels[width..];
-        let palette =
-            Palette::<BYTES>::new(slice::from_ref(transform)).expect("it is the only transform");
+        let palette = Palette::<BYTES>::new(slice::from_ref(transform), layout)
+            .expect("it is the only transform");
         let bytes: Vec<u8> = packed.iter().map(|p| (p >> 8) as u8).collect();
         let mut out = vec![0; BYTES * pixels.len()];
         palette.unpack(&bytes, &mut out);
-        assert_eq!(out, convert(pixels), "bits {bits} width {width}");
+        assert_eq!(
+            out,
+            converted_by_libwebp(layout, pixels),
+            "bits {bits} width {width} {layout:?}"
+        );
     }
     let mut rng = Rng(5);
     for bits in 0..=3 {
@@ -392,8 +422,12 @@ fn palettes_match_two_steps_of_libwebp() {
                 data: rng.pixels(1 << (8 >> bits), 0),
             };
             let packed = rng.pixels(sub_sample_size(width, bits) * 7, 0);
-            check::<3>(&transform, &packed, oracle::convert_bgra_to_rgb);
-            check::<4>(&transform, &packed, oracle::convert_bgra_to_rgba);
+            for layout in LAYOUTS {
+                match layout.bytes() {
+                    3 => check::<3>(&transform, &packed, layout),
+                    _ => check::<4>(&transform, &packed, layout),
+                }
+            }
         }
     }
 }
@@ -519,12 +553,20 @@ fn the_portable_kernels_give_known_pixels() {
     let expected: Vec<u8> = expected.iter().map(|color| (color >> 8) as u8).collect();
     assert_eq!(alpha[..], expected);
 
-    let mut rgb = [0; 9];
-    convert_bgra_to_rgb(kernels, &[PIXEL; 3], &mut rgb);
-    assert_eq!(rgb[..], [0x20, 0x30, 0x40].repeat(3));
-    let mut rgba = [0; 12];
-    convert_bgra_to_rgba(kernels, &[PIXEL; 3], &mut rgba);
-    assert_eq!(rgba[..], [0x20, 0x30, 0x40, 0x10].repeat(3));
+    for (layout, expected) in LAYOUTS.iter().zip([
+        &[0x20, 0x30, 0x40][..],
+        &[0x40, 0x30, 0x20],
+        &[0x20, 0x30, 0x40, 0x10],
+        &[0x40, 0x30, 0x20, 0x10],
+        &[0x10, 0x20, 0x30, 0x40],
+        &[0x02, 0x03, 0x04, 0x10],
+        &[0x04, 0x03, 0x02, 0x10],
+        &[0x10, 0x02, 0x03, 0x04],
+    ]) {
+        let mut out = vec![0; 3 * expected.len()];
+        convert_bgra(kernels, *layout, &[PIXEL; 3], &mut out);
+        assert_eq!(out, expected.repeat(3), "{layout:?}");
+    }
 
     // The same to bytes that are used as pixels.
     let mut pixels = [0u32; 4];
@@ -532,7 +574,7 @@ fn the_portable_kernels_give_known_pixels() {
     let bytes = unsafe { pixels.align_to_mut::<u8>().1 };
     assert!(as_pixels(&mut bytes[1..13]).is_none());
     let out = as_pixels(&mut bytes[4..]).unwrap();
-    convert_bgra_to_rgba_pixels(kernels, &[PIXEL; 5], out);
+    convert_bgra_pixels(kernels, PixelLayout::RGBA, &[PIXEL; 5], out);
     assert_eq!(bytes[..4], [0; 4]);
     assert_eq!(bytes[4..], [0x20, 0x30, 0x40, 0x10].repeat(3));
 }

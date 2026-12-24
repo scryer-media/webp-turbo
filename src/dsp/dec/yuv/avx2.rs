@@ -10,19 +10,8 @@ use std::arch::x86::*;
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
 
-use super::portable::{self, Format};
-use super::sse2::{first_pixels, last_block};
+use super::portable::{self, Format, first_pixels, last_block};
 use super::{ChromaRows, RowPair, YuvDsp};
-
-/// Puts every kernel of this file into `dsp`.
-pub(super) fn init(dsp: &mut YuvDsp) {
-    dsp.upsample_rgb = upsample_rgb;
-    dsp.upsample_rgba = upsample_rgba;
-    dsp.upsample_bgra = upsample_bgra;
-    dsp.sample_rgb = sample_rgb;
-    dsp.sample_rgba = sample_rgba;
-    dsp.sample_bgra = sample_bgra;
-}
 
 //------------------------------------------------------------------------------
 // Pixel layouts
@@ -42,7 +31,7 @@ impl Store for portable::Rgb {
     #[target_feature(enable = "avx2")]
     unsafe fn store_32(r: __m256i, g: __m256i, b: __m256i, dst: *mut u8) {
         // SAFETY: the caller guarantees the 96 bytes.
-        unsafe { store_rgb(r, g, b, dst) }
+        unsafe { store_3(r, g, b, dst) }
     }
 }
 
@@ -51,7 +40,16 @@ impl Store for portable::Rgba {
     #[target_feature(enable = "avx2")]
     unsafe fn store_32(r: __m256i, g: __m256i, b: __m256i, dst: *mut u8) {
         // SAFETY: the caller guarantees the 128 bytes.
-        unsafe { store_4(r, g, b, dst) }
+        unsafe { store_4([r, g, b, _mm256_set1_epi8(-1)], dst) }
+    }
+}
+
+impl Store for portable::Bgr {
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn store_32(r: __m256i, g: __m256i, b: __m256i, dst: *mut u8) {
+        // SAFETY: the caller guarantees the 96 bytes.
+        unsafe { store_3(b, g, r, dst) }
     }
 }
 
@@ -60,32 +58,37 @@ impl Store for portable::Bgra {
     #[target_feature(enable = "avx2")]
     unsafe fn store_32(r: __m256i, g: __m256i, b: __m256i, dst: *mut u8) {
         // SAFETY: the caller guarantees the 128 bytes.
-        unsafe { store_4(b, g, r, dst) }
+        unsafe { store_4([b, g, r, _mm256_set1_epi8(-1)], dst) }
     }
 }
 
-/// Stores 32 pixels of three channels in this order, followed by an alpha of
-/// 255.
+impl Store for portable::Argb {
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn store_32(r: __m256i, g: __m256i, b: __m256i, dst: *mut u8) {
+        // SAFETY: the caller guarantees the 128 bytes.
+        unsafe { store_4([_mm256_set1_epi8(-1), r, g, b], dst) }
+    }
+}
+
+/// Stores 32 pixels of four channels in this order.
 ///
 /// # Safety
 ///
 /// 128 bytes are writable at `dst`.
 #[inline]
 #[target_feature(enable = "avx2")]
-unsafe fn store_4(c0: __m256i, c1: __m256i, c2: __m256i, dst: *mut u8) {
+unsafe fn store_4(channels: [__m256i; 4], dst: *mut u8) {
     // Four pixels of each channel are a dword. An unpack takes its dwords from
     // the same place in both lanes, so what goes to the low lane is put in the
     // even dwords and what goes to the high lane in the odd ones:
     // 0 2 4 6 | 1 3 5 7.
     let order = _mm256_setr_epi32(0, 2, 4, 6, 1, 3, 5, 7);
-    let c0 = _mm256_permutevar8x32_epi32(c0, order);
-    let c1 = _mm256_permutevar8x32_epi32(c1, order);
-    let c2 = _mm256_permutevar8x32_epi32(c2, order);
-    let alpha = _mm256_set1_epi8(-1);
+    let [c0, c1, c2, c3] = channels.map(|c| _mm256_permutevar8x32_epi32(c, order));
     let c01_lo = _mm256_unpacklo_epi8(c0, c1); // dwords 0 2 | 1 3
     let c01_hi = _mm256_unpackhi_epi8(c0, c1); // dwords 4 6 | 5 7
-    let c23_lo = _mm256_unpacklo_epi8(c2, alpha);
-    let c23_hi = _mm256_unpackhi_epi8(c2, alpha);
+    let c23_lo = _mm256_unpacklo_epi8(c2, c3);
+    let c23_hi = _mm256_unpackhi_epi8(c2, c3);
     let pixels = [
         _mm256_unpacklo_epi16(c01_lo, c23_lo), // dwords 0 | 1
         _mm256_unpackhi_epi16(c01_lo, c23_lo), // dwords 2 | 3
@@ -98,7 +101,7 @@ unsafe fn store_4(c0: __m256i, c1: __m256i, c2: __m256i, dst: *mut u8) {
     }
 }
 
-/// Where each byte of a channel goes in packed RGB: the shuffle that puts
+/// Where each byte of a channel goes in pixels of three bytes: the shuffle that puts
 /// sample `i` of channel `c` at `(3 * i + c) % 16`.
 ///
 /// Sixteen pixels are three registers, and the byte wanted at place `p` of
@@ -129,7 +132,7 @@ const fn rgb_places_in(n: usize, c: usize) -> [i8; 16] {
     shuffle
 }
 
-/// Stores 32 packed RGB pixels.
+/// Stores 32 pixels of three channels in this order.
 ///
 /// Nine shuffles that leave zeros are cheaper than three shuffles and six
 /// blends: `vpblendvb` is several operations on the CPUs that have it.
@@ -139,7 +142,7 @@ const fn rgb_places_in(n: usize, c: usize) -> [i8; 16] {
 /// 96 bytes are writable at `dst`.
 #[inline]
 #[target_feature(enable = "avx2")]
-unsafe fn store_rgb(r: __m256i, g: __m256i, b: __m256i, dst: *mut u8) {
+unsafe fn store_3(c0: __m256i, c1: __m256i, c2: __m256i, dst: *mut u8) {
     const fn places(n: usize) -> [[i8; 16]; 3] {
         [
             rgb_places_in(n, 0),
@@ -153,9 +156,9 @@ unsafe fn store_rgb(r: __m256i, g: __m256i, b: __m256i, dst: *mut u8) {
         let places = unsafe { _mm_loadu_si128(places.as_ptr().cast()) };
         _mm256_shuffle_epi8(v, _mm256_broadcastsi128_si256(places))
     };
-    let merge = |[r_places, g_places, b_places]: &[[i8; 16]; 3]| {
-        let rg = _mm256_or_si256(shuffle(r, r_places), shuffle(g, g_places));
-        _mm256_or_si256(rg, shuffle(b, b_places))
+    let merge = |places: &[[i8; 16]; 3]| {
+        let c01 = _mm256_or_si256(shuffle(c0, &places[0]), shuffle(c1, &places[1]));
+        _mm256_or_si256(c01, shuffle(c2, &places[2]))
     };
     // The low lanes have pixels 0 to 15, bytes 0 to 47 of the output; the high
     // ones pixels 16 to 31, bytes 48 to 95.
@@ -430,29 +433,11 @@ unsafe fn sample_row<F: Store>(y: &[u8], u: &[u8], v: &[u8], dst: &mut [u8], len
     }
 }
 
-macro_rules! kernels {
-    ($($upsample:ident, $sample:ident: $format:ty;)*) => {$(
-        #[target_feature(enable = "avx2")]
-        unsafe fn $upsample(
-            top: RowPair<'_>,
-            bottom: Option<RowPair<'_>>,
-            uv: ChromaRows<'_>,
-            len: usize,
-        ) {
-            // SAFETY: the promise of `UpsampleFn`.
-            unsafe { upsample_line_pair::<$format>(top, bottom, uv, len) }
-        }
-
-        #[target_feature(enable = "avx2")]
-        unsafe fn $sample(y: &[u8], u: &[u8], v: &[u8], dst: &mut [u8], len: usize) {
-            // SAFETY: the promise of `SampleFn`.
-            unsafe { sample_row::<$format>(y, u, v, dst, len) }
-        }
-    )*};
-}
-
 kernels! {
+    "avx2";
     upsample_rgb, sample_rgb: portable::Rgb;
     upsample_rgba, sample_rgba: portable::Rgba;
+    upsample_bgr, sample_bgr: portable::Bgr;
     upsample_bgra, sample_bgra: portable::Bgra;
+    upsample_argb, sample_argb: portable::Argb;
 }

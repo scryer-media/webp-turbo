@@ -10,14 +10,13 @@ mod pic;
 // reached from the public API.
 #[allow(dead_code, unused_imports)]
 pub(crate) mod picture;
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
 pub(crate) mod test_util;
 pub(crate) mod vp8;
 pub(crate) mod vp8l;
 
-pub use config::{
-    AlphaFiltering, Config, ConfigField, FilterType, ImageHint, InvalidConfig, Preset,
-};
+pub use config::{AlphaFilter, Preset};
+pub(crate) use config::{Config, ConfigField, FilterType, InvalidConfig};
 pub(crate) use encode::{encode, encode_owned};
 pub(crate) use error::EncodeError;
 pub(crate) use pic::Picture;

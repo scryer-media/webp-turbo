@@ -1,34 +1,11 @@
 //! What the encoder is asked to do: libwebp's `WebPConfig`, its presets and
 //! its validation, ported from `src/enc/config_enc.c`.
 
-use std::fmt;
-
-/// What kind of image is being encoded: libwebp's `WebPImageHint`.
-///
-/// Accepted and ignored: libwebp only sizes a buffer by it, and the file does
-/// not depend on it.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum ImageHint {
-    /// Nothing in particular.
-    #[default]
-    Default,
-    /// A digital picture, such as a portrait or an indoor shot.
-    Picture,
-    /// An outdoor photograph with natural lighting.
-    Photo,
-    /// An image with few distinct tones, such as a graph or map tiles.
-    Graph,
-}
-
-/// A starting point for the lossy settings: libwebp's `WebPPreset`. Give one
-/// to [`EncoderConfig::preset`](crate::EncoderConfig::preset).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// A kind of picture that libwebp recommends settings for, given to
+/// [`Lossy::with_preset`](crate::Lossy::with_preset).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Preset {
-    /// The settings of `EncoderConfig::default()`.
-    #[default]
-    Default,
     /// A digital picture, such as a portrait or an indoor shot.
     Picture,
     /// An outdoor photograph with natural lighting.
@@ -43,8 +20,7 @@ pub enum Preset {
 
 /// Which deblocking filter a lossy image asks its decoder to apply.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum FilterType {
+pub(crate) enum FilterType {
     /// The simple filter, which leaves colour alone and is faster to decode.
     Simple,
     /// The strong filter, which also smooths colour.
@@ -52,10 +28,10 @@ pub enum FilterType {
     Strong,
 }
 
-/// How the alpha of a lossy image is predicted before it is stored.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// How the alpha of a lossy picture is predicted before it is compressed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[non_exhaustive]
-pub enum AlphaFiltering {
+pub enum AlphaFilter {
     /// It is not predicted.
     None,
     /// One predictor, chosen by a quick estimate.
@@ -67,30 +43,12 @@ pub enum AlphaFiltering {
 
 /// Every setting of the encoder. The names, ranges and defaults are those of
 /// libwebp's `WebPConfig`, and the same settings give the file libwebp gives.
-///
-/// Start from [`default`](Self::default) or [`preset`](Self::preset), change
-/// what matters, and give the result to
-/// [`WebPEncoder::set_config`](crate::WebPEncoder::set_config):
-///
-/// ```
-/// use webp_turbo::{ColorType, EncoderConfig, WebPEncoder};
-///
-/// let config = EncoderConfig {
-///     quality: 80.0,
-///     method: 6,
-///     ..EncoderConfig::default()
-/// };
-/// let mut file = Vec::new();
-/// let mut encoder = WebPEncoder::new(&mut file);
-/// encoder.set_config(config);
-/// encoder.encode(&[128; 8 * 8 * 3], 8, 8, ColorType::Rgb8)?;
-/// # Ok::<(), webp_turbo::EncodingError>(())
-/// ```
+/// [`Coding`](crate::Coding) is what becomes of it in public.
 ///
 /// A setting out of its range is refused when encoding starts, or earlier by
 /// [`validate`](Self::validate).
 #[derive(Clone, Debug, PartialEq)]
-pub struct Config {
+pub(crate) struct Config {
     /// Encode losslessly. Default: false.
     pub lossless: bool,
     /// 0.0 to 100.0. For a lossy image, 0 gives the smallest file and 100 the
@@ -100,9 +58,6 @@ pub struct Config {
     /// 0 to 6: how hard to work. 0 is fastest, 6 is slowest and gives the
     /// smallest file for the quality. Default: 4.
     pub method: u8,
-    /// What kind of image this is. Accepted and ignored: it does not change
-    /// the file.
-    pub image_hint: ImageHint,
     /// The file size to aim for, in bytes, instead of using `quality`. 0 for
     /// none, the default. Wins over `target_psnr`, and takes effect with
     /// `pass` above 1. Lossy only.
@@ -133,16 +88,13 @@ pub struct Config {
     /// as it is. Default: true.
     pub alpha_compression: bool,
     /// How the alpha of a lossy image is predicted.
-    pub alpha_filtering: AlphaFiltering,
+    pub alpha_filtering: AlphaFilter,
     /// 0 to 100: 100 keeps the alpha of a lossy image exactly, and lower
     /// values keep fewer levels of it. Default: 100.
     pub alpha_quality: u8,
     /// 1 to 10: how many times to go over a lossy image, to refine the
     /// statistics it is coded with or to reach a target. Default: 1.
     pub pass: u8,
-    /// Accepted and ignored: this crate does not hand back the picture as the
-    /// decoder will see it. It does not change the file.
-    pub show_compressed: bool,
     /// 0 to 7, a sum of flags. 1 smooths the division into `segments`. 2
     /// dithers the colour when converting from RGB. 4 does what
     /// `use_sharp_yuv` does. Default: 0. Lossy only.
@@ -189,8 +141,7 @@ pub struct Config {
 
 /// A setting that can be refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum ConfigField {
+pub(crate) enum ConfigField {
     /// `quality`: 0 to 100.
     Quality,
     /// `target_psnr`: 0 or more.
@@ -219,53 +170,19 @@ pub enum ConfigField {
     AlphaQuality,
     /// `near_lossless`: 0 to 100.
     NearLossless,
-    /// The level given to
-    /// [`lossless_preset`](crate::EncoderConfig::lossless_preset): 0 to 9.
-    LosslessLevel,
-}
-
-impl fmt::Display for ConfigField {
-    /// The setting's name and range.
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            ConfigField::Quality => "quality must be 0 to 100",
-            ConfigField::TargetPsnr => "target_psnr must be 0 or more",
-            ConfigField::Method => "method must be 0 to 6",
-            ConfigField::Segments => "segments must be 1 to 4",
-            ConfigField::SnsStrength => "sns_strength must be 0 to 100",
-            ConfigField::FilterStrength => "filter_strength must be 0 to 100",
-            ConfigField::FilterSharpness => "filter_sharpness must be 0 to 7",
-            ConfigField::Pass => "pass must be 1 to 10",
-            ConfigField::QualityRange => "qmin and qmax must be 0 to 100 and in order",
-            ConfigField::Preprocessing => "preprocessing must be 0 to 7",
-            ConfigField::Partitions => "partitions must be 0 to 3",
-            ConfigField::PartitionLimit => "partition_limit must be 0 to 100",
-            ConfigField::AlphaQuality => "alpha_quality must be 0 to 100",
-            ConfigField::NearLossless => "near_lossless must be 0 to 100",
-            ConfigField::LosslessLevel => "the lossless level must be 0 to 9",
-        })
-    }
 }
 
 /// A configuration was refused because a setting is out of its range.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct InvalidConfig(pub(crate) ConfigField);
+pub(crate) struct InvalidConfig(pub(crate) ConfigField);
 
 impl InvalidConfig {
     /// The first setting found out of range.
     #[must_use]
-    pub fn field(&self) -> ConfigField {
+    pub(crate) fn field(&self) -> ConfigField {
         self.0
     }
 }
-
-impl fmt::Display for InvalidConfig {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(f)
-    }
-}
-
-impl std::error::Error for InvalidConfig {}
 
 impl Default for Config {
     /// Lossy at quality 75 and method 4: libwebp's `WebPConfigInit`.
@@ -274,7 +191,6 @@ impl Default for Config {
             lossless: false,
             quality: 75.0,
             method: 4,
-            image_hint: ImageHint::Default,
             target_size: 0,
             target_psnr: 0.0,
             segments: 4,
@@ -284,10 +200,9 @@ impl Default for Config {
             filter_type: FilterType::Strong,
             autofilter: false,
             alpha_compression: true,
-            alpha_filtering: AlphaFiltering::Fast,
+            alpha_filtering: AlphaFilter::Fast,
             alpha_quality: 100,
             pass: 1,
-            show_compressed: false,
             preprocessing: 0,
             partitions: 0,
             partition_limit: 0,
@@ -320,17 +235,12 @@ const LOSSLESS_PRESETS: [(u8, u8); 10] = [
 impl Config {
     /// The settings libwebp recommends for a kind of lossy image, at
     /// `quality`: its `WebPConfigPreset`.
-    ///
-    /// # Errors
-    ///
-    /// When `quality` is not 0 to 100.
-    pub fn preset(preset: Preset, quality: f32) -> Result<Config, InvalidConfig> {
+    pub(crate) fn preset(preset: Preset, quality: f32) -> Config {
         let mut config = Config {
             quality,
             ..Config::default()
         };
         match preset {
-            Preset::Default => {}
             Preset::Picture => {
                 config.sns_strength = 80;
                 config.filter_sharpness = 4;
@@ -360,25 +270,15 @@ impl Config {
                 config.segments = 2;
             }
         }
-        config.validate()?;
-        Ok(config)
+        config
     }
 
-    /// Switches to lossless and sets `method` and `quality` for a `level` of
-    /// effort, from 0, the fastest, to 9, which gives the smallest file:
-    /// libwebp's `WebPConfigLosslessPreset`. The other settings are kept.
-    ///
-    /// # Errors
-    ///
-    /// When `level` is above 9; nothing is changed then.
-    pub fn lossless_preset(&mut self, level: u8) -> Result<(), InvalidConfig> {
-        let &(method, quality) = LOSSLESS_PRESETS
-            .get(usize::from(level))
-            .ok_or(InvalidConfig(ConfigField::LosslessLevel))?;
-        self.lossless = true;
-        self.method = method;
-        self.quality = f32::from(quality);
-        Ok(())
+    /// The method and the quality of a `level` of lossless effort, from 0, the
+    /// fastest, to 9, which gives the smallest file: libwebp's
+    /// `WebPConfigLosslessPreset`.
+    pub(crate) fn lossless_level(level: u8) -> Option<(u8, f32)> {
+        let &(method, quality) = LOSSLESS_PRESETS.get(usize::from(level))?;
+        Some((method, f32::from(quality)))
     }
 
     /// Checks that every setting is in its range: libwebp's
@@ -387,7 +287,7 @@ impl Config {
     /// # Errors
     ///
     /// Names the first setting found out of range.
-    pub fn validate(&self) -> Result<(), InvalidConfig> {
+    pub(crate) fn validate(&self) -> Result<(), InvalidConfig> {
         let check = |ok: bool, field: ConfigField| {
             if ok {
                 Ok(())
@@ -418,7 +318,7 @@ impl Config {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
 mod tests {
     use libwebp_oracle::sys;
 
@@ -462,7 +362,6 @@ mod tests {
     #[test]
     fn every_preset_matches_libwebp() {
         let presets = [
-            (Preset::Default, sys::WebPPreset::WEBP_PRESET_DEFAULT),
             (Preset::Picture, sys::WebPPreset::WEBP_PRESET_PICTURE),
             (Preset::Photo, sys::WebPPreset::WEBP_PRESET_PHOTO),
             (Preset::Drawing, sys::WebPPreset::WEBP_PRESET_DRAWING),
@@ -471,7 +370,7 @@ mod tests {
         ];
         for (ours, theirs) in presets {
             for quality in [0.0, 37.5, 75.0, 100.0] {
-                let config = Config::preset(ours, quality).unwrap();
+                let config = Config::preset(ours, quality);
                 let reference = libwebp_oracle::config_preset(theirs, quality);
                 assert_eq!(
                     fields(&to_libwebp(&config)),
@@ -489,8 +388,13 @@ mod tests {
     #[test]
     fn every_lossless_level_matches_libwebp() {
         for level in 0..=9u8 {
-            let mut config = Config::default();
-            config.lossless_preset(level).unwrap();
+            let (method, quality) = Config::lossless_level(level).unwrap();
+            let config = Config {
+                lossless: true,
+                method,
+                quality,
+                ..Config::default()
+            };
             let mut reference = libwebp_oracle::config();
             assert!(libwebp_oracle::lossless_preset(
                 &mut reference,
@@ -502,10 +406,7 @@ mod tests {
                 "level {level}"
             );
         }
-        assert_eq!(
-            Config::default().lossless_preset(10),
-            Err(InvalidConfig(ConfigField::LosslessLevel))
-        );
+        assert_eq!(Config::lossless_level(10), None);
     }
 
     #[test]

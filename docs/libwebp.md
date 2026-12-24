@@ -57,14 +57,23 @@ Decoding:
   data, and in an animation frame into the chunk's padding byte.
 - An animation frame whose `ANMF` chunk gives another size than the image in it
   is refused. libwebp takes the image's size.
-- `WebPDecoder::set_background_color` puts a colour under an animation. Without
+- The alpha chunk of a lossy image is not read if the output format has no
+  alpha, so damage in it is not found. libwebp decodes it for a still image and
+  leaves it out afterwards.
+- libwebp gives a part of an image another alpha than the whole image if the
+  alpha is compressed with a palette of up to 16 values and the horizontal
+  filter, and the part does not start at the top: `ExtractPalettedAlphaRows`
+  passes over the rows above, the last of which the first row of the part is
+  predicted from. This crate gives the alpha of the whole image. The test that
+  shows it is `every_part_matches_libwebp`.
+- `Animation::with_background` puts a colour under an animation. Without
   it the canvas starts out transparent, as in libwebp.
 
 Encoding:
 
-- `EncoderConfig` refuses a `quality` that is not a number. libwebp's check lets
-  it through.
-- `show_compressed` and `image_hint` are accepted and do not change the file.
+- A `quality` that is not a number is an error. libwebp's check lets it through.
+- libwebp's `show_compressed` and `image_hint` have no counterpart: they do not
+  change the file.
 - A file too large for the container's 32-bit sizes is an error, where libwebp
   has an assertion.
 
