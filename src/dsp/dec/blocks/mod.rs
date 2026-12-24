@@ -15,12 +15,11 @@ use super::{BPS, DecDsp, MAX_COEFF_16, check_span};
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 pub(super) mod neon;
 
-#[cfg(any(
-    target_arch = "x86",
-    target_arch = "x86_64",
-    all(target_arch = "wasm32", target_feature = "simd128")
-))]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 pub(super) mod sse41;
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+pub(super) mod wasm;
 
 #[cfg(any(
     all(target_arch = "aarch64", target_endian = "little"),

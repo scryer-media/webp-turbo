@@ -14,8 +14,7 @@ use std::arch::x86::*;
 use std::arch::x86_64::*;
 
 use super::avx2::rgb_places;
-use super::portable::{self, Format};
-use super::sse2::first_pixels;
+use super::portable::{self, Format, first_pixels};
 use super::{ChromaRows, RowPair, YuvDsp};
 
 /// A mask of the first `n` bytes of a register, all of them from 64 on.

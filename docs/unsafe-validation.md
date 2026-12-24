@@ -107,9 +107,10 @@ the targets with the C library also compare the data itself with libwebp's.
 
 Miri does not run the instructions of WebAssembly, and AddressSanitizer is not
 available for it. The portable kernels are run by Miri. The SSE kernels are the same
-code on x86-64, where AddressSanitizer checks their loads and stores. Those of a
-`wasm.rs` load and store through a few functions that take slices and check their
-length. The tests under Wasmtime require the output of the portable kernels from both.
+code on x86-64, where AddressSanitizer checks their loads and stores. Those of the
+encoder's `wasm.rs` load and store through a few functions that take slices and check
+their length; those of the decoders' do so through pointers, by the promise of the
+kernel's type like on any other target. The tests under Wasmtime require the output of the portable kernels from both.
 
 ## What checks what
 
@@ -217,7 +218,8 @@ vector ones the CPU has on the same input and requires libwebp's output from
 each. File names are relative to the directory in the heading. AVX-512 means
 its F, BW, DQ and VL extensions. A file for SSE2 or SSE4.1 is also a kernel file
 for WebAssembly's `simd128`, by way of `src/dsp/sse_on_wasm.rs`, and is checked there
-by the same tests, but for the kernels that a `wasm.rs` beside it has.
+by the same tests, but for the kernels that a `wasm.rs` beside it has. Those of
+`src/dsp/dec/blocks` and `src/dsp/dec/yuv` are for x86 only, as `wasm.rs` has all.
 
 The `mod.rs` of each directory builds the table of kernels for the detected
 CPU. Its `unsafe` calls the kernels it has selected, after the length checks.
@@ -249,6 +251,7 @@ those of libwebp's `WebPAnimDecoder`.
 | `sse2.rs` | SSE2 | All transforms (`transform_one`, `transform_two`, `transform_ac3`, `transform_dc`, `transform_wht`) and loop filters, with those of all vertical edges in one; 16x16 and chroma prediction, `he8uv` included; 4x4 prediction modes 0 (`dc4`) to 2 and 4 to 7 | `portable.rs` | As above |
 | `sse41.rs` | SSE4.1 | 16x16 prediction mode 3 (`he16`) | `portable.rs` | `vector_kernels_match_the_portable_ones`, `predictors_match_libwebp`, `kernels_stay_within_the_smallest_buffers` |
 | `avx2.rs` | AVX2 | `transform_one`, `transform_two` and all loop filters, which are the kernels of `sse2.rs` compiled for AVX2 | `portable.rs` | As for `sse2.rs` |
+| `wasm.rs` | WebAssembly `simd128` | The loop filters but for the simple ones (`v_filter16` to `h_filter8i`), with those of all vertical edges in one | `portable.rs` | `vector_kernels_match_the_portable_ones`, `loop_filters_match_libwebp`, `kernels_stay_within_the_smallest_buffers`, `filters_of_all_vertical_edges_match_those_of_each` |
 | `scalar.rs` | BMI1, BMI2 and LZCNT, on a CPU with AVX2 | No code of its own: the reading of modes and coefficients in `src/lossy`, compiled again | The same code compiled for any CPU | `tests/lossy_dec.rs`, with and without `WEBP_TURBO_CPU` |
 
 The kernels for `transform_one` and `transform_two` work in 16 bits and equal
@@ -262,6 +265,7 @@ damaged stream has, to the portable kernel.
 | --- | --- | --- | --- | --- |
 | `neon.rs` | NEON | Prediction and inverse transforms of the sixteen 4x4 luma blocks of a macroblock (`luma4`); inverse transforms of sixteen luma blocks (`add_luma`) and of eight chroma blocks (`add_chroma`) | The predictors and transforms for single blocks in `../portable.rs`, for coefficients from -2048 to 2047. Others go to the kernels for single blocks | `blocks_of_4x4_match_the_portable_kernels`, `residuals_match_the_portable_transform`, `large_coefficients_are_left_to_the_single_kernels` |
 | `sse41.rs` | SSE4.1, and compiled again for AVX2 | The same | As above | As above |
+| `wasm.rs` | WebAssembly `simd128` | The same | As above | As above |
 
 ### `src/dsp/dec/yuv`
 
@@ -272,6 +276,7 @@ damaged stream has, to the portable kernel.
 | `sse41.rs` | SSE4.1 | Upsampling and sampling to RGB and BGR | As above | As above |
 | `avx2.rs` | AVX2 | What `sse2.rs` has | As above | As above |
 | `avx512.rs` | AVX-512 | What `sse2.rs` has | As above | As above |
+| `wasm.rs` | WebAssembly `simd128` | What `neon.rs` has | As above | As above |
 
 ### `src/dsp/enc`
 
