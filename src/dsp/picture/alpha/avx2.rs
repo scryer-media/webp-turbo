@@ -14,7 +14,7 @@ use crate::dsp::picture::{avx2::*, x86::*};
 
 /// Only for CPUs with AVX2: `select` hands this out after checking.
 pub(super) static KERNELS: AlphaKernels = AlphaKernels {
-    // SAFETY: (all ten) this table is private to `alpha` and only returned
+    // SAFETY: (all eleven) this table is private to `alpha` and only returned
     // when the CPU has AVX2, the one feature these functions need.
     mult_argb_row: |row, inverse| unsafe { mult_argb_row(row, inverse) },
     // SAFETY: as above.
@@ -24,7 +24,8 @@ pub(super) static KERNELS: AlphaKernels = AlphaKernels {
         apply_alpha_multiply(rgba, alpha_first, width, height, stride)
     },
     apply_alpha_multiply_4444: portable::apply_alpha_multiply_4444,
-    pack_rgb24: portable::pack_rgb24,
+    // SAFETY: as above.
+    pack_rgb24: |rgb, out| unsafe { pack_rgb24(rgb, out) },
     // SAFETY: as above.
     dispatch_alpha: |alpha, alpha_stride, width, height, dst, dst_stride| unsafe {
         dispatch_alpha(alpha, alpha_stride, width, height, dst, dst_stride)
@@ -355,4 +356,28 @@ fn alpha_replace(row: &mut [u32], color: u32) {
         i += 8;
     }
     portable::alpha_replace(&mut row[i..], color);
+}
+
+#[target_feature(enable = "avx2")]
+fn pack_rgb24(rgb: &[u8], out: &mut [u32]) {
+    let width = out.len();
+    let rgb = &rgb[..3 * width];
+    // Four pixels take 12 bytes. Those for the high lane are read from 8, not
+    // 12, so as to end with the last pixel: they start 4 bytes into the lane.
+    // In memory a result is B, G, R, A.
+    let order = _mm256_setr_epi8(
+        2, 1, 0, -1, 5, 4, 3, -1, 8, 7, 6, -1, 11, 10, 9, -1, //
+        6, 5, 4, -1, 9, 8, 7, -1, 12, 11, 10, -1, 15, 14, 13, -1,
+    );
+    let opaque = _mm256_set1_epi32(0xFF00_0000_u32 as i32);
+    let mut i = 0;
+    while i + 8 <= width {
+        let lo = load_u8x16(rgb, 3 * i);
+        let hi = load_u8x16(rgb, 3 * i + 8);
+        let pixels = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(lo), hi);
+        let argb = _mm256_or_si256(_mm256_shuffle_epi8(pixels, order), opaque);
+        store_u32x8(out, i, argb);
+        i += 8;
+    }
+    portable::pack_rgb24(&rgb[3 * i..], &mut out[i..]);
 }
