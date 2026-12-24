@@ -873,6 +873,9 @@ fn histogram_combine_stochastic(image_histo: &mut HistogramSet, min_cluster_size
             // to best_idx1. Its cost should also be updated.
             if is_idx1_best || is_idx2_best {
                 p.fix(best_idx2, best_idx1);
+                // 'remove' swaps, so the histogram that was last is now only at
+                // best_idx2; libwebp could still read it at its old index.
+                p.fix(image_histo.size, best_idx2);
                 // Re-evaluate the cost of an updated pair.
                 if !p.update(&image_histo.histograms, 0) {
                     histo_queue.queue.swap_remove(j);
