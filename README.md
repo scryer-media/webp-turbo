@@ -108,6 +108,9 @@ files of your own:
 cargo run --release --locked -p webp-bench -- <directory>
 ```
 
+[docs/performance.md](docs/performance.md) has the time and memory of both on three
+CPUs.
+
 ## Why a fork?
 
 `webp-turbo` is a fork of
