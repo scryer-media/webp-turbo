@@ -96,8 +96,8 @@
 pub use decode::{
     Animation, CodedRows, Compression, Crop, DecodeLimits, DecodeOptions, DecodeOutput,
     DecodedPixels, FrameInfo, Image, IncrementalDecoder, LoopCount, MAX_PIXELS, OutputSize,
-    OwnedImage, PixelRows, PlanarPicture, PlaneRows, Progress, RgbaImage, Upsampling, decode,
-    decode_from, decode_pixel_rows_from, read, read_from, write_pixels_from,
+    OwnedImage, PixelRows, PlanarPicture, PlaneRows, Progress, Upsampling, decode, decode_from,
+    decode_pixel_rows_from, read, read_from, write_pixels_from,
 };
 pub use dsp::cpu::cpu_level;
 pub use enc::{AlphaFilter, Preset};
@@ -142,7 +142,6 @@ const _: () = {
     shared::<IncrementalDecoder>();
     shared::<PixelRows<'_>>();
     shared::<CodedRows<'_>>();
-    shared::<RgbaImage>();
     shared::<DecodedPixels>();
     shared::<PlanarPicture>();
     shared::<DecodeOptions>();

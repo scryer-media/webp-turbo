@@ -90,8 +90,10 @@ fn decode_error(result: Result<DecodedPixels, ReadError>) -> DecodeError {
 fn every_reader_gives_the_image_of_the_bytes() {
     let mut rng = Rng(0x2545_f491);
     for (name, file) in files().into_iter().chain(encoded()) {
-        let options = DecodeOptions::new(read(&file, LIMITS).unwrap().native_format());
+        let format = read(&file, LIMITS).unwrap().native_format();
+        let options = DecodeOptions::new(format);
         let expected = at_once(&file, &options).unwrap();
+        assert_eq!(decode(&file[..], &options).unwrap().format, format);
         check(&name, &file[..], &options, &expected);
         check(&name, Source::new(&file, || 1), &options, &expected);
         check(&name, Source::new(&file, || 7), &options, &expected);

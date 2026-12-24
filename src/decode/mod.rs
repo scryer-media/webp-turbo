@@ -2,14 +2,12 @@
 
 pub use animation::{Animation, FrameInfo};
 pub(crate) use file::lossless_header;
-pub use image::{Image, RgbaImage, decode, read};
+pub use image::{DecodedPixels, Image, decode, read};
 pub use incremental::{IncrementalDecoder, Progress};
 pub use limits::{DecodeLimits, MAX_PIXELS};
 pub use options::{Crop, DecodeOptions, DecodeOutput, OutputSize, Upsampling};
 pub use rows::{CodedRows, PixelRows, PlanarPicture, PlaneRows};
-pub use stream::{
-    DecodedPixels, OwnedImage, decode_from, decode_pixel_rows_from, read_from, write_pixels_from,
-};
+pub use stream::{OwnedImage, decode_from, decode_pixel_rows_from, read_from, write_pixels_from};
 
 mod animation;
 mod file;

@@ -80,6 +80,7 @@ fn stills_can_be_written_or_returned() {
             (decoded.width, decoded.height),
             (image.width(), image.height())
         );
+        assert_eq!(decoded.format, PixelFormat::Rgba8);
         let straight = DecodeOptions::new(PixelFormat::Rgba8);
         assert!(decoded.pixels == image.to_pixels(&straight).unwrap());
         for alpha in [AlphaOutput::Straight, AlphaOutput::Premultiplied] {

@@ -60,6 +60,9 @@ pub(super) fn headers(bytes: &[u8], limits: DecodeLimits) -> Result<File, Decode
 
 /// Decodes a WebP file to RGBA. This is [`read`] and [`Image::to_rgba8`] in one.
 ///
+/// The [format](DecodedPixels::format) is always [`PixelFormat::Rgba8`]. The rows have no
+/// padding, and the colours are not multiplied by alpha.
+///
 /// ```
 /// # let file = std::fs::read("tests/images/gallery1/1.webp")?;
 /// // At most four million pixels.
@@ -72,33 +75,38 @@ pub(super) fn headers(bytes: &[u8], limits: DecodeLimits) -> Result<File, Decode
 /// # Errors
 ///
 /// Those of [`read`] and [`Image::to_rgba8`].
-pub fn decode(file: &[u8], limits: impl Into<DecodeLimits>) -> Result<RgbaImage, DecodeError> {
+pub fn decode(file: &[u8], limits: impl Into<DecodeLimits>) -> Result<DecodedPixels, DecodeError> {
     let image = read(file, limits)?;
-    Ok(RgbaImage {
+    Ok(DecodedPixels {
         width: image.width(),
         height: image.height(),
+        format: PixelFormat::Rgba8,
         pixels: image.to_rgba8(AlphaOutput::Straight)?,
     })
 }
 
-/// A decoded picture: red, green, blue and alpha, 8 bits each, in rows without
-/// padding. The colours are not multiplied by alpha.
+/// A picture that [`decode`] or [`decode_from`](crate::decode_from) gave.
+///
+/// The stride and what is done with alpha are those that were asked for.
 #[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
-pub struct RgbaImage {
-    /// The width in pixels.
+pub struct DecodedPixels {
+    /// The width in pixels, of the crop if there is one.
     pub width: u32,
-    /// The height in pixels.
+    /// The height in pixels, of the crop if there is one.
     pub height: u32,
+    /// The channels of a pixel and their order.
+    pub format: PixelFormat,
     /// The rows from top to bottom.
     pub pixels: Vec<u8>,
 }
 
-impl fmt::Debug for RgbaImage {
+impl fmt::Debug for DecodedPixels {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("RgbaImage")
+        f.debug_struct("DecodedPixels")
             .field("width", &self.width)
             .field("height", &self.height)
+            .field("format", &self.format)
             .finish_non_exhaustive()
     }
 }

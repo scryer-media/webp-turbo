@@ -97,8 +97,8 @@ Containers:
 
 Decoding:
  - Added `read`, which gives an `Image` for the bytes of a file, and `decode`,
-   which gives its RGBA pixels at once (`RgbaImage`). The size, the kind of
-   compression, the metadata, the length of its RGBA pixels (`Image::rgba_len`) and an
+   which gives its RGBA pixels at once (`DecodedPixels`, with the width, the height
+   and the format). The size, the kind of compression, the metadata, the length of its RGBA pixels (`Image::rgba_len`) and an
    estimate of the memory (`Image::memory_estimate`, for each `DecodeOutput`) are
    known before anything is decoded. An animation is decoded to its
    first frame.
@@ -119,9 +119,9 @@ Decoding:
    file arrives, in pieces (`push`) or in a buffer that grows (`update`), and the
    rows that are finished can be used at once. It takes the limits and options of
    an `Image`, and gives the same pixels. Animations are refused.
- - Added `decode_from`, which decodes from any `std::io::Read` and gives the pixels
-   with their width and height (`DecodedPixels`): a still image while it is read, in
-   pieces of 16 KiB, and an animation to its first frame once all of it is there.
+ - Added `decode_from`, which decodes from any `std::io::Read` and gives
+   `DecodedPixels` in the format that the options ask for: a still image while it is
+   read, in pieces of 16 KiB, and an animation to its first frame once all of it is there.
    `read_from` reads a whole file and gives an `OwnedImage`, for the
    frames of an animation and metadata. Both hold what they read to the limit for
    memory. `ReadError` keeps the errors of the reader apart from those of the decoder.
