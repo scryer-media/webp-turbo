@@ -118,7 +118,7 @@ pub mod api {
                 return Err(AnimEncodeError::BadPicture);
             }
             let picture = import(data, self.width, self.height, color, true)?;
-            self.encoder.add(&picture, timestamp, config)
+            self.encoder.add(picture, timestamp, config)
         }
 
         /// Says when the last picture stops being shown. Without this it is

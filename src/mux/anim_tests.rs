@@ -88,7 +88,9 @@ fn compare(name: &str, animation: &Animation, options: AnimEncoderOptions) -> Ve
     let mut encoder = AnimEncoder::new(width as usize, height as usize, options, encode).unwrap();
     for (argb, timestamp, config) in &animation.frames {
         let picture = argb_picture(width, height, argb);
-        encoder.add(&picture, *timestamp, config.as_ref()).unwrap();
+        encoder
+            .add(picture.clone(), *timestamp, config.as_ref())
+            .unwrap();
     }
     if let Some(end) = animation.end {
         encoder.end(end).unwrap();
@@ -423,7 +425,7 @@ fn yuv_pictures_convert_as_libwebp_converts_them() {
                 };
                 let mut encoder =
                     AnimEncoder::new(width as usize, height as usize, options, encode).unwrap();
-                encoder.add(&yuva_picture(&yuva), 0, Some(&config)).unwrap();
+                encoder.add(yuva_picture(&yuva), 0, Some(&config)).unwrap();
                 let theirs = oracle::anim_encode(
                     width,
                     height,
@@ -522,13 +524,13 @@ fn misuse_is_an_error() {
     short.argb.pop();
     for bad in [&small, &short] {
         assert!(matches!(
-            encoder.add(bad, 0, None),
+            encoder.add(bad.clone(), 0, None),
             Err(AnimEncodeError::BadPicture)
         ));
     }
-    encoder.add(&picture, 100, None).unwrap();
+    encoder.add(picture.clone(), 100, None).unwrap();
     assert!(matches!(
-        encoder.add(&picture, 99, None),
+        encoder.add(picture.clone(), 99, None),
         Err(AnimEncodeError::BadTimestamp)
     ));
     let config = Config {
@@ -536,7 +538,7 @@ fn misuse_is_an_error() {
         ..Config::default()
     };
     assert!(matches!(
-        encoder.add(&picture, 100, Some(&config)),
+        encoder.add(picture.clone(), 100, Some(&config)),
         Err(AnimEncodeError::Encode(EncodingError::InvalidConfig(error)))
             if error.field() == ConfigField::Quality
     ));
@@ -558,16 +560,16 @@ fn a_picture_the_still_encoder_refuses_leaves_the_rest() {
                 encode(config, p)
             })
             .unwrap();
-        encoder.add(&blue, 0, None).unwrap();
+        encoder.add(blue.clone(), 0, None).unwrap();
         if refuse {
             failing.set(true);
             assert!(matches!(
-                encoder.add(&red, 10, None),
+                encoder.add(red.clone(), 10, None),
                 Err(AnimEncodeError::Encode(EncodingError::OutOfMemory))
             ));
             failing.set(false);
         }
-        encoder.add(&red, 20, None).unwrap();
+        encoder.add(red.clone(), 20, None).unwrap();
         encoder.end(30).unwrap();
         encoder.assemble().unwrap()
     };

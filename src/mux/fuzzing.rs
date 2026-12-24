@@ -225,7 +225,7 @@ pub fn anim_encode(input: &[u8]) {
         let config = bytes.config(lossless);
         let picture = bytes.argb(width, height);
         encoder
-            .add(&picture, timestamp, Some(&config))
+            .add(picture, timestamp, Some(&config))
             .expect("a small picture encodes");
         // Often zero, and sometimes near the longest a frame can have.
         let duration = u32::from(bytes.next()) << bytes.up_to(16);

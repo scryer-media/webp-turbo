@@ -8,7 +8,9 @@
 // Changes from the original: translated to Rust; the still encoder is a
 // parameter; there is no copy of the current canvas for changes that help it
 // compress: each candidate gets a copy of its rectangle, which the encoder can
-// free once it has converted it, or the canvas itself if it changes nothing;
+// free once it has converted it, or the canvas itself if it is lossless and all
+// of it, with the changes undone afterwards; the canvas then becomes the
+// previous one without a copy;
 // the change that the encoder makes to the original's copy is made here, in a
 // copy that only exists once it makes a difference; the previous canvas with
 // its frame disposed of is not a canvas of its own either, as the two take
@@ -354,9 +356,11 @@ where
     ///
     /// A picture identical to the last one lengthens it instead of adding a
     /// frame. A YUV picture is converted to RGB, which loses a little.
+    ///
+    /// The picture becomes the previous canvas of the next one.
     pub(crate) fn add(
         &mut self,
-        picture: &Picture,
+        mut picture: Picture,
         timestamp: u32,
         config: Option<&Config>,
     ) -> Result<(), AnimEncodeError> {
@@ -365,16 +369,12 @@ where
         if (picture.width, picture.height) != (self.prev_canvas.width, self.prev_canvas.height) {
             return Err(AnimEncodeError::BadPicture);
         }
-        let converted;
-        let picture = if picture.use_argb {
-            picture
-        } else {
-            converted = picture.yuva_as_argb().map_err(|error| match error {
+        if !picture.use_argb {
+            picture.yuva_to_argb().map_err(|error| match error {
                 EncodeError::OutOfMemory => error.into(),
                 _ => AnimEncodeError::BadPicture,
             })?;
-            &converted
-        };
+        }
         if picture.argb_stride < picture.width
             || picture.argb.len() < picture.argb_stride * (picture.height - 1) + picture.width
         {
@@ -508,7 +508,7 @@ where
     #[allow(clippy::too_many_arguments)]
     fn generate_candidates(
         &mut self,
-        picture: &Picture,
+        picture: &mut Picture,
         candidates: &mut Candidates,
         dispose: Dispose,
         is_lossless: bool,
@@ -523,7 +523,7 @@ where
         const MAX_COLORS_LOSSLESS: usize = 194;
 
         let mut cleared = self.cleared_canvas.take();
-        let curr = cleared.as_ref().unwrap_or(picture);
+        let curr = cleared.as_ref().unwrap_or(&*picture);
         let prev = &self.prev_canvas;
         let index = match dispose {
             Dispose::None => 0,
@@ -554,18 +554,29 @@ where
 
         if evaluate_ll {
             let rect = rects.lossless;
+            let whole = rect == Rect::of(curr) && curr.argb_stride == curr.width;
             let mut changed = false;
-            let pixels = if use_blending_ll {
-                let mut pixels = copy_rect(curr, &rect)?;
-                changed = increase_transparency(prev, &rect, &mut pixels);
-                Cow::Owned(pixels)
-            } else if rect == Rect::of(curr) && curr.argb_stride == curr.width {
-                Cow::Borrowed(curr)
+            let candidate = if whole {
+                let is_cleared = cleared.is_some();
+                let canvas = cleared.as_mut().unwrap_or(&mut *picture);
+                if use_blending_ll {
+                    changed = increase_transparency(prev, &rect, canvas);
+                }
+                let pixels = Cow::Borrowed(&*canvas);
+                let candidate = self.encode_candidate(pixels, rect, config_ll, use_blending_ll)?;
+                if changed && !is_cleared {
+                    undo_transparency(&self.prev_canvas, canvas);
+                }
+                candidate
             } else {
-                Cow::Owned(copy_rect(curr, &rect)?)
+                let mut pixels = copy_rect(curr, &rect)?;
+                if use_blending_ll {
+                    changed = increase_transparency(prev, &rect, &mut pixels);
+                }
+                self.encode_candidate(Cow::Owned(pixels), rect, config_ll, use_blending_ll)?
             };
-            candidates[index] =
-                Some(self.encode_candidate(pixels, rect, config_ll, use_blending_ll)?);
+            candidates[index] = Some(candidate);
+            let curr = cleared.as_ref().unwrap_or(&*picture);
             if changed {
                 cleared = None;
             } else if !config_ll.exact && has_colored_transparency(curr, &rect) {
@@ -579,7 +590,7 @@ where
         }
         if evaluate_lossy {
             let rect = rects.lossy;
-            let mut pixels = copy_rect(cleared.as_ref().unwrap_or(picture), &rect)?;
+            let mut pixels = copy_rect(cleared.as_ref().unwrap_or(&*picture), &rect)?;
             cleared = None;
             if use_blending_lossy {
                 flatten_similar_blocks(&self.prev_canvas, &rect, &mut pixels, max_diff);
@@ -695,7 +706,7 @@ where
     /// the smallest, or `None` when nothing changed.
     fn set_frame(
         &mut self,
-        picture: &Picture,
+        picture: &mut Picture,
         config: &Config,
         is_key_frame: bool,
     ) -> Result<Option<Frame<'static>>, EncodeError> {
@@ -798,20 +809,24 @@ where
 
     /// `CacheFrame`: encodes the picture and decides, or leaves for later,
     /// whether it is a key frame.
-    fn cache_frame(&mut self, picture: &Picture, config: &Config) -> Result<(), AnimEncodeError> {
+    fn cache_frame(
+        &mut self,
+        mut picture: Picture,
+        config: &Config,
+    ) -> Result<(), AnimEncodeError> {
         // Its place in the cache.
         let position = self.encoded_frames.len();
         let mut encoded_frame = EncodedFrame::default();
 
         if self.is_first_frame {
-            let frame = self.set_frame(picture, config, true)?;
+            let frame = self.set_frame(&mut picture, config, true)?;
             encoded_frame.key_frame = frame.unwrap_or_default();
             encoded_frame.is_key_frame = true;
             self.flush_count = 0;
             self.count_since_key_frame = 0;
             self.prev_candidate_undecided = false;
         } else {
-            let Some(frame) = self.set_frame(picture, config, false)? else {
+            let Some(frame) = self.set_frame(&mut picture, config, false)? else {
                 // Nothing changed: the previous frame will be shown longer.
                 self.in_frame_count += 1;
                 return Ok(());
@@ -823,7 +838,7 @@ where
                 self.prev_candidate_undecided = false;
             } else {
                 let prev_rect_sub = self.prev_rect;
-                let key_frame = self.set_frame(picture, config, true)?;
+                let key_frame = self.set_frame(&mut picture, config, true)?;
                 encoded_frame.key_frame = key_frame.unwrap_or_default();
                 let prev_rect_key = self.prev_rect;
                 self.count_since_key_frame += 1;
@@ -861,11 +876,7 @@ where
         }
 
         self.encoded_frames.push_back(encoded_frame);
-        if self.is_first_frame {
-            self.prev_canvas = copy_rect(picture, &Rect::of(picture))?;
-        } else {
-            copy_pixels(picture, &mut self.prev_canvas);
-        }
+        self.prev_canvas = picture;
         self.is_first_frame = false;
         self.in_frame_count += 1;
         Ok(())
@@ -965,14 +976,6 @@ fn rows_mut<'a>(picture: &'a mut Picture, rect: &Rect) -> impl Iterator<Item = &
         .chunks_mut(picture.argb_stride.max(1))
         .take(rect.height)
         .map(move |row| &mut row[x..x + width])
-}
-
-/// `WebPCopyPixels`, between pictures of the same size.
-fn copy_pixels(src: &Picture, dst: &mut Picture) {
-    let all = Rect::of(src);
-    for (src, dst) in rows(src, &all).zip(rows_mut(dst, &all)) {
-        dst.copy_from_slice(src);
-    }
 }
 
 /// `WebPPictureView`, as a copy.
@@ -1271,6 +1274,17 @@ fn increase_transparency(src: &Picture, rect: &Rect, dst: &mut Picture) -> bool 
         }
     }
     changed != 0
+}
+
+/// Undoes [`increase_transparency`] over the whole of `dst` if it could be
+/// blended. The transparent pixels of such a picture are those of `src`.
+fn undo_transparency(src: &Picture, dst: &mut Picture) {
+    let all = Rect::of(dst);
+    for (src, dst) in rows(src, &all).zip(rows_mut(dst, &all)) {
+        for (&src, dst) in src.iter().zip(dst) {
+            *dst = if *dst == TRANSPARENT_COLOR { src } else { *dst };
+        }
+    }
 }
 
 /// `FlattenSimilarBlocks`: gives each 8x8 block of `dst`, which is only the
