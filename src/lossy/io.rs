@@ -5,12 +5,13 @@
 // The licence is in LICENSE-BSD-3-Clause and the patent grant in PATENTS, at
 // the root of this crate.
 //
-// Changes from the original: translated to Rust; the output is RGB, RGBA or
-// the planes of a `Frame`; no cropping or scaling.
+// Changes from the original: translated to Rust; the output is packed pixels or
+// the planes of a `Frame`; no scaling.
 
 //! Where the decoded rows go: into the caller's pixels, or into planes.
 
 use crate::decoder::UpsamplingMethod;
+use crate::decoder::format::Window;
 use crate::dsp::dec::yuv::{ChromaRows, PixelFormat, RowPair, YuvDsp};
 
 /// Finished rows of samples. The strides are multiples of the width of a
@@ -29,18 +30,35 @@ pub(super) struct Rows<'a> {
 }
 
 impl<'a> Rows<'a> {
-    /// The luma of the row at `y` in the picture.
+    /// The luma from the row at `y` in the picture on.
     fn luma(&self, y: usize) -> &'a [u8] {
-        &self.y[(y - self.top) * self.y_stride..][..self.y_stride]
+        &self.y[(y - self.top) * self.y_stride..]
     }
 
-    /// The chroma of the row at `y` in the picture and of its neighbour.
+    /// The chroma from the row at `y` in the picture and its neighbour on.
     fn chroma(&self, y: usize) -> (&'a [u8], &'a [u8]) {
         let start = (y - self.top) / 2 * self.uv_stride;
-        (
-            &self.u[start..][..self.uv_stride],
-            &self.v[start..][..self.uv_stride],
-        )
+        (&self.u[start..], &self.v[start..])
+    }
+
+    /// The rows that are in a window, as rows of a picture that is just that.
+    /// Its first row and column are even. `None` if there are none.
+    fn cropped(&self, window: &Window) -> Option<Rows<'a>> {
+        let (above, height) = window.clip_rows(self.top, self.height);
+        if height == 0 {
+            return None;
+        }
+        let first = self.top + above;
+        let uv_left = window.left / 2;
+        let (u, v) = self.chroma(first);
+        Some(Rows {
+            top: first - window.top,
+            height,
+            y: &self.luma(first)[window.left..],
+            u: &u[uv_left..],
+            v: &v[uv_left..],
+            ..*self
+        })
     }
 }
 
@@ -56,59 +74,72 @@ struct Unfinished {
     v: Vec<u8>,
 }
 
-/// Writes interleaved pixels.
-pub(super) struct PixelSink<'a> {
+/// Writes interleaved pixels, of the part of the picture that is in a window.
+///
+/// The colours between two samples are worked out from the window alone: those
+/// past its borders do not count, as in the original.
+pub(super) struct PixelWriter {
     dsp: &'static YuvDsp,
     format: PixelFormat,
     method: UpsamplingMethod,
+    window: Window,
     width: usize,
     height: usize,
     stride: usize,
-    dst: &'a mut [u8],
     tmp: Unfinished,
+    /// How many rows are written.
+    num_final: usize,
 }
 
-impl<'a> PixelSink<'a> {
-    /// `dst` holds `width * height` pixels; neither is zero.
-    ///
-    /// # Panics
-    ///
-    /// When rows are put, if `dst` is shorter.
-    pub(super) fn new(
-        width: usize,
-        height: usize,
-        format: PixelFormat,
-        method: UpsamplingMethod,
-        dst: &'a mut [u8],
-    ) -> PixelSink<'a> {
-        PixelSink {
+/// A [`PixelWriter`] with the pixels it writes: those of its window.
+///
+/// Panics when rows are put, if there are not enough.
+pub(super) struct PixelSink<'a> {
+    pub(super) writer: &'a mut PixelWriter,
+    pub(super) dst: &'a mut [u8],
+}
+
+impl PixelWriter {
+    /// The first row and column of `window` are even.
+    pub(super) fn new(window: Window, format: PixelFormat, method: UpsamplingMethod) -> Self {
+        let Window { width, height, .. } = window;
+        PixelWriter {
             dsp: YuvDsp::get(),
             format,
             method,
+            window,
             width,
             height,
             stride: width * format.bytes(),
-            dst,
             tmp: Unfinished {
                 y: vec![0; width],
                 u: vec![0; width.div_ceil(2)],
                 v: vec![0; width.div_ceil(2)],
             },
+            num_final: 0,
         }
+    }
+
+    /// How many rows of the window have their colors.
+    pub(super) const fn num_final(&self) -> usize {
+        self.num_final
     }
 
     /// Point-sampling U/V sampler.
-    fn emit_sampled(&mut self, rows: &Rows<'_>, y_end: usize) {
+    fn emit_sampled(&mut self, rows: &Rows<'_>, dst: &mut [u8]) {
+        let y_end = rows.top + rows.height;
         for y in rows.top..y_end {
             let (u, v) = rows.chroma(y);
-            let dst = &mut self.dst[y * self.stride..][..self.stride];
+            let dst = &mut dst[y * self.stride..][..self.stride];
             self.dsp
                 .sample_row(self.format, rows.luma(y), u, v, dst, self.width);
         }
+        self.num_final = y_end;
     }
 
     /// Fancy upsampling.
-    fn emit_fancy(&mut self, rows: &Rows<'_>, y_end: usize) {
+    fn emit_fancy(&mut self, rows: &Rows<'_>, dst: &mut [u8]) {
+        let y_end = rows.top + rows.height;
         let (dsp, format, width, stride) = (self.dsp, self.format, self.width, self.stride);
         let mut y = rows.top;
         let (mut cur_u, mut cur_v) = rows.chroma(y);
@@ -116,7 +147,7 @@ impl<'a> PixelSink<'a> {
             // First line is special cased. We mirror the u/v samples at boundary.
             let top = RowPair {
                 y: rows.luma(0),
-                dst: &mut self.dst[..stride],
+                dst: &mut dst[..stride],
             };
             let uv = ChromaRows {
                 top_u: cur_u,
@@ -127,7 +158,7 @@ impl<'a> PixelSink<'a> {
             dsp.upsample_line_pair(format, top, None, uv, width);
         } else {
             // We can finish the left-over line from previous call.
-            let (above, below) = self.dst[(y - 1) * stride..].split_at_mut(stride);
+            let (above, below) = dst[(y - 1) * stride..].split_at_mut(stride);
             let top = RowPair {
                 y: &self.tmp.y,
                 dst: above,
@@ -149,7 +180,7 @@ impl<'a> PixelSink<'a> {
             y += 2;
             let (top_u, top_v) = (cur_u, cur_v);
             (cur_u, cur_v) = rows.chroma(y);
-            let (above, below) = self.dst[(y - 1) * stride..].split_at_mut(stride);
+            let (above, below) = dst[(y - 1) * stride..].split_at_mut(stride);
             let top = RowPair {
                 y: rows.luma(y - 1),
                 dst: above,
@@ -167,7 +198,9 @@ impl<'a> PixelSink<'a> {
             dsp.upsample_line_pair(format, top, Some(bottom), uv, width);
         }
         // move to last row
+        self.num_final = y_end;
         if y_end < self.height {
+            self.num_final = y_end - 1;
             // Save the unfinished samples for next call (as we're not done yet).
             let half = width.div_ceil(2);
             self.tmp.y.copy_from_slice(&rows.luma(y_end - 1)[..width]);
@@ -177,7 +210,7 @@ impl<'a> PixelSink<'a> {
             // Process the very last row of even-sized picture
             let top = RowPair {
                 y: rows.luma(y_end - 1),
-                dst: &mut self.dst[(y_end - 1) * stride..][..stride],
+                dst: &mut dst[(y_end - 1) * stride..][..stride],
             };
             let uv = ChromaRows {
                 top_u: cur_u,
@@ -192,14 +225,13 @@ impl<'a> PixelSink<'a> {
 
 impl RowSink for PixelSink<'_> {
     fn put(&mut self, rows: &Rows<'_>) {
-        // make sure we don't overflow on last row.
-        let y_end = (rows.top + rows.height).min(self.height);
-        if rows.top >= y_end {
+        // This leaves out what is below the last row, too.
+        let Some(rows) = rows.cropped(&self.writer.window) else {
             return;
-        }
-        match self.method {
-            UpsamplingMethod::Bilinear => self.emit_fancy(rows, y_end),
-            UpsamplingMethod::Simple => self.emit_sampled(rows, y_end),
+        };
+        match self.writer.method {
+            UpsamplingMethod::Bilinear => self.writer.emit_fancy(&rows, self.dst),
+            UpsamplingMethod::Simple => self.writer.emit_sampled(&rows, self.dst),
         }
     }
 }

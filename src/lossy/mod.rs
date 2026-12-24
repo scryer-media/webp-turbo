@@ -2,8 +2,9 @@ use std::default::Default;
 use std::io::Read;
 use std::marker::PhantomData;
 
+use crate::decoder::format::{Output, Window};
 use crate::decoder::{DecodingError, UpsamplingMethod, set_len};
-use crate::dsp::dec::yuv::PixelFormat;
+use crate::lossless::ChunkData;
 
 #[cfg(test)]
 mod arithmetic_decoder;
@@ -67,17 +68,19 @@ impl<R: Read> Vp8Decoder<R> {
         // There can be less than the chunk's header claims.
         let mut data = Vec::new();
         r.read_to_end(&mut data)?;
-        let headers = vp8::get_headers(&data)?;
+        let headers = vp8::get_headers(&data, data.len())?;
+        let params = &headers.params;
+        let window = Window::full(params.width.into(), params.height.into());
         let mut frame = Frame {
-            width: headers.width,
-            height: headers.height,
+            width: params.width,
+            height: params.height,
             keyframe: true,
             for_display: true,
-            pixel_type: u8::from(headers.clamp_type),
+            pixel_type: u8::from(params.clamp_type),
             ..Frame::default()
         };
         let mut planes = io::PlaneSink::default();
-        vp8::parse_frame(headers, &mut planes)?;
+        vp8::parse_frame(headers, &data, &window, &mut planes)?;
         frame.ybuf = planes.y;
         frame.ubuf = planes.u;
         frame.vbuf = planes.v;
@@ -85,8 +88,8 @@ impl<R: Read> Vp8Decoder<R> {
     }
 }
 
-/// Decodes a frame of `width` by `height` pixels into `buf`, whatever its
-/// length was.
+/// Decodes a frame of `width` by `height` pixels, or the part of it that
+/// `output` says, into `buf`, whatever its length was. All pixels are opaque.
 ///
 /// Fails if the frame has another size. The pixels are allocated once the
 /// frame's header has been found good.
@@ -94,17 +97,17 @@ pub(crate) fn decode_pixels(
     data: &[u8],
     width: u32,
     height: u32,
-    format: PixelFormat,
+    output: &Output,
     method: UpsamplingMethod,
     buf: &mut Vec<u8>,
 ) -> Result<(), DecodingError> {
-    let headers = get_headers_for(data, width, height)?;
-    let len = usize::from(headers.width) * usize::from(headers.height) * format.bytes();
-    set_len(buf, len);
-    decode_rows(headers, format, method, buf)
+    let headers = get_headers_for(data, data.len(), width, height)?;
+    set_len(buf, output.len().ok_or(DecodingError::ImageTooLarge)?);
+    decode_rows(headers, data, output, method, buf)
 }
 
-/// Decodes a frame of `width` by `height` pixels into `buf`.
+/// Decodes a frame of `width` by `height` pixels, or the part of it that
+/// `output` says, into `buf`. All pixels are opaque.
 ///
 /// Fails if the frame has another size, before anything is written, or if
 /// `buf` is not exactly large enough. The first rows can have been written when
@@ -113,21 +116,26 @@ pub(crate) fn decode_pixels_into(
     data: &[u8],
     width: u32,
     height: u32,
-    format: PixelFormat,
+    output: &Output,
     method: UpsamplingMethod,
     buf: &mut [u8],
 ) -> Result<(), DecodingError> {
-    let headers = get_headers_for(data, width, height)?;
-    decode_rows(headers, format, method, buf)
+    let headers = get_headers_for(data, data.len(), width, height)?;
+    decode_rows(headers, data, output, method, buf)
 }
 
 fn get_headers_for(
     data: &[u8],
+    len: usize,
     width: u32,
     height: u32,
 ) -> Result<vp8::Headers<'_>, DecodingError> {
-    let headers = vp8::get_headers(data)?;
-    if u32::from(headers.width) != width || u32::from(headers.height) != height {
+    let headers = vp8::get_headers(data, len)?;
+    if (
+        u32::from(headers.params.width),
+        u32::from(headers.params.height),
+    ) != (width, height)
+    {
         return Err(DecodingError::InconsistentImageSizes);
     }
     Ok(headers)
@@ -135,16 +143,88 @@ fn get_headers_for(
 
 fn decode_rows(
     headers: vp8::Headers<'_>,
-    format: PixelFormat,
+    data: &[u8],
+    output: &Output,
     method: UpsamplingMethod,
     buf: &mut [u8],
 ) -> Result<(), DecodingError> {
-    let (width, height) = (usize::from(headers.width), usize::from(headers.height));
-    if buf.len() != width * height * format.bytes() {
+    if Some(buf.len()) != output.len() {
         return Err(DecodingError::ImageTooLarge);
     }
-    let mut sink = io::PixelSink::new(width, height, format, method, buf);
-    vp8::parse_frame(headers, &mut sink)
+    let mut writer = io::PixelWriter::new(output.window, output.layout.format, method);
+    let mut sink = io::PixelSink {
+        writer: &mut writer,
+        dst: buf,
+    };
+    vp8::parse_frame(headers, data, &output.window, &mut sink)
+}
+
+/// The width and height of the frame that starts with `data`.
+pub(crate) fn frame_size(data: &[u8]) -> Result<(u32, u32), DecodingError> {
+    let (width, height, _) = vp8::get_size(data)?;
+    Ok((width.into(), height.into()))
+}
+
+/// A frame that is decoded to pixels as far as there is data.
+pub(crate) struct LossyImage {
+    frame: vp8::PartialFrame,
+    writer: io::PixelWriter,
+}
+
+impl LossyImage {
+    /// Reads the headers of a frame of `len` bytes, which has to have this size,
+    /// from the first of them. `None` if more are needed.
+    ///
+    /// Besides a few rows, it takes the memory for the first partition. That is
+    /// less than `data` has.
+    pub(crate) fn new(
+        data: &[u8],
+        len: usize,
+        width: u32,
+        height: u32,
+        output: &Output,
+        method: UpsamplingMethod,
+    ) -> Result<Option<Self>, DecodingError> {
+        let headers = match get_headers_for(data, len, width, height) {
+            Err(DecodingError::IoError(_)) if data.len() < len => return Ok(None),
+            result => result?,
+        };
+        Ok(Some(Self {
+            frame: vp8::PartialFrame::new(headers, &output.window),
+            writer: io::PixelWriter::new(output.window, output.layout.format, method),
+        }))
+    }
+
+    /// Decodes what there is in `data`, which starts at
+    /// [`first_byte`](Self::first_byte) of the frame or before. `is_complete`
+    /// says that there will not be more. `pixels` are those of the output.
+    pub(crate) fn decode(
+        &mut self,
+        data: &ChunkData<'_>,
+        is_complete: bool,
+        pixels: &mut [u8],
+    ) -> Result<(), DecodingError> {
+        let mut sink = io::PixelSink {
+            writer: &mut self.writer,
+            dst: pixels,
+        };
+        self.frame.decode(data, is_complete, &mut sink)
+    }
+
+    /// The first byte of the frame that is still needed.
+    pub(crate) fn first_byte(&self) -> usize {
+        self.frame.first_byte()
+    }
+
+    /// How many rows of the output have their colors.
+    pub(crate) const fn num_rows(&self) -> usize {
+        self.writer.num_final()
+    }
+
+    /// The memory that the first partition takes.
+    pub(crate) const fn copied(&self) -> usize {
+        self.frame.copied()
+    }
 }
 
 #[cfg(test)]

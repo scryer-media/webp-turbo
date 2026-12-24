@@ -5,13 +5,20 @@ use std::io::{self, BufRead, Read, Seek};
 use std::num::NonZeroU16;
 use std::ops::Range;
 
-use crate::dsp::dec::yuv::PixelFormat;
+use crate::dsp::dec::yuv::{PixelFormat, PixelLayout};
+use crate::dsp::picture::alpha;
 use crate::extended::{self, WebPExtendedInfo, decode_alpha_chunk};
 
 use super::lossless::LosslessDecoder;
 use super::lossy::{decode_pixels, decode_pixels_into};
+use format::{Output, Window};
 use memory::Budget;
 
+pub use format::{CropRect, OutputFormat};
+pub use incremental::{IncrementalDecoder, IncrementalStatus};
+
+pub(crate) mod format;
+mod incremental;
 pub(crate) mod memory;
 
 quick_error! {
@@ -276,7 +283,7 @@ enum Canvas {
 /// What the caller can set between two frames.
 #[derive(Clone, Copy)]
 struct FrameSettings {
-    /// The color of the empty canvas.
+    /// The color of the empty canvas, as RGBA.
     canvas_color: [u8; 4],
     upsampling: UpsamplingMethod,
 }
@@ -389,12 +396,26 @@ pub struct WebPDecodeOptions {
     ///
     /// Defaults to `Bilinear`.
     pub lossy_upsampling: UpsamplingMethod,
+
+    /// The layout of the pixels.
+    ///
+    /// Defaults to `None`, which is [`OutputFormat::Rgba`] if the image
+    /// [has alpha](WebPDecoder::has_alpha) and [`OutputFormat::Rgb`] if not. See
+    /// [`WebPDecoder::set_output_format`].
+    pub output_format: Option<OutputFormat>,
+
+    /// The part of the image to decode.
+    ///
+    /// Defaults to `None`, which is all of it. See [`WebPDecoder::set_crop`].
+    pub crop: Option<CropRect>,
 }
 
 impl Default for WebPDecodeOptions {
     fn default() -> Self {
         Self {
             lossy_upsampling: UpsamplingMethod::Bilinear,
+            output_format: None,
+            crop: None,
         }
     }
 }
@@ -431,9 +452,8 @@ pub struct WebPDecoder<R> {
 
     is_lossy: bool,
     has_alpha: bool,
-    /// Whether the canvas of an animation is RGBA. It is RGB as long as every
-    /// frame is opaque, which makes no difference to what comes out.
-    canvas_has_alpha: bool,
+    /// Whether a frame of an animation uses alpha, as far as is known.
+    frames_use_alpha: bool,
     num_frames: u32,
     loop_count: LoopCount,
     loop_duration: u64,
@@ -445,6 +465,8 @@ pub struct WebPDecoder<R> {
     riff_end: u64,
 
     webp_decode_options: WebPDecodeOptions,
+    /// The part of the image that comes out, as the options say.
+    window: Window,
 }
 
 impl<R: BufRead + Seek> WebPDecoder<R> {
@@ -473,12 +495,15 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
             memory_limit: usize::MAX,
             is_lossy: false,
             has_alpha: false,
-            canvas_has_alpha: false,
+            frames_use_alpha: false,
             loop_count: LoopCount::Times(NonZeroU16::new(1).unwrap()),
             loop_duration: 0,
+            window: Window::full(0, 0),
             webp_decode_options,
         };
         decoder.read_data()?;
+        decoder.check_output_format(decoder.webp_decode_options.output_format)?;
+        decoder.window = decoder.window_of(decoder.webp_decode_options.crop)?;
         Ok(decoder)
     }
 
@@ -671,10 +696,10 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
         self.r.seek(io::SeekFrom::Start(position))?;
         self.first_frame_start = position;
         self.animation = self.first_frame();
-        self.canvas_has_alpha = info.alpha;
+        self.frames_use_alpha = info.alpha;
         let mut next = position;
         while let Some(frame) = self.find_frame(next)? {
-            self.canvas_has_alpha |= frame.uses_alpha;
+            self.frames_use_alpha |= frame.uses_alpha;
             self.num_frames += 1;
             self.loop_duration = (self.loop_duration).wrapping_add(u64::from(frame.info.duration));
             // VP8 chunks store lossy data and the spec says that lossless images SHOULD NOT
@@ -863,13 +888,145 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
         }
     }
 
+    /// Sets the layout of the pixels, for everything that is read from now on.
+    ///
+    /// `None` is the default: [`OutputFormat::Rgba`] if the image
+    /// [has alpha](Self::has_alpha) and [`OutputFormat::Rgb`] if not. The pixels are written in
+    /// the layout as they are decoded, which takes no more time or memory than the default.
+    ///
+    /// Alpha that the format leaves out is not decoded, if it is stored apart from the colors.
+    /// Then an error in it is not found.
+    ///
+    /// Fails for an animation if alpha comes first in the format, which libwebp does not have
+    /// for them either, with [`DecodingError::UnsupportedFeature`]. It can be changed between two
+    /// frames. The canvas is then built again from the frames before.
+    ///
+    /// ```
+    /// use std::io::Cursor;
+    /// use webp_turbo::{OutputFormat, WebPDecoder};
+    ///
+    /// # fn main() -> Result<(), webp_turbo::DecodingError> {
+    /// # let file = std::fs::read("tests/images/gallery1/1.webp")?;
+    /// let mut decoder = WebPDecoder::new(Cursor::new(file))?;
+    /// decoder.set_output_format(Some(OutputFormat::BgraPremultiplied))?;
+    /// let mut pixels = vec![0; decoder.output_buffer_size().unwrap()];
+    /// decoder.read_image(&mut pixels)?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn set_output_format(&mut self, format: Option<OutputFormat>) -> Result<(), DecodingError> {
+        self.check_output_format(format)?;
+        let previous = self.output_format();
+        self.webp_decode_options.output_format = format;
+        if self.is_animated() && self.output_format() != previous {
+            // What there is of the canvas has the other layout.
+            self.animation = AnimationState {
+                num_read: self.animation.num_read.max(self.animation.next_frame),
+                old_settings: std::mem::take(&mut self.animation.old_settings),
+                ..self.first_frame()
+            };
+        }
+        Ok(())
+    }
+
+    /// The layout of the pixels, which was [chosen](Self::set_output_format) or is the default.
+    pub fn output_format(&self) -> OutputFormat {
+        let default = if self.has_alpha {
+            OutputFormat::Rgba
+        } else {
+            OutputFormat::Rgb
+        };
+        self.webp_decode_options.output_format.unwrap_or(default)
+    }
+
+    fn check_output_format(&self, format: Option<OutputFormat>) -> Result<(), DecodingError> {
+        let alpha_first = format.is_some_and(|format| format.layout().alpha_first());
+        if self.is_animated() && alpha_first {
+            return Err(DecodingError::UnsupportedFeature(
+                "Animations with alpha before the colors".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Sets the part of the image that [`read_image`](Self::read_image) decodes. `None` is all of
+    /// it, which is the default.
+    ///
+    /// The work for what is outside of it is left out where the format allows that: nothing is
+    /// done for the rows below, and what is above and on the sides is decoded, but not made into
+    /// pixels.
+    ///
+    /// For a lossy image, `left` and `top` are rounded down to even numbers. The colors next to
+    /// the borders can differ a little from those of the whole image, because they are
+    /// interpolated from the inside alone. Both are as in libwebp.
+    ///
+    /// Fails with [`DecodingError::InvalidParameter`] if the part is empty or not inside the
+    /// image, and with [`DecodingError::UnsupportedFeature`] for an animation.
+    ///
+    /// ```
+    /// use std::io::Cursor;
+    /// use webp_turbo::{CropRect, WebPDecoder};
+    ///
+    /// # fn main() -> Result<(), webp_turbo::DecodingError> {
+    /// # let file = std::fs::read("tests/images/gallery1/1.webp")?;
+    /// let mut decoder = WebPDecoder::new(Cursor::new(file))?;
+    /// decoder.set_crop(Some(CropRect::new(100, 50, 64, 64)))?;
+    /// assert_eq!(decoder.output_dimensions(), (64, 64));
+    /// let mut pixels = vec![0; decoder.output_buffer_size().unwrap()];
+    /// decoder.read_image(&mut pixels)?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn set_crop(&mut self, crop: Option<CropRect>) -> Result<(), DecodingError> {
+        self.window = self.window_of(crop)?;
+        self.webp_decode_options.crop = crop;
+        Ok(())
+    }
+
+    fn window_of(&self, crop: Option<CropRect>) -> Result<Window, DecodingError> {
+        if self.is_animated() && crop.is_some() {
+            return Err(DecodingError::UnsupportedFeature(
+                "Decoding a part of an animation".to_owned(),
+            ));
+        }
+        Window::new(crop, self.width, self.height, self.is_lossy)
+    }
+
+    /// Returns the (width, height) in pixels of what is written: that of the
+    /// [part to decode](Self::set_crop), or of the image.
+    pub fn output_dimensions(&self) -> (u32, u32) {
+        (self.window.width as u32, self.window.height as u32)
+    }
+
+    /// Whether the canvas of an animation has alpha. It has none as long as every frame is
+    /// opaque, which makes no difference to what comes out unless that has alpha.
+    fn canvas_has_alpha(&self) -> bool {
+        self.frames_use_alpha || self.output_format().has_alpha()
+    }
+
+    /// The layout of the canvas of an animation. The colors are in the order in which they come
+    /// out.
+    fn canvas_layout(&self) -> PixelLayout {
+        let layout = self.output_format().layout();
+        let format = match layout.format {
+            format if !self.canvas_has_alpha() => format,
+            PixelFormat::Bgr => PixelFormat::Bgra,
+            PixelFormat::Rgb => PixelFormat::Rgba,
+            format => format,
+        };
+        PixelLayout { format, ..layout }
+    }
+
     /// Returns the (width, height) of the image in pixels.
+    ///
+    /// A [part to decode](Self::set_crop) does not change it, unlike
+    /// [`output_dimensions`](Self::output_dimensions).
     pub fn dimensions(&self) -> (u32, u32) {
         (self.width, self.height)
     }
 
     /// Returns whether the image has an alpha channel. If so, the pixel format is Rgba8 and
-    /// otherwise Rgb8.
+    /// otherwise Rgb8, unless another was [chosen](Self::set_output_format).
     pub fn has_alpha(&self) -> bool {
         self.has_alpha
     }
@@ -947,11 +1104,15 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
 
     /// Returns the number of bytes required to store the image or a single frame, or None if that
     /// would take more than `usize::MAX` bytes.
+    ///
+    /// It depends on [`output_format`](Self::output_format) and
+    /// [`output_dimensions`](Self::output_dimensions).
     pub fn output_buffer_size(&self) -> Option<usize> {
-        let bytes_per_pixel = if self.has_alpha() { 4 } else { 3 };
-        (self.width as usize)
-            .checked_mul(self.height as usize)?
-            .checked_mul(bytes_per_pixel)
+        self.output().len()
+    }
+
+    fn output(&self) -> Output {
+        Output::new(self.output_format().layout(), self.window)
     }
 
     /// What the memory limit leaves for decoding the data in `range`, beside
@@ -1001,6 +1162,9 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
 
     /// Returns the raw bytes of the image. For animated images, this is the first frame.
     ///
+    /// They have the layout of [`output_format`](Self::output_format), and are those of the
+    /// [part to decode](Self::set_crop) if one was set.
+    ///
     /// Fails with `ImageTooLarge` if `buf` has length different than `output_buffer_size()`, and
     /// with `MemoryLimitExceeded` if the image takes more memory than
     /// [`set_memory_limit`](Self::set_memory_limit) allows. `buf` is unchanged then, except that a
@@ -1014,10 +1178,10 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
             let first = self.first_frame();
             let saved = std::mem::replace(&mut self.animation, first);
             let canvas = saved.canvas.as_ref().map_or(0, Vec::len);
-            let had_alpha = self.canvas_has_alpha;
+            let had_alpha = self.canvas_has_alpha();
             let result = self.read_frame_with_limit(buf, Canvas::Drop, canvas);
             // A canvas of the other format is of no use.
-            self.animation = if saved.canvas.is_some() && self.canvas_has_alpha != had_alpha {
+            self.animation = if saved.canvas.is_some() && self.canvas_has_alpha() != had_alpha {
                 AnimationState {
                     num_read: saved.num_read.max(saved.next_frame),
                     old_settings: saved.old_settings,
@@ -1028,16 +1192,11 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
             };
             result?;
         } else if let Some(range) = self.chunks.get(WebPRiffChunk::VP8L) {
-            let (width, height, has_alpha) = (self.width, self.height, self.has_alpha);
-            let least = memory::lossless(width, height);
+            let (width, height, output) = (self.width, self.height, self.output());
+            let least = memory::lossless(width, output.window.bottom() as u32);
             let memory = self.budget_for(range.clone(), 0, least)?;
             with_range(&mut self.r, range, |data| {
-                let mut decoder = LosslessDecoder::new(data, memory);
-                if has_alpha {
-                    decoder.decode_frame(width, height, false, buf)
-                } else {
-                    decoder.decode_frame_rgb(width, height, buf)
-                }
+                LosslessDecoder::new(data, memory).decode_frame(width, height, output, buf)
             })?;
         } else {
             let range = self
@@ -1045,25 +1204,24 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
                 .get(WebPRiffChunk::VP8)
                 .ok_or(DecodingError::ChunkMissing)?;
             let method = self.webp_decode_options.lossy_upsampling;
-            let (width, height) = (self.width, self.height);
+            let (width, height, output) = (self.width, self.height, self.output());
+            let window = output.window;
             let alpha = self.chunks.get(WebPRiffChunk::ALPH);
+            let alpha = alpha.filter(|_| output.layout.bytes() == 4);
             // The two are decoded in turn.
-            self.budget_for(range.clone(), 0, memory::lossy(width))?;
-            let memory = self.budget_for_alpha(alpha.clone(), 0, width, height)?;
-            let format = if self.has_alpha {
-                PixelFormat::Rgba
-            } else {
-                PixelFormat::Rgb
-            };
+            let least = memory::lossy(width, window.width as u32);
+            self.budget_for(range.clone(), 0, least)?;
+            let rows = window.bottom() as u32;
+            let memory = self.budget_for_alpha(alpha.clone(), 0, width, rows)?;
             with_range(&mut self.r, range, |data| {
-                decode_pixels_into(data, width, height, format, method, buf)
+                decode_pixels_into(data, width, height, &output, method, buf)
             })?;
 
             // The file can say that there is alpha and have none. The image is
             // opaque then.
             if let Some(range) = alpha {
                 with_range(&mut self.r, range, |data| {
-                    decode_alpha_chunk(data, width, height, buf, memory)
+                    decode_alpha_chunk(data, width, height, output, buf, memory)
                 })?;
             }
         }
@@ -1110,7 +1268,7 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
                 Some(_) => {}
                 // This happens once for a file.
                 None => {
-                    self.canvas_has_alpha = true;
+                    self.frames_use_alpha = true;
                     let num_read = self.animation.num_read.max(self.animation.next_frame);
                     self.animation = AnimationState {
                         num_read,
@@ -1132,7 +1290,7 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
             ..
         } = frame.info;
         let is_vp8 = matches!(frame.image, Ok((WebPRiffChunk::VP8, _)));
-        let is_opaque = !self.canvas_has_alpha || (is_vp8 && !frame.uses_alpha);
+        let is_opaque = !self.canvas_has_alpha() || (is_vp8 && !frame.uses_alpha);
         (width, height) == (self.width, self.height)
             && (is_opaque || !blend || (!frame.uses_alpha && canvas_color == [0; 4]))
     }
@@ -1147,12 +1305,22 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
         }
     }
 
-    /// The settings that frame `n` is or was read with.
+    /// The settings that frame `n` is or was read with, with a color that is a
+    /// pixel of the canvas.
     fn settings(&self, n: u32) -> FrameSettings {
         let old = &self.animation.old_settings;
-        old.iter()
+        let mut settings = (old.iter())
             .find(|&&(end, _)| n < end)
-            .map_or_else(|| self.current_settings(), |&(_, settings)| settings)
+            .map_or_else(|| self.current_settings(), |&(_, settings)| settings);
+        let layout = self.canvas_layout();
+        let color = &mut settings.canvas_color;
+        if matches!(layout.format, PixelFormat::Bgr | PixelFormat::Bgra) {
+            color.swap(0, 2);
+        }
+        if layout.premultiplied {
+            (alpha::kernels().apply_alpha_multiply)(color, false, 1, 1, 4);
+        }
+        settings
     }
 
     /// Notes the settings of the frames that were read, before one changes.
@@ -1268,7 +1436,7 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
         if frame_x + frame_width > self.width || frame_y + frame_height > self.height {
             return Err(DecodingError::FrameOutsideImage);
         }
-        if frame.uses_alpha && !self.canvas_has_alpha {
+        if frame.uses_alpha && !self.canvas_has_alpha() {
             return Ok(None);
         }
 
@@ -1288,12 +1456,16 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
 
         // The frame is decoded to where the canvas goes in the end, if it fits
         // there. It does unless it has alpha and the file says it has none.
-        let bytes_per_pixel = if self.has_alpha { 4 } else { 3 };
-        let canvas_bytes_per_pixel = if self.canvas_has_alpha { 4 } else { 3 };
-        let frame_bytes_per_pixel = match (chunk, &frame.alpha) {
-            (WebPRiffChunk::VP8, None) => bytes_per_pixel,
-            _ => canvas_bytes_per_pixel,
+        let output_layout = self.output_format().layout();
+        let bytes_per_pixel = output_layout.bytes();
+        let canvas_layout = self.canvas_layout();
+        let canvas_bytes_per_pixel = canvas_layout.bytes();
+        let frame_layout = match (chunk, &frame.alpha) {
+            (WebPRiffChunk::VP8, None) => output_layout,
+            _ => canvas_layout,
         };
+        let frame_bytes_per_pixel = frame_layout.bytes();
+        let frame_output = Output::new(frame_layout, Window::full(frame_width, frame_height));
         let frame_len = frame_width as usize * frame_height as usize * frame_bytes_per_pixel;
         let mut separate = (frame_len > buf.len()).then(Vec::new);
 
@@ -1317,7 +1489,7 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
         let on_empty_canvas = is_key && background_color == [0; 4];
         let blend_alpha = use_alpha_blending && !on_empty_canvas;
         let frame_has_alpha =
-            self.canvas_has_alpha && (chunk == WebPRiffChunk::VP8L || frame.uses_alpha);
+            self.canvas_has_alpha() && (chunk == WebPRiffChunk::VP8L || frame.uses_alpha);
         let blend = frame_has_alpha && blend_alpha;
         // A frame that replaces the canvas is what comes out. The canvas is not
         // needed then, unless the next frame is put on top.
@@ -1351,7 +1523,7 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
             let start = self.r.stream_position()?;
             let least = match chunk {
                 WebPRiffChunk::VP8L => memory::lossless(frame_width, frame_height),
-                _ => memory::lossy(frame_width),
+                _ => memory::lossy(frame_width, frame_width),
             };
             color_memory = self.budget_for(start..start + chunk_size, decoding, least)?;
             let alpha = frame.alpha.clone();
@@ -1364,21 +1536,27 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
         // Whether the frame is as opaque as it has to be.
         let decoded = match (chunk, frame.alpha.take()) {
             (WebPRiffChunk::VP8, None) => with_data(r, chunk_size, |data| {
-                let format = if frame_bytes_per_pixel == 4 {
-                    PixelFormat::Rgba
-                } else {
-                    PixelFormat::Rgb
-                };
                 let frame = &mut buf[..frame_len];
-                decode_pixels_into(data, frame_width, frame_height, format, method, frame)
+                decode_pixels_into(
+                    data,
+                    frame_width,
+                    frame_height,
+                    &frame_output,
+                    method,
+                    frame,
+                )
             })
             .map(|()| true),
             (WebPRiffChunk::VP8L, _) => with_data(r, chunk_size, |data| {
                 let mut decoder = LosslessDecoder::new(data, color_memory);
                 if frame_bytes_per_pixel == 3 {
                     let frame = &mut buf[..frame_len];
-                    let is_opaque =
-                        decoder.decode_opaque_frame(frame_width, frame_height, frame)?;
+                    let is_opaque = decoder.decode_opaque_frame(
+                        frame_width,
+                        frame_height,
+                        frame_layout,
+                        frame,
+                    )?;
                     return Ok(is_opaque || !(blend_alpha || keep_canvas));
                 }
                 let frame = match &mut separate {
@@ -1388,25 +1566,25 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
                     }
                     None => &mut buf[..frame_len],
                 };
-                decoder.decode_frame(frame_width, frame_height, false, frame)?;
+                decoder.decode_frame(frame_width, frame_height, frame_output, frame)?;
                 Ok(true)
             }),
             (_, Some(alpha)) => read_frame_with_alpha(r, chunk_size, alpha, |data, part| {
-                let (width, height, format) = (frame_width, frame_height, PixelFormat::Rgba);
+                let (width, height, output) = (frame_width, frame_height, frame_output);
                 match (part, &mut separate) {
                     (FramePart::Color, Some(frame)) => {
-                        decode_pixels(data, width, height, format, method, frame)
+                        decode_pixels(data, width, height, &output, method, frame)
                     }
                     (FramePart::Color, None) => {
                         let frame = &mut buf[..frame_len];
-                        decode_pixels_into(data, width, height, format, method, frame)
+                        decode_pixels_into(data, width, height, &output, method, frame)
                     }
                     (FramePart::Alpha, separate) => {
                         let frame = match separate {
                             Some(frame) => &mut frame[..],
                             None => &mut buf[..frame_len],
                         };
-                        decode_alpha_chunk(data, width, height, frame, alpha_memory)
+                        decode_alpha_chunk(data, width, height, output, frame, alpha_memory)
                     }
                 }
             })
@@ -1452,6 +1630,7 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
                     self.width,
                     self.height,
                     canvas_bytes_per_pixel,
+                    canvas_layout.premultiplied,
                     clear_color,
                     frame,
                     frame_x,

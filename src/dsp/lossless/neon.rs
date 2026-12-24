@@ -667,6 +667,25 @@ pub(super) unsafe fn convert_bgra_to_rgb(src: *const u32, num_pixels: usize, dst
 
 /// # Safety
 ///
+/// As for [`super::Convert`], with three bytes per pixel.
+#[target_feature(enable = "neon")]
+pub(super) unsafe fn convert_bgra_to_bgr(src: *const u32, num_pixels: usize, dst: *mut u8) {
+    let mut i = 0;
+    // SAFETY: a block is pixels `i..i + 16` with `i + 16 <= num_pixels`: 64
+    // bytes of `src` and 48 of `dst`, inside both ranges. The portable version
+    // gets what is left.
+    unsafe {
+        while i + 16 <= num_pixels {
+            let uint8x16x4_t(b, g, r, _) = vld4q_u8(src.add(i).cast());
+            vst3q_u8(dst.add(3 * i), uint8x16x3_t(b, g, r));
+            i += 16;
+        }
+        portable::convert_bgra_to_bgr(src.add(i), num_pixels - i, dst.add(3 * i));
+    }
+}
+
+/// # Safety
+///
 /// As for [`super::Convert`], with four bytes per pixel.
 #[target_feature(enable = "neon")]
 pub(super) unsafe fn convert_bgra_to_rgba(src: *const u32, num_pixels: usize, dst: *mut u8) {

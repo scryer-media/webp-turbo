@@ -6,10 +6,10 @@
 // The licence is in LICENSE-BSD-3-Clause and the patent grant in PATENTS, at
 // the root of this crate.
 //
-// Changes from the original: translated to Rust; the output formats are RGB,
-// RGBA and BGRA only; the kernels are reached through bounds-checking functions.
+// Changes from the original: translated to Rust; there are no output
+// formats of 16 bits; the kernels are reached through bounds-checking functions.
 
-//! Turning rows of YUV 4:2:0 pixels into RGB, RGBA or BGRA.
+//! Turning rows of YUV 4:2:0 pixels into packed pixels.
 //!
 //! The fancy upsampler interpolates chroma between two rows and two columns;
 //! the sampler repeats it. Both follow libwebp bit for bit:
@@ -25,6 +25,41 @@
 use std::sync::OnceLock;
 
 use crate::dsp::cpu::{self, CpuFeatures};
+
+/// Makes the kernels of a file out of its `upsample_line_pair` and `sample_row`,
+/// compiled for the features given first, and `init`, which puts them into a
+/// table.
+macro_rules! kernels {
+    ($features:literal; $($upsample:ident, $sample:ident: $format:ty;)*) => {
+        /// Puts every kernel of this file into `dsp`.
+        pub(super) fn init(dsp: &mut YuvDsp) {
+            $(
+                dsp.$upsample = $upsample;
+                dsp.$sample = $sample;
+            )*
+        }
+
+        $(
+            #[target_feature(enable = $features)]
+            unsafe fn $upsample(
+                top: RowPair<'_>,
+                bottom: Option<RowPair<'_>>,
+                uv: ChromaRows<'_>,
+                len: usize,
+            ) {
+                // SAFETY: the promise of `UpsampleFn`; the loops and the store
+                // of the format need these features only.
+                unsafe { upsample_line_pair::<$format>(top, bottom, uv, len) }
+            }
+
+            #[target_feature(enable = $features)]
+            unsafe fn $sample(y: &[u8], u: &[u8], v: &[u8], dst: &mut [u8], len: usize) {
+                // SAFETY: the promise of `SampleFn`, and as above.
+                unsafe { sample_row::<$format>(y, u, v, dst, len) }
+            }
+        )*
+    };
+}
 
 mod portable;
 
@@ -53,18 +88,64 @@ pub(crate) enum PixelFormat {
     Rgb,
     /// Red, green, blue and an alpha of 255.
     Rgba,
+    /// Blue, green, red.
+    Bgr,
     /// Blue, green, red and an alpha of 255: `0xAARRGGBB` in little-endian
     /// order.
     Bgra,
+    /// An alpha of 255, red, green and blue.
+    Argb,
 }
 
 impl PixelFormat {
     /// Bytes per pixel.
     pub(crate) const fn bytes(self) -> usize {
         match self {
-            PixelFormat::Rgb => 3,
-            PixelFormat::Rgba | PixelFormat::Bgra => 4,
+            PixelFormat::Rgb | PixelFormat::Bgr => 3,
+            PixelFormat::Rgba | PixelFormat::Bgra | PixelFormat::Argb => 4,
         }
+    }
+}
+
+/// The bytes of a pixel, and whether its colours are multiplied by its alpha.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PixelLayout {
+    pub(crate) format: PixelFormat,
+    /// Only with formats that have alpha.
+    pub(crate) premultiplied: bool,
+}
+
+impl PixelLayout {
+    pub(crate) const RGB: Self = Self::straight(PixelFormat::Rgb);
+    pub(crate) const RGBA: Self = Self::straight(PixelFormat::Rgba);
+
+    pub(crate) const fn straight(format: PixelFormat) -> Self {
+        Self {
+            format,
+            premultiplied: false,
+        }
+    }
+
+    pub(crate) const fn premultiplied(format: PixelFormat) -> Self {
+        Self {
+            format,
+            premultiplied: true,
+        }
+    }
+
+    /// Bytes per pixel.
+    pub(crate) const fn bytes(self) -> usize {
+        self.format.bytes()
+    }
+
+    /// Whether alpha comes before the colours.
+    pub(crate) const fn alpha_first(self) -> bool {
+        matches!(self.format, PixelFormat::Argb)
+    }
+
+    /// Which byte of a pixel is alpha, if there is one.
+    pub(crate) const fn alpha_offset(self) -> usize {
+        if self.alpha_first() { 0 } else { 3 }
     }
 }
 
@@ -105,10 +186,14 @@ type SampleFn = unsafe fn(&[u8], &[u8], &[u8], &mut [u8], usize);
 pub(crate) struct YuvDsp {
     upsample_rgb: UpsampleFn,
     upsample_rgba: UpsampleFn,
+    upsample_bgr: UpsampleFn,
     upsample_bgra: UpsampleFn,
+    upsample_argb: UpsampleFn,
     sample_rgb: SampleFn,
     sample_rgba: SampleFn,
+    sample_bgr: SampleFn,
     sample_bgra: SampleFn,
+    sample_argb: SampleFn,
 }
 
 impl YuvDsp {
@@ -125,10 +210,14 @@ impl YuvDsp {
         let mut dsp = YuvDsp {
             upsample_rgb: portable::upsample_line_pair::<portable::Rgb>,
             upsample_rgba: portable::upsample_line_pair::<portable::Rgba>,
+            upsample_bgr: portable::upsample_line_pair::<portable::Bgr>,
             upsample_bgra: portable::upsample_line_pair::<portable::Bgra>,
+            upsample_argb: portable::upsample_line_pair::<portable::Argb>,
             sample_rgb: portable::sample_row::<portable::Rgb>,
             sample_rgba: portable::sample_row::<portable::Rgba>,
+            sample_bgr: portable::sample_row::<portable::Bgr>,
             sample_bgra: portable::sample_row::<portable::Bgra>,
+            sample_argb: portable::sample_row::<portable::Argb>,
         };
         #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
         if features.neon {
@@ -180,7 +269,9 @@ impl YuvDsp {
         let kernel = match format {
             PixelFormat::Rgb => self.upsample_rgb,
             PixelFormat::Rgba => self.upsample_rgba,
+            PixelFormat::Bgr => self.upsample_bgr,
             PixelFormat::Bgra => self.upsample_bgra,
+            PixelFormat::Argb => self.upsample_argb,
         };
         // SAFETY: the table was built for this CPU's features, and the
         // asserts above are the lengths the kernel asks for.
@@ -211,7 +302,9 @@ impl YuvDsp {
         let kernel = match format {
             PixelFormat::Rgb => self.sample_rgb,
             PixelFormat::Rgba => self.sample_rgba,
+            PixelFormat::Bgr => self.sample_bgr,
             PixelFormat::Bgra => self.sample_bgra,
+            PixelFormat::Argb => self.sample_argb,
         };
         // SAFETY: the table was built for this CPU's features, and the
         // asserts above are the lengths the kernel asks for.

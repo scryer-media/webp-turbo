@@ -733,9 +733,11 @@ fn planar_to_24b(v: [__m128i; 6]) -> [__m128i; 6] {
 
 /// # Safety
 ///
-/// As for [`super::Convert`], with three bytes per pixel.
+/// As for [`super::Convert`], with three bytes per pixel: red first, or else
+/// blue.
+#[inline]
 #[target_feature(enable = "sse2")]
-pub(super) unsafe fn convert_bgra_to_rgb(src: *const u32, num_pixels: usize, dst: *mut u8) {
+unsafe fn convert_bgra_to_24b<const RGB: bool>(src: *const u32, num_pixels: usize, dst: *mut u8) {
     let mut i = 0;
     // SAFETY: a block is pixels `i..i + 32` with `i + 32 <= num_pixels`: eight
     // registers of `src` and six of `dst`, inside both ranges. The portable
@@ -752,14 +754,40 @@ pub(super) unsafe fn convert_bgra_to_rgb(src: *const u32, num_pixels: usize, dst
             };
             let [r0, g0, b0] = split_32b_to_planar(four(i));
             let [r1, g1, b1] = split_32b_to_planar(four(i + 16));
-            let packed = planar_to_24b([r0, r1, g0, g1, b0, b1]);
+            let packed = planar_to_24b(if RGB {
+                [r0, r1, g0, g1, b0, b1]
+            } else {
+                [b0, b1, g0, g1, r0, r1]
+            });
             for (j, v) in packed.into_iter().enumerate() {
                 _mm_storeu_si128(dst.add(3 * i + 16 * j).cast(), v);
             }
             i += 32;
         }
-        portable::convert_bgra_to_rgb(src.add(i), num_pixels - i, dst.add(3 * i));
+        if RGB {
+            portable::convert_bgra_to_rgb(src.add(i), num_pixels - i, dst.add(3 * i));
+        } else {
+            portable::convert_bgra_to_bgr(src.add(i), num_pixels - i, dst.add(3 * i));
+        }
     }
+}
+
+/// # Safety
+///
+/// As for [`super::Convert`], with three bytes per pixel.
+#[target_feature(enable = "sse2")]
+pub(super) unsafe fn convert_bgra_to_rgb(src: *const u32, num_pixels: usize, dst: *mut u8) {
+    // SAFETY: the caller's promise is the same.
+    unsafe { convert_bgra_to_24b::<true>(src, num_pixels, dst) }
+}
+
+/// # Safety
+///
+/// As for [`super::Convert`], with three bytes per pixel.
+#[target_feature(enable = "sse2")]
+pub(super) unsafe fn convert_bgra_to_bgr(src: *const u32, num_pixels: usize, dst: *mut u8) {
+    // SAFETY: the caller's promise is the same.
+    unsafe { convert_bgra_to_24b::<false>(src, num_pixels, dst) }
 }
 
 /// # Safety

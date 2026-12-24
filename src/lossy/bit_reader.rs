@@ -39,6 +39,15 @@ pub(super) struct BitReader<'a> {
     buf: &'a [u8],
 }
 
+/// A [`BitReader`] without its data, to go on when there is more of it.
+#[derive(Clone, Copy)]
+pub(super) struct ReaderState {
+    value: u64,
+    range: u32,
+    bits: i32,
+    eof: bool,
+}
+
 /// How far a probability is shifted, so that the high eight bits of the range
 /// times it are what is wanted.
 const PROB_SHIFT: u32 = 16;
@@ -54,6 +63,44 @@ impl<'a> BitReader<'a> {
         };
         br.load_new_bytes();
         br
+    }
+
+    /// What is needed to go on later, with the data from the unread one on.
+    pub(super) const fn state(&self) -> ReaderState {
+        ReaderState {
+            value: self.value,
+            range: self.range,
+            bits: self.bits,
+            eof: self.eof,
+        }
+    }
+
+    /// Goes on where a reader stopped, with the data that it had not read.
+    pub(super) const fn resume(state: ReaderState, buf: &'a [u8]) -> Self {
+        let ReaderState {
+            value,
+            range,
+            bits,
+            eof,
+        } = state;
+        BitReader {
+            value,
+            range,
+            bits,
+            eof,
+            buf,
+        }
+    }
+
+    /// The bytes that were not read yet.
+    pub(super) const fn unread(&self) -> &'a [u8] {
+        self.buf
+    }
+
+    /// Whether everything up to here was read as it would have been with more
+    /// data behind it: [`BITS`] at a time, and never the last bytes one by one.
+    pub(super) const fn is_far_from_end(&self) -> bool {
+        self.buf.len() >= 8
     }
 
     /// Whether more bits were asked for than there are.

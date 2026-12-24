@@ -322,6 +322,20 @@ pub(super) unsafe fn convert_bgra_to_rgb(src: *const u32, num_pixels: usize, dst
 
 /// # Safety
 ///
+/// `src[..num_pixels]` is readable, `dst[..3 * num_pixels]` writable, and the
+/// two do not overlap.
+pub(super) unsafe fn convert_bgra_to_bgr(src: *const u32, num_pixels: usize, dst: *mut u8) {
+    for i in 0..num_pixels {
+        // SAFETY: `i < num_pixels`, which the caller vouches for.
+        unsafe {
+            let [b, g, r, _] = (*src.add(i)).to_le_bytes();
+            dst.add(3 * i).cast::<[u8; 3]>().write([b, g, r]);
+        }
+    }
+}
+
+/// # Safety
+///
 /// `src[..num_pixels]` is readable, `dst[..4 * num_pixels]` writable, and the
 /// two do not overlap.
 pub(super) unsafe fn convert_bgra_to_rgba(src: *const u32, num_pixels: usize, dst: *mut u8) {

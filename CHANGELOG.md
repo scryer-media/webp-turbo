@@ -17,6 +17,10 @@ at the commit it was taken from, `9a82a7f` (just after v0.2.5).
 - Animation frames are composed as libwebp composes them.
 - `WebPDecoder::set_memory_limit` also covers decoding an image or an animation
   frame. In image-webp it covers metadata only.
+- The decoder writes other layouts than RGB and RGBA, premultiplied ones among
+  them (`OutputFormat`).
+- The decoder can decode a part of an image (`CropRect`).
+- `IncrementalDecoder` decodes a still image while its file arrives.
 - The `mux` module encodes animations and edits containers.
 - The `_benchmarks` feature is gone. The crate has no features.
 - The tests compare against libwebp 1.6.0 through `libwebp-sys`, in place of
@@ -73,6 +77,18 @@ Containers:
    animation settings and chunks, and writes it again.
 
 Decoding:
+ - Added `OutputFormat`, `WebPDecoder::set_output_format` and
+   `WebPDecodeOptions::output_format`: pixels as BGR, BGRA or ARGB, and as RGBA,
+   BGRA or ARGB multiplied by alpha. Images are converted straight to the
+   layout, and animations composed in it. ARGB is for still images only.
+ - Added `CropRect`, `WebPDecoder::set_crop`, `WebPDecoder::output_dimensions`
+   and `WebPDecodeOptions::crop`, which decode a part of a still image. Rows
+   below it are not decoded, and what is around it is not converted.
+ - Added `IncrementalDecoder` and `IncrementalStatus`: a still image is decoded
+   while its file arrives, in pieces (`append`) or in a buffer that grows
+   (`update`), and the rows that are finished can be used at once. It takes the
+   layout, the part and the memory limit, and gives the pixels that
+   `WebPDecoder` gives. Animations are refused.
  - The blocks of a lossy macroblock are reconstructed together, and its
    vertical edges are filtered together.
  - The flags for unchanged coefficient probabilities in a lossy frame header

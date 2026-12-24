@@ -39,6 +39,20 @@ pub(crate) fn do_alpha_blending(src: [u8; 4], dst: [u8; 4]) -> [u8; 4] {
     [blend(0), blend(1), blend(2), blend_a]
 }
 
+/// `BlendPixelPremult`: blends one pixel over another, both multiplied by
+/// alpha, which is the last byte.
+#[inline(always)]
+pub(crate) fn do_alpha_blending_premultiplied(src: [u8; 4], dst: [u8; 4]) -> [u8; 4] {
+    const MASK: u32 = 0x00FF_00FF;
+    let (src, dst) = (u32::from_le_bytes(src), u32::from_le_bytes(dst));
+    // 1 for an opaque pixel, which leaves nothing of the other.
+    let scale = 256 - (src >> 24);
+    let even = (((dst & MASK) * scale) >> 8) & MASK;
+    let odd = (((dst >> 8) & MASK) * scale) & !MASK;
+    // No colour is above its alpha, so that no sum is above 255.
+    src.wrapping_add(even | odd).to_le_bytes()
+}
+
 /// What brings a sum of channels weighted by alpha back to 8 bits, times 2^24,
 /// for each sum of the weights but 0, which does not come up.
 ///

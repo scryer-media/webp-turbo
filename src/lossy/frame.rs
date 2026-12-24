@@ -6,7 +6,7 @@
 // the root of this crate.
 //
 // Changes from the original: translated to Rust; one macroblock row of cache, for a
-// single thread; no cropping, dithering or alpha; the cache of each plane is
+// single thread; no dithering or alpha; the cache of each plane is
 // an allocation of its own; the blocks of a macroblock are reconstructed in one
 // call, and its vertical edges filtered in one, where there are kernels for it.
 
@@ -15,6 +15,8 @@
 
 use crate::dsp::dec::blocks::Residual;
 use crate::dsp::dec::{BPS, DecDsp};
+
+use crate::decoder::format::Window;
 
 use super::common::MAX_SEGMENTS;
 use super::io::{RowSink, Rows};
@@ -115,8 +117,39 @@ impl Cache {
     }
 }
 
+/// The macroblocks that a part of the picture takes: `VP8EnterCritical`.
+#[derive(Clone, Copy)]
+struct Limits {
+    /// The first ones to filter.
+    first_x: usize,
+    first_y: usize,
+    /// The first ones not to filter. The rows from there on are not decoded.
+    end_x: usize,
+    end_y: usize,
+}
+
+impl Limits {
+    fn new(filter_type: FilterType, window: &Window, mb_w: usize, mb_h: usize) -> Self {
+        let extra_pixels = filter_extra_rows(filter_type);
+        // For the complex filter, all of the picture before the window counts:
+        // the samples it changes depend on those changed before.
+        let first = |start: usize| match filter_type {
+            FilterType::Complex => 0,
+            _ => start.saturating_sub(extra_pixels) >> 4,
+        };
+        // We need some 'extra' pixels on the right/bottom.
+        let end = |end: usize| (end + 15 + extra_pixels) >> 4;
+        Self {
+            first_x: first(window.left),
+            first_y: first(window.top),
+            end_x: end(window.right()).min(mb_w),
+            end_y: end(window.bottom()).min(mb_h),
+        }
+    }
+}
+
 pub(super) struct FrameBuffers {
-    mb_h: usize,
+    limits: Limits,
     filter_type: FilterType,
     /// Precalculated filtering strengths per segment and i4x4/i16x16 mode.
     fstrengths: [[FInfo; 2]; MAX_SEGMENTS],
@@ -250,6 +283,7 @@ impl FrameBuffers {
     pub(super) fn new(
         segment_hdr: &SegmentHeader,
         filter_hdr: &FilterHeader,
+        window: &Window,
         mb_w: usize,
         mb_h: usize,
     ) -> FrameBuffers {
@@ -262,7 +296,7 @@ impl FrameBuffers {
             FilterType::Simple | FilterType::Complex => extra_rows.max(4),
         };
         FrameBuffers {
-            mb_h,
+            limits: Limits::new(filter_type, window, mb_w, mb_h),
             filter_type,
             fstrengths: precompute_filter_strengths(segment_hdr, filter_hdr),
             f_info: vec![FInfo::default(); mb_w],
@@ -279,6 +313,11 @@ impl FrameBuffers {
             cache_u: Cache::new(mb_w, 8, extra_rows / 2),
             cache_v: Cache::new(mb_w, 8, extra_rows / 2),
         }
+    }
+
+    /// The first row of macroblocks that is not needed.
+    pub(super) const fn end_mb_y(&self) -> usize {
+        self.limits.end_y
     }
 
     /// Notes how to filter a macroblock. `skip` says that it has no
@@ -413,7 +452,7 @@ impl FrameBuffers {
         }
 
         // stash away top samples for next block
-        if mb_y + 1 < self.mb_h {
+        if mb_y + 1 < self.limits.end_y {
             let top_yuv = &mut self.yuv_t[mb_x];
             top_yuv.y.copy_from_slice(&yuv_b[Y_OFF + 15 * BPS..][..16]);
             top_yuv.u.copy_from_slice(&yuv_b[U_OFF + 7 * BPS..][..8]);
@@ -488,10 +527,10 @@ impl FrameBuffers {
     /// course.
     pub(super) fn finish_row(&mut self, dsp: &DecDsp, mb_y: usize, sink: &mut impl RowSink) {
         let extra_y_rows = filter_extra_rows(self.filter_type);
-        let is_last_row = mb_y + 1 >= self.mb_h;
+        let is_last_row = mb_y + 1 >= self.limits.end_y;
 
-        if self.filter_type != FilterType::Off {
-            for mb_x in 0..self.f_info.len() {
+        if self.filter_type != FilterType::Off && mb_y >= self.limits.first_y {
+            for mb_x in self.limits.first_x..self.limits.end_x {
                 self.do_filter(dsp, mb_x, mb_y);
             }
         }

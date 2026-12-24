@@ -55,10 +55,16 @@ pub(super) unsafe fn transform_color_inverse(
 
 /// # Safety
 ///
-/// As for [`super::Convert`], with three bytes per pixel.
+/// As for [`super::Convert`], with three bytes per pixel: red first, or else
+/// blue.
+#[inline]
 #[target_feature(enable = "sse4.1")]
-pub(super) unsafe fn convert_bgra_to_rgb(src: *const u32, num_pixels: usize, dst: *mut u8) {
-    let perm0 = _mm_setr_epi8(2, 1, 0, 6, 5, 4, 10, 9, 8, 14, 13, 12, -1, -1, -1, -1);
+unsafe fn convert_bgra_to_24b<const RGB: bool>(src: *const u32, num_pixels: usize, dst: *mut u8) {
+    let perm0 = if RGB {
+        _mm_setr_epi8(2, 1, 0, 6, 5, 4, 10, 9, 8, 14, 13, 12, -1, -1, -1, -1)
+    } else {
+        _mm_setr_epi8(0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, -1, -1, -1, -1)
+    };
     let perm1 = _mm_shuffle_epi32::<0x39>(perm0);
     let perm2 = _mm_shuffle_epi32::<0x4e>(perm0);
     let perm3 = _mm_shuffle_epi32::<0x93>(perm0);
@@ -81,8 +87,30 @@ pub(super) unsafe fn convert_bgra_to_rgb(src: *const u32, num_pixels: usize, dst
             _mm_storeu_si128(out.add(32).cast(), b2);
             i += 16;
         }
-        portable::convert_bgra_to_rgb(src.add(i), num_pixels - i, dst.add(3 * i));
+        if RGB {
+            portable::convert_bgra_to_rgb(src.add(i), num_pixels - i, dst.add(3 * i));
+        } else {
+            portable::convert_bgra_to_bgr(src.add(i), num_pixels - i, dst.add(3 * i));
+        }
     }
+}
+
+/// # Safety
+///
+/// As for [`super::Convert`], with three bytes per pixel.
+#[target_feature(enable = "sse4.1")]
+pub(super) unsafe fn convert_bgra_to_rgb(src: *const u32, num_pixels: usize, dst: *mut u8) {
+    // SAFETY: the caller's promise is the same.
+    unsafe { convert_bgra_to_24b::<true>(src, num_pixels, dst) }
+}
+
+/// # Safety
+///
+/// As for [`super::Convert`], with three bytes per pixel.
+#[target_feature(enable = "sse4.1")]
+pub(super) unsafe fn convert_bgra_to_bgr(src: *const u32, num_pixels: usize, dst: *mut u8) {
+    // SAFETY: the caller's promise is the same.
+    unsafe { convert_bgra_to_24b::<false>(src, num_pixels, dst) }
 }
 
 /// # Safety
