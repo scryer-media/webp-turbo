@@ -50,6 +50,11 @@ impl<'a> Levels<'a> {
     }
 
     fn cost(&self, enc: &Encoder, ctx: u32) -> i32 {
+        if self.last < 0 {
+            let p0 = enc.proba.coeffs[self.coeff_type][self.first % NUM_BANDS]
+                [ctx as usize % NUM_CTX][0];
+            return bit_cost(false, p0);
+        }
         let residual = Vp8Residual {
             first: self.first,
             last: self.last,
