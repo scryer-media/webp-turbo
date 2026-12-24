@@ -146,3 +146,67 @@ fn decode_rows(
     let mut sink = io::PixelSink::new(width, height, format, method, buf);
     vp8::parse_frame(headers, &mut sink)
 }
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use crate::WebPDecoder;
+
+    /// A picture whose token partition, at `TOKENS`, starts with 0xff. No encoder
+    /// writes that: the value of the bit reader is over its range from the start.
+    #[rustfmt::skip]
+    const VALUE_OVER_RANGE: [u8; 100] = [
+        0x52, 0x49, 0x46, 0x46, 0x5c, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50,
+        0x56, 0x50, 0x38, 0x20, 0x50, 0x00, 0x00, 0x00, 0xf4, 0x04, 0x00, 0x9d,
+        0x01, 0x2a, 0x3d, 0x00, 0x29, 0x00, 0x3e, 0x6d, 0x30, 0x92, 0x49, 0x02,
+        0x2a, 0x00, 0x00, 0xd8, 0x96, 0x70, 0x62, 0x80, 0x7e, 0xff, 0x91, 0x38,
+        0x70, 0x07, 0xe0, 0x07, 0xe0, 0x00, 0x25, 0xb9, 0x8e, 0x19, 0x75, 0xcc,
+        0x6c, 0xa3, 0x64, 0x10, 0x00, 0xfe, 0xee, 0x5e, 0x3f, 0xff, 0xdd, 0x3d,
+        0x21, 0x03, 0x47, 0xfc, 0xc1, 0xff, 0xff, 0x3d, 0x28, 0x98, 0xfe, 0x7c,
+        0xcc, 0xf7, 0x2b, 0x78, 0x90, 0x97, 0xd8, 0x38, 0xfc, 0x8f, 0xa5, 0x07,
+        0xb8, 0x00, 0x00, 0x00,
+    ];
+    const TOKENS: usize = 69;
+
+    fn assert_same_as_libwebp(file: &[u8], name: &str) -> bool {
+        let expected = libwebp_oracle::decode_rgba(file);
+        let mut decoder = WebPDecoder::new(Cursor::new(file)).unwrap();
+        let mut rgb = vec![0; decoder.output_buffer_size().unwrap()];
+        let res = decoder.read_image(&mut rgb);
+        assert_eq!(res.is_ok(), expected.is_some(), "{name}");
+        let Some(expected) = expected else {
+            return false;
+        };
+        let expected = expected.data.as_chunks::<4>().0;
+        let same = rgb
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .zip(expected)
+            .all(|(a, b)| a == &b[..3]);
+        assert!(same, "{name}");
+        true
+    }
+
+    #[test]
+    fn a_value_over_the_range_is_read_as_libwebp_reads_it() {
+        let mut file = VALUE_OVER_RANGE;
+        assert_eq!(file[TOKENS], 0xff);
+        assert!(assert_same_as_libwebp(&file, "original"));
+
+        // Other data after the same start.
+        let mut x = 0x2545_f491_u32;
+        let mut accepted = 0;
+        for round in 0..256 {
+            for byte in &mut file[TOKENS + 1..] {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                *byte = (x >> 11) as u8;
+            }
+            accepted += u32::from(assert_same_as_libwebp(&file, &format!("round {round}")));
+        }
+        assert!(accepted > 0);
+    }
+}

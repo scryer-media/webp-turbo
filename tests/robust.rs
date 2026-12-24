@@ -468,11 +468,6 @@ enum Repair {
     /// The colour space bit of a lossy image. In `docs/libwebp.md`. The error
     /// says so, and there is nothing to repair.
     ColorSpace,
-    /// A token partition of a lossy image starts with 0xff, which no encoder
-    /// writes: the decoder's value is then not below its range. The bits that
-    /// follow depend on the width of the integers it is held in.
-    /// [`a_value_over_the_range_is_read_as_libwebp_reads_it`] has an example.
-    ValueOverRange,
 }
 
 /// The file as libwebp accepts it, and what was wrong with it.
@@ -571,32 +566,6 @@ fn repaired_for_us(file: &[u8]) -> (Vec<u8>, Vec<Repair>) {
     (fixed, repairs)
 }
 
-/// The file with a value below the range in every token partition, if that
-/// changes anything. The number of partitions is not known, so that this takes
-/// all that there can be.
-fn repaired_partitions(file: &[u8]) -> Option<Vec<u8>> {
-    let mut fixed = file.to_vec();
-    for image in chunks(file).iter().filter(|chunk| &chunk.tag == b"VP8 ") {
-        if image.data() + 10 > file.len() {
-            continue;
-        }
-        let sizes = image.data() + 10 + (u24(file, image.data()) >> 5);
-        for count in [1, 2, 4, 8] {
-            let mut start = sizes + 3 * (count - 1);
-            for n in 0..count {
-                if file.get(start) == Some(&0xff) {
-                    fixed[start] = 0xfe;
-                }
-                if sizes + 3 * n + 3 > file.len() {
-                    break;
-                }
-                start += u24(file, sizes + 3 * n);
-            }
-        }
-    }
-    (fixed != file).then_some(fixed)
-}
-
 /// Compares the two decoders on a file. The repairs that explain a difference,
 /// or what is wrong.
 fn compare(file: &[u8]) -> Result<Vec<Repair>, String> {
@@ -646,12 +615,6 @@ fn compare(file: &[u8]) -> Result<Vec<Repair>, String> {
     if explained {
         repairs.sort();
         repairs.dedup();
-        return Ok(repairs);
-    }
-    if let Some(fixed) = repaired_partitions(file)
-        && let Ok(mut repairs) = compare(&fixed)
-    {
-        repairs.push(Repair::ValueOverRange);
         return Ok(repairs);
     }
     Err(format!(
@@ -1261,7 +1224,6 @@ fn damaged_large_files_of_the_tree() {
 /// The first token partition starts with 0xff. libwebp looks at 32 bits of the
 /// value it is reading from, and this crate at 64.
 #[test]
-#[ignore = "the boolean decoder of src/lossy differs from libwebp's here"]
 fn a_value_over_the_range_is_read_as_libwebp_reads_it() {
     let hex = "524946465c000000574542505650382050000000f404009d012a3d0029003e6d\
                309249022a0000d8967062807eff91387007e007e00025b98e1975cc6ca36410\

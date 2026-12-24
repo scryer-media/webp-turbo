@@ -14,7 +14,7 @@ use super::iterator::Iterator;
 use super::tables::LEVEL_CODES;
 use super::types::{Encoder, ModeScore, Proba, StatsArray};
 use crate::dsp::enc::cost::bit_cost;
-use crate::dsp::enc::{ENC_BANDS, MAX_VARIABLE_LEVEL, NUM_PROBAS, Vp8Residual};
+use crate::dsp::enc::{ENC_BANDS, MAX_VARIABLE_LEVEL, NUM_PROBAS, TrellisCosts, Vp8Residual};
 
 /// The coefficients of one block.
 #[derive(Clone, Copy)]
@@ -102,6 +102,15 @@ pub(super) fn calculate_level_costs(proba: &mut Proba) {
                 // actually constant.
             }
         }
+    }
+    for (coeff_type, costs) in proba.trellis_costs.iter_mut().enumerate() {
+        // Intra16 blocks have their DC elsewhere.
+        let first = usize::from(coeff_type == 0);
+        *costs = TrellisCosts::new(
+            first,
+            &proba.coeffs[coeff_type],
+            &proba.level_cost[coeff_type],
+        );
     }
     proba.dirty = false;
 }

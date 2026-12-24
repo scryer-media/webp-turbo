@@ -278,6 +278,141 @@ fn quantisation_matches_libwebp() {
     }
 }
 
+/// libwebp's `TrellisQuantizeBlock`, which it does not export, step by step.
+/// The coefficient before the first one becomes zero.
+fn reference_trellis(
+    input: &mut [i16; 16],
+    out: &mut [i16; 16],
+    params: &Trellis,
+    probas: &ProbaArray,
+) {
+    const WEIGHTS: [i64; 16] = [30, 27, 19, 11, 27, 24, 17, 10, 19, 17, 12, 8, 11, 10, 8, 6];
+    const DEAD: i64 = i64::MAX / 4;
+    let Trellis {
+        first, ctx0, mtx, ..
+    } = *params;
+    let costs = params.level_costs;
+    let lambda = i64::from(params.lambda);
+    let band = |n: usize| usize::from(ENC_BANDS[n]);
+    let rate = |bit, n: usize, ctx: usize| {
+        lambda * i64::from(cost::bit_cost(bit, probas[band(n)][ctx][0]))
+    };
+
+    let original = std::mem::replace(input, [0; 16]);
+    *out = [0; 16];
+    let thresh = i32::from(mtx.q[1]) * i32::from(mtx.q[1]) / 4;
+    let interesting = |n: &usize| i32::from(original[usize::from(ZIGZAG[*n])]).pow(2) > thresh;
+    let last = (first..16)
+        .rev()
+        .find(interesting)
+        .map_or(first, |n| (n + 1).min(15));
+
+    let mut best = (rate(false, first, ctx0), None);
+    let source = if ctx0 == 0 { rate(true, first, 0) } else { 0 };
+    // By position and node: the score, the level and the best previous node.
+    let mut nodes = [[(DEAD, 0, 0); 2]; 16];
+    let mut previous = [(source, ctx0); 2];
+    for n in first..=last {
+        let j = usize::from(ZIGZAG[n]);
+        let coeff = i64::from(original[j].unsigned_abs()) + i64::from(mtx.sharpen[j]);
+        let div = |bias| quantdiv(coeff as u32, mtx.iq[j].into(), bias).min(MAX_LEVEL);
+        let (level0, thresh_level) = (div(0), div(1 << (QFIX - 1)));
+        for m in 0..2 {
+            let level = level0 + m as i32;
+            if level > thresh_level {
+                continue;
+            }
+            let error = coeff - i64::from(level) * i64::from(mtx.q[j]);
+            let distortion = 256 * WEIGHTS[j] * (error * error - coeff * coeff);
+            let level = level as usize;
+            let score = |p: usize| {
+                let (score, ctx) = previous[p];
+                let cost = cost::level_cost(&costs[band(n)][ctx], level);
+                score + lambda * i64::from(cost)
+            };
+            let p = usize::from(score(1) < score(0));
+            let score = score(p) + distortion;
+            nodes[n][m] = (score, level, p);
+            let end = if n < 15 {
+                rate(false, n + 1, level.min(2))
+            } else {
+                0
+            };
+            if level != 0 && score + end < best.0 {
+                best = (score + end, Some((n, m)));
+            }
+        }
+        previous = nodes[n].map(|(score, level, _)| (score, level.min(2)));
+    }
+
+    let Some((last, mut m)) = best.1 else {
+        return;
+    };
+    for n in (first..=last).rev() {
+        let j = usize::from(ZIGZAG[n]);
+        let (_, level, p) = nodes[n][m];
+        out[n] = level as i16 * original[j].signum();
+        input[j] = (i32::from(out[n]) * i32::from(mtx.q[j])) as i16;
+        m = p;
+    }
+}
+
+#[test]
+fn trellis_quantisation_matches_the_reference() {
+    let mut rng = Rng::new(9);
+    let mut coded = 0;
+    for round in 0..32 * ROUNDS {
+        let (m, _) = matrix(&mut rng);
+        // From few levels, most of them small, to levels of any size.
+        let range = [2, 4, 12, 4 * 2048 / u32::from(m.q[1])][round as usize % 4];
+        let range = (u32::from(m.q[1]) * range.max(1)).min(16384);
+        let density = 1 + rng.below(8);
+        let input: [i16; 16] = std::array::from_fn(|_| {
+            let value = rng.below(range) as i32 - range as i32 / 2;
+            if rng.below(8) < density {
+                value as i16
+            } else {
+                0
+            }
+        });
+
+        let probas: ProbaArray = std::array::from_fn(|_| {
+            std::array::from_fn(|_| std::array::from_fn(|_| 1 + rng.below(255) as u8))
+        });
+        // Few different costs in some rounds, so that there are equal scores.
+        let max_cost = [4, 3000][round as usize / 4 % 2];
+        let level_costs: Box<CostArray> = Box::new(std::array::from_fn(|_| {
+            std::array::from_fn(|_| std::array::from_fn(|_| rng.below(max_cost) as u16))
+        }));
+        let q = u32::from(m.q[1]);
+        for first in 0..2 {
+            let costs = TrellisCosts::new(first, &probas, &level_costs);
+            for ctx0 in 0..3 {
+                let params = Trellis {
+                    first,
+                    ctx0,
+                    level_costs: &level_costs,
+                    costs: &costs,
+                    mtx: &m,
+                    lambda: 1 + rng.below(q * q) as i32,
+                };
+                let mut expected = (input, [7; 16]);
+                reference_trellis(&mut expected.0, &mut expected.1, &params, &probas);
+                let count = expected.1.iter().filter(|&&level| level != 0).count();
+                coded += u32::from(count != 0);
+                for (t, table) in tables().into_iter().enumerate() {
+                    let mut actual = (input, [7; 16]);
+                    let nonzero =
+                        (table.trellis_quantize_block)(&mut actual.0, &mut actual.1, &params);
+                    assert_eq!(actual, expected, "{t} {round} {first} {ctx0}");
+                    assert_eq!(nonzero as usize, count, "{t} {round} {first} {ctx0}");
+                }
+            }
+        }
+    }
+    assert!(coded > 32 * ROUNDS);
+}
+
 /// The kernels that try all predictions of a 4x4 block give what libwebp's
 /// kernels for one block give for each of them.
 #[test]

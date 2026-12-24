@@ -103,7 +103,10 @@ impl<'a> BitReader<'a> {
         // 1 + (((range - 1) * prob) >> 8)
         let below = u64::from(self.range - (1 << RANGE_SHIFT)) * u64::from(prob);
         let split = (below >> (8 + RANGE_SHIFT)) + 1;
-        let bit = (self.value >> pos) >= split;
+        // A partition that starts with a byte of 255 has more in `value` than the
+        // range allows. What is read then depends on the low 32 bits alone, as
+        // in the original.
+        let bit = (self.value >> pos) as u32 >= split as u32;
         let range = if bit {
             self.value = self.value.wrapping_sub(split << pos);
             (self.range >> RANGE_SHIFT).wrapping_sub(split as u32)
@@ -131,7 +134,8 @@ impl<'a> BitReader<'a> {
         const ONE: u32 = 1 << RANGE_SHIFT;
         let range_up = self.range.wrapping_add(ONE) & !ONE;
         let split = range_up >> (RANGE_SHIFT + 1);
-        let bit = (self.value >> pos) >= u64::from(split);
+        // The sign counts, not the borrow: see `get_bit`.
+        let bit = ((self.value >> pos) as u32).wrapping_sub(split) as i32 >= 0;
         let above = self.value.wrapping_sub(u64::from(split) << pos);
         self.value = select_unpredictable(bit, above, self.value);
         self.range = select_unpredictable(bit, self.range & !ONE, range_up);

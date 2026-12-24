@@ -114,8 +114,10 @@ pub(crate) mod ssim;
 mod sve2;
 #[cfg(test)]
 pub(crate) mod tests;
+mod trellis;
 
 pub(crate) use cost_tables::{ENTROPY_COST, LEVEL_FIXED_COSTS};
+pub(crate) use trellis::{Trellis, TrellisCosts};
 
 /// The stride of every work buffer of the encoder.
 pub(crate) const BPS: usize = 32;
@@ -270,6 +272,9 @@ pub(crate) type MeanMetricFn = fn(&[u8], &mut [u32; 4]);
 pub(crate) type QuantizeBlockFn = fn(&mut [i16; 16], &mut [i16; 16], &Vp8Matrix) -> bool;
 /// The same for two blocks; the result has one bit for each.
 pub(crate) type Quantize2BlocksFn = fn(&mut [i16; 32], &mut [i16; 32], &Vp8Matrix) -> u32;
+/// Quantises `in` into `out` with a trellis search and leaves the dequantised
+/// values in `in`; returns the number of levels that are not zero.
+pub(crate) type TrellisQuantizeBlockFn = fn(&mut [i16; 16], &mut [i16; 16], &Trellis) -> u32;
 /// `(src, preds, out)`: transforms the difference of a block and each of its
 /// predictions, which start at `I4DC4`.
 pub(crate) type TransformModesFn = fn(&[u8], &[u8], &mut I4Coeffs);
@@ -320,6 +325,7 @@ pub(crate) struct EncDsp {
     pub(crate) quantize2_blocks: Quantize2BlocksFn,
     /// For the second-order luma block, whose `sharpen` must be zero.
     pub(crate) quantize_block_wht: QuantizeBlockFn,
+    pub(crate) trellis_quantize_block: TrellisQuantizeBlockFn,
     pub(crate) transform_modes: TransformModesFn,
     pub(crate) quantize_modes: QuantizeModesFn,
     pub(crate) score_modes: ScoreModesFn,
@@ -354,6 +360,7 @@ pub(crate) const PORTABLE: EncDsp = EncDsp {
     quantize_block: portable::quantize_block,
     quantize2_blocks: portable::quantize2_blocks,
     quantize_block_wht: portable::quantize_block,
+    trellis_quantize_block: trellis::trellis_quantize_block,
     transform_modes: portable::transform_modes,
     quantize_modes: portable::quantize_modes,
     score_modes: portable::score_modes,
