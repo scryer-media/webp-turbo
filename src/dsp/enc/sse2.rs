@@ -12,7 +12,9 @@
 // squared errors are accumulated 16 bytes a step; the texture distortion of a
 // macroblock takes four blocks at a time; the histogram transforms blocks in
 // pairs and counts on four sets of counters; the residual cost computes the
-// place of each cost with vectors.
+// place of each cost with vectors; the source of a 4x4 block is loaded and
+// transformed once for its ten predictions; what is around the trellis search
+// is new.
 
 //! The lossy encoder's kernels for x86 SSE2.
 
@@ -23,6 +25,7 @@ use std::arch::x86_64::*;
 
 use super::cost::{bit_cost, level_cost};
 use super::ssim::{DistoStats, ssim_from_stats};
+use super::trellis::{MAX_TWICE_LEVEL, TrellisCoeffs, positions, search};
 use super::*;
 
 /// The immediate of a shuffle that picks the lanes `z`, `y`, `x`, `w`, from the
@@ -106,10 +109,35 @@ pub(super) fn load_u16(src: &[u16]) -> __m128i {
 
 #[inline]
 #[target_feature(enable = "sse2")]
+pub(super) fn store_u16(dst: &mut [u16], v: __m128i) {
+    let dst = &mut dst[..8];
+    // SAFETY: `dst` is 8 writable values, 16 bytes, and the store needs no
+    // alignment.
+    unsafe { _mm_storeu_si128(dst.as_mut_ptr().cast(), v) }
+}
+
+#[inline]
+#[target_feature(enable = "sse2")]
 pub(super) fn load_u32(src: &[u32]) -> __m128i {
     let src = &src[..4];
     // SAFETY: `src` is 4 values, 16 bytes, and the load needs no alignment.
     unsafe { _mm_loadu_si128(src.as_ptr().cast()) }
+}
+
+/// Stores the lower two 32-bit values.
+#[inline]
+#[target_feature(enable = "sse2")]
+pub(super) fn store_two_s32(dst: &mut [i32; 2], v: __m128i) {
+    // SAFETY: `dst` is 8 writable bytes and the store needs no alignment.
+    unsafe { _mm_storel_epi64(dst.as_mut_ptr().cast(), v) }
+}
+
+/// The sum of the four 32-bit values of `a`, then that of `b`.
+#[inline]
+#[target_feature(enable = "sse2")]
+pub(super) fn two_sums(a: __m128i, b: __m128i) -> __m128i {
+    let sums = _mm_add_epi32(_mm_unpacklo_epi32(a, b), _mm_unpackhi_epi32(a, b));
+    _mm_add_epi32(sums, _mm_srli_si128::<8>(sums))
 }
 
 /// The sum of the four 32-bit values.
@@ -124,7 +152,7 @@ pub(super) fn horizontal_add32b(m: __m128i) -> i32 {
 // Return the sum of all the 8b in the register.
 #[inline]
 #[target_feature(enable = "sse2")]
-fn horizontal_add8b(a: __m128i) -> i32 {
+pub(super) fn horizontal_add8b(a: __m128i) -> i32 {
     let sad8x2 = _mm_sad_epu8(a, _mm_setzero_si128());
     // sum the two sads: sad8x2[0:1] + sad8x2[8:9]
     let sum = _mm_add_epi32(sad8x2, _mm_shuffle_epi32::<2>(sad8x2));
@@ -277,10 +305,11 @@ pub(super) fn itransform_one(reference: &[u8], input: &[i16], dst: &mut [u8]) {
     store4(&mut dst[3 * BPS..], _mm_srli_si128::<12>(ref0123));
 }
 
-// Does two inverse transforms.
+// Does two inverse transforms. Gives the rows of what is to be added to the
+// reference, each with four values of the first block, then four of the second.
 #[inline]
 #[target_feature(enable = "sse2")]
-fn itransform_two(reference: &[u8], input: &[i16], dst: &mut [u8]) {
+pub(super) fn itransform_rows(input: &[i16]) -> [__m128i; 4] {
     let k1 = _mm_set1_epi16(K1);
     let k2 = _mm_set1_epi16(K2);
 
@@ -332,16 +361,20 @@ fn itransform_two(reference: &[u8], input: &[i16], dst: &mut [u8]) {
     // Horizontal pass and subsequent transpose.
     let dc = _mm_add_epi16(t[0], _mm_set1_epi16(4));
     let tmp = pass(dc, t[1], t[2], t[3]);
-    let t = transpose_2_4x4_16b([
+    transpose_2_4x4_16b([
         _mm_srai_epi16::<3>(tmp[0]),
         _mm_srai_epi16::<3>(tmp[1]),
         _mm_srai_epi16::<3>(tmp[2]),
         _mm_srai_epi16::<3>(tmp[3]),
-    ]);
+    ])
+}
 
+#[inline]
+#[target_feature(enable = "sse2")]
+fn itransform_two(reference: &[u8], input: &[i16], dst: &mut [u8]) {
     // Add inverse transform to 'reference' and store.
     let zero = _mm_setzero_si128();
-    for (y, &t) in t.iter().enumerate() {
+    for (y, t) in itransform_rows(input).into_iter().enumerate() {
         // Load eight bytes/pixels per line and convert to 16b.
         let row = _mm_unpacklo_epi8(load8(&reference[y * BPS..]), zero);
         // Add the inverse transform(s).
@@ -480,12 +513,21 @@ pub(super) fn ftransform(src: &[u8], reference: &[u8], out: &mut [i16]) {
 #[target_feature(enable = "sse2")]
 pub(super) fn ftransform2(src: &[u8], reference: &[u8], out: &mut [i16]) {
     let zero = _mm_setzero_si128();
-    // Load src and ref, convert to 16b and compute the difference.
+    let row = |y: usize| _mm_unpacklo_epi8(load8(&src[y * BPS..]), zero);
+    ftransform2_rows([row(0), row(1), row(2), row(3)], reference, out);
+}
+
+/// Two forward transforms, of 16-bit rows with four pixels of the first block,
+/// then four of the second.
+#[inline]
+#[target_feature(enable = "sse2")]
+fn ftransform2_rows(src: [__m128i; 4], reference: &[u8], out: &mut [i16]) {
+    let zero = _mm_setzero_si128();
+    // Load ref, convert to 16b and compute the difference.
     // -> 00 01 02 03  00' 01' 02' 03'
     let diff = |y: usize| {
-        let src = _mm_unpacklo_epi8(load8(&src[y * BPS..]), zero);
         let reference = _mm_unpacklo_epi8(load8(&reference[y * BPS..]), zero);
-        _mm_sub_epi16(src, reference)
+        _mm_sub_epi16(src[y], reference)
     };
     let (diff0, diff1, diff2, diff3) = (diff(0), diff(1), diff(2), diff(3));
 
@@ -909,7 +951,7 @@ pub(super) fn intra16_preds(dst: &mut [u8], left: Option<&[u8]>, top: Option<&[u
 /// The squared differences of 16 bytes, as four partial sums.
 #[inline]
 #[target_feature(enable = "sse2")]
-fn subtract_and_square(a: __m128i, b: __m128i) -> __m128i {
+pub(super) fn subtract_and_square(a: __m128i, b: __m128i) -> __m128i {
     // take abs(a-b) in 8b
     let a_b = _mm_subs_epu8(a, b);
     let b_a = _mm_subs_epu8(b, a);
@@ -1029,13 +1071,13 @@ pub(super) fn abs_sums(d0: __m128i, d1: __m128i, d2: __m128i, d3: __m128i) -> __
 }
 
 // Hadamard transform
-// Returns the difference of the weighted sums of the absolute value of
-// transformed coefficients, in four parts.
+// Returns the weighted sums of the absolute value of transformed coefficients,
+// each in four parts.
 // The rows hold four pixels of one picture, then four of the other.
 // w[] contains a row-major 4 by 4 symmetric matrix.
 #[inline]
 #[target_feature(enable = "sse2")]
-fn ttransform(rows: [__m128i; 4], w: &[u16; 16]) -> __m128i {
+fn weighted_sums(rows: [__m128i; 4], w: &[u16; 16]) -> [__m128i; 2] {
     // a00 a01 a02 a03   b00 b01 b02 b03
     // a10 a11 a12 a13   b10 b11 b12 b13
     // a20 a21 a22 a23   b20 b21 b22 b23
@@ -1045,7 +1087,7 @@ fn ttransform(rows: [__m128i; 4], w: &[u16; 16]) -> __m128i {
     // are commutative because w/WEIGHT_Y is symmetric) and subsequent transpose.
     let tmp = transpose_2_4x4_16b(hadamard_pass(rows));
 
-    // Horizontal pass and difference of weighted sums.
+    // Horizontal pass and weighted sums.
     let w_0 = load_u16(w);
     let w_8 = load_u16(&w[8..]);
     let b = hadamard_pass(tmp);
@@ -1059,8 +1101,14 @@ fn ttransform(rows: [__m128i; 4], w: &[u16; 16]) -> __m128i {
     // weighted sums
     let a_sum = _mm_add_epi32(_mm_madd_epi16(a_b0, w_0), _mm_madd_epi16(a_b2, w_8));
     let b_sum = _mm_add_epi32(_mm_madd_epi16(b_b0, w_0), _mm_madd_epi16(b_b2, w_8));
+    [a_sum, b_sum]
+}
 
-    // difference of weighted sums
+/// The difference of the weighted sums, in four parts.
+#[inline]
+#[target_feature(enable = "sse2")]
+fn ttransform(rows: [__m128i; 4], w: &[u16; 16]) -> __m128i {
+    let [a_sum, b_sum] = weighted_sums(rows, w);
     _mm_sub_epi32(a_sum, b_sum)
 }
 
@@ -1133,6 +1181,47 @@ pub(super) fn quantdiv8(coeff: __m128i, mtx: &Vp8Matrix, offset: usize) -> __m12
     _mm_min_epi16(out, _mm_set1_epi16(MAX_LEVEL as i16))
 }
 
+/// Puts values in zigzag order.
+#[inline]
+#[target_feature(enable = "sse2")]
+fn zigzag(low: __m128i, high: __m128i) -> [__m128i; 2] {
+    // The zigzag pattern can almost be reproduced with a small sequence of
+    // shuffles. After it, we only need to swap the 7th (ending up in third
+    // position instead of twelfth) and 8th values.
+    let z0 = _mm_shufflehi_epi16::<{ shuffle(2, 1, 3, 0) }>(low);
+    let z0 = _mm_shuffle_epi32::<{ shuffle(3, 1, 2, 0) }>(z0);
+    let z0 = _mm_shufflehi_epi16::<{ shuffle(3, 1, 0, 2) }>(z0);
+    let z8 = _mm_shufflelo_epi16::<{ shuffle(3, 0, 2, 1) }>(high);
+    let z8 = _mm_shuffle_epi32::<{ shuffle(3, 1, 2, 0) }>(z8);
+    let z8 = _mm_shufflelo_epi16::<{ shuffle(1, 3, 2, 0) }>(z8);
+    swap_3_and_12(z0, z8)
+}
+
+/// The inverse of `zigzag`.
+#[inline]
+#[target_feature(enable = "sse2")]
+fn unzigzag(z0: __m128i, z8: __m128i) -> [__m128i; 2] {
+    let [low, high] = swap_3_and_12(z0, z8);
+    let low = _mm_shufflehi_epi16::<{ shuffle(3, 0, 2, 1) }>(low);
+    let low = _mm_shuffle_epi32::<{ shuffle(3, 1, 2, 0) }>(low);
+    let low = _mm_shufflehi_epi16::<{ shuffle(1, 3, 2, 0) }>(low);
+    let high = _mm_shufflelo_epi16::<{ shuffle(2, 1, 3, 0) }>(high);
+    let high = _mm_shuffle_epi32::<{ shuffle(3, 1, 2, 0) }>(high);
+    let high = _mm_shufflelo_epi16::<{ shuffle(3, 1, 0, 2) }>(high);
+    [low, high]
+}
+
+#[inline]
+#[target_feature(enable = "sse2")]
+fn swap_3_and_12(low: __m128i, high: __m128i) -> [__m128i; 2] {
+    let (third, twelfth) = (_mm_extract_epi16::<3>(low), _mm_extract_epi16::<4>(high));
+    [
+        _mm_insert_epi16::<3>(low, twelfth),
+        _mm_insert_epi16::<4>(high, third),
+    ]
+}
+
+/// Gives the levels saturated to bytes, in zigzag order.
 #[inline]
 #[target_feature(enable = "sse2")]
 fn do_quantize_block(
@@ -1140,7 +1229,7 @@ fn do_quantize_block(
     out: &mut [i16; 16],
     sharpen: Option<&[u16; 16]>,
     mtx: &Vp8Matrix,
-) -> bool {
+) -> __m128i {
     // Quantises the 8 values at `offset`, in natural order.
     let mut half = |offset: usize| {
         let in0 = load_s16(&input[offset..]);
@@ -1161,28 +1250,16 @@ fn do_quantize_block(
         store_s16(&mut input[offset..], _mm_mullo_epi16(out, q));
         out
     };
-    let out0 = half(0);
-    let out8 = half(8);
 
     // zigzag the output before storing it.
-    //
-    // The zigzag pattern can almost be reproduced with a small sequence of
-    // shuffles. After it, we only need to swap the 7th (ending up in third
-    // position instead of twelfth) and 8th values.
-    let out_z0 = _mm_shufflehi_epi16::<{ shuffle(2, 1, 3, 0) }>(out0);
-    let out_z0 = _mm_shuffle_epi32::<{ shuffle(3, 1, 2, 0) }>(out_z0);
-    let out_z0 = _mm_shufflehi_epi16::<{ shuffle(3, 1, 0, 2) }>(out_z0);
-    let out_z8 = _mm_shufflelo_epi16::<{ shuffle(3, 0, 2, 1) }>(out8);
-    let out_z8 = _mm_shuffle_epi32::<{ shuffle(3, 1, 2, 0) }>(out_z8);
-    let out_z8 = _mm_shufflelo_epi16::<{ shuffle(1, 3, 2, 0) }>(out_z8);
+    let [out_z0, out_z8] = zigzag(half(0), half(8));
     store_s16(out, out_z0);
     store_s16(&mut out[8..], out_z8);
-    out.swap(3, 12);
 
-    // detect if all 'out' values are zeroes or not
-    any_non_zero(_mm_packs_epi16(out_z0, out_z8))
+    _mm_packs_epi16(out_z0, out_z8)
 }
 
+// detect if all 'out' values are zeroes or not
 #[inline]
 #[target_feature(enable = "sse2")]
 pub(super) fn any_non_zero(v: __m128i) -> bool {
@@ -1191,12 +1268,12 @@ pub(super) fn any_non_zero(v: __m128i) -> bool {
 
 #[target_feature(enable = "sse2")]
 fn quantize_block(input: &mut [i16; 16], out: &mut [i16; 16], mtx: &Vp8Matrix) -> bool {
-    do_quantize_block(input, out, Some(&mtx.sharpen), mtx)
+    any_non_zero(do_quantize_block(input, out, Some(&mtx.sharpen), mtx))
 }
 
 #[target_feature(enable = "sse2")]
 fn quantize_block_wht(input: &mut [i16; 16], out: &mut [i16; 16], mtx: &Vp8Matrix) -> bool {
-    do_quantize_block(input, out, None, mtx)
+    any_non_zero(do_quantize_block(input, out, None, mtx))
 }
 
 #[target_feature(enable = "sse2")]
@@ -1394,7 +1471,227 @@ fn ssim_get(src1: &[u8], stride1: usize, src2: &[u8], stride2: usize) -> f64 {
 //------------------------------------------------------------------------------
 // All predictions of a 4x4 block
 
+/// The rows of a block as 16-bit values, each twice, as two predictions are
+/// next to each other.
+#[inline]
+#[target_feature(enable = "sse2")]
+fn load4x4_twice(src: &[u8]) -> [__m128i; 4] {
+    let row = |y: usize| {
+        let row = _mm_unpacklo_epi8(load4(&src[y * BPS..]), _mm_setzero_si128());
+        _mm_unpacklo_epi64(row, row)
+    };
+    [row(0), row(1), row(2), row(3)]
+}
+
+#[target_feature(enable = "sse2")]
+fn transform_modes(src: &[u8], preds: &[u8], out: &mut I4Coeffs) {
+    let src = load4x4_twice(src);
+    for (out, pair) in out.as_chunks_mut::<2>().0.iter_mut().zip(I4_PAIRS) {
+        ftransform2_rows(src, &preds[pair..], out.as_flattened_mut());
+    }
+}
+
+#[target_feature(enable = "sse2")]
+fn sse_modes(src: &[u8], preds: &[u8]) -> [i32; NUM_BMODES] {
+    let zero = _mm_setzero_si128();
+    let src = load4x4_twice(src);
+    let mut sse = [0; NUM_BMODES];
+    for (sse, pair) in sse.as_chunks_mut::<2>().0.iter_mut().zip(I4_PAIRS) {
+        let preds = &preds[pair..][..3 * BPS + 8];
+        let mut sum = zero;
+        for (y, &src) in src.iter().enumerate() {
+            let pred = _mm_unpacklo_epi8(load8(&preds[y * BPS..]), zero);
+            let diff = _mm_sub_epi16(src, pred);
+            sum = _mm_add_epi32(sum, _mm_madd_epi16(diff, diff));
+        }
+        // Each block has two of the sums.
+        let sum = _mm_shuffle_epi32::<{ shuffle(3, 1, 2, 0) }>(sum);
+        store_two_s32(sse, _mm_add_epi32(sum, _mm_srli_si128::<8>(sum)));
+    }
+    sse
+}
+
+/// The other trials, made of the `do_quantize_block` and the `weighted_sums`
+/// that are in scope and compiled for the same instructions as those.
+macro_rules! intra4_trials {
+    ($(#[$attr:meta])*) => {
+        $(#[$attr])*
+        fn quantize_modes(
+            coeffs: &mut I4Coeffs,
+            levels: &mut I4Coeffs,
+            mtx: &Vp8Matrix,
+        ) -> [u8; NUM_BMODES] {
+            let mut counts = [0; NUM_BMODES];
+            let blocks = coeffs.iter_mut().zip(levels);
+            for (count, (coeffs, levels)) in counts.iter_mut().zip(blocks) {
+                let packed = do_quantize_block(coeffs, levels, Some(&mtx.sharpen), mtx);
+                *count = horizontal_add8b(_mm_min_epu8(packed, _mm_set1_epi8(1))) as u8;
+            }
+            counts
+        }
+
+        $(#[$attr])*
+        fn score_modes(
+            src: &[u8],
+            preds: &[u8],
+            coeffs: &I4Coeffs,
+            weights: Option<&[u16; 16]>,
+            out: &mut I4Scores,
+        ) {
+            let zero = _mm_setzero_si128();
+            let src = &src[..3 * BPS + 4];
+            let row = |y: usize| load4(&src[y * BPS..]);
+            let texture = weights.map(|w| {
+                let row = |y: usize| _mm_unpacklo_epi8(row(y), zero);
+                let [sum, _] = weighted_sums([row(0), row(1), row(2), row(3)], w);
+                (w, _mm_set1_epi32(horizontal_add32b(sum)))
+            });
+            // The sixteen pixels.
+            let src = _mm_unpacklo_epi64(
+                _mm_unpacklo_epi32(row(0), row(1)),
+                _mm_unpacklo_epi32(row(2), row(3)),
+            );
+            let samples = out.samples.as_chunks_mut::<2>().0.iter_mut();
+            let sse = out.sse.as_chunks_mut::<2>().0.iter_mut();
+            let disto = out.disto.as_chunks_mut::<2>().0.iter_mut();
+            let pairs = coeffs.as_chunks::<2>().0.iter().zip(I4_PAIRS);
+            for (((coeffs, pair), samples), (sse, disto)) in pairs.zip(samples).zip(sse.zip(disto)) {
+                let preds = &preds[pair..][..3 * BPS + 8];
+                let diffs = itransform_rows(coeffs.as_flattened());
+                let row = |y: usize| {
+                    let pred = _mm_unpacklo_epi8(load8(&preds[y * BPS..]), zero);
+                    _mm_add_epi16(pred, diffs[y])
+                };
+                // Two rows of both blocks each.
+                let top = _mm_packus_epi16(row(0), row(1));
+                let bottom = _mm_packus_epi16(row(2), row(3));
+                let (top_ps, bottom_ps) = (_mm_castsi128_ps(top), _mm_castsi128_ps(bottom));
+                let first = _mm_shuffle_ps::<{ shuffle(2, 0, 2, 0) }>(top_ps, bottom_ps);
+                let second = _mm_shuffle_ps::<{ shuffle(3, 1, 3, 1) }>(top_ps, bottom_ps);
+                let (first, second) = (_mm_castps_si128(first), _mm_castps_si128(second));
+                store16(samples[0].as_flattened_mut(), first);
+                store16(samples[1].as_flattened_mut(), second);
+
+                let sums = two_sums(subtract_and_square(src, first), subtract_and_square(src, second));
+                store_two_s32(sse, sums);
+                *disto = [0; 2];
+                if let Some((w, source)) = texture {
+                    let rows = [
+                        _mm_unpacklo_epi8(top, zero),
+                        _mm_unpackhi_epi8(top, zero),
+                        _mm_unpacklo_epi8(bottom, zero),
+                        _mm_unpackhi_epi8(bottom, zero),
+                    ];
+                    let [a_sum, b_sum] = weighted_sums(rows, w);
+                    // abs(sum - source) >> 5
+                    let diff = _mm_sub_epi32(two_sums(a_sum, b_sum), source);
+                    let sign = _mm_srai_epi32::<31>(diff);
+                    let diff = _mm_sub_epi32(_mm_xor_si128(diff, sign), sign);
+                    store_two_s32(disto, _mm_srai_epi32::<5>(diff));
+                }
+            }
+        }
+    };
+}
+pub(super) use intra4_trials;
+
 intra4_trials!(#[target_feature(enable = "sse2")]);
+
+//------------------------------------------------------------------------------
+// Trellis quantisation
+
+/// A bit for each position.
+pub(super) const POSITION_BITS: [u16; 16] = {
+    let mut bits = [0; 16];
+    let mut n = 0;
+    while n < 16 {
+        bits[n] = 1 << n;
+        n += 1;
+    }
+    bits
+};
+
+/// The same as the portable version, made of the `abs16`, `zigzag` and
+/// `unzigzag` that are in scope and compiled for the same instructions as those.
+macro_rules! trellis_quantizer {
+    ($(#[$attr:meta])*) => {
+        $(#[$attr])*
+        fn trellis_quantize_block(
+            input: &mut [i16; 16],
+            out: &mut [i16; 16],
+            params: &Trellis,
+        ) -> u32 {
+            let mtx = params.mtx;
+            let zero = _mm_setzero_si128();
+            let inputs = zigzag(load_s16(input), load_s16(&input[8..]));
+            let sharpen = zigzag(load_u16(&mtx.sharpen), load_u16(&mtx.sharpen[8..]));
+            let mut block = TrellisCoeffs {
+                coeffs: [0; 16],
+                levels: [0; 16],
+            };
+            let thresh = _mm_set1_epi16((mtx.q[1] / 2) as i16);
+            let mut prepare = |half: usize| {
+                let v = abs16(inputs[half]);
+                let coeff = _mm_add_epi16(v, sharpen[half]);
+                // The product of 16 bits each, less its lower half. All steps but
+                // the first are the same, so their order does not matter.
+                const { assert!(QFIX == 17) };
+                let level = _mm_mulhi_epu16(coeff, load_u16(&mtx.iq[8 * half..]));
+                // The unsigned minimum of the level and the largest one.
+                let over = _mm_subs_epu16(level, _mm_set1_epi16(MAX_TWICE_LEVEL as i16));
+                let level = _mm_sub_epi16(level, over);
+                store_u16(&mut block.coeffs[8 * half..], coeff);
+                store_u16(&mut block.levels[8 * half..], level);
+                // Not zero where the coefficient is above the threshold.
+                (level, _mm_subs_epu16(v, thresh))
+            };
+            let ((level0, above0), (level1, above1)) = (prepare(0), prepare(1));
+            // The positions that are not zero. The packs keep that.
+            let not_zero = |low: __m128i, high: __m128i| {
+                let zeros = _mm_cmpeq_epi8(_mm_packs_epi16(low, high), zero);
+                _mm_movemask_epi8(zeros) as u32 ^ 0xffff
+            };
+            let (nonzero, interesting) = (not_zero(level0, level1), not_zero(above0, above1));
+
+            let path = search(
+                params,
+                &block,
+                positions(params.first, nonzero, interesting),
+            );
+            if path == 0 {
+                *input = [0; 16];
+                *out = [0; 16];
+                return 0; // skip!
+            }
+
+            // The positions of the path.
+            let last = path >> 16;
+            let coded = (last | (last - 1)) & (0xffff << params.first);
+            let finish = |half: usize, level: __m128i| {
+                let bits = load_u16(&POSITION_BITS[8 * half..]);
+                // -1 in the positions of a set.
+                let mask = |positions: u32| {
+                    _mm_cmpeq_epi16(_mm_and_si128(_mm_set1_epi16(positions as i16), bits), bits)
+                };
+                let level = _mm_sub_epi16(_mm_srli_epi16::<1>(level), mask(path)); // + 1 if set
+                let level = _mm_and_si128(level, mask(coded));
+                let sign = _mm_srai_epi16::<15>(inputs[half]);
+                _mm_sub_epi16(_mm_xor_si128(level, sign), sign)
+            };
+            let (out0, out1) = (finish(0, level0), finish(1, level1));
+            store_s16(out, out0);
+            store_s16(&mut out[8..], out1);
+            for (half, level) in unzigzag(out0, out1).into_iter().enumerate() {
+                let q = load_u16(&mtx.q[8 * half..]);
+                store_s16(&mut input[8 * half..], _mm_mullo_epi16(level, q));
+            }
+            not_zero(out0, out1).count_ones()
+        }
+    };
+}
+pub(super) use trellis_quantizer;
+
+trellis_quantizer!(#[target_feature(enable = "sse2")]);
 
 //------------------------------------------------------------------------------
 
@@ -1417,7 +1714,7 @@ pub(super) const TABLE: EncDsp = EncDsp {
     quantize_block: kernel!(quantize_block(i: &mut [i16; 16], o: &mut [i16; 16], m: &Vp8Matrix) -> bool),
     quantize2_blocks: kernel!(quantize2_blocks(i: &mut [i16; 32], o: &mut [i16; 32], m: &Vp8Matrix) -> u32),
     quantize_block_wht: kernel!(quantize_block_wht(i: &mut [i16; 16], o: &mut [i16; 16], m: &Vp8Matrix) -> bool),
-    trellis_quantize_block: trellis::trellis_quantize_block,
+    trellis_quantize_block: kernel!(trellis_quantize_block(i: &mut [i16; 16], o: &mut [i16; 16], t: &Trellis) -> u32),
     transform_modes: kernel!(transform_modes(s: &[u8], p: &[u8], o: &mut I4Coeffs)),
     quantize_modes: kernel!(quantize_modes(c: &mut I4Coeffs, l: &mut I4Coeffs, m: &Vp8Matrix) -> [u8; NUM_BMODES]),
     score_modes: kernel!(score_modes(s: &[u8], p: &[u8], c: &I4Coeffs, w: Option<&[u16; 16]>, o: &mut I4Scores)),

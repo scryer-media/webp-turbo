@@ -580,4 +580,53 @@ pub(super) fn quantize2_blocks(input: &mut [i16; 32], out: &mut [i16; 32], mtx: 
 //------------------------------------------------------------------------------
 // All predictions of a 4x4 block
 
-intra4_trials!();
+pub(super) fn transform_modes(src: &[u8], preds: &[u8], out: &mut I4Coeffs) {
+    // The source next to itself, as two predictions are next to each other.
+    let mut twice = [0; 3 * BPS + 8];
+    for (src, twice) in src.chunks(BPS).zip(twice.chunks_mut(BPS)) {
+        twice[..4].copy_from_slice(&src[..4]);
+        twice[4..8].copy_from_slice(&src[..4]);
+    }
+    for (out, pair) in out.as_chunks_mut::<2>().0.iter_mut().zip(I4_PAIRS) {
+        ftransform2(&twice, &preds[pair..], out.as_flattened_mut());
+    }
+}
+
+pub(super) fn quantize_modes(
+    coeffs: &mut I4Coeffs,
+    levels: &mut I4Coeffs,
+    mtx: &Vp8Matrix,
+) -> [u8; NUM_BMODES] {
+    for (coeffs, levels) in coeffs.iter_mut().zip(levels.iter_mut()) {
+        quantize_block(coeffs, levels, mtx);
+    }
+    levels.map(|levels| levels.iter().map(|&level| u8::from(level != 0)).sum())
+}
+
+pub(super) fn score_modes(
+    src: &[u8],
+    preds: &[u8],
+    coeffs: &I4Coeffs,
+    weights: Option<&[u16; 16]>,
+    out: &mut I4Scores,
+) {
+    for (n, coeffs) in coeffs.as_chunks::<2>().0.iter().enumerate() {
+        let mut dst = [0; 3 * BPS + 8];
+        itransform(&preds[I4_PAIRS[n]..], coeffs.as_flattened(), &mut dst, true);
+        for (mode, dst) in [(2 * n, &dst[..]), (2 * n + 1, &dst[4..])] {
+            out.sse[mode] = sse4x4(src, dst);
+            out.disto[mode] = weights.map_or(0, |w| disto4x4(src, dst, w));
+            for (row, dst) in out.samples[mode].iter_mut().zip(dst.chunks(BPS)) {
+                row.copy_from_slice(&dst[..4]);
+            }
+        }
+    }
+}
+
+pub(super) fn sse_modes(src: &[u8], preds: &[u8]) -> [i32; NUM_BMODES] {
+    let mut sse = [0; NUM_BMODES];
+    for (sse, pair) in sse.as_chunks_mut::<2>().0.iter_mut().zip(I4_PAIRS) {
+        *sse = [sse4x4(src, &preds[pair..]), sse4x4(src, &preds[pair + 4..])];
+    }
+    sse
+}

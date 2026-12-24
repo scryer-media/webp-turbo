@@ -128,6 +128,87 @@ fn transforms_match_libwebp() {
     }
 }
 
+/// What the forward transform adds before each of its divisions: to the first
+/// pass' second and fourth sum, and to the second pass' first and third, second
+/// and fourth.
+const ROUNDING: [i32; 5] = [1812, 937, 7, 12000, 51000];
+
+/// libwebp's `FTransform` of the differences in `diff`, with other constants.
+fn forward_transform(diff: &[[i32; 4]; 4], rounding: [i32; 5]) -> [i16; 16] {
+    let [first1, first3, dc, second1, second3] = rounding;
+    let rows = diff.map(|[d0, d1, d2, d3]| {
+        let (a0, a1, a2, a3) = (d0 + d3, d1 + d2, d1 - d2, d0 - d3);
+        [
+            (a0 + a1) * 8,
+            (a2 * 2217 + a3 * 5352 + first1) >> 9,
+            (a0 - a1) * 8,
+            (a3 * 2217 - a2 * 5352 + first3) >> 9,
+        ]
+    });
+    let mut out = [0; 16];
+    for i in 0..4 {
+        let [d0, d1, d2, d3] = rows.map(|row| row[i]);
+        let (a0, a1, a2, a3) = (d0 + d3, d1 + d2, d1 - d2, d0 - d3);
+        out[i] = ((a0 + a1 + dc) >> 4) as i16;
+        out[4 + i] = (((a2 * 2217 + a3 * 5352 + second1) >> 16) + i32::from(a3 != 0)) as i16;
+        out[8 + i] = ((a0 - a1 + dc) >> 4) as i16;
+        out[12 + i] = ((a3 * 2217 - a2 * 5352 + second3) >> 16) as i16;
+    }
+    out
+}
+
+/// Random blocks hardly ever give a sum that a rounding constant which is off
+/// by one would bring to another result, so this looks for blocks that do, for
+/// each constant and in both directions.
+#[test]
+fn forward_transforms_round_like_libwebp() {
+    let mut rng = Rng::new(10);
+    for constant in 0..ROUNDING.len() {
+        for change in [-1, 1] {
+            let mut changed = ROUNDING;
+            changed[constant] += change;
+            let mut found = 0;
+            for _ in 0..1 << 20 {
+                let block: [[[u8; 2]; 4]; 4] = std::array::from_fn(|_| {
+                    std::array::from_fn(|_| [rng.next() as u8, (rng.next() >> 9) as u8])
+                });
+                let diff = block.map(|row| row.map(|[s, r]| i32::from(s) - i32::from(r)));
+                let expected = forward_transform(&diff, ROUNDING);
+                if forward_transform(&diff, changed) == expected {
+                    continue;
+                }
+                found += 1;
+
+                // The block everywhere, so that every part of a register that
+                // holds more than one has it.
+                let of = |k: usize| -> [u8; AREA] {
+                    std::array::from_fn(|i| block[i / BPS % 4][i % BPS % 4][k])
+                };
+                let (src, reference) = (of(0), of(1));
+                let mut out = [0; 32];
+                oracle::ftransform(&src, &reference, &mut out, true);
+                assert_eq!(out.as_chunks::<16>().0, [expected; 2]);
+                for (t, table) in tables().into_iter().enumerate() {
+                    out = [0; 32];
+                    (table.ftransform)(&src, &reference, &mut out[..16]);
+                    assert_eq!(out[..16], expected, "ftransform {t} {constant} {change}");
+                    (table.ftransform2)(&src, &reference, &mut out);
+                    let blocks = out.as_chunks::<16>().0;
+                    assert_eq!(blocks, [expected; 2], "ftransform2 {t} {constant} {change}");
+                    let mut modes = [[0; 16]; NUM_BMODES];
+                    (table.transform_modes)(&src, &reference, &mut modes);
+                    let all = [expected; NUM_BMODES];
+                    assert_eq!(modes, all, "transform_modes {t} {constant} {change}");
+                }
+                if found == 4 {
+                    break;
+                }
+            }
+            assert_eq!(found, 4, "no block tells {constant} from {change} more");
+        }
+    }
+}
+
 #[test]
 fn predictions_match_libwebp() {
     let mut rng = Rng::new(2);
@@ -650,6 +731,29 @@ fn kernels_stay_within_the_smallest_slices() {
                     "{t}: blocks {start} to {end}, {round}"
                 );
             }
+            // The trials of the predictions of a block, up to the last one's end.
+            let (src, preds) = (&a[..span(4, 4)], &b[..I4HU4 - I4DC4 + span(4, 4)]);
+            let mut coeffs = [[[7; 16]; NUM_BMODES]; 2];
+            (table.transform_modes)(src, preds, &mut coeffs[0]);
+            (PORTABLE.transform_modes)(src, preds, &mut coeffs[1]);
+            assert_eq!(coeffs[0], coeffs[1], "{t}: transform_modes {round}");
+            for weights in [None, Some(&weights)] {
+                let [scores, expected] = [&table.score_modes, &PORTABLE.score_modes].map(|f| {
+                    let mut scores = I4Scores {
+                        samples: [[[7; 4]; 4]; NUM_BMODES],
+                        sse: [7; NUM_BMODES],
+                        disto: [7; NUM_BMODES],
+                    };
+                    f(src, preds, &coeffs[1], weights, &mut scores);
+                    (scores.samples, scores.sse, scores.disto)
+                });
+                assert_eq!(scores, expected, "{t}: score_modes {round}");
+            }
+            assert_eq!(
+                (table.sse_modes)(src, preds),
+                (PORTABLE.sse_modes)(src, preds),
+                "{t}: sse_modes {round}"
+            );
             let (src, reference) = cut(span(7, 7));
             assert_eq!(
                 (table.ssim_get)(&src, BPS, &reference, BPS).to_bits(),
