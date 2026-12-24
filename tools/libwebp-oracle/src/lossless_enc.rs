@@ -6,6 +6,8 @@
 
 use std::ffi::c_int;
 
+use libwebp_sys as sys;
+
 /// `VP8LBitEntropy`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -52,6 +54,7 @@ type PredictorSub = unsafe extern "C" fn(*const u32, *const u32, c_int, *mut u32
 #[allow(non_upper_case_globals)]
 unsafe extern "C" {
     fn VP8LEncDspInit();
+    fn VP8LDspInit();
     fn VP8LBitsEntropyUnrefined(array: *const u32, n: c_int, entropy: *mut BitEntropy);
 
     static kLog2Table: [u32; 256];
@@ -316,4 +319,136 @@ pub fn predictor_sub(mode: usize, input: &[u32], upper: &[u32]) -> Vec<u32> {
         );
     }
     out
+}
+
+unsafe extern "C" {
+    fn VP8LResidualImage(
+        width: c_int,
+        height: c_int,
+        min_bits: c_int,
+        max_bits: c_int,
+        low_effort: c_int,
+        argb: *mut u32,
+        argb_scratch: *mut u32,
+        image: *mut u32,
+        near_lossless: c_int,
+        exact: c_int,
+        used_subtract_green: c_int,
+        pic: *const sys::WebPPicture,
+        percent_range: c_int,
+        percent: *mut c_int,
+        best_bits: *mut c_int,
+    ) -> c_int;
+    fn VP8LColorSpaceTransform(
+        width: c_int,
+        height: c_int,
+        bits: c_int,
+        quality: c_int,
+        argb: *mut u32,
+        image: *mut u32,
+        pic: *const sys::WebPPicture,
+        percent_range: c_int,
+        percent: *mut c_int,
+        best_bits: *mut c_int,
+    ) -> c_int;
+}
+
+/// A picture without pixels, which the functions above use only to report
+/// errors and progress.
+fn empty_picture() -> sys::WebPPicture {
+    sys::WebPPicture::new().expect("the version of libwebp is that of the bindings")
+}
+
+/// The number of tiles of `1 << bits` pixels that cover an image.
+fn tiles(width: usize, height: usize, bits: u32) -> usize {
+    assert!((2..=9).contains(&bits));
+    width.div_ceil(1 << bits) * height.div_ceil(1 << bits)
+}
+
+/// `VP8LResidualImage`: turns an image into residuals, and returns the image
+/// of the predictors and its sampling.
+#[allow(clippy::too_many_arguments)]
+pub fn residual_image(
+    width: usize,
+    height: usize,
+    min_bits: u32,
+    max_bits: u32,
+    low_effort: bool,
+    argb: &mut [u32],
+    near_lossless_quality: u8,
+    exact: bool,
+    used_subtract_green: bool,
+) -> (Vec<u32>, u32) {
+    assert!(width > 0 && height > 0 && min_bits <= max_bits);
+    assert!(near_lossless_quality <= 100);
+    assert_eq!(argb.len(), width * height);
+    let mut image = vec![0; tiles(width, height, min_bits)];
+    // Two rows of one more pixel than the image, and two of a byte per pixel.
+    let mut scratch = vec![0; (width + 1) * 2 + (width * 2).div_ceil(4)];
+    let (mut percent, mut best_bits) = (0, 0);
+    // SAFETY: the image has the size that is passed, the scratch buffer the
+    // one that `AllocateTransformBuffer` gives it, and the result at most as
+    // many tiles as the smallest sampling. The kernels are set, those of the
+    // decoder included, since the function calls the predictors of both.
+    let ok = unsafe {
+        VP8LEncDspInit();
+        VP8LDspInit();
+        VP8LResidualImage(
+            int(width),
+            int(height),
+            min_bits as c_int,
+            max_bits as c_int,
+            low_effort.into(),
+            argb.as_mut_ptr(),
+            scratch.as_mut_ptr(),
+            image.as_mut_ptr(),
+            near_lossless_quality.into(),
+            exact.into(),
+            used_subtract_green.into(),
+            &empty_picture(),
+            0,
+            &mut percent,
+            &mut best_bits,
+        )
+    };
+    assert_ne!(ok, 0, "libwebp is out of memory");
+    let best_bits = best_bits as u32;
+    image.truncate(tiles(width, height, best_bits));
+    (image, best_bits)
+}
+
+/// `VP8LColorSpaceTransform`: applies the cross-colour transform to an image,
+/// and returns the image of the multipliers and its sampling.
+pub fn color_space_transform(
+    width: usize,
+    height: usize,
+    bits: u32,
+    quality: i32,
+    argb: &mut [u32],
+) -> (Vec<u32>, u32) {
+    assert!(width > 0 && height > 0 && (0..=100).contains(&quality));
+    assert_eq!(argb.len(), width * height);
+    let mut image = vec![0; tiles(width, height, bits)];
+    let (mut percent, mut best_bits) = (0, 0);
+    // SAFETY: the image has the size that is passed and the result one element
+    // for each of its tiles. The kernels are set.
+    let ok = unsafe {
+        VP8LEncDspInit();
+        VP8LColorSpaceTransform(
+            int(width),
+            int(height),
+            bits as c_int,
+            quality,
+            argb.as_mut_ptr(),
+            image.as_mut_ptr(),
+            &empty_picture(),
+            0,
+            &mut percent,
+            &mut best_bits,
+        )
+    };
+    assert_ne!(ok, 0, "libwebp has no progress hook to stop it");
+    let best_bits = best_bits as u32;
+    image.truncate(tiles(width, height, best_bits));
+    (image, best_bits)
 }
