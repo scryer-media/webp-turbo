@@ -36,10 +36,21 @@ fn row(len: usize, seed: &mut u32) -> Vec<u8> {
         .collect()
 }
 
-const FORMATS: [(PixelFormat, oracle::Layout); 2] = [
+/// Each format with the one to ask libwebp for. BGRA is compared with RGBA
+/// after [`reorder`].
+const FORMATS: [(PixelFormat, oracle::Layout); 3] = [
     (PixelFormat::Rgb, oracle::Layout::Rgb),
     (PixelFormat::Rgba, oracle::Layout::Rgba),
+    (PixelFormat::Bgra, oracle::Layout::Rgba),
 ];
+
+/// Turns libwebp's pixels into `format`: swaps red and blue for BGRA.
+fn reorder(format: PixelFormat, mut pixels: Vec<u8>) -> Vec<u8> {
+    if format == PixelFormat::Bgra {
+        pixels.chunks_exact_mut(4).for_each(|p| p.swap(0, 2));
+    }
+    pixels
+}
 
 #[test]
 fn rows_of_every_length_match_libwebp() {
@@ -83,11 +94,8 @@ fn rows_of_every_length_match_libwebp() {
                     &cur_u,
                     &cur_v,
                 );
-                assert_eq!(
-                    (&top, &bottom),
-                    (&expected.0, &expected.1),
-                    "{case}, a pair"
-                );
+                assert_eq!(top, reorder(format, expected.0), "{case}, a pair");
+                assert_eq!(bottom, reorder(format, expected.1), "{case}, a pair");
 
                 let mut single = vec![1; size];
                 dsp.upsample_line_pair(
@@ -103,12 +111,12 @@ fn rows_of_every_length_match_libwebp() {
                 let expected = oracle::upsample_line_pair(
                     layout, &top_y, None, &top_u, &top_v, &cur_u, &cur_v,
                 );
-                assert_eq!(single, expected.0, "{case}, one row");
+                assert_eq!(single, reorder(format, expected.0), "{case}, one row");
 
                 let mut sampled = vec![1; size];
                 dsp.sample_row(format, &top_y, &top_u, &top_v, &mut sampled, len);
                 let expected = oracle::sample_row(layout, &top_y, &top_u, &top_v);
-                assert_eq!(sampled, expected, "{case}, sampled");
+                assert_eq!(sampled, reorder(format, expected), "{case}, sampled");
             }
         }
     }

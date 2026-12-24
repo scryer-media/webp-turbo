@@ -15,12 +15,14 @@ use std::{borrow::Cow, sync::LazyLock};
 use super::{
     alloc::{plane_fits, validate_size, zeroed},
     random::Random,
-    upsample::upsample_row,
 };
 use crate::{
-    dsp::picture::{
-        ARGB_ALPHA_OFFSET, alpha, argb_as_bytes,
-        yuv::{self, YUV_FIX, YUV_HALF, rgb_to_u, rgb_to_v, rgb_to_y},
+    dsp::{
+        dec::yuv::{ChromaRows, PixelFormat, RowPair, YuvDsp},
+        picture::{
+            ARGB_ALPHA_OFFSET, alpha, argb_as_bytes, argb_as_bytes_mut,
+            yuv::{self, YUV_FIX, YUV_HALF, rgb_to_u, rgb_to_v, rgb_to_y},
+        },
     },
     enc::{EncodeError, Picture},
     sharpyuv::{self, MatrixType, RgbSource, SharpYuvError, YuvPlanes},
@@ -501,23 +503,42 @@ impl Picture {
     fn yuva_pixels(&self) -> Result<Vec<u32>, EncodeError> {
         let (width, height) = (self.width, self.height);
         let mut argb = zeroed::<u32>(width.checked_mul(height))?;
-        for (y, dst) in argb.chunks_exact_mut(width).enumerate() {
-            let near = y / 2;
-            // The other chroma row next to this one, or the same at the top
-            // and the bottom.
-            let far = if y % 2 == 0 {
-                near.saturating_sub(1)
-            } else {
-                (near + 1).min(self.uv_height() - 1)
+        let dsp = YuvDsp::get();
+        let upsample = |y: usize, [above, below]: [usize; 2], dst: &mut [u8]| {
+            let luma = |y: usize| &self.y[y * self.y_stride..][..width];
+            let (top, bottom) = dst.split_at_mut(4 * width);
+            let bottom = (!bottom.is_empty()).then(|| RowPair {
+                y: luma(y + 1),
+                dst: bottom,
+            });
+            let top = RowPair {
+                y: luma(y),
+                dst: top,
             };
-            let chroma = |row: usize| {
-                let start = row * self.uv_stride;
-                [&self.u[start..], &self.v[start..]]
+            let uv = ChromaRows {
+                top_u: &self.u[above * self.uv_stride..],
+                top_v: &self.v[above * self.uv_stride..],
+                cur_u: &self.u[below * self.uv_stride..],
+                cur_v: &self.v[below * self.uv_stride..],
             };
-            let luma = &self.y[y * self.y_stride..][..width];
-            upsample_row(luma, chroma(near), chroma(far), dst);
-            if self.has_alpha_plane() {
-                let alpha = &self.a[y * self.a_stride..][..width];
+            dsp.upsample_line_pair(PixelFormat::Bgra, top, bottom, uv, width);
+        };
+        // The first row has no other chroma row above it, nor the last row of
+        // an even height one below. Each pair between them lies between two.
+        let (first, pairs) = argb_as_bytes_mut(&mut argb).split_at_mut(4 * width);
+        upsample(0, [0, 0], first);
+        for (i, dst) in pairs.chunks_mut(8 * width).enumerate() {
+            let below = (i + 1).min(self.uv_height() - 1);
+            upsample(2 * i + 1, [i, below], dst);
+        }
+        if cfg!(target_endian = "big") {
+            for argb in &mut argb {
+                *argb = u32::from_le(*argb);
+            }
+        }
+        if self.has_alpha_plane() {
+            let rows = argb.chunks_exact_mut(width);
+            for (dst, alpha) in rows.zip(self.a.chunks(self.a_stride)) {
                 for (dst, &alpha) in dst.iter_mut().zip(alpha) {
                     *dst = (*dst & 0x00FF_FFFF) | u32::from(alpha) << 24;
                 }

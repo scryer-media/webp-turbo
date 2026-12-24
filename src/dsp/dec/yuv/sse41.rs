@@ -9,8 +9,8 @@
 // Changes from the original: translated to Rust; only the packing of RGB is
 // here, the loops being those of the SSE2 kernels.
 
-//! The upsampler and the sampler to RGB for x86 SSE4.1. RGBA stays with SSE2,
-//! as in libwebp.
+//! The upsampler and the sampler to RGB for x86 SSE4.1. RGBA and BGRA stay
+//! with SSE2, as in libwebp.
 
 #[cfg(target_arch = "x86")]
 use std::arch::x86::*;

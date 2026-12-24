@@ -6,10 +6,10 @@
 // The licence is in LICENSE-BSD-3-Clause and the patent grant in PATENTS, at
 // the root of this crate.
 //
-// Changes from the original: translated to Rust; the output formats are RGB
-// and RGBA only; the kernels are reached through bounds-checking functions.
+// Changes from the original: translated to Rust; the output formats are RGB,
+// RGBA and BGRA only; the kernels are reached through bounds-checking functions.
 
-//! Turning rows of YUV 4:2:0 pixels into RGB or RGBA.
+//! Turning rows of YUV 4:2:0 pixels into RGB, RGBA or BGRA.
 //!
 //! The fancy upsampler interpolates chroma between two rows and two columns;
 //! the sampler repeats it. Both follow libwebp bit for bit:
@@ -49,6 +49,9 @@ pub(crate) enum PixelFormat {
     Rgb,
     /// Red, green, blue and an alpha of 255.
     Rgba,
+    /// Blue, green, red and an alpha of 255: `0xAARRGGBB` in little-endian
+    /// order.
+    Bgra,
 }
 
 impl PixelFormat {
@@ -56,7 +59,7 @@ impl PixelFormat {
     pub(crate) const fn bytes(self) -> usize {
         match self {
             PixelFormat::Rgb => 3,
-            PixelFormat::Rgba => 4,
+            PixelFormat::Rgba | PixelFormat::Bgra => 4,
         }
     }
 }
@@ -98,8 +101,10 @@ type SampleFn = unsafe fn(&[u8], &[u8], &[u8], &mut [u8], usize);
 pub(crate) struct YuvDsp {
     upsample_rgb: UpsampleFn,
     upsample_rgba: UpsampleFn,
+    upsample_bgra: UpsampleFn,
     sample_rgb: SampleFn,
     sample_rgba: SampleFn,
+    sample_bgra: SampleFn,
 }
 
 impl YuvDsp {
@@ -116,8 +121,10 @@ impl YuvDsp {
         let mut dsp = YuvDsp {
             upsample_rgb: portable::upsample_line_pair::<portable::Rgb>,
             upsample_rgba: portable::upsample_line_pair::<portable::Rgba>,
+            upsample_bgra: portable::upsample_line_pair::<portable::Bgra>,
             sample_rgb: portable::sample_row::<portable::Rgb>,
             sample_rgba: portable::sample_row::<portable::Rgba>,
+            sample_bgra: portable::sample_row::<portable::Bgra>,
         };
         #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
         if features.neon {
@@ -163,6 +170,7 @@ impl YuvDsp {
         let kernel = match format {
             PixelFormat::Rgb => self.upsample_rgb,
             PixelFormat::Rgba => self.upsample_rgba,
+            PixelFormat::Bgra => self.upsample_bgra,
         };
         // SAFETY: the table was built for this CPU's features, and the
         // asserts above are the lengths the kernel asks for.
@@ -193,6 +201,7 @@ impl YuvDsp {
         let kernel = match format {
             PixelFormat::Rgb => self.sample_rgb,
             PixelFormat::Rgba => self.sample_rgba,
+            PixelFormat::Bgra => self.sample_bgra,
         };
         // SAFETY: the table was built for this CPU's features, and the
         // asserts above are the lengths the kernel asks for.

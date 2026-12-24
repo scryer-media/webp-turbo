@@ -7,7 +7,7 @@
 // the root of this crate.
 //
 // Changes from the original: translated to Rust; the output format is a type
-// parameter instead of a macro argument, and is RGB or RGBA only.
+// parameter instead of a macro argument, and is RGB, RGBA or BGRA only.
 
 //! The upsampler and the sampler in plain Rust.
 
@@ -53,6 +53,7 @@ pub(super) trait Format {
 
 pub(super) struct Rgb;
 pub(super) struct Rgba;
+pub(super) struct Bgra;
 
 impl Format for Rgb {
     const STEP: usize = 3;
@@ -70,6 +71,16 @@ impl Format for Rgba {
     fn put(y: u8, u: u8, v: u8, dst: &mut [u8]) {
         let [r, g, b] = yuv_to_rgb(y, u, v);
         dst[..4].copy_from_slice(&[r, g, b, 255]);
+    }
+}
+
+impl Format for Bgra {
+    const STEP: usize = 4;
+
+    #[inline(always)]
+    fn put(y: u8, u: u8, v: u8, dst: &mut [u8]) {
+        let [r, g, b] = yuv_to_rgb(y, u, v);
+        dst[..4].copy_from_slice(&[b, g, r, 255]);
     }
 }
 

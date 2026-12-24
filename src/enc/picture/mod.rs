@@ -8,7 +8,6 @@ mod distortion;
 mod random;
 mod rescale;
 mod tools;
-mod upsample;
 
 pub(super) use alloc::zeroed;
 pub(crate) use csp::{PixelLayout, YuvConversion};
