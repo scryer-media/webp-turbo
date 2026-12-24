@@ -9,6 +9,8 @@
 
 //! Reducing the number of levels of a plane.
 
+use crate::contraction::mul_add_f64;
+
 const NUM_SYMBOLS: usize = 256;
 
 /// Most convergence steps.
@@ -74,7 +76,7 @@ pub(super) fn quantize_levels(data: &mut [u8], num_levels: usize) -> u64 {
         err = 0.;
         for s in min_s..=max_s {
             let error = s as f64 - inv_q_level[q_level[s]];
-            err += freq[s] as f64 * error * error;
+            err = mul_add_f64(freq[s] as f64 * error, error, err);
         }
         if last_err - err < err_threshold {
             break;
@@ -116,8 +118,7 @@ mod tests {
                     let mut ours = data.clone();
                     let our_sse = quantize_levels(&mut ours, num_levels);
                     assert!(ours == expected, "{len}, {bound}, {num_levels}");
-                    // libwebp's C compiler may fuse operations in this sum.
-                    assert!(our_sse.abs_diff(sse) <= 1, "{len}, {bound}, {num_levels}");
+                    assert_eq!(our_sse, sse, "{len}, {bound}, {num_levels}");
                 }
             }
         }

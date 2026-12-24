@@ -15,6 +15,7 @@ use std::{borrow::Cow, thread};
 
 use super::picture::YuvConversion;
 use super::{Config, EncodeError, Picture, vp8, vp8l};
+use crate::contraction::mul_add_f32;
 
 /// The largest width and height: `WEBP_MAX_DIMENSION`.
 const MAX_DIMENSION: usize = 16383;
@@ -90,7 +91,7 @@ impl Config {
             let x2 = x * x;
             // Slowly decreasing from max dithering at low quality (q->0)
             // to 0.5 dithering amplitude at high quality (q->100)
-            YuvConversion::Dithered(1.0 + (0.5 - 1.0) * x2 * x2)
+            YuvConversion::Dithered(mul_add_f32((0.5 - 1.0) * x2, x2, 1.0))
         } else {
             YuvConversion::Plain
         }
@@ -247,6 +248,43 @@ mod tests {
             };
             check_opaque(&config, "sharp");
             check_transparent(&config, "sharp");
+        }
+    }
+
+    /// Qualities at which the dithering strength depends on how often
+    /// `1 + (0.5 - 1) * x2 * x2` is rounded. The picture is large enough for
+    /// one step of the strength to change the file.
+    #[test]
+    fn dithering_strength_is_rounded_as_in_libwebp() {
+        const SIDE: usize = 256;
+        let argb: Vec<u32> = (0..SIDE * SIDE)
+            .map(|i| {
+                let (x, y) = ((i % SIDE) as u32, (i / SIDE) as u32);
+                0xff00_0000 | x << 16 | y << 8 | (x + y) % 256
+            })
+            .collect();
+        let picture = Picture {
+            use_argb: true,
+            width: SIDE,
+            height: SIDE,
+            argb,
+            argb_stride: SIDE,
+            ..Picture::default()
+        };
+        for quality in [
+            50.00001, 62.070602, 63.643253, 70.710686, 82.045456, 84.089645, 84.73904, 86.30026,
+            86.901695, 90.00515, 90.27183, 90.53617, 91.57104, 93.060486, 99.804115,
+        ] {
+            let config = Config {
+                quality,
+                method: 0,
+                preprocessing: 2,
+                ..Config::default()
+            };
+            let side = SIDE as u32;
+            let expected = encode_argb(&to_libwebp(&config), side, side, &picture.argb).unwrap();
+            let ours = encode(&config, &picture).unwrap();
+            assert_same(&ours, &expected, &format!("quality {quality}"));
         }
     }
 

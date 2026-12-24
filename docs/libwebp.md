@@ -31,6 +31,9 @@ ported file whose libwebp source changed between the two versions.
 - **Encoding** with the same settings and the same input produces the bytes
   libwebp produces. An encode runs on the calling thread unless `thread_level`
   is set, which lets it use a second one; the bytes are the same either way.
+  libwebp here is an optimised build of it: on AArch64 the logarithms of its
+  lossless encoder depend on whether the C compiler fuses a multiplication and
+  an addition, which GCC does from `-O2` on.
   Where a platform's floating point makes a match impossible, the difference is
   named in the test that allows it.
 - **A vector kernel** produces exactly what the portable kernel produces.
