@@ -9,7 +9,8 @@
 // Changes from the original: translated to Rust; the function pointers are one
 // table chosen once per process; the row-range entry points check their
 // buffers' lengths and take an index into one buffer instead of pointers;
-// neighbouring tiles with the same predictor are one call.
+// neighbouring tiles with the same predictor are one call; predictors that wait
+// for the pixel to the left are done in several rows at once.
 
 //! Decoder kernels for lossless images: the inverse predictor, colour and
 //! colour-indexing transforms, and the conversions out of packed pixels.
@@ -50,6 +51,40 @@ pub(super) use portable::{
 pub(crate) type PredictorAdd =
     unsafe fn(input: *const u32, upper: *const u32, num_pixels: usize, out: *mut u32);
 
+/// A [`PredictorAdd`] for a block of rows `stride` apart, for predictors that do
+/// not use the top-right pixel. The first row goes in front, and each row
+/// follows the one above it a pixel behind, so that the pixels of a diagonal,
+/// none of which needs another, are calculated together.
+///
+/// # Safety
+///
+/// Each of the block's rows is as [`PredictorAdd`] has it, with the end of the
+/// row above it as `upper`, `num_pixels` is at most `stride` and at least
+/// [`PredictorBlock::min_width`], and `input` is the same range as `out` or does
+/// not overlap any of its rows. The CPU has the instructions the kernel was
+/// written for.
+type PredictorAddRows =
+    unsafe fn(input: *const u32, out: *mut u32, stride: usize, num_pixels: usize);
+
+/// Kernels for blocks of a certain size.
+#[derive(Clone, Copy)]
+struct PredictorBlock {
+    /// The number of rows.
+    rows: usize,
+    /// By predictor mode. Those without are as fast row by row.
+    add: [Option<PredictorAddRows>; 16],
+}
+
+impl PredictorBlock {
+    /// The narrowest block worth the triangles at its ends.
+    const fn min_width(&self) -> usize {
+        4 * self.rows
+    }
+}
+
+/// Predictors 3, 5, 9 and 10, which use the top-right pixel.
+const USE_TOP_RIGHT: u32 = (1 << 3) | (1 << 5) | (1 << 9) | (1 << 10);
+
 /// # Safety
 ///
 /// `src[..num_pixels]` is readable and `dst[..num_pixels]` writable; they may
@@ -74,6 +109,8 @@ type Convert = unsafe fn(src: *const u32, num_pixels: usize, dst: *mut u8);
 pub(crate) struct Kernels {
     /// By predictor mode. Modes 14 and 15 do not exist and act as mode 0.
     predictors_add: [PredictorAdd; 16],
+    /// From the most rows to the fewest.
+    predictor_blocks: &'static [PredictorBlock],
     add_green_to_blue_and_red: AddGreen,
     transform_color_inverse: TransformColorInverse,
     convert_bgra_to_rgb: Convert,
@@ -100,6 +137,7 @@ impl Kernels {
             portable::predictor_add0,
             portable::predictor_add0,
         ],
+        predictor_blocks: &[],
         add_green_to_blue_and_red: portable::add_green_to_blue_and_red,
         transform_color_inverse: portable::transform_color_inverse,
         convert_bgra_to_rgb: portable::convert_bgra_to_rgb,
@@ -151,6 +189,7 @@ impl Kernels {
             neon::predictor_add0,
             neon::predictor_add0,
         ],
+        predictor_blocks: neon::PREDICTOR_BLOCKS,
         add_green_to_blue_and_red: neon::add_green_to_blue_and_red,
         transform_color_inverse: neon::transform_color_inverse,
         convert_bgra_to_rgb: neon::convert_bgra_to_rgb,
@@ -177,6 +216,7 @@ impl Kernels {
             sse2::predictor_add0,
             sse2::predictor_add0,
         ],
+        predictor_blocks: sse2::PREDICTOR_BLOCKS,
         add_green_to_blue_and_red: sse2::add_green_to_blue_and_red,
         transform_color_inverse: sse2::transform_color_inverse,
         convert_bgra_to_rgb: sse2::convert_bgra_to_rgb,
@@ -210,6 +250,7 @@ impl Kernels {
             avx2::predictor_add0,
             avx2::predictor_add0,
         ],
+        predictor_blocks: avx2::PREDICTOR_BLOCKS,
         add_green_to_blue_and_red: avx2::add_green_to_blue_and_red,
         transform_color_inverse: avx2::transform_color_inverse,
         convert_bgra_to_rgb: sse41::convert_bgra_to_rgb,
@@ -236,6 +277,7 @@ impl Kernels {
             avx512::predictor_add0,
             avx512::predictor_add0,
         ],
+        predictor_blocks: avx2::PREDICTOR_BLOCKS,
         add_green_to_blue_and_red: avx512::add_green_to_blue_and_red,
         transform_color_inverse: avx512::transform_color_inverse,
         convert_bgra_to_rgb: avx512::convert_bgra_to_rgb,
@@ -322,7 +364,33 @@ unsafe fn predictor_inverse_transform(
     let width = transform.xsize;
     let tile_width = 1usize << transform.bits;
     let tiles_per_row = sub_sample_size(width, transform.bits);
-    for y in y_start..y_end {
+    let mut y = y_start;
+    while y < y_end {
+        if y > 0 {
+            // As many rows as one of the blocks has, if the tiles are the same
+            // and none uses the pixels that a block does not have yet.
+            let tile_row_end = ((y >> transform.bits) + 1) << transform.bits;
+            let rows_left = tile_row_end.min(y_end) - y;
+            let modes = &transform.data[(y >> transform.bits) * tiles_per_row..][..tiles_per_row];
+            if let Some(block) = kernels
+                .predictor_blocks
+                .iter()
+                .find(|block| block.rows <= rows_left)
+                && modes
+                    .iter()
+                    .all(|mode| USE_TOP_RIGHT >> ((mode >> 8) & 0xf) & 1 == 0)
+            {
+                // SAFETY: there are `block.rows` rows from `y` on, before
+                // `y_end`, and what the caller vouches for holds for all.
+                unsafe {
+                    predictor_inverse_block(kernels, transform, block, modes, input, out);
+                    input = input.add(block.rows * width);
+                    out = out.add(block.rows * width);
+                }
+                y += block.rows;
+                continue;
+            }
+        }
         // SAFETY: `input` and `out` are at the start of a row inside the
         // ranges the caller vouches for, and each kernel is given pixels
         // `x..x_end` of that row, `x_end <= width`. The row above is the
@@ -356,6 +424,59 @@ unsafe fn predictor_inverse_transform(
             }
             input = input.add(width);
             out = out.add(width);
+        }
+        y += 1;
+    }
+}
+
+/// The part of [`predictor_inverse_transform`] for the rows of a block. None is
+/// the first of the image, all are in the tiles that `modes` is for, and none
+/// of those uses the top-right pixel.
+///
+/// # Safety
+///
+/// As for [`predictor_inverse_transform`], with `n = block.rows * xsize`.
+unsafe fn predictor_inverse_block(
+    kernels: &Kernels,
+    transform: &Transform,
+    block: &PredictorBlock,
+    modes: &[u32],
+    input: *const u32,
+    out: *mut u32,
+) {
+    let width = transform.xsize;
+    // SAFETY: each kernel is given pixels `x..x_end` of rows inside the ranges
+    // the caller vouches for, `x_end <= width`. A row's first pixel is done
+    // before the others, and pixels `x..` after those to their left. So the
+    // pixels above, up to `x_end`, and the one to the left are done, and those
+    // above and `x_end` right are in the buffer.
+    unsafe {
+        for row in 0..block.rows {
+            // The first pixel follows the T (mode 2) predictor.
+            let out = out.add(row * width);
+            portable::predictor_add2(input.add(row * width), out.sub(width), 1, out);
+        }
+        let mut x = 1;
+        let mut tiles_end = 0;
+        for tiles in modes.chunk_by(|a, b| (a ^ b) & 0xf00 == 0) {
+            tiles_end += tiles.len() << transform.bits;
+            let x_end = tiles_end.min(width);
+            if x >= x_end {
+                continue;
+            }
+            let mode = (tiles[0] >> 8) as usize & 0xf;
+            let (input, out, n) = (input.add(x), out.add(x), x_end - x);
+            match block.add[mode] {
+                Some(add) if n >= block.min_width() => add(input, out, width, n),
+                _ => {
+                    for row in 0..block.rows {
+                        let out = out.add(row * width);
+                        let add = kernels.predictors_add[mode];
+                        add(input.add(row * width), out.sub(width), n, out);
+                    }
+                }
+            }
+            x = x_end;
         }
     }
 }

@@ -10,7 +10,8 @@
 // Changes from the original: translated to Rust; only the kernels the decoder
 // calls are here; predictors 5 to 7, 10 and 13 keep the left pixel in a
 // register, inverted; predictor 11 looks ahead; predictors 12 and 13 work on
-// bytes; the conversion to RGBA does four pixels at a time, not eight.
+// bytes; the conversion to RGBA does four pixels at a time, not eight;
+// predictors 6, 7 and 11 to 13 for several rows are new.
 
 //! SSE2 kernels. Each does blocks of pixels and leaves the rest of the row to
 //! the portable version.
@@ -20,8 +21,8 @@ use std::arch::x86::*;
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
 
-use super::Multipliers;
 use super::portable::{self, ARGB_BLACK};
+use super::{Multipliers, PredictorAdd, PredictorBlock};
 
 /// Four pixels.
 ///
@@ -30,7 +31,7 @@ use super::portable::{self, ARGB_BLACK};
 /// `p[..4]` is readable.
 #[inline]
 #[target_feature(enable = "sse2")]
-unsafe fn load(p: *const u32) -> __m128i {
+pub(super) unsafe fn load(p: *const u32) -> __m128i {
     // SAFETY: the caller vouches for the 16 bytes; the load takes any
     // alignment.
     unsafe { _mm_loadu_si128(p.cast()) }
@@ -41,7 +42,7 @@ unsafe fn load(p: *const u32) -> __m128i {
 /// `p[..4]` is writable.
 #[inline]
 #[target_feature(enable = "sse2")]
-unsafe fn store(p: *mut u32, v: __m128i) {
+pub(super) unsafe fn store(p: *mut u32, v: __m128i) {
     // SAFETY: the caller vouches for the 16 bytes; the store takes any
     // alignment.
     unsafe { _mm_storeu_si128(p.cast(), v) }
@@ -54,7 +55,7 @@ unsafe fn store(p: *mut u32, v: __m128i) {
 /// `p` is readable.
 #[inline]
 #[target_feature(enable = "sse2")]
-unsafe fn load1(p: *const u32) -> __m128i {
+pub(super) unsafe fn load1(p: *const u32) -> __m128i {
     // SAFETY: the caller vouches for the pixel.
     _mm_cvtsi32_si128(unsafe { *p } as i32)
 }
@@ -409,6 +410,206 @@ pub(super) unsafe fn predictor_add12(
         }
     }
 }
+
+/// Rows and columns of four by four pixels swapped.
+#[inline]
+#[target_feature(enable = "sse2")]
+fn transpose([a, b, c, d]: [__m128i; 4]) -> [__m128i; 4] {
+    let (ab0, ab1) = (_mm_unpacklo_epi32(a, b), _mm_unpackhi_epi32(a, b));
+    let (cd0, cd1) = (_mm_unpacklo_epi32(c, d), _mm_unpackhi_epi32(c, d));
+    [
+        _mm_unpacklo_epi64(ab0, cd0),
+        _mm_unpackhi_epi64(ab0, cd0),
+        _mm_unpacklo_epi64(ab1, cd1),
+        _mm_unpackhi_epi64(ab1, cd1),
+    ]
+}
+
+/// The body of a [`super::PredictorAddRows`] for `4 * GROUPS` rows.
+///
+/// `predict` gives the predictions for four pixels from those to their left,
+/// above them, and above and to the left. `add` is the same predictor for one
+/// row; it does the triangles at the ends.
+///
+/// # Safety
+///
+/// As for [`super::PredictorAddRows`].
+#[inline]
+#[target_feature(enable = "sse2")]
+unsafe fn predictor_add_rows<const GROUPS: usize>(
+    input: *const u32,
+    out: *mut u32,
+    stride: usize,
+    num_pixels: usize,
+    add: PredictorAdd,
+    predict: impl Fn(__m128i, __m128i, __m128i) -> __m128i,
+) {
+    let rows = 4 * GROUPS;
+    // Where row `r` is once the first row is at `x`: at `x - r`.
+    let at = |r: usize, x: usize| r * stride + x - r;
+    // SAFETY: with the first row at `x`, the others are at `x - r`, which goes
+    // from `rows - 1 - r` to `num_pixels - r`: the first call for each row does
+    // the pixels before, and the last those after. So all pixels are those of
+    // the block, `num_pixels` being more than `rows`, and the ones above it. The
+    // rows are done from the first to the last, so that `add` finds the pixels
+    // above. A residual is read before its pixel, and those after it in its row,
+    // are written.
+    unsafe {
+        for r in 0..rows {
+            let out = out.add(r * stride);
+            add(input.add(r * stride), out.sub(stride), rows - 1 - r, out);
+        }
+
+        let mut left = [_mm_setzero_si128(); GROUPS];
+        let mut top_left = [_mm_setzero_si128(); GROUPS];
+        for g in 0..GROUPS {
+            let lefts: [u32; 4] = std::array::from_fn(|i| *out.add(at(4 * g + i, rows - 1)).sub(1));
+            let top_lefts: [u32; 4] =
+                std::array::from_fn(|i| *out.add(at(4 * g + i, rows - 1)).sub(stride + 1));
+            left[g] = load(lefts.as_ptr());
+            top_left[g] = load(top_lefts.as_ptr());
+        }
+
+        let mut x = rows - 1;
+        while x + 4 <= num_pixels {
+            let mut pixels = [[_mm_setzero_si128(); 4]; GROUPS];
+            for (g, pixels) in pixels.iter_mut().enumerate() {
+                *pixels = transpose([
+                    load(input.add(at(4 * g, x))),
+                    load(input.add(at(4 * g + 1, x))),
+                    load(input.add(at(4 * g + 2, x))),
+                    load(input.add(at(4 * g + 3, x))),
+                ]);
+            }
+            #[allow(
+                clippy::needless_range_loop,
+                reason = "the index is a position in every group"
+            )]
+            for step in 0..4 {
+                let above = load1(out.add(x + step).sub(stride));
+                // From the last group, for the previous pixels of the one
+                // before it.
+                for g in (0..GROUPS).rev() {
+                    // What was to the left of a row is above the next one.
+                    let first = match g {
+                        0 => above,
+                        _ => _mm_srli_si128::<12>(left[g - 1]),
+                    };
+                    let top = _mm_or_si128(_mm_slli_si128::<4>(left[g]), first);
+                    let prediction = predict(left[g], top, top_left[g]);
+                    left[g] = _mm_add_epi8(prediction, pixels[g][step]);
+                    top_left[g] = top;
+                    pixels[g][step] = left[g];
+                }
+            }
+            for (g, pixels) in pixels.into_iter().enumerate() {
+                for (i, row) in transpose(pixels).into_iter().enumerate() {
+                    store(out.add(at(4 * g + i, x)), row);
+                }
+            }
+            x += 4;
+        }
+
+        for r in 0..rows {
+            let out = out.add(at(r, x));
+            add(
+                input.add(at(r, x)),
+                out.sub(stride),
+                num_pixels + r - x,
+                out,
+            );
+        }
+    }
+}
+
+/// Defines a [`super::PredictorAddRows`] from the same prediction for four
+/// pixels.
+macro_rules! predictor_rows {
+    ($($(#[$doc:meta])* $name:ident, $add:path:
+        |$left:ident, $top:ident, $top_left:ident| $prediction:expr;)*) => {$(
+        $(#[$doc])*
+        ///
+        /// # Safety
+        ///
+        /// As for [`super::PredictorAddRows`], with `4 * GROUPS` rows.
+        #[target_feature(enable = "sse2")]
+        unsafe fn $name<const GROUPS: usize>(
+            input: *const u32,
+            out: *mut u32,
+            stride: usize,
+            num_pixels: usize,
+        ) {
+            let predict = |$left, $top, $top_left| $prediction;
+            // SAFETY: as the caller vouches for.
+            unsafe {
+                predictor_add_rows::<GROUPS>(input, out, stride, num_pixels, $add, predict);
+            }
+        }
+    )*};
+}
+
+/// Whether each pixel of `a` is farther from that of `c` than the one of `b` is,
+/// by the sum of the absolute differences of the bytes.
+#[inline]
+#[target_feature(enable = "sse2")]
+fn is_farther(a: __m128i, b: __m128i, c: __m128i) -> __m128i {
+    // The sums of the two pairs of bytes of a pixel, at most 510 each.
+    let distances = |v| {
+        let difference = _mm_or_si128(_mm_subs_epu8(v, c), _mm_subs_epu8(c, v));
+        let even = _mm_and_si128(difference, _mm_set1_epi16(0xff));
+        _mm_add_epi16(even, _mm_srli_epi16::<8>(difference))
+    };
+    let more = _mm_sub_epi16(distances(a), distances(b));
+    let more = _mm_madd_epi16(more, _mm_set1_epi16(1));
+    _mm_cmpgt_epi32(more, _mm_setzero_si128())
+}
+
+/// Half of each byte, rounded down.
+#[inline]
+#[target_feature(enable = "sse2")]
+fn half(v: __m128i) -> __m128i {
+    _mm_and_si128(_mm_srli_epi16::<1>(v), _mm_set1_epi8(0x7f))
+}
+
+predictor_rows! {
+    /// Predictor6.
+    predictor_rows6, predictor_add6: |left, _top, top_left| average2(left, top_left);
+    /// Predictor7.
+    predictor_rows7, predictor_add7: |left, top, _top_left| average2(left, top);
+    /// Predictor11.
+    predictor_rows11, predictor_add11: |left, top, top_left| {
+        select(is_farther(left, top, top_left), left, top)
+    };
+    /// Predictor12.
+    predictor_rows12, predictor_add12: |left, top, top_left| {
+        let more = _mm_subs_epu8(top, top_left);
+        let less = _mm_subs_epu8(top_left, top);
+        _mm_subs_epu8(_mm_adds_epu8(left, more), less)
+    };
+    /// Predictor13. Only one of the two halves is not zero.
+    predictor_rows13, predictor_add13: |left, top, top_left| {
+        let average = average2(left, top);
+        let more = half(_mm_subs_epu8(average, top_left));
+        let less = half(_mm_subs_epu8(top_left, average));
+        _mm_subs_epu8(_mm_adds_epu8(average, more), less)
+    };
+}
+
+pub(super) const fn predictor_block<const GROUPS: usize>() -> PredictorBlock {
+    let mut add = [None; 16];
+    add[6] = Some(predictor_rows6::<GROUPS> as super::PredictorAddRows);
+    add[7] = Some(predictor_rows7::<GROUPS> as super::PredictorAddRows);
+    add[11] = Some(predictor_rows11::<GROUPS> as super::PredictorAddRows);
+    add[12] = Some(predictor_rows12::<GROUPS> as super::PredictorAddRows);
+    add[13] = Some(predictor_rows13::<GROUPS> as super::PredictorAddRows);
+    PredictorBlock {
+        rows: 4 * GROUPS,
+        add,
+    }
+}
+
+pub(super) const PREDICTOR_BLOCKS: &[PredictorBlock] =
+    &[predictor_block::<2>(), predictor_block::<1>()];
 
 /// # Safety
 ///

@@ -162,12 +162,12 @@ damaged stream has, to the portable kernel.
 
 | Kernel file | Instruction set | Implements | Equals | Test |
 | --- | --- | --- | --- | --- |
-| `mod.rs` | None | The loops over rows and tiles of the inverse transforms, colour indexing among them, through pointers | libwebp | `row_transforms_match_libwebp`, `color_indexing_matches_libwebp`, `the_portable_kernels_give_known_pixels` |
+| `mod.rs` | None | The loops over rows, blocks of rows and tiles of the inverse transforms, colour indexing among them, through pointers | libwebp | `row_transforms_match_libwebp`, `predictors_in_blocks_match_libwebp`, `color_indexing_matches_libwebp`, `the_portable_kernels_give_known_pixels` |
 | `portable.rs` | None | Predictors 0 to 13, subtract-green and colour transform inverses, RGB and RGBA output, all through pointers | libwebp | `predictors_match_libwebp`, `pixel_kernels_match_libwebp`, `row_transforms_match_libwebp`, `the_portable_kernels_give_known_pixels` |
-| `neon.rs` | NEON | What `portable.rs` has | `portable.rs` | `predictors_match_libwebp`, `pixel_kernels_match_libwebp`, `row_transforms_match_libwebp` |
-| `sse2.rs` | SSE2 | What `portable.rs` has. Predictors 5 to 7 and 10 to 13 are used at every x86 level | `portable.rs` | As above, `predictors_12_and_13_work_on_bytes`, `averages_work_on_inverted_bytes` |
+| `neon.rs` | NEON | What `portable.rs` has, and predictors 6, 7 and 11 to 13 for blocks of 4, 8 and 16 rows | `portable.rs`; the blocks, the same predictors row by row | `predictors_match_libwebp`, `pixel_kernels_match_libwebp`, `row_transforms_match_libwebp`, `predictors_in_blocks_match_libwebp` |
+| `sse2.rs` | SSE2 | What `portable.rs` has. Predictors 5 to 7 and 10 to 13 are used at every x86 level. Predictors 6, 7 and 11 to 13 for blocks of 4 and 8 rows | `portable.rs`; the blocks, the same predictors row by row | As above, `predictors_12_and_13_work_on_bytes`, `averages_work_on_inverted_bytes` |
 | `sse41.rs` | SSE4.1 | Colour transform inverse, RGB output | `portable.rs` | `pixel_kernels_match_libwebp`, `row_transforms_match_libwebp` |
-| `avx2.rs` | AVX2 | Predictors 0 to 4, 8 and 9, subtract-green and colour transform inverses, RGBA output | `portable.rs` | `predictors_match_libwebp`, `pixel_kernels_match_libwebp`, `row_transforms_match_libwebp` |
+| `avx2.rs` | AVX2 | Predictors 0 to 4, 8 and 9, subtract-green and colour transform inverses, RGBA output; predictors 6, 7 and 11 to 13 for blocks of 8 and 16 rows, used with AVX-512 too | `portable.rs`; the blocks, the same predictors row by row | `predictors_match_libwebp`, `pixel_kernels_match_libwebp`, `row_transforms_match_libwebp`, `predictors_in_blocks_match_libwebp` |
 | `avx512.rs` | AVX-512 | Predictors 0 to 4, 8 and 9, subtract-green and colour transform inverses, RGB and RGBA output | `portable.rs` | As above |
 
 ### `src/dsp/lossless_enc`

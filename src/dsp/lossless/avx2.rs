@@ -6,12 +6,12 @@
 // the root of this crate.
 //
 // Changes from the original: translated to Rust; predictors 10 and 11 are the
-// SSE2 ones.
+// SSE2 ones; predictors 6, 7 and 11 to 13 for several rows are new.
 
 //! The kernels AVX2 improves on. Each does blocks of eight pixels and leaves
 //! the rest of the row to the SSE version. Predictors 5 to 7 and 10 to 13
-//! have no wider form: they round, choose or saturate, so they cannot be
-//! accumulated in parallel.
+//! have no wider form for one row: they round, choose or saturate, so they
+//! cannot be accumulated in parallel.
 
 #[cfg(target_arch = "x86")]
 use std::arch::x86::*;
@@ -20,7 +20,7 @@ use std::arch::x86_64::*;
 
 use super::portable::ARGB_BLACK;
 use super::sse2::cst;
-use super::{Multipliers, sse2, sse41};
+use super::{Multipliers, PredictorAdd, PredictorBlock, sse2, sse41};
 
 /// Eight pixels.
 ///
@@ -174,6 +174,218 @@ pub(super) unsafe fn predictor_add1(
         sse2::predictor_add1(input.add(i), upper.add(i), num_pixels - i, out.add(i));
     }
 }
+
+/// Rows and columns of four by four pixels swapped, in each half.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn transpose([a, b, c, d]: [__m256i; 4]) -> [__m256i; 4] {
+    let (ab0, ab1) = (_mm256_unpacklo_epi32(a, b), _mm256_unpackhi_epi32(a, b));
+    let (cd0, cd1) = (_mm256_unpacklo_epi32(c, d), _mm256_unpackhi_epi32(c, d));
+    [
+        _mm256_unpacklo_epi64(ab0, cd0),
+        _mm256_unpackhi_epi64(ab0, cd0),
+        _mm256_unpacklo_epi64(ab1, cd1),
+        _mm256_unpackhi_epi64(ab1, cd1),
+    ]
+}
+
+/// The body of a [`super::PredictorAddRows`] for `8 * GROUPS` rows.
+///
+/// `predict` gives the predictions for eight pixels from those to their left,
+/// above them, and above and to the left. `add` is the same predictor for one
+/// row; it does the triangles at the ends.
+///
+/// # Safety
+///
+/// As for [`super::PredictorAddRows`].
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn predictor_add_rows<const GROUPS: usize>(
+    input: *const u32,
+    out: *mut u32,
+    stride: usize,
+    num_pixels: usize,
+    add: PredictorAdd,
+    predict: impl Fn(__m256i, __m256i, __m256i) -> __m256i,
+) {
+    let rows = 8 * GROUPS;
+    // Where row `r` is once the first row is at `x`: at `x - r`.
+    let at = |r: usize, x: usize| r * stride + x - r;
+    // Each lane to the one after it, and the last to the first.
+    let down = _mm256_setr_epi32(7, 0, 1, 2, 3, 4, 5, 6);
+    // SAFETY: with the first row at `x`, the others are at `x - r`, which goes
+    // from `rows - 1 - r` to `num_pixels - r`: the first call for each row does
+    // the pixels before, and the last those after. So all pixels are those of
+    // the block, `num_pixels` being more than `rows`, and the ones above it. The
+    // rows are done from the first to the last, so that `add` finds the pixels
+    // above. A residual is read before its pixel, and those after it in its row,
+    // are written.
+    unsafe {
+        for r in 0..rows {
+            let out = out.add(r * stride);
+            add(input.add(r * stride), out.sub(stride), rows - 1 - r, out);
+        }
+
+        let mut left = [_mm256_setzero_si256(); GROUPS];
+        let mut top_left = [_mm256_setzero_si256(); GROUPS];
+        for g in 0..GROUPS {
+            let lefts: [u32; 8] = std::array::from_fn(|i| *out.add(at(8 * g + i, rows - 1)).sub(1));
+            let top_lefts: [u32; 8] =
+                std::array::from_fn(|i| *out.add(at(8 * g + i, rows - 1)).sub(stride + 1));
+            left[g] = load(lefts.as_ptr());
+            top_left[g] = load(top_lefts.as_ptr());
+        }
+
+        let mut x = rows - 1;
+        while x + 4 <= num_pixels {
+            let mut pixels = [[_mm256_setzero_si256(); 4]; GROUPS];
+            for (g, pixels) in pixels.iter_mut().enumerate() {
+                // Row `i` of the group is in the lower half, `i + 4` in the upper.
+                let pair = |i: usize| {
+                    _mm256_inserti128_si256::<1>(
+                        _mm256_castsi128_si256(sse2::load(input.add(at(8 * g + i, x)))),
+                        sse2::load(input.add(at(8 * g + i + 4, x))),
+                    )
+                };
+                *pixels = transpose([pair(0), pair(1), pair(2), pair(3)]);
+            }
+            #[allow(
+                clippy::needless_range_loop,
+                reason = "the index is a position in every group"
+            )]
+            for step in 0..4 {
+                let above = sse2::load1(out.add(x + step).sub(stride));
+                // From the last group, for the previous pixels of the one
+                // before it.
+                for g in (0..GROUPS).rev() {
+                    // What was to the left of a row is above the next one.
+                    let first = match g {
+                        0 => _mm256_castsi128_si256(above),
+                        _ => _mm256_permutevar8x32_epi32(left[g - 1], down),
+                    };
+                    let top = _mm256_permutevar8x32_epi32(left[g], down);
+                    let top = _mm256_blend_epi32::<1>(top, first);
+                    let prediction = predict(left[g], top, top_left[g]);
+                    left[g] = _mm256_add_epi8(prediction, pixels[g][step]);
+                    top_left[g] = top;
+                    pixels[g][step] = left[g];
+                }
+            }
+            for (g, pixels) in pixels.into_iter().enumerate() {
+                for (i, row) in transpose(pixels).into_iter().enumerate() {
+                    let out = out.add(at(8 * g + i, x));
+                    sse2::store(out, _mm256_castsi256_si128(row));
+                    let out = out.add(4 * stride - 4);
+                    sse2::store(out, _mm256_extracti128_si256::<1>(row));
+                }
+            }
+            x += 4;
+        }
+
+        for r in 0..rows {
+            let out = out.add(at(r, x));
+            add(
+                input.add(at(r, x)),
+                out.sub(stride),
+                num_pixels + r - x,
+                out,
+            );
+        }
+    }
+}
+
+/// Defines a [`super::PredictorAddRows`] from the same prediction for eight
+/// pixels.
+macro_rules! predictor_rows {
+    ($($(#[$doc:meta])* $name:ident, $add:path:
+        |$left:ident, $top:ident, $top_left:ident| $prediction:expr;)*) => {$(
+        $(#[$doc])*
+        ///
+        /// # Safety
+        ///
+        /// As for [`super::PredictorAddRows`], with `8 * GROUPS` rows.
+        #[target_feature(enable = "avx2")]
+        unsafe fn $name<const GROUPS: usize>(
+            input: *const u32,
+            out: *mut u32,
+            stride: usize,
+            num_pixels: usize,
+        ) {
+            let predict = |$left, $top, $top_left| $prediction;
+            // SAFETY: as the caller vouches for. AVX2 implies
+            // the instructions of the SSE2 version.
+            unsafe {
+                predictor_add_rows::<GROUPS>(input, out, stride, num_pixels, $add, predict);
+            }
+        }
+    )*};
+}
+
+/// Whether each pixel of `a` is farther from that of `c` than the one of `b` is,
+/// by the sum of the absolute differences of the bytes.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn is_farther(a: __m256i, b: __m256i, c: __m256i) -> __m256i {
+    // The sums of the two pairs of bytes of a pixel, at most 510 each.
+    let distances = |v| {
+        let difference = _mm256_or_si256(_mm256_subs_epu8(v, c), _mm256_subs_epu8(c, v));
+        let even = _mm256_and_si256(difference, _mm256_set1_epi16(0xff));
+        _mm256_add_epi16(even, _mm256_srli_epi16::<8>(difference))
+    };
+    let more = _mm256_sub_epi16(distances(a), distances(b));
+    let more = _mm256_madd_epi16(more, _mm256_set1_epi16(1));
+    _mm256_cmpgt_epi32(more, _mm256_setzero_si256())
+}
+
+/// Half of each byte, rounded down.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn half(v: __m256i) -> __m256i {
+    _mm256_and_si256(_mm256_srli_epi16::<1>(v), _mm256_set1_epi8(0x7f))
+}
+
+predictor_rows! {
+    /// Predictor6.
+    predictor_rows6, sse2::predictor_add6: |left, _top, top_left| average2(left, top_left);
+    /// Predictor7.
+    predictor_rows7, sse2::predictor_add7: |left, top, _top_left| average2(left, top);
+    /// Predictor11.
+    predictor_rows11, sse2::predictor_add11: |left, top, top_left| {
+        _mm256_blendv_epi8(top, left, is_farther(left, top, top_left))
+    };
+    /// Predictor12.
+    predictor_rows12, sse2::predictor_add12: |left, top, top_left| {
+        let more = _mm256_subs_epu8(top, top_left);
+        let less = _mm256_subs_epu8(top_left, top);
+        _mm256_subs_epu8(_mm256_adds_epu8(left, more), less)
+    };
+    /// Predictor13. Only one of the two halves is not zero.
+    predictor_rows13, sse2::predictor_add13: |left, top, top_left| {
+        let average = average2(left, top);
+        let more = half(_mm256_subs_epu8(average, top_left));
+        let less = half(_mm256_subs_epu8(top_left, average));
+        _mm256_subs_epu8(_mm256_adds_epu8(average, more), less)
+    };
+}
+
+const fn predictor_block<const GROUPS: usize>() -> PredictorBlock {
+    let mut add = [None; 16];
+    add[6] = Some(predictor_rows6::<GROUPS> as super::PredictorAddRows);
+    add[7] = Some(predictor_rows7::<GROUPS> as super::PredictorAddRows);
+    add[11] = Some(predictor_rows11::<GROUPS> as super::PredictorAddRows);
+    add[12] = Some(predictor_rows12::<GROUPS> as super::PredictorAddRows);
+    add[13] = Some(predictor_rows13::<GROUPS> as super::PredictorAddRows);
+    PredictorBlock {
+        rows: 8 * GROUPS,
+        add,
+    }
+}
+
+pub(super) const PREDICTOR_BLOCKS: &[PredictorBlock] = &[
+    predictor_block::<2>(),
+    predictor_block::<1>(),
+    sse2::predictor_block::<1>(),
+];
 
 /// # Safety
 ///

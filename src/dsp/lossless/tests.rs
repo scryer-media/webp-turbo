@@ -264,6 +264,38 @@ fn row_transforms_match_libwebp() {
     }
 }
 
+/// Tiles whose predictors are done in several rows at once, wide enough for that
+/// and next to others that are not.
+#[test]
+fn predictors_in_blocks_match_libwebp() {
+    let mut rng = Rng(5);
+    // Without the top-right pixel.
+    let modes = [0, 1, 2, 4, 6, 7, 8, 11, 12, 13];
+    for kernels in tables() {
+        for only in [Some(6), Some(7), Some(11), Some(12), Some(13), None] {
+            for (bits, width) in [(4, 47), (5, 17), (5, 66), (6, 67), (6, 200), (7, 133)] {
+                let ysize = 43;
+                let tiles = sub_sample_size(width, bits) * sub_sample_size(ysize, bits);
+                let data = (0..tiles)
+                    .map(|_| only.unwrap_or_else(|| modes[rng.next() as usize % 10]) << 8)
+                    .collect();
+                let transform = Transform {
+                    kind: TransformType::Predictor,
+                    bits,
+                    xsize: width,
+                    ysize,
+                    data,
+                };
+                for flavour in 0..3 {
+                    let pixels = rng.pixels(width * ysize, flavour);
+                    check_transform(&kernels, &transform, &pixels, 16);
+                    check_transform(&kernels, &transform, &pixels, 13);
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn color_indexing_matches_libwebp() {
     let mut rng = Rng(4);

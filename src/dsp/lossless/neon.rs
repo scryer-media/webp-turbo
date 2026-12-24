@@ -17,8 +17,8 @@
 use std::arch::aarch64::*;
 use std::arch::asm;
 
-use super::Multipliers;
 use super::portable::{self, ARGB_BLACK};
+use super::{Multipliers, PredictorAdd, PredictorBlock};
 
 /// Four pixels as bytes.
 ///
@@ -372,6 +372,196 @@ pub(super) unsafe fn predictor_add13(
         }
     }
 }
+
+/// Rows and columns of four by four pixels swapped.
+#[inline]
+#[target_feature(enable = "neon")]
+fn transpose(v: [uint8x16_t; 4]) -> [uint8x16_t; 4] {
+    let [a, b, c, d] = v.map(|v| vreinterpretq_u32_u8(v));
+    let (ab0, ab1) = (vtrn1q_u32(a, b), vtrn2q_u32(a, b));
+    let (cd0, cd1) = (vtrn1q_u32(c, d), vtrn2q_u32(c, d));
+    let pair = |v| vreinterpretq_u64_u32(v);
+    [
+        vreinterpretq_u8_u64(vtrn1q_u64(pair(ab0), pair(cd0))),
+        vreinterpretq_u8_u64(vtrn1q_u64(pair(ab1), pair(cd1))),
+        vreinterpretq_u8_u64(vtrn2q_u64(pair(ab0), pair(cd0))),
+        vreinterpretq_u8_u64(vtrn2q_u64(pair(ab1), pair(cd1))),
+    ]
+}
+
+/// The body of a [`super::PredictorAddRows`] for `4 * GROUPS` rows.
+///
+/// `predict` gives the predictions for four pixels from those to their left,
+/// above them, and above and to the left. `add` is the same predictor for one
+/// row; it does the triangles at the ends.
+///
+/// # Safety
+///
+/// As for [`super::PredictorAddRows`].
+#[inline]
+#[target_feature(enable = "neon")]
+unsafe fn predictor_add_rows<const GROUPS: usize>(
+    input: *const u32,
+    out: *mut u32,
+    stride: usize,
+    num_pixels: usize,
+    add: PredictorAdd,
+    predict: impl Fn(uint8x16_t, uint8x16_t, uint8x16_t) -> uint8x16_t,
+) {
+    let rows = 4 * GROUPS;
+    // Where row `r` is once the first row is at `x`: at `x - r`.
+    let at = |r: usize, x: usize| r * stride + x - r;
+    // SAFETY: with the first row at `x`, the others are at `x - r`, which goes
+    // from `rows - 1 - r` to `num_pixels - r`: the first call for each row does
+    // the pixels before, and the last those after. So all pixels are those of
+    // the block, `num_pixels` being more than `rows`, and the ones above it. The
+    // rows are done from the first to the last, so that `add` finds the pixels
+    // above. A residual is read before its pixel, and those after it in its row,
+    // are written.
+    unsafe {
+        for r in 0..rows {
+            let out = out.add(r * stride);
+            add(input.add(r * stride), out.sub(stride), rows - 1 - r, out);
+        }
+
+        let mut left = [splat(0); GROUPS];
+        let mut top_left = [splat(0); GROUPS];
+        for g in 0..GROUPS {
+            let lefts: [u32; 4] = std::array::from_fn(|i| *out.add(at(4 * g + i, rows - 1)).sub(1));
+            let top_lefts: [u32; 4] =
+                std::array::from_fn(|i| *out.add(at(4 * g + i, rows - 1)).sub(stride + 1));
+            left[g] = load(lefts.as_ptr());
+            top_left[g] = load(top_lefts.as_ptr());
+        }
+
+        let mut x = rows - 1;
+        while x + 4 <= num_pixels {
+            let mut pixels = [[splat(0); 4]; GROUPS];
+            for (g, pixels) in pixels.iter_mut().enumerate() {
+                *pixels = transpose([
+                    load(input.add(at(4 * g, x))),
+                    load(input.add(at(4 * g + 1, x))),
+                    load(input.add(at(4 * g + 2, x))),
+                    load(input.add(at(4 * g + 3, x))),
+                ]);
+            }
+            let mut above = load(out.add(x).sub(stride));
+            #[allow(
+                clippy::needless_range_loop,
+                reason = "the index is a position in every group"
+            )]
+            for step in 0..4 {
+                // The next pixel above the first row, in the last lane.
+                above = vextq_u8::<4>(above, above);
+                // From the last group, for the previous pixels of the one
+                // before it.
+                for g in (0..GROUPS).rev() {
+                    let before = if g == 0 { above } else { left[g - 1] };
+                    // What was to the left of a row is above the next one.
+                    let top = vextq_u8::<12>(before, left[g]);
+                    let prediction = predict(left[g], top, top_left[g]);
+                    left[g] = vaddq_u8(prediction, pixels[g][step]);
+                    top_left[g] = top;
+                    pixels[g][step] = left[g];
+                }
+            }
+            for (g, pixels) in pixels.into_iter().enumerate() {
+                for (i, row) in transpose(pixels).into_iter().enumerate() {
+                    store(out.add(at(4 * g + i, x)), row);
+                }
+            }
+            x += 4;
+        }
+
+        for r in 0..rows {
+            let out = out.add(at(r, x));
+            add(
+                input.add(at(r, x)),
+                out.sub(stride),
+                num_pixels + r - x,
+                out,
+            );
+        }
+    }
+}
+
+/// Defines a [`super::PredictorAddRows`] from the same prediction for four
+/// pixels.
+macro_rules! predictor_rows {
+    ($($(#[$doc:meta])* $name:ident, $add:ident:
+        |$left:ident, $top:ident, $top_left:ident| $prediction:expr;)*) => {$(
+        $(#[$doc])*
+        ///
+        /// # Safety
+        ///
+        /// As for [`super::PredictorAddRows`], with `4 * GROUPS` rows.
+        #[target_feature(enable = "neon")]
+        unsafe fn $name<const GROUPS: usize>(
+            input: *const u32,
+            out: *mut u32,
+            stride: usize,
+            num_pixels: usize,
+        ) {
+            let predict = |$left, $top, $top_left| $prediction;
+            // SAFETY: as the caller vouches for.
+            unsafe {
+                predictor_add_rows::<GROUPS>(input, out, stride, num_pixels, $add, predict);
+            }
+        }
+    )*};
+}
+
+/// The sum of the absolute differences of the bytes in each pixel.
+#[inline]
+#[target_feature(enable = "neon")]
+fn distances(a: uint8x16_t, b: uint8x16_t) -> uint32x4_t {
+    vpaddlq_u16(vpaddlq_u8(vabdq_u8(a, b)))
+}
+
+predictor_rows! {
+    /// Predictor6.
+    predictor_rows6, predictor_add6: |left, _top, top_left| vhaddq_u8(left, top_left);
+    /// Predictor7.
+    predictor_rows7, predictor_add7: |left, top, _top_left| vhaddq_u8(left, top);
+    /// Predictor11.
+    predictor_rows11, predictor_add11: |left, top, top_left| {
+        let from_top = vcleq_u32(distances(left, top_left), distances(top, top_left));
+        vbslq_u8(vreinterpretq_u8_u32(from_top), top, left)
+    };
+    /// Predictor12.
+    predictor_rows12, predictor_add12: |left, top, top_left| {
+        let more = vqsubq_u8(top, top_left);
+        let less = vqsubq_u8(top_left, top);
+        vqsubq_u8(vqaddq_u8(left, more), less)
+    };
+    /// Predictor13.
+    predictor_rows13, predictor_add13: |left, top, top_left| {
+        let average = vhaddq_u8(left, top);
+        let down = vhsubq_u8(average, top_left);
+        let up = vhsubq_u8(average, vsubq_u8(top_left, vdupq_n_u8(1)));
+        let half = vbslq_u8(vcgtq_u8(top_left, average), up, down);
+        vsqaddq_u8(average, vreinterpretq_s8_u8(half))
+    };
+}
+
+const fn predictor_block<const GROUPS: usize>() -> PredictorBlock {
+    let mut add = [None; 16];
+    add[6] = Some(predictor_rows6::<GROUPS> as super::PredictorAddRows);
+    add[7] = Some(predictor_rows7::<GROUPS> as super::PredictorAddRows);
+    add[11] = Some(predictor_rows11::<GROUPS> as super::PredictorAddRows);
+    add[12] = Some(predictor_rows12::<GROUPS> as super::PredictorAddRows);
+    add[13] = Some(predictor_rows13::<GROUPS> as super::PredictorAddRows);
+    PredictorBlock {
+        rows: 4 * GROUPS,
+        add,
+    }
+}
+
+pub(super) const PREDICTOR_BLOCKS: &[PredictorBlock] = &[
+    predictor_block::<4>(),
+    predictor_block::<2>(),
+    predictor_block::<1>(),
+];
 
 /// # Safety
 ///
