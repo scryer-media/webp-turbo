@@ -25,7 +25,7 @@ use crate::dsp::picture::{
     self, Zeroable,
     sharpyuv::{self as dsp, SharpYuvKernels},
 };
-use gamma::Gamma;
+use gamma::{DirectTables, Gamma};
 
 const NUM_ITERATIONS: usize = 4;
 
@@ -165,10 +165,90 @@ fn update_chroma(src1: &[u16], src2: &[u16], dst: &mut [i16], gamma: &Gamma) {
     }
 }
 
+/// Works out the luma and chroma of pairs of rows, as [`update_w`] and
+/// [`update_chroma`] do.
+struct RowUpdater {
+    gamma: Gamma,
+    direct: Option<&'static DirectTables>,
+    /// The linear values of two rows, or nothing without `direct`.
+    linear: Vec<u16>,
+    /// The averages of a row of chroma, likewise.
+    average: Vec<u16>,
+}
+
+impl RowUpdater {
+    /// For rows of `w` pixels, an even number.
+    fn new(gamma: Gamma, w: usize) -> Result<Self, SharpYuvError> {
+        let direct = gamma.direct();
+        let row = if direct.is_some() { 3 * w } else { 0 };
+        Ok(RowUpdater {
+            gamma,
+            direct,
+            linear: zeroed(row, 2)?,
+            average: zeroed(row / 2, 1)?,
+        })
+    }
+
+    /// Fills two rows of luma and one of chroma from two rows of RGB.
+    fn update(&mut self, src: &[u16], luma: &mut [u16], chroma: &mut [i16]) {
+        let row = src.len() / 2;
+        let w = row / 3;
+        let Some(direct) = self.direct else {
+            let (src1, src2) = src.split_at(row);
+            update_w(src1, &mut luma[..w], &self.gamma);
+            update_w(src2, &mut luma[w..], &self.gamma);
+            update_chroma(src1, src2, chroma, &self.gamma);
+            return;
+        };
+
+        // Luma and chroma share the way to linear light.
+        for (linear, &v) in self.linear.iter_mut().zip(src) {
+            *linear = direct.to_linear(v);
+        }
+        for (linear, luma) in self.linear.chunks_exact(row).zip(luma.chunks_exact_mut(w)) {
+            store_gray(linear, luma);
+        }
+        for v in luma {
+            *v = direct.from_linear(*v);
+        }
+
+        let (linear1, linear2) = self.linear.split_at(row);
+        let pairs = linear1.chunks_exact(2).zip(linear2.chunks_exact(2));
+        for (average, (a, b)) in self.average.iter_mut().zip(pairs) {
+            let sum = u32::from(a[0]) + u32::from(a[1]) + u32::from(b[0]) + u32::from(b[1]);
+            *average = ((sum + 2) >> 2) as u16;
+        }
+        for v in &mut self.average {
+            *v = direct.from_linear(*v);
+        }
+        let uv_w = chroma.len() / 3;
+        let (r, g, b) = channels(&self.average);
+        let (dst_r, dst_gb) = chroma.split_at_mut(uv_w);
+        let (dst_g, dst_b) = dst_gb.split_at_mut(uv_w);
+        let src = r.iter().zip(g).zip(b);
+        let dst = dst_r.iter_mut().zip(dst_g).zip(dst_b);
+        for (((&r, &g), &b), ((dst_r, dst_g), dst_b)) in src.zip(dst) {
+            let w = gray(r, g, b);
+            // The values have too few bits for the differences to wrap.
+            *dst_r = r.wrapping_sub(w) as i16;
+            *dst_g = g.wrapping_sub(w) as i16;
+            *dst_b = b.wrapping_sub(w) as i16;
+        }
+    }
+}
+
+/// `rgb_to_gray` for 16-bit values, for which 32 bits are enough: the
+/// coefficients add up to `1 << 16`.
+#[inline]
+fn gray(r: u16, g: u16, b: u16) -> u16 {
+    let luma = 13933 * u32::from(r) + 46871 * u32::from(g) + 4732 * u32::from(b);
+    ((luma + (1 << (YUV_FIX - 1))) >> YUV_FIX) as u16
+}
+
 fn store_gray(rgb: &[u16], y: &mut [u16]) {
     let (r, g, b) = channels(rgb);
     for (((y, &r), &g), &b) in y.iter_mut().zip(r).zip(g).zip(b) {
-        *y = rgb_to_gray(r.into(), g.into(), b.into()) as u16;
+        *y = gray(r, g, b);
     }
 }
 
@@ -294,7 +374,7 @@ fn do_sharp_argb_to_yuv<S: Sample, D: Sample>(
     let uv_w = w / 2;
     let uv_h = h / 2;
     let y_bit_depth = (rgb.bit_depth as i32 + precision_shift(rgb.bit_depth)) as u32;
-    let gamma = Gamma::new(transfer, y_bit_depth);
+    let mut updater = RowUpdater::new(Gamma::new(transfer, y_bit_depth), w)?;
     let kernels = dsp::kernels();
 
     let mut tmp_buffer = zeroed::<u16>(w * 3, 2)?;
@@ -322,9 +402,7 @@ fn do_sharp_argb_to_yuv<S: Sample, D: Sample>(
         }
         store_gray(src1, &mut best_y[..w]);
         store_gray(src2, &mut best_y[w..]);
-        update_w(src1, &mut target_y[..w], &gamma);
-        update_w(src2, &mut target_y[w..], &gamma);
-        update_chroma(src1, src2, target_uv, &gamma);
+        updater.update(&tmp_buffer, target_y, target_uv);
     }
     best_uv.copy_from_slice(&target_uv);
 
@@ -339,10 +417,7 @@ fn do_sharp_argb_to_yuv<S: Sample, D: Sample>(
             let uv = [j.saturating_sub(1), j, (j + 1).min(uv_h - 1)].map(|j| &best_uv[row(j)]);
             interpolate_two_rows(kernels, best_y, uv, &mut tmp_buffer, y_bit_depth);
 
-            let (src1, src2) = tmp_buffer.split_at(3 * w);
-            update_w(src1, &mut best_rgb_y[..w], &gamma);
-            update_w(src2, &mut best_rgb_y[w..], &gamma);
-            update_chroma(src1, src2, &mut best_rgb_uv, &gamma);
+            updater.update(&tmp_buffer, &mut best_rgb_y, &mut best_rgb_uv);
 
             // Update two rows of Y and one row of RGB.
             let target_y = &target_y[j * 2 * w..][..2 * w];
