@@ -268,6 +268,61 @@ fn quantisation_matches_libwebp() {
     }
 }
 
+/// The kernels that try all predictions of a 4x4 block give what libwebp's
+/// kernels for one block give for each of them.
+#[test]
+fn trials_of_4x4_predictions_match_libwebp() {
+    const OFFSETS: [usize; NUM_BMODES] = [
+        I4DC4, I4TM4, I4VE4, I4HE4, I4RD4, I4VR4, I4LD4, I4VL4, I4HD4, I4HU4,
+    ];
+    let weights = [38, 32, 20, 9, 32, 28, 17, 7, 20, 17, 10, 4, 9, 7, 4, 2];
+    let mut rng = Rng::new(8);
+    for round in 0..4 * ROUNDS {
+        let (src, preds) = pair(&mut rng, round);
+        let (m, o) = matrix(&mut rng);
+        let weights = (round % 3 != 0).then_some(&weights);
+        for (t, table) in tables().into_iter().enumerate() {
+            let mut coeffs = [[7; 16]; NUM_BMODES];
+            (table.transform_modes)(&src, &preds, &mut coeffs);
+            let transformed = coeffs;
+            let mut levels = [[7; 16]; NUM_BMODES];
+            let nonzero = (table.quantize_modes)(&mut coeffs, &mut levels, &m);
+            let mut scores = I4Scores {
+                samples: [[[7; 4]; 4]; NUM_BMODES],
+                sse: [7; NUM_BMODES],
+                disto: [7; NUM_BMODES],
+            };
+            (table.score_modes)(&src, &preds, &coeffs, weights, &mut scores);
+            let sse = (table.sse_modes)(&src, &preds);
+
+            for (mode, offset) in OFFSETS.into_iter().enumerate() {
+                let pred = &preds[offset - I4DC4..];
+                let mut expected = ([0; 16], [0; 16]);
+                oracle::ftransform(&src, pred, &mut expected.0, false);
+                assert_eq!(transformed[mode], expected.0, "{t} {round} {mode}");
+                oracle::quantize_block(&mut expected.0, &mut expected.1, &o, false);
+                assert_eq!((coeffs[mode], levels[mode]), expected, "{t} {round} {mode}");
+                let count = expected.1.iter().filter(|&&level| level != 0).count();
+                assert_eq!(usize::from(nonzero[mode]), count, "{t} {round} {mode}");
+                let mut dst = [0; AREA];
+                oracle::itransform(pred, &expected.0, &mut dst, false);
+                for (y, row) in scores.samples[mode].iter().enumerate() {
+                    assert_eq!(*row, dst[y * BPS..][..4], "{t} {round} {mode}");
+                }
+                let error = oracle::sse(&src, &dst, 4, 4);
+                assert_eq!(scores.sse[mode], error, "{t} {round} {mode}");
+                let disto = weights.map_or(0, |w| oracle::tdisto(&src, &dst, w, false));
+                assert_eq!(scores.disto[mode], disto, "{t} {round} {mode}");
+                assert_eq!(
+                    sse[mode],
+                    oracle::sse(&src, pred, 4, 4),
+                    "{t} {round} {mode}"
+                );
+            }
+        }
+    }
+}
+
 /// The AVX2 quantiser takes any coefficient, where libwebp's only has to take
 /// those that a transform gives.
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]

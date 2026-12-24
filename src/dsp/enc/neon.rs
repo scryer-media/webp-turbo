@@ -8,8 +8,9 @@
 // Changes from the original: translated to Rust; only the AArch64
 // variants; pointers became slices; the zigzag reordering looks up 16 bytes at
 // a time; the transforms of two blocks, the texture distortion of a macroblock
-// and the indices of the level costs are computed 8 values at a time; bounds are
-// checked once for a block.
+// and the indices of the level costs are computed 8 values at a time; the
+// predictions of a 4x4 block are tried two at a time, and the source is
+// transformed once for all of them; bounds are checked once for a block.
 
 //! The lossy encoder's kernels for AArch64 NEON.
 
@@ -225,12 +226,13 @@ fn transform_pass_two(rows: [int16x8_t; 4]) -> [int16x8_t; 4] {
     ])
 }
 
+/// The rows of two blocks side by side: the inverse transform of `input` added
+/// to `reference`, whose stride is `BPS`.
 #[inline]
 #[target_feature(enable = "neon")]
-fn itransform_two(reference: &[u8], input: &[i16], dst: &mut [u8]) {
+fn itransform_rows(reference: &[u8], input: &[i16]) -> [uint8x8_t; 4] {
     let input = &input[..32];
     let reference = &reference[..3 * BPS + 8];
-    let dst = &mut dst[..3 * BPS + 8];
     let (a01, a23) = (load_s16(input), load_s16(&input[8..]));
     let (b01, b23) = (load_s16(&input[16..]), load_s16(&input[24..]));
     let rows = transform_pass_two([
@@ -240,11 +242,21 @@ fn itransform_two(reference: &[u8], input: &[i16], dst: &mut [u8]) {
         zip_high(a23, b23),
     ]);
     let rows = transform_pass_two(rows);
-    for (y, row) in rows.into_iter().enumerate() {
+    let add = |y: usize| {
         // Convert to 16b, descale with rounding and add.
         let samples = vreinterpretq_s16_u16(vmovl_u8(load8(&reference[y * BPS..])));
-        let out = vrsraq_n_s16::<3>(samples, row);
-        store8(&mut dst[y * BPS..], vqmovun_s16(out));
+        vqmovun_s16(vrsraq_n_s16::<3>(samples, rows[y]))
+    };
+    [add(0), add(1), add(2), add(3)]
+}
+
+#[inline]
+#[target_feature(enable = "neon")]
+fn itransform_two(reference: &[u8], input: &[i16], dst: &mut [u8]) {
+    let rows = itransform_rows(reference, input);
+    let dst = &mut dst[..3 * BPS + 8];
+    for (y, row) in rows.into_iter().enumerate() {
+        store8(&mut dst[y * BPS..], row);
     }
 }
 
@@ -330,10 +342,19 @@ fn ftransform(src: &[u8], reference: &[u8], out: &mut [i16]) {
 #[target_feature(enable = "neon")]
 fn ftransform2(src: &[u8], reference: &[u8], out: &mut [i16]) {
     let src = &src[..3 * BPS + 8];
+    let row = |y: usize| load8(&src[y * BPS..]);
+    ftransform_rows([row(0), row(1), row(2), row(3)], reference, out);
+}
+
+/// Transforms the difference of two blocks side by side, given as rows, and
+/// `reference`, whose stride is `BPS`.
+#[inline]
+#[target_feature(enable = "neon")]
+fn ftransform_rows(src: [uint8x8_t; 4], reference: &[u8], out: &mut [i16]) {
     let reference = &reference[..3 * BPS + 8];
     let out = &mut out[..32];
     let row = |y: usize| {
-        let diff = vsubl_u8(load8(&src[y * BPS..]), load8(&reference[y * BPS..]));
+        let diff = vsubl_u8(src[y], load8(&reference[y * BPS..]));
         vreinterpretq_s16_u16(diff)
     };
     // a * 2217 + b * 5352 and a * 2217 - b * 5352, as low and high halves
@@ -768,6 +789,125 @@ fn quantize2_blocks(input: &mut [i16; 32], out: &mut [i16; 32], mtx: &Vp8Matrix)
 }
 
 //------------------------------------------------------------------------------
+// All predictions of a 4x4 block
+
+/// The rows of a 4x4 block, twice next to each other.
+#[inline]
+#[target_feature(enable = "neon")]
+fn load4x4_twice(src: &[u8]) -> [uint8x8_t; 4] {
+    let src = &src[..3 * BPS + 4];
+    let row = |y: usize| vreinterpret_u8_u32(vdup_n_u32(row4(src, y)));
+    [row(0), row(1), row(2), row(3)]
+}
+
+#[target_feature(enable = "neon")]
+fn transform_modes(src: &[u8], preds: &[u8], out: &mut I4Coeffs) {
+    let src = load4x4_twice(src);
+    for (out, pair) in out.as_chunks_mut::<2>().0.iter_mut().zip(I4_PAIRS) {
+        ftransform_rows(src, &preds[pair..], out.as_flattened_mut());
+    }
+}
+
+#[target_feature(enable = "neon")]
+fn quantize_modes(
+    coeffs: &mut I4Coeffs,
+    levels: &mut I4Coeffs,
+    mtx: &Vp8Matrix,
+) -> [u8; NUM_BMODES] {
+    let mut nonzero = [0; NUM_BMODES];
+    for ((coeffs, levels), nonzero) in coeffs.iter_mut().zip(levels).zip(&mut nonzero) {
+        let out0 = quantize(coeffs, mtx, 0);
+        let out1 = quantize(coeffs, mtx, 8);
+        let all_out = uint8x16x2_t(vreinterpretq_u8_s16(out0), vreinterpretq_u8_s16(out1));
+        // Zigzag reordering
+        let low = vqtbl2q_u8(all_out, load16(&SHUFFLES[0]));
+        let high = vqtbl2q_u8(all_out, load16(&SHUFFLES[1]));
+        store_s16(levels, vreinterpretq_s16_u8(low));
+        store_s16(&mut levels[8..], vreinterpretq_s16_u8(high));
+        // Each level that is zero counts as -1.
+        let zeros = vaddq_u16(vceqzq_s16(out0), vceqzq_s16(out1));
+        *nonzero = (16 + vaddvq_s16(vreinterpretq_s16_u16(zeros))) as u8;
+    }
+    nonzero
+}
+
+/// The squared errors of two blocks side by side, two sums for each.
+#[inline]
+#[target_feature(enable = "neon")]
+fn sse_rows(a: [uint8x8_t; 4], b: [uint8x8_t; 4]) -> uint32x4_t {
+    let square = |y: usize| {
+        let abs_diff = vabd_u8(a[y], b[y]);
+        vmull_u8(abs_diff, abs_diff)
+    };
+    let sum = vpaddlq_u16(square(0));
+    let sum = vpadalq_u16(sum, square(1));
+    let sum = vpadalq_u16(sum, square(2));
+    vpadalq_u16(sum, square(3))
+}
+
+/// The weighted sums of the transforms of two blocks side by side.
+#[inline]
+#[target_feature(enable = "neon")]
+fn disto_rows(rows: [uint8x8_t; 4], w: [int16x4_t; 4]) -> int32x2_t {
+    let v = disto_transpose4x4(disto_vertical_pass(rows));
+    let [a, b] = disto_sum(disto_horizontal_pass(v), w);
+    let sums = vpaddq_s32(a, b);
+    vget_low_s32(vpaddq_s32(sums, sums))
+}
+
+#[target_feature(enable = "neon")]
+fn score_modes(
+    src: &[u8],
+    preds: &[u8],
+    coeffs: &I4Coeffs,
+    weights: Option<&[u16; 16]>,
+    out: &mut I4Scores,
+) {
+    let src = load4x4_twice(src);
+    let texture = weights.map(|w| {
+        let w = disto_load_w(w);
+        (w, disto_rows(src, w))
+    });
+    let samples = out.samples.as_chunks_mut::<2>().0.iter_mut();
+    let sse = out.sse.as_chunks_mut::<2>().0.iter_mut();
+    let disto = out.disto.as_chunks_mut::<2>().0.iter_mut();
+    let pairs = coeffs.as_chunks::<2>().0.iter().zip(I4_PAIRS);
+    for (((coeffs, pair), samples), (sse, disto)) in pairs.zip(samples).zip(sse.zip(disto)) {
+        let rows = itransform_rows(&preds[pair..], coeffs.as_flattened());
+        let top = vreinterpretq_u32_u8(vcombine_u8(rows[0], rows[1]));
+        let bottom = vreinterpretq_u32_u8(vcombine_u8(rows[2], rows[3]));
+        let [first, second] = samples;
+        let first = first.as_flattened_mut();
+        let second = second.as_flattened_mut();
+        store16(first, vreinterpretq_u8_u32(vuzp1q_u32(top, bottom)));
+        store16(second, vreinterpretq_u8_u32(vuzp2q_u32(top, bottom)));
+
+        let sums = sse_rows(src, rows);
+        let sums = vreinterpretq_s32_u32(vpaddq_u32(sums, sums));
+        *sse = [vgetq_lane_s32::<0>(sums), vgetq_lane_s32::<1>(sums)];
+        *disto = [0; 2];
+        if let Some((w, source)) = texture {
+            let diff = vshr_n_s32::<5>(vabd_s32(disto_rows(rows, w), source));
+            *disto = [vget_lane_s32::<0>(diff), vget_lane_s32::<1>(diff)];
+        }
+    }
+}
+
+#[target_feature(enable = "neon")]
+fn sse_modes(src: &[u8], preds: &[u8]) -> [i32; NUM_BMODES] {
+    let src = load4x4_twice(src);
+    let mut sse = [0; NUM_BMODES];
+    for (sse, pair) in sse.as_chunks_mut::<2>().0.iter_mut().zip(I4_PAIRS) {
+        let preds = &preds[pair..][..3 * BPS + 8];
+        let row = |y: usize| load8(&preds[y * BPS..]);
+        let sums = sse_rows(src, [row(0), row(1), row(2), row(3)]);
+        let sums = vreinterpretq_s32_u32(vpaddq_u32(sums, sums));
+        *sse = [vgetq_lane_s32::<0>(sums), vgetq_lane_s32::<1>(sums)];
+    }
+    sse
+}
+
+//------------------------------------------------------------------------------
 // Predictions
 
 #[target_feature(enable = "neon")]
@@ -1048,6 +1188,10 @@ pub(super) const TABLE: EncDsp = EncDsp {
     quantize_block: kernel!(quantize_block(i: &mut [i16; 16], o: &mut [i16; 16], m: &Vp8Matrix) -> bool),
     quantize2_blocks: kernel!(quantize2_blocks(i: &mut [i16; 32], o: &mut [i16; 32], m: &Vp8Matrix) -> u32),
     quantize_block_wht: kernel!(quantize_block(i: &mut [i16; 16], o: &mut [i16; 16], m: &Vp8Matrix) -> bool),
+    transform_modes: kernel!(transform_modes(s: &[u8], p: &[u8], o: &mut I4Coeffs)),
+    quantize_modes: kernel!(quantize_modes(c: &mut I4Coeffs, l: &mut I4Coeffs, m: &Vp8Matrix) -> [u8; NUM_BMODES]),
+    score_modes: kernel!(score_modes(s: &[u8], p: &[u8], c: &I4Coeffs, w: Option<&[u16; 16]>, o: &mut I4Scores)),
+    sse_modes: kernel!(sse_modes(s: &[u8], p: &[u8]) -> [i32; NUM_BMODES]),
     collect_histogram: kernel!(collect_histogram(r: &[u8], p: &[u8], s: usize, e: usize) -> Vp8Histogram),
     get_residual_cost: kernel!(get_residual_cost(c: usize, r: &Vp8Residual) -> i32),
     last_non_zero: kernel!(last_non_zero(c: &[i16; 16]) -> i32),
