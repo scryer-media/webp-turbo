@@ -16,7 +16,15 @@ use std::sync::OnceLock;
 
 use super::cpu::{self, CpuFeatures};
 
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+mod avx2;
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+mod neon;
 mod portable;
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+mod sse2;
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+mod sse41;
 mod tables;
 #[cfg(test)]
 mod tests;
@@ -125,10 +133,32 @@ pub(crate) struct LosslessEncDsp {
 }
 
 impl LosslessEncDsp {
-    /// The fastest kernels a CPU with these features can run.
+    /// The fastest kernels for these features, which the running CPU has.
     fn select(features: CpuFeatures) -> LosslessEncDsp {
+        #[allow(unused_mut)]
+        let mut dsp = portable::DSP;
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        {
+            if features.sse2 {
+                // SAFETY: the CPU has SSE2.
+                unsafe { sse2::init(&mut dsp) }
+            }
+            if features.sse41 {
+                // SAFETY: the CPU has SSE4.1.
+                unsafe { sse41::init(&mut dsp) }
+            }
+            if features.avx2 {
+                // SAFETY: the CPU has AVX2.
+                unsafe { avx2::init(&mut dsp) }
+            }
+        }
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        if features.neon {
+            // SAFETY: the CPU has NEON.
+            unsafe { neon::init(&mut dsp) }
+        }
         let _ = features;
-        portable::DSP
+        dsp
     }
 }
 

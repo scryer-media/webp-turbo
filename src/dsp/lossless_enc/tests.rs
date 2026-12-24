@@ -55,9 +55,21 @@ impl Rng {
     }
 }
 
-/// The kernels to test: the portable ones and the ones this CPU selects.
-fn tables() -> [LosslessEncDsp; 2] {
-    [portable::DSP, *dsp()]
+/// The kernels to test: the portable ones and those selected for each
+/// instruction set this CPU has.
+fn tables() -> Vec<LosslessEncDsp> {
+    let all = cpu::features();
+    let sse2 = CpuFeatures {
+        sse2: all.sse2,
+        ..CpuFeatures::default()
+    };
+    let sse41 = CpuFeatures {
+        sse41: all.sse41,
+        ..sse2
+    };
+    let mut sets = vec![CpuFeatures::default(), sse2, sse41, all];
+    sets.dedup();
+    sets.into_iter().map(LosslessEncDsp::select).collect()
 }
 
 fn same_entropy(ours: (BitEntropy, Streaks), theirs: (oracle::BitEntropy, oracle::Streaks)) {
