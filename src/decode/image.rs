@@ -474,8 +474,9 @@ impl<'a> Image<'a> {
     /// file can be made that takes more. [`DecodeLimits::with_max_memory`] stops
     /// that one. For an animation it is for all of its frames.
     ///
-    /// The methods that hand out a few rows at a time need these rows, which are part of the
-    /// pixels, and decode alpha together with lossy colours, not after them.
+    /// The methods that hand out a few rows at a time need memory for those rows, and none
+    /// for the rest of the pixels. For a lossy picture with alpha they take more than this
+    /// estimate, because they decode both at the same time and not one after the other.
     ///
     /// ```
     /// use webp_turbo::{DecodeLimits, DecodeOptions, PixelFormat, read};

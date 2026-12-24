@@ -710,7 +710,7 @@ fn a_limit_covers_planes_and_what_goes_to_a_buffer() {
                     let planes = read(&file, limits(limit))?.decode_planes()?;
                     assert_eq!(planes.luma.len(), 640 * 480);
                 } else {
-                    write_pixels_from(&file[..], limits(limit), &options, &mut buffer)?;
+                    write_pixels_from(&file[..], limits(limit), &mut buffer, &options)?;
                 }
                 Ok(())
             })

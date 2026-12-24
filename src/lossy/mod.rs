@@ -11,7 +11,7 @@ mod common;
 mod frame;
 mod io;
 mod quant;
-mod tree;
+pub(crate) mod tree;
 mod vp8;
 
 pub(crate) use io::{MAX_ROWS, Rows};

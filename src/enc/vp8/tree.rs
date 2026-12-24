@@ -5,13 +5,16 @@
 // The licence is in LICENSE-BSD-3-Clause and the patent grant in PATENTS, at
 // the root of this crate.
 //
-// Changes from the original: translated to Rust; the tables are in tables.rs;
+// Changes from the original: translated to Rust; the tables are in tables.rs,
+// and that of the 4x4 modes in lossy::tree;
 // the modes are written with the state of the bit writer in local values.
 
 //! Coding of the token probabilities and the intra modes.
 
+use crate::lossy::tree::BMODES_PROBA;
+
 use super::bit_writer::{BitWriter, Run};
-use super::tables::{B_MODES_PROBA, COEFFS_PROBA0, COEFFS_UPDATE_PROBA};
+use super::tables::{COEFFS_PROBA0, COEFFS_UPDATE_PROBA};
 use super::types::{B_DC_PRED, DC_PRED, Encoder, H_PRED, Proba, TM_PRED, V_PRED};
 
 const B_TM_PRED: u8 = 1;
@@ -94,7 +97,7 @@ pub(super) fn code_intra_modes(enc: &mut Encoder) {
                         let [mut left, modes @ ..] =
                             [preds[0], preds[1], preds[2], preds[3], preds[4]];
                         for (top, mode) in top.iter_mut().zip(modes) {
-                            let probas = &B_MODES_PROBA[usize::from(*top)][usize::from(left)];
+                            let probas = &BMODES_PROBA[usize::from(*top)][usize::from(left)];
                             put_i4_mode(bw, mode, probas);
                             (*top, left) = (mode, mode);
                         }

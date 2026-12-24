@@ -4,6 +4,7 @@ mod animation;
 mod error;
 mod pixels;
 mod planar;
+mod rows;
 mod settings;
 #[cfg(all(test, not(target_family = "wasm")))]
 mod tests;
@@ -15,6 +16,7 @@ pub use animation::{AnimationEncoder, AnimationOptions};
 pub use error::{EncodeError, Setting};
 pub use pixels::Pixels;
 pub use planar::{InputPlane, PlanarImage};
+pub use rows::RowEncoder;
 pub use settings::{Coding, LoopFilter, Lossless, Lossy, Target};
 
 use crate::enc::{self, Config, Picture};

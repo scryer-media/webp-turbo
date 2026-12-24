@@ -20,11 +20,12 @@ made for two reasons:
    architecture-specific code where it pays. image-webp forbids `unsafe`;
    this crate does not, and checks what it uses (see "Unsafe code").
 
-The Rust module paths and the public API started as image-webp's, so a
-consumer's migration is `image_webp::` → `webp_turbo::` plus the new calls.
-That compatibility is a courtesy this crate keeps while it costs nothing, not
-a rule: an API that the work needs to change, changes, with a version bump and
-a changelog entry like any other.
+The public API is this crate's own. It is not kept compatible with image-webp's,
+and follows the conventions of its sibling crates, so that a program that uses
+several of them finds the same names and the same order of arguments: files are
+slices, limits are stated by the caller, options are built with `with_…` methods,
+and errors are values. An API that the work needs to change, changes, with a
+version bump and a changelog entry like any other.
 
 ## Divergence rules
 

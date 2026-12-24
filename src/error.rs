@@ -289,7 +289,8 @@ impl std::error::Error for Malformed {
 
 impl std::error::Error for Vp8Error {}
 
-/// Why [`decode_from`](crate::decode_from) or [`read_from`](crate::read_from) gave nothing.
+/// Why a file was not read or decoded from a reader, by [`decode_from`](crate::decode_from),
+/// [`read_from`](crate::read_from) and the other functions that take one.
 ///
 /// Nothing will be added: either the reader failed or the decoder did.
 #[derive(Debug)]

@@ -29,6 +29,21 @@ pub enum EncodeError {
         /// The bytes the buffer holds.
         actual: usize,
     },
+    /// Rows that were pushed do not end with a whole row.
+    RowLength {
+        /// The bytes in a row.
+        expected: usize,
+        /// The bytes pushed.
+        actual: usize,
+    },
+    /// More rows were pushed than the picture has, or it was finished without all of
+    /// them.
+    RowCount {
+        /// The height of the picture.
+        expected: u32,
+        /// The rows there are, with those just pushed.
+        actual: usize,
+    },
     /// The rows are closer together than they are long.
     Stride {
         /// The bytes in a row.
@@ -163,6 +178,13 @@ impl fmt::Display for EncodeError {
             }
             Self::BufferLength { expected, actual } => {
                 write!(f, "pixel buffer has {actual} bytes instead of {expected}")
+            }
+            Self::RowLength { expected, actual } => write!(
+                f,
+                "{actual} bytes are not a whole number of rows of {expected} bytes"
+            ),
+            Self::RowCount { expected, actual } => {
+                write!(f, "{actual} rows for a picture that has {expected}")
             }
             Self::Stride { expected, actual } => {
                 write!(f, "rows of {expected} bytes are {actual} bytes apart")

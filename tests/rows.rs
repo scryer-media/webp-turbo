@@ -131,7 +131,7 @@ fn check(name: &str, file: &[u8], format: PixelFormat, options: DecodeOptions, r
     let offset = rng.next() as usize % 4;
     let mut buffer = vec![PADDING; offset + size.len + 9];
     let out = &mut buffer[offset..];
-    let actual = write_pixels_from(Pieces(file, rng), LIMITS, &options, out);
+    let actual = write_pixels_from(Pieces(file, rng), LIMITS, out, &options);
     assert_eq!(actual.unwrap(), size, "{name}");
     assert!(
         out[..size.len] == expected,
@@ -441,7 +441,7 @@ fn a_buffer_that_is_too_short_is_unchanged() {
             .unwrap()
             .len;
         let mut buffer = vec![PADDING; len - 1];
-        let result = write_pixels_from(&file[..], LIMITS, &options, &mut buffer);
+        let result = write_pixels_from(&file[..], LIMITS, &mut buffer, &options);
         let Err(ReadError::Decode(error)) = result else {
             panic!("{result:?}")
         };

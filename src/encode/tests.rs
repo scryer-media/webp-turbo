@@ -263,16 +263,18 @@ fn argb(rgba: &[u8]) -> Vec<u32> {
         .collect()
 }
 
+const PRESETS: [(Preset, WebPPreset); 5] = [
+    (Preset::Picture, WebPPreset::WEBP_PRESET_PICTURE),
+    (Preset::Photo, WebPPreset::WEBP_PRESET_PHOTO),
+    (Preset::Drawing, WebPPreset::WEBP_PRESET_DRAWING),
+    (Preset::Icon, WebPPreset::WEBP_PRESET_ICON),
+    (Preset::Text, WebPPreset::WEBP_PRESET_TEXT),
+];
+
 #[test]
 fn presets_give_the_file_of_libwebp() {
     let rgba = rgba(SIZE, Alpha::Opaque);
-    for (preset, theirs) in [
-        (Preset::Picture, WebPPreset::WEBP_PRESET_PICTURE),
-        (Preset::Photo, WebPPreset::WEBP_PRESET_PHOTO),
-        (Preset::Drawing, WebPPreset::WEBP_PRESET_DRAWING),
-        (Preset::Icon, WebPPreset::WEBP_PRESET_ICON),
-        (Preset::Text, WebPPreset::WEBP_PRESET_TEXT),
-    ] {
+    for (preset, theirs) in PRESETS {
         let config = libwebp_oracle::config_preset(theirs, 40.0);
         let expected = oracle::encode_argb(&config, SIZE.0, SIZE.1, &argb(&rgba)).unwrap();
         let coding = Lossy::with_preset(40.0, preset);
@@ -715,4 +717,153 @@ fn an_animation_goes_on_after_an_error() {
     let error = wide.add_frame(pixels, 0, Lossless::new());
     let (width, height) = (20_000, 1);
     assert_eq!(error, Err(EncodeError::Dimensions { width, height }));
+}
+
+/// Encodes rows that are pushed `chunk` at a time.
+fn encode_pushed(
+    mut encoder: RowEncoder<'_>,
+    data: &[u8],
+    row: usize,
+    chunk: usize,
+) -> Result<Vec<u8>, EncodeError> {
+    for rows in data.chunks(chunk * row) {
+        encoder.push_rows(rows)?;
+    }
+    encoder.finish()
+}
+
+/// Rows give the file of the whole picture, however many come at a time, whichever way
+/// their colours are converted and wherever transparency starts.
+#[test]
+fn rows_give_the_file_of_the_picture() {
+    let raw = |lossy: Lossy| lossy.with_raw_alpha(true).with_method(2);
+    let codings = [
+        raw(Lossy::new(70.0)).into(),
+        raw(Lossy::new(40.0)).with_dithering(true).into(),
+        raw(Lossy::new(70.0)).with_sharp_yuv(true).into(),
+        Coding::from(Lossless::new().with_level(1)),
+        Coding::from(Lossless::new().with_level(1).with_exact(true)),
+    ];
+    for size in [
+        (1, 1),
+        (1, 9),
+        (3, 2),
+        (40, 16),
+        (23, 17),
+        (64, 48),
+        (31, 67),
+    ] {
+        let (width, height) = size;
+        let row = width as usize * 4;
+        // From this row on there are pixels that are not opaque.
+        for start in [0, 1, 18, 33, height] {
+            let mut data = rgba(size, Alpha::Opaque);
+            let holes = rgba(size, Alpha::Holes);
+            let from = (start.min(height) as usize * row).min(data.len());
+            data[from..].copy_from_slice(&holes[from..]);
+            for coding in codings {
+                let options = EncodeOptions::new(coding).with_exif(b"exif");
+                let expected = encode_rgba8(&data, width, height, &options).unwrap();
+                for chunk in [1, 2, 7, height as usize] {
+                    let encoder = RowEncoder::rgba8(width, height, &options).unwrap();
+                    let file = encode_pushed(encoder, &data, row, chunk);
+                    assert!(
+                        file.as_ref() == Ok(&expected),
+                        "{size:?} {start} {chunk} {coding:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// The same for the settings of the encoder, and against libwebp. Three bytes a pixel
+/// give the file of four with an alpha of 255.
+#[test]
+fn rows_match_libwebp_with_every_setting() {
+    let quality = |quality| (Lossy::new(quality), theirs(|c| c.quality = quality));
+    let mut codings = vec![
+        quality(0.0),
+        quality(75.0),
+        quality(100.0),
+        (
+            Lossy::new(80.0).with_sharp_yuv(true),
+            theirs(|c| (c.quality, c.use_sharp_yuv) = (80.0, 1)),
+        ),
+    ];
+    codings.extend((0..=6).map(|method| {
+        let config = theirs(|c| (c.quality, c.method) = (50.0, method));
+        (Lossy::new(50.0).with_method(method as u8), config)
+    }));
+    codings.extend(PRESETS.map(|(preset, theirs)| {
+        let config = libwebp_oracle::config_preset(theirs, 60.0);
+        (Lossy::with_preset(60.0, preset), config)
+    }));
+    for size in [(1, 1), (5, 3), (37, 51), (64, 32)] {
+        let (width, height) = size;
+        for alpha in [Alpha::Opaque, Alpha::Holes] {
+            let data = rgba(size, alpha);
+            let rgb: Vec<u8> = data
+                .chunks_exact(4)
+                .flat_map(|p| [p[0], p[1], p[2]])
+                .collect();
+            for (lossy, config) in &codings {
+                let options = EncodeOptions::new(*lossy);
+                let expected = oracle::encode_argb(config, width, height, &argb(&data)).unwrap();
+                for chunk in [1, 5, height as usize] {
+                    let encoder = RowEncoder::rgba8(width, height, &options).unwrap();
+                    let file = encode_pushed(encoder, &data, width as usize * 4, chunk);
+                    assert!(file.as_ref() == Ok(&expected), "{size:?} {chunk} {lossy:?}");
+                    if alpha == Alpha::Opaque {
+                        let encoder = RowEncoder::rgb8(width, height, &options).unwrap();
+                        let file = encode_pushed(encoder, &rgb, width as usize * 3, chunk);
+                        assert!(file.as_ref() == Ok(&expected), "{size:?} {chunk} {lossy:?}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn rows_that_do_not_fit_are_refused() {
+    const fn is_send<T: Send>() {}
+    const { is_send::<RowEncoder<'static>>() }
+
+    for (width, height) in [(0, 1), (1, 0), (MAX_DIMENSION + 1, 1), (1, u32::MAX)] {
+        let refused = RowEncoder::rgba8(width, height, &EncodeOptions::lossless());
+        assert_eq!(
+            refused.err(),
+            Some(EncodeError::Dimensions { width, height })
+        );
+    }
+    let refused = RowEncoder::rgb8(4, 4, &EncodeOptions::lossy(101.0));
+    assert_eq!(refused.err(), Some(EncodeError::Setting(Setting::Quality)));
+
+    let sharp = EncodeOptions::new(Lossy::new(75.0).with_sharp_yuv(true));
+    for options in [EncodeOptions::lossy(75.0), sharp, EncodeOptions::lossless()] {
+        let data = rgba((9, 5), Alpha::Holes);
+        let mut encoder = RowEncoder::rgba8(9, 5, &options).unwrap();
+        let (expected, actual) = (36, 35);
+        let refused = encoder.push_rows(&data[..35]);
+        assert_eq!(refused, Err(EncodeError::RowLength { expected, actual }));
+        assert_eq!(encoder.push_rows(&[]), Ok(()));
+        assert_eq!(encoder.push_rows(&data[..3 * 36]), Ok(()));
+        let (expected, actual) = (5, 6);
+        let refused = encoder.push_rows(&data[..3 * 36]);
+        assert_eq!(refused, Err(EncodeError::RowCount { expected, actual }));
+        // What was refused has changed nothing.
+        assert_eq!(encoder.push_rows(&data[3 * 36..]), Ok(()));
+        let refused = encoder.push_rows(&data[..36]);
+        assert_eq!(refused, Err(EncodeError::RowCount { expected, actual }));
+        assert_eq!(encoder.finish(), encode_rgba8(&data, 9, 5, &options));
+
+        for rows in 0..5 {
+            let mut encoder = RowEncoder::rgba8(9, 5, &options).unwrap();
+            encoder.push_rows(&data[..rows * 36]).unwrap();
+            let actual = rows;
+            let refused = Err(EncodeError::RowCount { expected, actual });
+            assert_eq!(encoder.finish(), refused);
+        }
+    }
 }

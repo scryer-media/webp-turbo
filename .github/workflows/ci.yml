@@ -192,6 +192,29 @@ jobs:
             --target x86_64-apple-darwin --target aarch64-apple-darwin \
             --target wasm32-unknown-unknown
 
+  # The crate has no features to leave the encoder or the decoder out: the
+  # linker does it. This fails if a program that only decodes, or only encodes,
+  # carries code of the other direction.
+  linked:
+    name: linked (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: wasm32-wasip1
+      - run: cargo xtask linked
+      - if: matrix.os == 'ubuntu-24.04'
+        run: cargo xtask linked --target wasm32-wasip1
+
   # The pixel kernels, the only unsafe code in the crate, with every memory
   # access checked. The C library the tests compare against is not
   # instrumented.
@@ -372,7 +395,7 @@ jobs:
   ci-complete:
     name: ci-complete
     if: always()
-    needs: [hygiene, fmt, clippy, docs, test, cpu-cap, kernels, unsafe-address, unsafe-miri, unsafe-complete, wasm, msrv, fuzz, package]
+    needs: [hygiene, fmt, clippy, docs, test, cpu-cap, kernels, linked, unsafe-address, unsafe-miri, unsafe-complete, wasm, msrv, fuzz, package]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

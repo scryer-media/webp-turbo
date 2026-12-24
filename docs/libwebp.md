@@ -29,11 +29,11 @@ ported file whose libwebp source changed between the two versions.
   its blending, and the colour of transparent pixels, which are kept as stored
   where a frame starts from an empty canvas.
 - **Encoding** with the same settings and the same input produces the bytes
-  libwebp produces. An encode runs on the calling thread unless `thread_level`
-  is set, which lets it use a second one; the bytes are the same either way.
-  libwebp here is an optimised build of it: on AArch64 the logarithms of its
-  lossless encoder depend on whether the C compiler fuses a multiplication and
-  an addition, which GCC does from `-O2` on.
+  libwebp produces. An encode runs on the calling thread unless
+  `EncodeOptions::with_threads` lets it use a second one; the bytes are the same
+  either way. libwebp here is an optimised build of it: on AArch64 the logarithms
+  of its lossless encoder depend on whether the C compiler fuses a multiplication
+  and an addition, which GCC does from `-O2` on.
   Where a platform's floating point makes a match impossible, the difference is
   named in the test that allows it.
 - **A vector kernel** produces exactly what the portable kernel produces.
@@ -42,10 +42,12 @@ ported file whose libwebp source changed between the two versions.
 
 Decoding:
 
-- An image without alpha is returned as RGB, also when it is animated;
-  `WebPAnimDecoder` always gives four bytes a pixel.
+- An animation can be written as RGB and BGR too; `WebPAnimDecoder` always gives
+  four bytes a pixel.
+- The functions that decode one image, such as `decode` and `Image::to_pixels`,
+  give the first frame of an animation, on its canvas. libwebp's refuse the file.
 - A lossy frame whose colour space bit is set is refused with
-  `DecodingError::ColorSpaceInvalid`. libwebp ignores the bit.
+  `Vp8Error::ColorSpace`. libwebp ignores the bit.
 - A file that is shorter than its RIFF header says is decoded if the bytes
   that are missing are ones nothing depends on. libwebp refuses it.
 - A damaged lossy file can hold coefficients far outside the range an encoder
@@ -66,16 +68,24 @@ Decoding:
   passes over the rows above, the last of which the first row of the part is
   predicted from. This crate gives the alpha of the whole image. The test that
   shows it is `every_part_matches_libwebp`.
-- `Animation::with_background` puts a colour under an animation. Without
-  it the canvas starts out transparent, as in libwebp.
+- `Animation::with_background` puts a colour under an animation. Without it
+  the canvas starts out transparent, as in libwebp.
 
 Encoding:
 
-- A `quality` that is not a number is an error. libwebp's check lets it through.
+- A quality or an effort that is not a number is an error. libwebp's check lets it
+  through.
 - libwebp's `show_compressed` and `image_hint` have no counterpart: they do not
   change the file.
 - A file too large for the container's 32-bit sizes is an error, where libwebp
   has an assertion.
+
+Containers:
+
+- Setting metadata to nothing, as in `Mux::set_exif(&[])`, removes it.
+  `WebPMuxSetChunk` writes an empty chunk.
+- A still image among the frames of an animation is an error when the container
+  is written. libwebp does not handle such a file.
 
 ## Kernels libwebp does not have
 

@@ -127,7 +127,7 @@ pub fn decode_from(
 /// let options = DecodeOptions::new(PixelFormat::Bgra8);
 /// let mut buffer = vec![0; 1024 * 1024 * 4];
 /// for name in ["tests/images/gallery1/1.webp", "tests/images/gallery1/4.webp"] {
-///     let size = write_pixels_from(File::open(name)?, limits, &options, &mut buffer)?;
+///     let size = write_pixels_from(File::open(name)?, limits, &mut buffer, &options)?;
 ///     let pixels = &buffer[..size.len];
 ///     println!("{}x{}, {} bytes", size.width, size.height, pixels.len());
 /// }
@@ -136,8 +136,8 @@ pub fn decode_from(
 pub fn write_pixels_from(
     mut reader: impl Read,
     limits: impl Into<DecodeLimits>,
-    options: &DecodeOptions,
     out: &mut [u8],
+    options: &DecodeOptions,
 ) -> Result<OutputSize, ReadError> {
     let mut out = Destination::Buffer(out);
     Ok(decode(&mut reader, limits.into(), options, &mut out)?.0)
