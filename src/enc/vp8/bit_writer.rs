@@ -108,6 +108,16 @@ impl BitWriter {
         }
     }
 
+    /// Has the bytes written into the memory of `buf` if that is larger. Must come
+    /// before the first bit.
+    pub(crate) fn write_into(&mut self, mut buf: Vec<u8>) {
+        debug_assert!(self.buf.is_empty());
+        if self.buf.is_empty() && buf.capacity() > self.buf.capacity() {
+            buf.clear();
+            self.buf = buf;
+        }
+    }
+
     /// Writes the bits that `write` writes.
     #[inline(always)]
     pub(crate) fn run<R>(&mut self, write: impl FnOnce(&mut Run) -> R) -> R {

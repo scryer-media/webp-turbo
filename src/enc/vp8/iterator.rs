@@ -151,7 +151,7 @@ impl Iterator {
 
     /// Imports uncompressed samples from the source, and those around the
     /// macroblock too if `boundary` is set.
-    pub(super) fn import(&mut self, enc: &Encoder, boundary: bool) {
+    pub(super) fn import(&mut self, pic: &Picture, boundary: bool) {
         let (x, y) = (self.x, self.y);
         let pic: &Picture = enc.pic;
         let ysrc = (y * pic.y_stride + x) * 16;

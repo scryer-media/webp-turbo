@@ -14,7 +14,10 @@ use super::iterator::Iterator;
 use super::tables::LEVEL_CODES;
 use super::types::{Encoder, ModeScore, Proba, StatsArray};
 use crate::dsp::enc::cost::bit_cost;
-use crate::dsp::enc::{ENC_BANDS, MAX_VARIABLE_LEVEL, NUM_PROBAS, TrellisCosts, Vp8Residual};
+use crate::dsp::enc::{
+    ENC_BANDS, EncDsp, LEVEL_FIXED_COSTS, MAX_VARIABLE_LEVEL, NUM_BANDS, NUM_CTX, NUM_PROBAS,
+    TrellisCosts, Vp8Residual,
+};
 
 /// The coefficients of one block.
 #[derive(Clone, Copy)]
@@ -28,7 +31,7 @@ pub(super) struct Levels<'a> {
 
 impl<'a> Levels<'a> {
     pub(super) fn new(
-        enc: &Encoder,
+        dsp: &EncDsp,
         first: usize,
         coeff_type: usize,
         coeffs: &'a [i16; 16],
@@ -36,7 +39,7 @@ impl<'a> Levels<'a> {
         debug_assert!(first == 0 || coeffs[0] == 0);
         Levels {
             first,
-            last: (enc.dsp.last_non_zero)(coeffs),
+            last: (dsp.last_non_zero)(coeffs),
             coeffs,
             coeff_type,
         }
@@ -126,7 +129,7 @@ pub(super) fn calculate_level_costs(proba: &mut Proba) {
 pub(super) fn get_cost_luma4(it: &Iterator, enc: &Encoder, levels: &[i16; 16]) -> i32 {
     let (x, y) = (it.i4 & 3, it.i4 >> 2);
     let ctx = it.top_nz[x] + it.left_nz[y];
-    Levels::new(enc, 0, 3, levels).cost(enc, ctx)
+    Levels::new(enc.dsp, 0, 3, levels).cost(enc, ctx)
 }
 
 /// The cost of the luma of a macroblock with 16x16 prediction.
@@ -134,13 +137,13 @@ pub(super) fn get_cost_luma16(it: &mut Iterator, enc: &Encoder, rd: &ModeScore) 
     it.nz_to_bytes(enc); // re-import the non-zero context
 
     // DC
-    let mut r = Levels::new(enc, 0, 1, &rd.y_dc_levels).cost(enc, it.top_nz[8] + it.left_nz[8]);
+    let mut r = Levels::new(enc.dsp, 0, 1, &rd.y_dc_levels).cost(enc, it.top_nz[8] + it.left_nz[8]);
 
     // AC
     for y in 0..4 {
         for x in 0..4 {
             let ctx = it.top_nz[x] + it.left_nz[y];
-            let res = Levels::new(enc, 1, 0, &rd.y_ac_levels[x + y * 4]);
+            let res = Levels::new(enc.dsp, 1, 0, &rd.y_ac_levels[x + y * 4]);
             r += res.cost(enc, ctx);
             let nz = u32::from(res.last >= 0);
             it.top_nz[x] = nz;
@@ -159,7 +162,7 @@ pub(super) fn get_cost_uv(it: &mut Iterator, enc: &Encoder, rd: &ModeScore) -> i
         for y in 0..2 {
             for x in 0..2 {
                 let ctx = it.top_nz[4 + ch + x] + it.left_nz[4 + ch + y];
-                let res = Levels::new(enc, 0, 2, &rd.uv_levels[ch * 2 + x + y * 2]);
+                let res = Levels::new(enc.dsp, 0, 2, &rd.uv_levels[ch * 2 + x + y * 2]);
                 r += res.cost(enc, ctx);
                 let nz = u32::from(res.last >= 0);
                 it.top_nz[4 + ch + x] = nz;

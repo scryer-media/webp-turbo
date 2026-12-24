@@ -10,14 +10,16 @@
 
 //! Macroblock analysis: susceptibility to quantisation, and segmentation.
 
+use std::borrow::Cow;
+use std::mem;
 use std::ops::Range;
 
 use super::iterator::Iterator;
 use super::new_encoder;
 use super::types::{Encoder, MbInfo, NUM_MB_SEGMENTS};
 use crate::dsp::enc::{BPS, C8DC8, C8TM8, I16DC16, I16TM16, U_OFF_ENC, Vp8Histogram, Y_OFF_ENC};
-use crate::enc::EncodeError;
 use crate::enc::encode::{in_parallel, uses_threads};
+use crate::enc::{EncodeError, Picture};
 
 const MAX_ITERS_K_MEANS: usize = 6;
 
@@ -278,7 +280,7 @@ struct SegmentJob {
 }
 
 /// `DoSegmentsJob`: analyses some rows, of which there is at least one.
-fn analyze_rows(enc: &mut Encoder, rows: Range<usize>) -> SegmentJob {
+fn analyze_rows(enc: &mut Encoder, pic: &Picture, rows: Range<usize>) -> SegmentJob {
     let mut job = SegmentJob {
         alphas: [0; MAX_ALPHA as usize + 1],
         alpha: 0,
@@ -289,7 +291,7 @@ fn analyze_rows(enc: &mut Encoder, rows: Range<usize>) -> SegmentJob {
     it.set_count_down(rows.len() * enc.mb_w);
     loop {
         // Let's pretend we have perfect lossless reconstruction.
-        it.import(enc, true);
+        it.import(pic, true);
         let (alpha, uv_alpha) = mb_analyze(&mut it, enc, &mut job.alphas);
         // Accumulate for later complexity analysis.
         job.alpha += alpha; // mixed susceptibility (not just luma)
@@ -303,17 +305,21 @@ fn analyze_rows(enc: &mut Encoder, rows: Range<usize>) -> SegmentJob {
 
 /// Analyses the rows from `split_row` on in a second thread. The two parts
 /// share nothing but the picture, so the split does not change the result.
-fn analyze_in_parallel(enc: &mut Encoder, split_row: usize) -> Result<SegmentJob, EncodeError> {
-    let (config, pic, last_row) = (enc.config, enc.pic, enc.mb_h);
+fn analyze_in_parallel(
+    enc: &mut Encoder,
+    pic: &Picture,
+    split_row: usize,
+) -> Result<SegmentJob, EncodeError> {
+    let (config, last_row) = (enc.config, enc.mb_h);
     let first_mb = split_row * enc.mb_w;
     let first_pred = (1 + 4 * split_row) * enc.preds_w;
     let side = || {
-        let mut enc = new_encoder(config, pic);
-        let job = analyze_rows(&mut enc, split_row..last_row);
+        let mut enc = new_encoder(config, Cow::Borrowed(pic));
+        let job = analyze_rows(&mut enc, pic, split_row..last_row);
         Ok((job, enc.mb_info, enc.preds))
     };
     let ((side, mb_info, preds), mut job) =
-        in_parallel(side, || Ok(analyze_rows(enc, 0..split_row)))?;
+        in_parallel(side, || Ok(analyze_rows(enc, pic, 0..split_row)))?;
     enc.mb_info[first_mb..].copy_from_slice(&mb_info[first_mb..]);
     enc.preds[first_pred..].copy_from_slice(&preds[first_pred..]);
     // `MergeJobs`
@@ -339,11 +345,14 @@ pub(super) fn analyze(enc: &mut Encoder) -> Result<(), EncodeError> {
         // We give a little more than a half work to the main thread.
         let split_row = (9 * last_row + 15) >> 4;
         // Two rows are too few to split; libwebp's second job then has none.
+        // Taken out so that the encoder can be changed meanwhile.
+        let pic = mem::replace(&mut enc.pic, Cow::Owned(Picture::default()));
         let job = if uses_threads(enc.config) && last_row > 2 {
-            analyze_in_parallel(enc, split_row)?
+            analyze_in_parallel(enc, &pic, split_row)?
         } else {
-            analyze_rows(enc, 0..last_row)
+            analyze_rows(enc, &pic, 0..last_row)
         };
+        enc.pic = pic;
         enc.alpha = job.alpha / total_mb;
         enc.uv_alpha = job.uv_alpha / total_mb;
         assign_segments(enc, &job.alphas);

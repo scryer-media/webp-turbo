@@ -10,6 +10,8 @@
 
 //! The state of the lossy encoder.
 
+use std::borrow::Cow;
+
 use super::bit_writer::BitWriter;
 use super::token::TokenBuffer;
 use crate::dsp::enc::{
@@ -218,7 +220,7 @@ pub(super) struct ModeScore {
 /// The encoder.
 pub(super) struct Encoder<'a> {
     pub(super) config: &'a Config,
-    pub(super) pic: &'a Picture,
+    pub(super) pic: Cow<'a, Picture>,
     pub(super) dsp: &'static EncDsp,
 
     // headers

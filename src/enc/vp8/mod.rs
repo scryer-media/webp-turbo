@@ -30,6 +30,7 @@ mod iterator;
 #[cfg(test)]
 mod perf;
 mod quant;
+mod recording;
 mod syntax;
 mod tables;
 #[cfg(test)]
@@ -55,7 +56,7 @@ use super::{
 /// The largest width and height.
 const MAX_DIMENSION: usize = 16383;
 
-fn new_encoder<'a>(config: &'a Config, pic: &'a Picture) -> Encoder<'a> {
+fn new_encoder<'a>(config: &'a Config, pic: Cow<'a, Picture>) -> Encoder<'a> {
     let use_filter = config.filter_strength > 0 || config.autofilter;
     let mb_w = (pic.width + 15) >> 4;
     let mb_h = (pic.height + 15) >> 4;
@@ -217,10 +218,20 @@ fn encode_cow_with(
         picture.a_stride = 0;
     }
 
-    let mut enc = new_encoder(config, &picture);
+    // The encoder gets the picture, to free it once it is not needed any more,
+    // unless a second thread reads it too.
+    let shared;
+    let picture = if encode_alpha.is_some() {
+        shared = picture;
+        Cow::Borrowed(&*shared)
+    } else {
+        picture
+    };
+    let mut enc = new_encoder(config, picture);
     enc.alpha_data = alpha_data;
     analysis::analyze(&mut enc)?;
     if let Some(encode_alpha) = encode_alpha {
+        let picture = enc.pic.clone();
         let side = || encode_alpha(config, &picture);
         let main = || {
             encode_colours(&mut enc);

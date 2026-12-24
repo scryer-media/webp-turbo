@@ -6,21 +6,26 @@
 // the root of this crate.
 //
 // Changes from the original: translated to Rust; the progress hook and the
-// statistics for the caller are left out.
+// statistics for the caller are left out; without rate-distortion optimisation, the
+// levels are kept from the statistics pass instead of being computed again.
 
 //! The coding loops: statistics, multi-pass convergence and coefficients.
+
+use std::borrow::Cow;
+use std::mem;
 
 use super::bit_writer::{BitWriter, Run};
 use super::cost::{Levels, calculate_level_costs, record_coeffs};
 use super::filter::{adjust_filter_strength, init_filter, store_filter_stats};
 use super::iterator::Iterator;
 use super::quant::{decimate, set_segment_params};
+use super::recording::{Contexts, Recording};
 use super::tables::{COEFFS_PROBA0, COEFFS_UPDATE_PROBA};
 use super::token::{CAT3, CAT4, CAT5, CAT6};
 use super::types::{Encoder, ModeScore, NUM_MB_SEGMENTS, Proba, RdLevel};
 use crate::dsp::enc::cost::bit_cost;
-use crate::dsp::enc::{ENC_BANDS, NUM_BANDS, NUM_CTX, NUM_PROBAS, NUM_TYPES, ProbaArray};
-use crate::enc::Config;
+use crate::dsp::enc::{ENC_BANDS, EncDsp, NUM_BANDS, NUM_CTX, NUM_PROBAS, NUM_TYPES, ProbaArray};
+use crate::enc::{Config, Picture};
 
 //------------------------------------------------------------------------------
 // multi-pass convergence
@@ -235,7 +240,7 @@ fn set_segment_probas(enc: &mut Encoder) {
 // Coefficient coding
 
 #[inline(always)]
-fn put_coeffs(bw: &mut Run, ctx: u32, res: &Levels, prob: &ProbaArray) -> bool {
+pub(super) fn put_coeffs(bw: &mut Run, ctx: u32, res: &Levels, prob: &ProbaArray) -> bool {
     let mut n = res.first;
     // should be prob[ENC_BANDS[n]], but it's equivalent for n=0 or 1
     let mut p = &prob[n][ctx as usize];
@@ -306,69 +311,185 @@ fn put_coeffs(bw: &mut Run, ctx: u32, res: &Levels, prob: &ProbaArray) -> bool {
     true
 }
 
+/// A block of a macroblock, by its place in the coding order.
+pub(super) struct Block {
+    plane: Plane,
+    /// The index of the block in its plane.
+    n: usize,
+    /// The indices of its contexts.
+    pub(super) top: usize,
+    pub(super) left: usize,
+}
+
+#[derive(Clone, Copy)]
+enum Plane {
+    /// The DC values of the luma blocks, with 16x16 prediction only.
+    LumaDc,
+    Luma,
+    Chroma,
+}
+
+/// The blocks of a macroblock in coding order. With 4x4 prediction, the first
+/// one does not exist.
+pub(super) const BLOCKS: [Block; 25] = {
+    let mut blocks = [const {
+        Block {
+            plane: Plane::LumaDc,
+            n: 0,
+            top: 8,
+            left: 8,
+        }
+    }; 25];
+    let mut n = 0;
+    while n < 16 {
+        blocks[1 + n] = Block {
+            plane: Plane::Luma,
+            n,
+            top: n & 3,
+            left: n >> 2,
+        };
+        n += 1;
+    }
+    n = 0;
+    while n < 8 {
+        let ch = 4 + (n >> 2) * 2;
+        blocks[17 + n] = Block {
+            plane: Plane::Chroma,
+            n,
+            top: ch + (n & 1),
+            left: ch + ((n >> 1) & 1),
+        };
+        n += 1;
+    }
+    blocks
+};
+
+impl Block {
+    /// The index of the first coefficient, and the type of them.
+    #[inline(always)]
+    pub(super) fn kind(&self, is_i16: bool) -> (usize, usize) {
+        match self.plane {
+            Plane::LumaDc => (0, 1),
+            Plane::Luma if is_i16 => (1, 0),
+            Plane::Luma => (0, 3),
+            Plane::Chroma => (0, 2),
+        }
+    }
+}
+
 /// Hands the levels of the current macroblock to `code` in coding order, each
-/// with its context. `code` returns whether there was a non-zero level.
+/// with its context. `code` returns whether there was a non-zero level. The
+/// contexts must be in bytes.
+#[inline(always)]
 fn for_each_residual(
     it: &mut Iterator,
-    enc: &mut Encoder,
+    dsp: &EncDsp,
+    is_i16: bool,
     rd: &ModeScore,
-    mut code: impl FnMut(&mut Encoder, u32, &Levels) -> bool,
+    mut code: impl FnMut(u32, &Levels) -> bool,
 ) {
-    it.nz_to_bytes(enc);
-
-    let (first, coeff_type) = if enc.mb_info[it.mb].i16 {
-        let res = Levels::new(enc, 0, 1, &rd.y_dc_levels);
-        let nz = u32::from(code(enc, it.top_nz[8] + it.left_nz[8], &res));
-        it.top_nz[8] = nz;
-        it.left_nz[8] = nz;
-        (1, 0)
-    } else {
-        (0, 3)
-    };
-
-    // luma-AC
-    for (n, levels) in rd.y_ac_levels.iter().enumerate() {
-        let (x, y) = (n & 3, n >> 2);
-        let res = Levels::new(enc, first, coeff_type, levels);
-        let nz = u32::from(code(enc, it.top_nz[x] + it.left_nz[y], &res));
-        it.top_nz[x] = nz;
-        it.left_nz[y] = nz;
+    for block in &BLOCKS[usize::from(!is_i16)..] {
+        let levels = match block.plane {
+            Plane::LumaDc => &rd.y_dc_levels,
+            Plane::Luma => &rd.y_ac_levels[block.n],
+            Plane::Chroma => &rd.uv_levels[block.n],
+        };
+        let (first, coeff_type) = block.kind(is_i16);
+        let res = Levels::new(dsp, first, coeff_type, levels);
+        let ctx = it.top_nz[block.top] + it.left_nz[block.left];
+        let nz = u32::from(code(ctx, &res));
+        it.top_nz[block.top] = nz;
+        it.left_nz[block.left] = nz;
     }
-
-    // U/V
-    for (n, levels) in rd.uv_levels.iter().enumerate() {
-        let ch = 4 + (n >> 2) * 2;
-        let (x, y) = (ch + (n & 1), ch + ((n >> 1) & 1));
-        let res = Levels::new(enc, 0, 2, levels);
-        let nz = u32::from(code(enc, it.top_nz[x] + it.left_nz[y], &res));
-        it.top_nz[x] = nz;
-        it.left_nz[y] = nz;
-    }
-
-    it.bytes_to_nz(enc);
 }
 
 fn code_residuals(it: &mut Iterator, enc: &mut Encoder, rd: &ModeScore) {
-    let part = it.bw;
-    for_each_residual(it, enc, rd, |enc, ctx, res| {
-        let prob = &enc.proba.coeffs[res.coeff_type];
-        enc.parts[part].run(|bw| put_coeffs(bw, ctx, res, prob))
+    it.nz_to_bytes(enc);
+    let is_i16 = enc.mb_info[it.mb].i16;
+    let probas = &enc.proba.coeffs;
+    enc.parts[it.bw].run(|bw| {
+        for_each_residual(it, enc.dsp, is_i16, rd, |ctx, res| {
+            put_coeffs(bw, ctx, res, &probas[res.coeff_type])
+        });
     });
+    it.bytes_to_nz(enc);
 }
 
 // Same as code_residuals, but doesn't actually write anything.
-// Instead, it just records the event distribution.
-fn record_residuals(it: &mut Iterator, enc: &mut Encoder, rd: &ModeScore) {
-    for_each_residual(it, enc, rd, |enc, ctx, res| {
-        record_coeffs(ctx, res, &mut enc.proba.stats[res.coeff_type])
+// Instead, it just records the event distribution, and the levels if there is
+// somewhere to keep them.
+fn record_residuals(
+    it: &mut Iterator,
+    enc: &mut Encoder,
+    rd: &ModeScore,
+    recording: Option<&mut Recording>,
+    reuses_picture: bool,
+) {
+    it.nz_to_bytes(enc);
+    let is_i16 = enc.mb_info[it.mb].i16;
+    let stats = &mut enc.proba.stats;
+    match recording {
+        Some(recording) => recording.add(
+            spare_memory(&mut enc.pic, reuses_picture, it.y),
+            |recorder| {
+                for_each_residual(it, enc.dsp, is_i16, rd, |ctx, res| {
+                    recorder.add_block(res);
+                    record_coeffs(ctx, res, &mut stats[res.coeff_type])
+                });
+            },
+        ),
+        None => for_each_residual(it, enc.dsp, is_i16, rd, |ctx, res| {
+            record_coeffs(ctx, res, &mut stats[res.coeff_type])
+        }),
+    }
+    it.bytes_to_nz(enc);
+}
+
+/// The luma samples of the rows of macroblocks before row `y`, as memory for
+/// something else if the encoder owns them.
+fn spare_memory<'a>(pic: &'a mut Cow<Picture>, may_reuse: bool, y: usize) -> &'a mut [u8] {
+    match pic {
+        Cow::Owned(pic) if may_reuse => &mut pic.y[..y * 16 * pic.y_stride],
+        _ => &mut [],
+    }
+}
+
+/// Codes the first macroblocks of the picture from their levels.
+fn code_recorded(enc: &mut Encoder, recording: Recording) {
+    let mut mbs = enc.mb_info.iter().enumerate();
+    let mut top = vec![Contexts::default(); enc.mb_w];
+    let mut left = Contexts::default();
+    recording.replay(&enc.pic.y, |reader| {
+        let Some((n, mb)) = mbs.next() else {
+            return;
+        };
+        let (x, y) = (n % enc.mb_w, n / enc.mb_w);
+        if x == 0 {
+            left = Contexts::default();
+        }
+        if mb.skip() && enc.proba.use_skip_proba {
+            reader.skip();
+            // reset predictors after a skip, but those of the luma DC only if the
+            // macroblock would have any
+            let num = if mb.i16 { 9 } else { 8 };
+            top[x][..num].fill(0);
+            left[..num].fill(0);
+        } else {
+            let part = y & (enc.num_parts - 1);
+            let contexts = [&mut top[x], &mut left];
+            enc.parts[part].run(|bw| reader.code(mb.i16, contexts, &enc.proba.coeffs, bw));
+        }
     });
 }
 
 fn record_tokens(it: &mut Iterator, enc: &mut Encoder, rd: &ModeScore) {
-    for_each_residual(it, enc, rd, |enc, ctx, res| {
-        let stats = &mut enc.proba.stats[res.coeff_type];
-        enc.tokens.record_coeffs(ctx, res, stats)
+    it.nz_to_bytes(enc);
+    let is_i16 = enc.mb_info[it.mb].i16;
+    let (tokens, stats) = (&mut enc.tokens, &mut enc.proba.stats);
+    for_each_residual(it, enc.dsp, is_i16, rd, |ctx, res| {
+        tokens.record_coeffs(ctx, res, &mut stats[res.coeff_type])
     });
+    it.bytes_to_nz(enc);
 }
 
 fn get_psnr(mse: u64, size: u64) -> f64 {
@@ -396,12 +517,16 @@ fn set_loop_params(enc: &mut Encoder, q: f32) {
     enc.proba.nb_skip = 0;
 }
 
+/// Returns the size of the headers of the macroblocks. With a `recording`, that
+/// has the levels of all macroblocks before the returned iterator afterwards, or
+/// of the whole picture if there is none, and the filter statistics cover them.
 fn one_stat_pass(
     enc: &mut Encoder,
     rd_opt: RdLevel,
     mut nb_mbs: usize,
     stats: &mut PassStats,
-) -> u64 {
+    mut recording: Option<&mut Recording>,
+) -> (u64, Option<Iterator>) {
     let mut size = 0u64;
     let mut size_p0 = 0u64;
     let mut distortion = 0u64;
@@ -410,25 +535,43 @@ fn one_stat_pass(
     let mut it = Iterator::new(enc);
     let mut info = ModeScore::default();
     set_loop_params(enc, stats.q);
-    loop {
-        it.import(enc, false);
+    // The size of the headers without rate-distortion optimisation is that of the
+    // segment map. If it is not too large, a single pass is the last one, and does
+    // not need the samples of the rows before the current one any more.
+    let is_only_pass = enc.config.pass == 1 && enc.segment_hdr.size as u64 <= PARTITION0_SIZE_LIMIT;
+    let reuses_picture = is_only_pass && recording.is_some();
+    if let Some(recording) = &mut recording {
+        **recording = Recording::default();
+        init_filter(enc);
+    }
+    let next = loop {
+        it.import(&enc.pic, false);
         if decimate(&mut it, enc, &mut info, rd_opt) {
             // Just record the number of skips and act like skip_proba is not used.
             enc.proba.nb_skip += 1;
         }
-        record_residuals(&mut it, enc, &info);
+        record_residuals(
+            &mut it,
+            enc,
+            &info,
+            recording.as_deref_mut(),
+            reuses_picture,
+        );
         size = size.wrapping_add((info.rd.r + info.rd.h) as u64);
         size_p0 = size_p0.wrapping_add(info.rd.h as u64);
         distortion = distortion.wrapping_add(info.rd.d as u64);
+        if recording.is_some() {
+            store_filter_stats(&mut it, enc);
+        }
         it.save_boundary(enc);
         if !it.next(enc) {
-            break;
+            break None;
         }
         nb_mbs -= 1;
         if nb_mbs == 0 {
-            break;
+            break Some(it);
         }
-    }
+    };
 
     size_p0 = size_p0.wrapping_add(enc.segment_hdr.size as u64);
     if stats.do_size_search {
@@ -439,10 +582,11 @@ fn one_stat_pass(
     } else {
         stats.value = get_psnr(distortion, pixel_count);
     }
-    size_p0
+    (size_p0, next)
 }
 
-fn stat_loop(enc: &mut Encoder) {
+/// Returns what the last call of [`one_stat_pass`] does.
+fn stat_loop(enc: &mut Encoder, mut recording: Option<&mut Recording>) -> Option<Iterator> {
     let method = enc.method;
     let do_search = enc.do_search;
     let fast_probe = (method == 0 || method == 3) && !do_search;
@@ -468,13 +612,15 @@ fn stat_loop(enc: &mut Encoder) {
         };
     }
 
+    let mut next = None;
     while num_pass_left > 0 {
         num_pass_left -= 1;
         let is_last_pass =
             stats.has_converged() || num_pass_left == 0 || enc.max_i4_header_bits == 0;
-        let size_p0 = one_stat_pass(enc, rd_opt, nb_mbs, &mut stats);
+        let size_p0;
+        (size_p0, next) = one_stat_pass(enc, rd_opt, nb_mbs, &mut stats, recording.as_deref_mut());
         if size_p0 == 0 {
-            return;
+            return next;
         }
         if enc.max_i4_header_bits > 0 && size_p0 > PARTITION0_SIZE_LIMIT {
             num_pass_left += 1;
@@ -498,6 +644,7 @@ fn stat_loop(enc: &mut Encoder) {
         finalize_token_probas(&mut enc.proba);
     }
     calculate_level_costs(&mut enc.proba); // finalize costs
+    next
 }
 
 //------------------------------------------------------------------------------
@@ -513,6 +660,21 @@ fn pre_loop_initialize(enc: &mut Encoder) {
     enc.parts = (0..enc.num_parts)
         .map(|_| BitWriter::new(bytes_per_parts))
         .collect();
+}
+
+/// Frees the samples of the picture, if they are the encoder's.
+fn release_luma(enc: &mut Encoder) {
+    if let Cow::Owned(pic) = &mut enc.pic {
+        pic.y = Vec::new();
+    }
+}
+
+/// Has the file written where the chroma samples were, if they are the encoder's.
+fn reuse_chroma(enc: &mut Encoder) {
+    if let Cow::Owned(pic) = &mut enc.pic {
+        enc.parts[0].write_into(mem::take(&mut pic.u));
+        pic.v = Vec::new();
+    }
 }
 
 fn post_loop_finalize(enc: &mut Encoder) {
@@ -538,15 +700,39 @@ fn reset_after_skip(it: &mut Iterator, enc: &mut Encoder) {
 pub(super) fn encode_loop(enc: &mut Encoder) {
     pre_loop_initialize(enc);
 
-    stat_loop(enc); // stats-collection loop
+    // Without rate-distortion optimisation, the choices do not depend on the
+    // probabilities: those of the statistics pass are the final ones. A search
+    // for a size or a PSNR has that optimisation in its passes.
+    let keeps_levels =
+        enc.rd_opt_level == RdLevel::None && !enc.do_search && !enc.config.low_memory;
+    let next = if keeps_levels {
+        let mut recording = Recording::default();
+        let next = stat_loop(enc, Some(&mut recording));
+        if next.is_none() {
+            reuse_chroma(enc);
+        }
+        code_recorded(enc, recording);
+        next
+    } else {
+        stat_loop(enc, None); // stats-collection loop
+        init_filter(enc);
+        Some(Iterator::new(enc))
+    };
+    if let Some(it) = next {
+        encode_from(enc, it);
+    }
+    release_luma(enc);
 
+    post_loop_finalize(enc);
+}
+
+/// Decides and codes the macroblocks from `it` on.
+fn encode_from(enc: &mut Encoder, mut it: Iterator) {
     let rd_opt = enc.rd_opt_level;
     let dont_use_skip = !enc.proba.use_skip_proba;
     let mut info = ModeScore::default();
-    let mut it = Iterator::new(enc);
-    init_filter(enc);
     loop {
-        it.import(enc, false);
+        it.import(&enc.pic, false);
         // Warning! order is important: first call decimate() and
         // *then* decide how to code the skip decision if there's one.
         if !decimate(&mut it, enc, &mut info, rd_opt) || dont_use_skip {
@@ -561,8 +747,6 @@ pub(super) fn encode_loop(enc: &mut Encoder) {
             break;
         }
     }
-
-    post_loop_finalize(enc);
 }
 
 //------------------------------------------------------------------------------
@@ -598,7 +782,7 @@ pub(super) fn encode_token_loop(enc: &mut Encoder) {
         }
         enc.tokens.clear();
         loop {
-            it.import(enc, false);
+            it.import(&enc.pic, false);
             if cnt == 0 {
                 finalize_token_probas(&mut enc.proba);
                 calculate_level_costs(&mut enc.proba); // refresh cost tables for rd-opt
@@ -646,6 +830,9 @@ pub(super) fn encode_token_loop(enc: &mut Encoder) {
     if !stats.do_size_search {
         finalize_token_probas(&mut enc.proba);
     }
+    // The samples are not needed any more.
+    release_luma(enc);
+    reuse_chroma(enc);
     enc.tokens.emit(&mut enc.parts[0], &enc.proba.coeffs);
     post_loop_finalize(enc);
 }
