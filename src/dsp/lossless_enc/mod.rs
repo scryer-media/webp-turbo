@@ -20,6 +20,8 @@ use super::cpu::{self, CpuFeatures};
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 mod avx2;
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+mod avx2_more;
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 mod neon;
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
@@ -27,6 +29,8 @@ mod neon_more;
 mod portable;
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 mod sse2;
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+mod sse2_more;
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 mod sse41;
 mod tables;
@@ -147,7 +151,10 @@ impl LosslessEncDsp {
         {
             if features.sse2 {
                 // SAFETY: the CPU has SSE2.
-                unsafe { sse2::init(&mut dsp) }
+                unsafe {
+                    sse2::init(&mut dsp);
+                    sse2_more::init(&mut dsp);
+                }
             }
             if features.sse41 {
                 // SAFETY: the CPU has SSE4.1.
@@ -155,7 +162,10 @@ impl LosslessEncDsp {
             }
             if features.avx2 {
                 // SAFETY: the CPU has AVX2.
-                unsafe { avx2::init(&mut dsp) }
+                unsafe {
+                    avx2::init(&mut dsp);
+                    avx2_more::init(&mut dsp);
+                }
             }
         }
         #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
@@ -192,20 +202,49 @@ pub(crate) fn vector_mismatch(array1: &[u32], array2: &[u32]) -> usize {
         }
     }
     let start = if array1.len() < 4 { 0 } else { 4 };
-    // Where every CPU has the best kernel, there is nothing to look up.
-    #[cfg(all(
+    start + rest_mismatch(&array1[start..], &array2[start..])
+}
+
+/// Where every CPU has a good kernel, there is nothing to look up.
+#[cfg(all(
+    target_arch = "aarch64",
+    target_endian = "little",
+    target_feature = "neon"
+))]
+use neon_more::vector_mismatch as rest_mismatch;
+
+#[cfg(all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    target_feature = "avx2"
+))]
+use avx2::vector_mismatch as rest_mismatch;
+
+/// The same with some more pixels compared before the kernel is looked up.
+#[cfg(all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    target_feature = "sse2",
+    not(target_feature = "avx2")
+))]
+#[inline]
+fn rest_mismatch(array1: &[u32], array2: &[u32]) -> usize {
+    const START: usize = sse2_more::SHORT;
+    sse2_more::short_mismatch(array1, array2)
+        .unwrap_or_else(|| START + (dsp().vector_mismatch)(&array1[START..], &array2[START..]))
+}
+
+#[cfg(not(any(
+    all(
         target_arch = "aarch64",
         target_endian = "little",
         target_feature = "neon"
-    ))]
-    let kernel = neon_more::vector_mismatch;
-    #[cfg(not(all(
-        target_arch = "aarch64",
-        target_endian = "little",
-        target_feature = "neon"
-    )))]
-    let kernel = dsp().vector_mismatch;
-    start + kernel(&array1[start..], &array2[start..])
+    ),
+    all(
+        any(target_arch = "x86", target_arch = "x86_64"),
+        target_feature = "sse2"
+    )
+)))]
+fn rest_mismatch(array1: &[u32], array2: &[u32]) -> usize {
+    (dsp().vector_mismatch)(array1, array2)
 }
 
 /// The number of tiles of `1 << sampling_bits` that cover `size`.

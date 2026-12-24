@@ -67,7 +67,11 @@ fn tables() -> Vec<LosslessEncDsp> {
         sse41: all.sse41,
         ..sse2
     };
-    let mut sets = vec![CpuFeatures::default(), sse2, sse41, all];
+    let avx2 = CpuFeatures {
+        avx2: all.avx2,
+        ..sse41
+    };
+    let mut sets = vec![CpuFeatures::default(), sse2, sse41, avx2, all];
     sets.dedup();
     sets.into_iter().map(LosslessEncDsp::select).collect()
 }
@@ -279,6 +283,240 @@ fn vector_helpers_match_libwebp() {
             let mut out = vec![0; expected.len()];
             (dsp.bundle_color_map)(&row, xbits, &mut out);
             assert_eq!(out, expected);
+        }
+    }
+}
+
+/// Counts at the limits of what fits in fewer bits, with or without a sign, in
+/// runs of all lengths.
+fn extreme_histogram(rng: &mut Rng, len: usize) -> Vec<u32> {
+    const COUNTS: [u32; 12] = [
+        0,
+        0,
+        1,
+        0x7F,
+        0x80,
+        0x7FFF,
+        0x8000,
+        0xFFFF,
+        0x1_0000,
+        i32::MAX as u32,
+        1 << 31,
+        u32::MAX,
+    ];
+    let longest = [1, 5, 40][rng.below(3) as usize];
+    let mut histogram = Vec::with_capacity(len);
+    while histogram.len() < len {
+        let run = 1 + rng.below(longest) as usize;
+        let value = COUNTS[rng.below(12) as usize];
+        histogram.extend(std::iter::repeat_n(value, run.min(len - histogram.len())));
+    }
+    histogram
+}
+
+/// The kernels of each instruction set against the plain code, for all lengths
+/// of the last vector and counts that libwebp's own do not all handle.
+#[test]
+fn entropies_match_plain_code() {
+    let mut rng = Rng(0x0123_4567_89AB);
+    let tables = tables();
+    let plain = &portable::DSP;
+    let runs = |dsp: &LosslessEncDsp, x: &[u32], y: &[u32]| {
+        let mut results = [(BitEntropy::default(), Streaks::default()); 2];
+        let [single, combined] = &mut results;
+        // Something to be replaced.
+        single.0.sum = 7;
+        combined.1.counts[1] = 7;
+        (dsp.get_entropy_unrefined)(x, &mut single.0, &mut single.1);
+        (dsp.get_combined_entropy_unrefined)(x, y, &mut combined.0, &mut combined.1);
+        results
+    };
+    for len in (0..=200).chain([256, 280, 281, 282, 296, 1304, 2328]) {
+        for round in 0..6 {
+            let histogram = if round < 3 {
+                extreme_histogram
+            } else {
+                Rng::histogram
+            };
+            let mut x = histogram(&mut rng, len);
+            let mut y = histogram(&mut rng, len);
+            match round {
+                // One run in the sum only.
+                0 => {
+                    let sum = rng.next();
+                    y = x.iter().map(|&x| sum.wrapping_sub(x)).collect();
+                }
+                // One count.
+                3 if len > 0 => {
+                    x.fill(0);
+                    x[rng.below(len as u32) as usize] = 1 + rng.below(9);
+                }
+                _ => {}
+            }
+            let expected = runs(plain, &x, &y);
+            let expected_shannon = (plain.shannon_entropy)(&x);
+            for dsp in &tables {
+                assert_eq!(runs(dsp, &x, &y), expected, "{len} counts");
+                assert_eq!((dsp.shannon_entropy)(&x), expected_shannon);
+            }
+        }
+    }
+    for round in 0..200 {
+        let x: [u32; 256] = extreme_histogram(&mut rng, 256).try_into().unwrap();
+        let y: [u32; 256] = if round % 2 == 0 {
+            extreme_histogram(&mut rng, 256).try_into().unwrap()
+        } else {
+            rng.histogram(256).try_into().unwrap()
+        };
+        let slog2_y = y.map(fast_slog2);
+        for dsp in &tables {
+            assert_eq!(
+                (dsp.added_slog2)(&x, &y, &slog2_y),
+                (plain.added_slog2)(&x, &y, &slog2_y)
+            );
+            for len in [24, 40] {
+                assert_eq!((dsp.extra_cost)(&x[..len]), (plain.extra_cost)(&x[..len]));
+            }
+        }
+    }
+}
+
+#[test]
+fn pixel_kernels_match_plain_code() {
+    let mut rng = Rng(0x7E57_AB1E);
+    let tables = tables();
+    let plain = &portable::DSP;
+    // All lengths of the last vector after none, one and more whole ones.
+    for len in 0..=140 {
+        for round in 0..4 {
+            let pixels = rng.pixels(len);
+            let mut multiplier = || [0x80, 0x7F, 0xFF, rng.next() as u8][rng.below(4) as usize];
+            let m = Multipliers {
+                green_to_red: multiplier(),
+                green_to_blue: multiplier(),
+                red_to_blue: multiplier(),
+            };
+            let transformed = |dsp: &LosslessEncDsp| {
+                let mut out = [pixels.clone(), pixels.clone()];
+                (dsp.subtract_green)(&mut out[0]);
+                (dsp.transform_color)(&m, &mut out[1]);
+                out
+            };
+            let expected = transformed(plain);
+            for dsp in &tables {
+                assert_eq!(transformed(dsp), expected, "{len} pixels, {m:?}");
+            }
+
+            let input = rng.pixels(len + 1);
+            let mut upper = rng.pixels(len + 2);
+            if round == 0 {
+                // Close to the row below, for ties and differences of one.
+                for (upper, input) in upper.iter_mut().zip(&input) {
+                    *upper = input ^ (*upper & 0x0101_0101);
+                }
+            }
+            for mode in 0..16 {
+                let upper = if (2..14).contains(&mode) {
+                    &upper[..]
+                } else {
+                    &[]
+                };
+                let mut expected = vec![0; len];
+                (plain.predictors_sub[mode])(&input, upper, &mut expected);
+                for dsp in &tables {
+                    let mut out = vec![0; len];
+                    (dsp.predictors_sub[mode])(&input, upper, &mut out);
+                    assert_eq!(out, expected, "mode {mode}, {len} pixels");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn colour_histograms_match_plain_code() {
+    let mut rng = Rng(0xC0_10E5);
+    let tables = tables();
+    let plain = &portable::DSP;
+    // Tiles on both sides of 256 and of 1024 pixels, where the way to count
+    // changes.
+    let sizes = (1..=70).flat_map(|width| [(width, 2), (width, 11), (width, 33)]);
+    let sizes = sizes.chain([(16, 16), (15, 17), (32, 32), (31, 33), (256, 1), (512, 4)]);
+    for (round, (width, height)) in sizes.enumerate() {
+        let stride = width + round % 4;
+        // The last row ends with the tile, as it does at an image's edge.
+        let mut pixels = rng.pixels((height - 1) * stride + width);
+        if round % 5 == 0 {
+            let pixel = pixels[0];
+            pixels.fill(pixel);
+        }
+        for _ in 0..3 {
+            let mut multiplier =
+                || [-128, 127, 0, rng.below(256) as i32 - 128][rng.below(4) as usize];
+            let (first, second) = (multiplier(), multiplier());
+            let histograms = |dsp: &LosslessEncDsp| {
+                // Added to what is there.
+                let (mut blue, mut red) = ([3; 256], [5; 256]);
+                (dsp.collect_color_blue)(&pixels, stride, width, height, first, second, &mut blue);
+                (dsp.collect_color_red)(&pixels, stride, width, height, first, &mut red);
+                (blue, red)
+            };
+            let expected = histograms(plain);
+            for dsp in &tables {
+                assert!(
+                    histograms(dsp) == expected,
+                    "{width} by {height} pixels, multipliers {first} and {second}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn vector_helpers_match_plain_code() {
+    let mut rng = Rng(0xFACE_FEED);
+    let tables = tables();
+    for len in 0..=200 {
+        let a = rng.pixels(len);
+        let b = rng.pixels(len);
+        let sum: Vec<u32> = a.iter().zip(&b).map(|(&a, &b)| a.wrapping_add(b)).collect();
+        for dsp in &tables {
+            let mut out = vec![0; len];
+            (dsp.add_vector)(&a, &b, &mut out);
+            assert_eq!(out, sum);
+            let mut out = b.clone();
+            (dsp.add_vector_eq)(&a, &mut out);
+            assert_eq!(out, sum);
+            // Each place for the first difference, with others after it.
+            for expected in 0..=len {
+                let mut c = a.clone();
+                if expected < len {
+                    c[expected] ^= 1 << rng.below(32);
+                    let other = rng.below(len as u32) as usize;
+                    if other > expected {
+                        c[other] ^= 1;
+                    }
+                }
+                assert_eq!((dsp.vector_mismatch)(&a, &c), expected);
+                assert_eq!(vector_mismatch(&a, &c), expected);
+            }
+        }
+        for xbits in 0..4 {
+            let highest = ((1u32 << (8 >> xbits)) - 1) as u8;
+            for mask in [highest, 0] {
+                // Any indices, then the highest one everywhere.
+                let row: Vec<u8> = (0..len)
+                    .map(|_| (rng.next() as u8 | !mask) & highest)
+                    .collect();
+                let size = len.div_ceil(1 << xbits);
+                let mut expected = vec![0; size];
+                portable::bundle_color_map(&row, xbits, &mut expected);
+                for dsp in &tables {
+                    let mut out = vec![0; size];
+                    (dsp.bundle_color_map)(&row, xbits, &mut out);
+                    assert_eq!(out, expected, "{len} indices, xbits {xbits}");
+                }
+            }
         }
     }
 }

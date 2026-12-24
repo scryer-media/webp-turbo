@@ -1,0 +1,224 @@
+//! More kernels for x86 SSE2, which libwebp has none for.
+
+// Where the target always has these instructions, the compiler asks for no
+// `unsafe` to call the functions that use them.
+#![allow(unused_unsafe)]
+
+#[cfg(target_arch = "x86")]
+use std::arch::x86::*;
+#[cfg(target_arch = "x86_64")]
+use std::arch::x86_64::*;
+
+#[cfg(all(target_feature = "sse2", not(target_feature = "avx2")))]
+use super::sse2;
+use super::{BitEntropy, LosslessEncDsp, Streaks, fast_slog2, portable::add_streak};
+
+/// Installs the kernels of this file.
+///
+/// # Safety
+///
+/// The CPU has SSE2.
+pub(super) unsafe fn init(dsp: &mut LosslessEncDsp) {
+    dsp.get_entropy_unrefined = get_entropy_unrefined;
+    dsp.get_combined_entropy_unrefined = get_combined_entropy_unrefined;
+}
+
+fn get_entropy_unrefined(x: &[u32], bit_entropy: &mut BitEntropy, stats: &mut Streaks) {
+    // SAFETY: only `init` hands this function out, and its caller promises
+    // SSE2.
+    unsafe { entropy_of_runs::<false>(x, x, bit_entropy, stats) }
+}
+
+fn get_combined_entropy_unrefined(
+    x: &[u32],
+    y: &[u32],
+    bit_entropy: &mut BitEntropy,
+    stats: &mut Streaks,
+) {
+    // SAFETY: only `init` hands this function out, and its caller promises
+    // SSE2.
+    unsafe { entropy_of_runs::<true>(x, y, bit_entropy, stats) }
+}
+
+/// The number of pixels that [`short_mismatch`] compares.
+#[cfg(all(target_feature = "sse2", not(target_feature = "avx2")))]
+pub(super) const SHORT: usize = 12;
+
+/// The length of the common prefix of two slices of the same length. `None` if
+/// their first [`SHORT`] pixels are the same and there are more.
+#[cfg(all(target_feature = "sse2", not(target_feature = "avx2")))]
+#[inline]
+pub(super) fn short_mismatch(array1: &[u32], array2: &[u32]) -> Option<usize> {
+    let size = array1.len().min(array2.len());
+    let start = size.min(SHORT);
+    // SAFETY: this function is there only in a build for CPUs that all have
+    // SSE2.
+    let len = unsafe { sse2::vector_mismatch_sse2(&array1[..start], &array2[..start]) };
+    (len < start || start == size).then_some(len)
+}
+
+/// The runs of a histogram found so far: of the sum of X and Y if `COMBINED`
+/// is set, of X if not. Both have the same length.
+///
+/// The kernels find where a value differs from the one before, which is the
+/// part that vectorizes, and give the positions to this. Its methods are always
+/// inlined, so that they use the instructions of the kernel.
+pub(super) struct Runs<'a, const COMBINED: bool> {
+    x: &'a [u32],
+    y: &'a [u32],
+    /// The value of the current run and where it starts.
+    prev: u32,
+    i_prev: usize,
+    entropy: BitEntropy,
+    streaks: Streaks,
+}
+
+impl<'a, const COMBINED: bool> Runs<'a, COMBINED> {
+    /// The run that starts with the first value, which there must be.
+    #[inline(always)]
+    pub(super) fn new(x: &'a [u32], y: &'a [u32]) -> Self {
+        let mut runs = Runs {
+            x,
+            y,
+            prev: 0,
+            i_prev: 0,
+            entropy: BitEntropy::default(),
+            streaks: Streaks::default(),
+        };
+        runs.prev = runs.value(0);
+        runs
+    }
+
+    #[inline(always)]
+    fn value(&self, i: usize) -> u32 {
+        if COMBINED {
+            self.x[i].wrapping_add(self.y[i])
+        } else {
+            self.x[i]
+        }
+    }
+
+    /// Ends the current run before the value `i`, which differs from it.
+    #[inline(always)]
+    fn change(&mut self, i: usize) {
+        let streak = i - self.i_prev;
+        add_streak(
+            self.prev,
+            self.i_prev,
+            streak,
+            &mut self.entropy,
+            &mut self.streaks,
+        );
+        self.prev = self.value(i);
+        self.i_prev = i;
+    }
+
+    /// Takes a bit for each value from `start` on, the first one the lowest,
+    /// set where the value differs from the one before.
+    #[inline(always)]
+    pub(super) fn changes(&mut self, start: usize, mut changes: u64) {
+        while changes != 0 {
+            self.change(start + changes.trailing_zeros() as usize);
+            changes &= changes - 1;
+        }
+    }
+
+    /// Goes through the values from `start` to the end one by one.
+    #[inline(always)]
+    pub(super) fn rest(&mut self, start: usize) {
+        for i in start..self.x.len() {
+            if self.value(i) != self.prev {
+                self.change(i);
+            }
+        }
+    }
+
+    /// Ends the last run.
+    #[inline(always)]
+    pub(super) fn finish(mut self, bit_entropy: &mut BitEntropy, stats: &mut Streaks) {
+        let streak = self.x.len() - self.i_prev;
+        add_streak(
+            self.prev,
+            self.i_prev,
+            streak,
+            &mut self.entropy,
+            &mut self.streaks,
+        );
+        self.entropy.entropy = fast_slog2(self.entropy.sum).wrapping_sub(self.entropy.entropy);
+        *bit_entropy = self.entropy;
+        *stats = self.streaks;
+    }
+}
+
+/// Four values of X from a position on, or of X + Y.
+#[inline]
+#[target_feature(enable = "sse2")]
+fn load_values<const COMBINED: bool>(x: &[u32; 17], y: &[u32; 17], at: usize) -> __m128i {
+    assert!(at + 4 <= 17);
+    // SAFETY: the 16 bytes from `at` on are in the arrays, as just checked,
+    // and the loads need no alignment.
+    unsafe {
+        let x = _mm_loadu_si128(x.as_ptr().add(at).cast());
+        if COMBINED {
+            _mm_add_epi32(x, _mm_loadu_si128(y.as_ptr().add(at).cast()))
+        } else {
+            x
+        }
+    }
+}
+
+/// All bits set for each of the four values after `at` that is the same as the
+/// one before it.
+#[inline]
+#[target_feature(enable = "sse2")]
+fn same<const COMBINED: bool>(x: &[u32; 17], y: &[u32; 17], at: usize) -> __m128i {
+    _mm_cmpeq_epi32(
+        load_values::<COMBINED>(x, y, at),
+        load_values::<COMBINED>(x, y, at + 1),
+    )
+}
+
+/// A bit for each value but the first, set where it differs from the one
+/// before.
+#[inline]
+#[target_feature(enable = "sse2")]
+fn changes<const COMBINED: bool>(x: &[u32; 17], y: &[u32; 17]) -> u64 {
+    // The masks are 0 or -1, which packing with signed saturation keeps.
+    let low = _mm_packs_epi32(same::<COMBINED>(x, y, 0), same::<COMBINED>(x, y, 4));
+    let high = _mm_packs_epi32(same::<COMBINED>(x, y, 8), same::<COMBINED>(x, y, 12));
+    let same = _mm_movemask_epi8(_mm_packs_epi16(low, high)) as u32;
+    u64::from(same ^ 0xFFFF)
+}
+
+#[target_feature(enable = "sse2")]
+fn entropy_of_runs<const COMBINED: bool>(
+    x: &[u32],
+    y: &[u32],
+    bit_entropy: &mut BitEntropy,
+    stats: &mut Streaks,
+) {
+    let len = x.len().min(y.len());
+    let (x, y) = (&x[..len], &y[..len]);
+    if len == 0 {
+        *bit_entropy = BitEntropy::default();
+        *stats = Streaks::default();
+        return;
+    }
+    let mut runs = Runs::<COMBINED>::new(x, y);
+    // The values up to and with `done` are in `runs`.
+    let mut done = 0;
+    while let (Some(x), Some(y)) = (x[done..].first_chunk(), y[done..].first_chunk()) {
+        runs.changes(done + 1, changes::<COMBINED>(x, y));
+        done += 16;
+    }
+    if let (Some(x), Some(y)) = (x.last_chunk(), y.last_chunk()) {
+        // The last 16 values, less those that were in the blocks above. There
+        // are at most 15 left, so at least one is.
+        let start = len - 17;
+        let seen = done - start;
+        runs.changes(done + 1, changes::<COMBINED>(x, y) >> seen);
+    } else {
+        runs.rest(done + 1);
+    }
+    runs.finish(bit_entropy, stats);
+}

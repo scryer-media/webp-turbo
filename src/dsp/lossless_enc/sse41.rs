@@ -6,7 +6,8 @@
 // the root of this crate.
 //
 // Changes from the original: translated to Rust; the loops over tiles count
-// each vector before loading the next.
+// each vector before loading the next, and the pixels of large tiles in several
+// histograms.
 
 //! The kernels for x86 SSE4.1 that improve on those for SSE2.
 
@@ -160,6 +161,79 @@ pub(super) fn subtract_green_sse41(argb_data: &mut [u32]) {
 //------------------------------------------------------------------------------
 // Color Transform
 
+/// The new blue of each pixel if `BLUE` is set, or its new red, in the lowest
+/// byte of the pixel.
+#[inline]
+#[target_feature(enable = "sse4.1")]
+fn new_color<const BLUE: bool>(a: __m128i, mult: __m128i) -> __m128i {
+    if BLUE {
+        let perm = _mm_setr_epi8(-1, 1, -1, 2, -1, 5, -1, 6, -1, 9, -1, 10, -1, 13, -1, 14);
+        let b = _mm_shuffle_epi8(a, perm);
+        let c = _mm_mulhi_epi16(b, mult);
+        let d = _mm_sub_epi16(a, c);
+        _mm_add_epi16(_mm_srli_epi32::<16>(d), d)
+    } else {
+        let mask_g = _mm_set1_epi32(0x0000_FF00);
+        let b = _mm_and_si128(a, mask_g);
+        let c = _mm_madd_epi16(b, mult);
+        _mm_srli_epi32::<16>(_mm_sub_epi16(a, c))
+    }
+}
+
+/// The pixels of a tile.
+#[derive(Clone, Copy)]
+struct Tile<'a> {
+    argb: &'a [u32],
+    stride: usize,
+    width: usize,
+    height: usize,
+}
+
+/// Counts the new blue or red of the pixels of a tile, but for the last ones of
+/// each row that do not fill a vector.
+#[inline]
+#[target_feature(enable = "sse4.1")]
+fn count_tile<const BLUE: bool>(tile: Tile<'_>, mult: __m128i, histo: &mut [u32; 256]) {
+    // Values next to each other go to separate histograms where there are
+    // enough of them: an increment of a count that was just stored has to wait
+    // for it.
+    match tile.width * tile.height {
+        ..256 => count_rows::<BLUE, 1>(tile, mult, std::array::from_mut(histo)),
+        256..1024 => {
+            let mut parts = [[0; 256]; 2];
+            count_rows::<BLUE, 2>(tile, mult, &mut parts);
+            for part in &parts {
+                portable::add_vector_eq(part, histo);
+            }
+        }
+        1024.. => {
+            let mut parts = [[0; 256]; 4];
+            count_rows::<BLUE, 4>(tile, mult, &mut parts);
+            for part in &parts {
+                portable::add_vector_eq(part, histo);
+            }
+        }
+    }
+}
+
+#[inline]
+#[target_feature(enable = "sse4.1")]
+fn count_rows<const BLUE: bool, const PARTS: usize>(
+    tile: Tile<'_>,
+    mult: __m128i,
+    parts: &mut [[u32; 256]; PARTS],
+) {
+    for row in tile.argb.chunks(tile.stride).take(tile.height) {
+        for src in row[..tile.width].as_chunks::<4>().0 {
+            let new = new_color::<BLUE>(load(src), mult);
+            parts[0][_mm_extract_epi8::<0>(new) as usize & 0xFF] += 1;
+            parts[1 % PARTS][_mm_extract_epi8::<4>(new) as usize & 0xFF] += 1;
+            parts[2 % PARTS][_mm_extract_epi8::<8>(new) as usize & 0xFF] += 1;
+            parts[3 % PARTS][_mm_extract_epi8::<12>(new) as usize & 0xFF] += 1;
+        }
+    }
+}
+
 #[target_feature(enable = "sse4.1")]
 pub(super) fn collect_color_blue_sse41(
     argb: &[u32],
@@ -171,20 +245,13 @@ pub(super) fn collect_color_blue_sse41(
     histo: &mut [u32; 256],
 ) {
     let mult = mk_cst_16(cst_5b(red_to_blue) + 256, cst_5b(green_to_blue));
-    let perm = _mm_setr_epi8(-1, 1, -1, 2, -1, 5, -1, 6, -1, 9, -1, 10, -1, 13, -1, 14);
-    for row in argb.chunks(stride).take(tile_height) {
-        for src in row[..tile_width].as_chunks::<4>().0 {
-            let a = load(src);
-            let b = _mm_shuffle_epi8(a, perm);
-            let c = _mm_mulhi_epi16(b, mult);
-            let d = _mm_sub_epi16(a, c);
-            let e = _mm_add_epi16(_mm_srli_epi32::<16>(d), d);
-            histo[_mm_extract_epi8::<0>(e) as usize & 0xFF] += 1;
-            histo[_mm_extract_epi8::<4>(e) as usize & 0xFF] += 1;
-            histo[_mm_extract_epi8::<8>(e) as usize & 0xFF] += 1;
-            histo[_mm_extract_epi8::<12>(e) as usize & 0xFF] += 1;
-        }
-    }
+    let tile = Tile {
+        argb,
+        stride,
+        width: tile_width,
+        height: tile_height,
+    };
+    count_tile::<true>(tile, mult, histo);
     let left_over = tile_width % 4;
     if left_over > 0 {
         portable::collect_color_blue(
@@ -209,19 +276,13 @@ pub(super) fn collect_color_red_sse41(
     histo: &mut [u32; 256],
 ) {
     let mult = mk_cst_16(0, cst_5b(green_to_red));
-    let mask_g = _mm_set1_epi32(0x0000_FF00);
-    for row in argb.chunks(stride).take(tile_height) {
-        for src in row[..tile_width].as_chunks::<4>().0 {
-            let a = load(src);
-            let b = _mm_and_si128(a, mask_g);
-            let c = _mm_madd_epi16(b, mult);
-            let d = _mm_sub_epi16(a, c);
-            histo[_mm_extract_epi8::<2>(d) as usize & 0xFF] += 1;
-            histo[_mm_extract_epi8::<6>(d) as usize & 0xFF] += 1;
-            histo[_mm_extract_epi8::<10>(d) as usize & 0xFF] += 1;
-            histo[_mm_extract_epi8::<14>(d) as usize & 0xFF] += 1;
-        }
-    }
+    let tile = Tile {
+        argb,
+        stride,
+        width: tile_width,
+        height: tile_height,
+    };
+    count_tile::<false>(tile, mult, histo);
     let left_over = tile_width % 4;
     if left_over > 0 {
         portable::collect_color_red(
