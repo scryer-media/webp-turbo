@@ -172,6 +172,25 @@ jobs:
           tool: cargo-nextest@0.9.143
       - run: cargo nextest run --locked --workspace --no-fail-fast
 
+  # Whether the vector kernels got the instructions they are compiled for. It
+  # reads what the compiler writes and links nothing, so one runner does all.
+  kernels:
+    name: kernels
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: x86_64-unknown-linux-gnu,aarch64-unknown-linux-gnu,x86_64-apple-darwin,aarch64-apple-darwin
+      - run: |
+          cargo xtask kernels \
+            --target x86_64-unknown-linux-gnu --target aarch64-unknown-linux-gnu \
+            --target x86_64-apple-darwin --target aarch64-apple-darwin
+
   # The pixel kernels, the only unsafe code in the crate, with every memory
   # access checked. The C library the tests compare against is not
   # instrumented.
@@ -330,7 +349,7 @@ jobs:
   ci-complete:
     name: ci-complete
     if: always()
-    needs: [hygiene, fmt, clippy, docs, test, cpu-cap, unsafe-address, unsafe-miri, unsafe-complete, wasm, msrv, fuzz, package]
+    needs: [hygiene, fmt, clippy, docs, test, cpu-cap, kernels, unsafe-address, unsafe-miri, unsafe-complete, wasm, msrv, fuzz, package]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

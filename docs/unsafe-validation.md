@@ -60,6 +60,7 @@ not reach them, `portable` included.
 | --- | --- | --- | --- |
 | `test` | The whole workspace, no cap | Linux, macOS and Windows, each on x86-64 and AArch64 | The kernels a user of that machine gets agree with libwebp and with the portable versions |
 | `cpu-cap` | The whole workspace under one cap | `portable` on the six platforms above; `sse2`, `sse41` and `avx2` on the three x86-64 ones and `avx512` on Linux; `neon` on the three AArch64 ones and `dotprod` on Linux | The older kernels, which a modern CPU would never choose, give the same results |
+| `kernels` | The release library for Linux and macOS, on x86-64 and AArch64, as `cargo xtask kernels` builds it | Linux x86-64 | The kernels above what the target always has are made of instructions of their set |
 | `unsafe-address` | Library tests under `dsp`, AddressSanitizer, instrumented std | Linux x86-64 and AArch64 | Vector loads and stores stay inside their allocations |
 | `unsafe-miri` | Library tests under `dsp` with `portable` in the function's name, `WEBP_TURBO_CPU=portable`, strict provenance | Linux x86-64 | The portable versions have no undefined behaviour |
 | `fuzz` | Decoding, encoding and container targets | Linux x86-64 | Hostile input neither panics nor reads out of bounds, under cargo-fuzz's AddressSanitizer |
@@ -88,6 +89,32 @@ AddressSanitizer reports an access outside an allocation. It does not report
 one that stays inside the allocation but outside the slice, nor a read of
 uninitialised memory. The comparison tests cover the first by giving a kernel
 buffers cut to the exact size it needs.
+
+### Kernels without their instructions
+
+A function with `#[target_feature]` may have no instruction of that set, if what
+it does stays in a function it calls: one of an older set that is only
+`#[inline]`, or one without a set, such as the `map` of an array with a closure or
+anything that takes an `FnOnce`. The results are right, so no test sees it.
+`cargo xtask kernels` does. It builds the library with the compiler's LLVM IR and
+assembly, finds in the IR every function compiled for more than the target always
+has, and fails for one that has no instruction of its set in the assembly, or that
+calls or jumps to a function without that set. There is no list of kernels to
+keep. The calls that are meant, such as those for the rest of a row, are in
+`xtask/src/kernels/allowed.rs`, each with a reason.
+
+It needs no disassembler and links nothing, so with `rustup target add` it checks
+any target on any host:
+
+```sh
+cargo xtask kernels --target x86_64-unknown-linux-gnu --target aarch64-apple-darwin
+```
+
+What the compiler inlines may change with any edit. `--inline-threshold 100` makes
+it inline less, which shows the kernels that depend on its choice. A body that
+several sets share is therefore `#[inline(always)]` and has no set of its own.
+Kernels of a set that the target always has, such as NEON on AArch64, are not
+checked.
 
 ## Naming tests
 
