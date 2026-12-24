@@ -1,7 +1,9 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use webp_turbo::{Channel, DecodeError, DecodeLimits, DecodeOptions, PixelFormat, Upsampling, read};
+use webp_turbo::{
+    Channel, DecodeError, DecodeLimits, DecodeOptions, PixelFormat, Upsampling, read,
+};
 
 /// Images with more pixels are not decoded: they only take the fuzzer's time.
 const MAX_PIXELS: u64 = 1 << 20;
@@ -28,7 +30,8 @@ fuzz_target!(|input: &[u8]| {
     // With a memory limit for some, the other upsampling, and room between the rows.
     if let Ok(image) = read(input, limits(input)) {
         let stride = image.width() as usize * 4 + input.len() % 5;
-        let mut options = DecodeOptions::new(PixelFormat::Rgba8).with_upsampling(Upsampling::Nearest);
+        let mut options =
+            DecodeOptions::new(PixelFormat::Rgba8).with_upsampling(Upsampling::Nearest);
         if !image.is_animated() {
             options = options.with_stride(stride);
         }
@@ -45,7 +48,10 @@ fuzz_target!(|input: &[u8]| {
         if let (Ok(pixels), Ok(())) = (pixels, result) {
             let row_len = image.width() as usize * 4;
             let packed = pixels.chunks(if image.is_animated() { row_len } else { stride });
-            assert!(packed.flat_map(|row| &row[..row_len]).eq(&rows), "other rows");
+            assert!(
+                packed.flat_map(|row| &row[..row_len]).eq(&rows),
+                "other rows"
+            );
         }
 
         let mut luma = Vec::new();
