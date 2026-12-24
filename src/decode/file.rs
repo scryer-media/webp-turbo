@@ -240,7 +240,7 @@ fn lossless_uses_alpha(data: &[u8]) -> bool {
 }
 
 /// The size of the picture in a VP8L chunk, and whether it uses alpha.
-pub(super) fn lossless_header(data: &[u8]) -> Result<(u32, u32, bool), DecodeError> {
+pub(crate) fn lossless_header(data: &[u8]) -> Result<(u32, u32, bool), DecodeError> {
     let (&[signature, a, b, c, d], _) = data.split_first_chunk::<5>().ok_or(LosslessError::Data)?;
     if signature != 0x2f {
         return Err(LosslessError::Signature.into());

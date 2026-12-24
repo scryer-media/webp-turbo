@@ -22,5 +22,5 @@ mod tests;
 pub(crate) use anim::{AnimEncodeError, AnimEncoder, AnimEncoderOptions, encode_still};
 pub(crate) use edit::Mux;
 pub(crate) use internal::{
-    AnimParams, Blend, Dispose, Frame, MAX_CANVAS_SIZE, MAX_DURATION, MuxError,
+    AnimParams, Blend, Dispose, Frame, MAX_CANVAS_SIZE, MAX_DURATION, MuxError, Refusal,
 };

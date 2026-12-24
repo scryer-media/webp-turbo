@@ -9,6 +9,7 @@ use libwebp_oracle::sys::WebPMuxError;
 use super::internal::Features;
 use super::{AnimParams, Blend, Dispose, Frame, Mux, MuxError};
 use crate::Rgba;
+use crate::error::{FourCc, Malformed};
 
 /// A small generator with a fixed seed.
 pub(super) struct Rng(pub(super) u64);
@@ -67,9 +68,11 @@ fn to_ours(frame: &oracle::Frame) -> Frame<'_> {
 fn error_code(error: MuxError) -> WebPMuxError {
     match error {
         MuxError::NotFound => WebPMuxError::WEBP_MUX_NOT_FOUND,
-        MuxError::InvalidArgument => WebPMuxError::WEBP_MUX_INVALID_ARGUMENT,
-        MuxError::BadData => WebPMuxError::WEBP_MUX_BAD_DATA,
-        MuxError::NotEnoughData => WebPMuxError::WEBP_MUX_NOT_ENOUGH_DATA,
+        MuxError::InvalidArgument | MuxError::InvalidParts(_) => {
+            WebPMuxError::WEBP_MUX_INVALID_ARGUMENT
+        }
+        MuxError::BadData(_) => WebPMuxError::WEBP_MUX_BAD_DATA,
+        MuxError::NotEnoughData(_) => WebPMuxError::WEBP_MUX_NOT_ENOUGH_DATA,
         MuxError::OutOfMemory => WebPMuxError::WEBP_MUX_MEMORY_ERROR,
     }
 }
@@ -392,7 +395,8 @@ fn a_still_beside_a_frame_is_refused_not_written() {
     file[4..8].copy_from_slice(&size.to_le_bytes());
     let mut mux = Mux::read(&file).unwrap();
     assert_eq!(mux.num_images(), 5);
-    assert_eq!(mux.assemble(), Err(MuxError::InvalidArgument));
+    let misplaced = Malformed::MisplacedChunk(FourCc(*b"VP8L"));
+    assert_eq!(mux.assemble(), Err(MuxError::InvalidParts(misplaced)));
 }
 
 /// An image or chunk that is refused does not take the place of what is there.

@@ -107,6 +107,10 @@ pub enum Malformed {
     MissingImage,
     /// A chunk is where it cannot be.
     MisplacedChunk(FourCc),
+    /// A chunk that can be there once is there again.
+    DuplicateChunk(FourCc),
+    /// A chunk, or the alpha in it, is not announced by a VP8X chunk, as it has to be.
+    UndeclaredChunk(FourCc),
     /// The canvas has more pixels than the format allows.
     CanvasSize,
     /// A frame goes over the edge of the canvas.
@@ -344,6 +348,8 @@ impl fmt::Display for Malformed {
             Self::MissingChunk(kind) => write!(f, "no '{kind}' chunk"),
             Self::MissingImage => f.write_str("no image"),
             Self::MisplacedChunk(kind) => write!(f, "a '{kind}' chunk is out of place"),
+            Self::DuplicateChunk(kind) => write!(f, "more than one '{kind}' chunk"),
+            Self::UndeclaredChunk(kind) => write!(f, "a '{kind}' chunk is not declared"),
             Self::CanvasSize => f.write_str("the canvas has too many pixels"),
             Self::FrameOutsideCanvas => f.write_str("a frame is not inside the canvas"),
             Self::ImageSize => f.write_str("an image is not of the size declared"),

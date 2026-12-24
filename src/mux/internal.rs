@@ -9,7 +9,8 @@
 // Changes from the original: translated to Rust; the linked lists of chunks
 // and images are vectors; a chunk's payload is borrowed or owned as the caller
 // supplied it; an image list that mixes still images and frames, or a file too
-// large for its size field, is an error where the original asserts.
+// large for its size field, is an error where the original asserts; errors say
+// which rule is broken.
 
 //! Chunks, images and the checks a container must pass.
 
@@ -17,6 +18,7 @@ use std::borrow::Cow;
 
 use super::Mux;
 use crate::Rgba;
+use crate::error::{DecodeError, FourCc, Malformed, Unsupported};
 
 /// Bytes in a chunk's tag.
 pub(super) const TAG_SIZE: usize = 4;
@@ -52,15 +54,51 @@ pub(crate) enum MuxError {
     /// `WEBP_MUX_NOT_FOUND`: no such chunk or frame, or the place for the
     /// chunk is taken.
     NotFound,
-    /// `WEBP_MUX_INVALID_ARGUMENT`: a value is out of range, or the parts do
-    /// not make a valid file.
+    /// `WEBP_MUX_INVALID_ARGUMENT`: a value is out of range.
     InvalidArgument,
+    /// `WEBP_MUX_INVALID_ARGUMENT` too: the parts do not make a valid file.
+    InvalidParts(Malformed),
     /// `WEBP_MUX_BAD_DATA`: the bytes are not a valid container.
-    BadData,
-    /// `WEBP_MUX_NOT_ENOUGH_DATA`: the file ends inside a chunk.
-    NotEnoughData,
+    BadData(Refusal),
+    /// `WEBP_MUX_NOT_ENOUGH_DATA`: the file, or what a chunk is in, ends inside
+    /// the chunk.
+    NotEnoughData(Refusal),
     /// `WEBP_MUX_MEMORY_ERROR`: there is no memory for the file.
     OutOfMemory,
+}
+
+/// What is wrong with a file that is not read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Refusal {
+    NotWebP,
+    /// The file ends before the end its header gives, in this chunk.
+    Truncated(Option<FourCc>),
+    Malformed(Malformed),
+    Unsupported(Unsupported),
+}
+
+impl From<Malformed> for Refusal {
+    fn from(error: Malformed) -> Self {
+        Refusal::Malformed(error)
+    }
+}
+
+impl MuxError {
+    /// `WEBP_MUX_BAD_DATA`, for a file that breaks this rule.
+    pub(super) fn bad(rule: Malformed) -> Self {
+        MuxError::BadData(rule.into())
+    }
+
+    /// `WEBP_MUX_BAD_DATA`, for a `VP8 ` or `VP8L` chunk with this error in its
+    /// header.
+    pub(super) fn bad_image(error: DecodeError) -> Self {
+        MuxError::BadData(match error {
+            DecodeError::Malformed(rule) => Refusal::Malformed(rule),
+            DecodeError::Unsupported(what) => Refusal::Unsupported(what),
+            // A header gives no other.
+            _ => Refusal::Malformed(Malformed::MissingImage),
+        })
+    }
 }
 
 /// What a file contains, as its `VP8X` chunk declares: `WebPFeatureFlags`.
@@ -306,57 +344,75 @@ impl Mux<'_> {
 
     /// `MuxValidate`: whether the parts make a valid file.
     pub(super) fn validate(&self) -> Result<(), MuxError> {
-        const BAD: Result<(), MuxError> = Err(MuxError::InvalidArgument);
+        let bad = |rule| Err(MuxError::InvalidParts(rule));
         let Some(first) = self.images.first() else {
-            return BAD;
+            return bad(Malformed::MissingImage);
         };
         let flags = self.features()?.0;
 
         // At most one of each, present exactly when its flag says so.
-        for (chunks, feature) in [
-            (&self.iccp, Features::ICCP),
-            (&self.exif, Features::EXIF),
-            (&self.xmp, Features::XMP),
+        for (chunks, feature, tag) in [
+            (&self.iccp, Features::ICCP, ICCP),
+            (&self.exif, Features::EXIF, EXIF),
+            (&self.xmp, Features::XMP, XMP),
         ] {
-            if chunks.len() > 1 || is_not_compatible(flags, feature, chunks.len()) {
-                return BAD;
+            if chunks.len() > 1 {
+                return bad(Malformed::DuplicateChunk(FourCc(tag)));
+            }
+            if is_not_compatible(flags, feature, chunks.len()) {
+                return bad(if chunks.is_empty() {
+                    Malformed::MissingChunk(FourCc(tag))
+                } else {
+                    Malformed::UndeclaredChunk(FourCc(tag))
+                });
             }
         }
 
         // The animation flag, the ANIM chunk and the ANMF chunks agree.
         let (num_anim, num_frames) = (self.anim.len(), self.num_frames());
         if num_anim > 1 {
-            return BAD;
+            return bad(Malformed::DuplicateChunk(FourCc(ANIM)));
         }
         if flags & Features::ANIMATION != 0 {
-            if num_anim == 0 || num_frames == 0 {
-                return BAD;
+            if num_anim == 0 {
+                return bad(Malformed::MissingChunk(FourCc(ANIM)));
+            }
+            if num_frames == 0 {
+                return bad(Malformed::MissingChunk(FourCc(ANMF)));
             }
         } else {
-            if num_anim == 1 || num_frames > 0 || self.images.len() != 1 {
-                return BAD;
+            if num_anim == 1 {
+                return bad(Malformed::UndeclaredChunk(FourCc(ANIM)));
+            }
+            if num_frames > 0 {
+                return bad(Malformed::UndeclaredChunk(FourCc(ANMF)));
+            }
+            if let Some(second) = self.images.get(1) {
+                return bad(Malformed::MisplacedChunk(FourCc(second.img.tag)));
             }
             if self.canvas_width > 0
                 && (first.width, first.height) != (self.canvas_width, self.canvas_height)
             {
-                return BAD;
+                return bad(Malformed::ImageSize);
             }
         }
 
-        // Without a VP8X chunk there is exactly one image.
-        if self.vp8x.len() > 1 || (self.vp8x.is_empty() && self.images.len() != 1) {
-            return BAD;
+        // Without a VP8X chunk there are no flags, so that there is exactly one
+        // image by now.
+        if self.vp8x.len() > 1 {
+            return bad(Malformed::DuplicateChunk(FourCc(VP8X)));
         }
 
         // The flag can be set with no alpha present, but not the reverse. A
         // file with no VP8X chunk has no ALPH chunk.
-        if self.has_alpha() {
+        if let Some(image) = self.images.iter().find(|image| image.has_alpha) {
             if !self.vp8x.is_empty() {
                 if flags & Features::ALPHA == 0 {
-                    return BAD;
+                    let chunk = image.alpha.as_ref().unwrap_or(&image.img);
+                    return bad(Malformed::UndeclaredChunk(FourCc(chunk.tag)));
                 }
             } else if self.images.iter().any(|image| image.alpha.is_some()) {
-                return BAD;
+                return bad(Malformed::UndeclaredChunk(FourCc(ALPH)));
             }
         }
         Ok(())

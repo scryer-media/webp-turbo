@@ -5,7 +5,7 @@ use std::num::NonZeroU16;
 use super::api::{Mux, MuxError, MuxFrame};
 use super::internal::{Blend, Dispose};
 use crate::decode::LoopCount;
-use crate::error::FourCc;
+use crate::error::{FourCc, LosslessError, Malformed, Unsupported, Vp8Error};
 use crate::pixel::Rgba;
 use crate::{EncodeOptions, encode_rgba8};
 
@@ -222,16 +222,126 @@ fn what_cannot_be_written_is_named() {
     assert!(mux.to_bytes().unwrap() == image);
 }
 
-#[test]
-fn bad_files_are_refused() {
-    let file = lossless(6, 4);
-    let error = |file: &[u8]| Mux::read(file).unwrap_err();
-    assert_eq!(error(b"no WebP file here"), MuxError::NotWebP);
-    assert_eq!(error(b"RIFF\0\0\0\0WAVEfmt "), MuxError::NotWebP);
-    for len in 0..file.len() {
-        assert_eq!(error(&file[..len]), MuxError::Truncated, "{len} bytes");
+/// `file` with chunks after it, and the size of the whole in its header.
+fn with_chunks(file: &[u8], chunks: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
+    let mut file = file.to_vec();
+    for (tag, data) in chunks {
+        assert_eq!(data.len() % 2, 0);
+        file.extend_from_slice(*tag);
+        file.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        file.extend_from_slice(data);
     }
-    let mut bad = file;
-    bad[12..16].copy_from_slice(b"junk");
-    assert_eq!(error(&bad), MuxError::Malformed);
+    let size = file.len() as u32 - 8;
+    file[4..8].copy_from_slice(&size.to_le_bytes());
+    file
+}
+
+fn refusal(file: &[u8]) -> MuxError {
+    Mux::read(file).unwrap_err()
+}
+
+#[test]
+fn files_cut_short_are_refused() {
+    let file = lossless(6, 4);
+    assert_eq!(refusal(b"no WebP file here"), MuxError::NotWebP);
+    assert_eq!(refusal(b"RIFF\0\0\0\0WAVEfmt "), MuxError::NotWebP);
+    for len in 0..file.len() {
+        // The header of the image is complete at 20.
+        let within = (len >= 20).then_some(FourCc(*b"VP8L"));
+        let expected = MuxError::Truncated { within };
+        assert_eq!(refusal(&file[..len]), expected, "{len} bytes");
+    }
+    let file = with_chunks(&file, &[(b"TEST", b"data")]);
+    let within = |len: usize| refusal(&file[..file.len() - len]);
+    let test = Some(FourCc(*b"TEST"));
+    assert_eq!(within(1), MuxError::Truncated { within: test });
+    assert_eq!(within(4), MuxError::Truncated { within: test });
+    assert_eq!(within(5), MuxError::Truncated { within: None });
+    assert_eq!(within(12), MuxError::Truncated { within: None });
+}
+
+#[test]
+fn what_is_wrong_with_a_file_is_named() {
+    let kind = |tag: &[u8; 4]| FourCc(*tag);
+    let malformed = |file: &[u8], rule| {
+        let error = refusal(file);
+        assert_eq!(error, MuxError::Malformed(rule));
+        let source = std::error::Error::source(&error).unwrap();
+        assert_eq!(source.to_string(), rule.to_string());
+    };
+    malformed(b"RIFF\x04\0\0\0WEBP", Malformed::FileSize);
+
+    let simple = lossless(6, 4);
+    let with = |file: &[u8], at: usize, byte: u8| {
+        let mut file = file.to_vec();
+        file[at] = byte;
+        file
+    };
+    let mut junk = simple.clone();
+    junk[12..16].copy_from_slice(b"junk");
+    malformed(&junk, Malformed::MisplacedChunk(kind(b"junk")));
+    let signature = Malformed::Lossless(LosslessError::Signature);
+    malformed(&with(&simple, 20, 0), signature);
+    let version = Malformed::Lossless(LosslessError::Version);
+    malformed(&with(&simple, 24, simple[24] | 0x20), version);
+    // An image as long as the chunk says is not there: the file is, though.
+    malformed(
+        &with(&simple, 17, 0x7f),
+        Malformed::ChunkSize(kind(b"VP8L")),
+    );
+    let exif = with_chunks(&simple, &[(b"EXIF", b"exif")]);
+    malformed(&exif, Malformed::UndeclaredChunk(kind(b"EXIF")));
+    let two = with_chunks(&simple, &[(b"VP8L", &simple[20..])]);
+    malformed(&two, Malformed::MisplacedChunk(kind(b"VP8L")));
+    let alpha = with_chunks(&simple, &[(b"ALPH", b"\0\0")]);
+    malformed(&alpha, Malformed::MisplacedChunk(kind(b"ALPH")));
+
+    let extended = still(6, 4, &EncodeOptions::lossless().with_exif(b"exif"));
+    let flags = extended[20];
+    let undeclared = Malformed::UndeclaredChunk;
+    malformed(
+        &with(&extended, 20, flags & !0x08),
+        undeclared(kind(b"EXIF")),
+    );
+    malformed(
+        &with(&extended, 20, flags & !0x10),
+        undeclared(kind(b"VP8L")),
+    );
+    let missing = Malformed::MissingChunk;
+    malformed(&with(&extended, 20, flags | 0x20), missing(kind(b"ICCP")));
+    malformed(&with(&extended, 20, flags | 0x02), missing(kind(b"ANIM")));
+    malformed(&with(&extended, 24, 6), Malformed::ImageSize);
+    let twice = with_chunks(&extended, &[(b"EXIF", b"exif")]);
+    malformed(&twice, Malformed::DuplicateChunk(kind(b"EXIF")));
+    let size = extended.len() - 8;
+    malformed(
+        &with(&extended, size, 6),
+        Malformed::ChunkSize(kind(b"EXIF")),
+    );
+
+    let lossy = encode_rgba8(vec![255; 96], 6, 4, &EncodeOptions::lossy(50.0)).unwrap();
+    let unsupported = |file: &[u8], what| {
+        assert_eq!(refusal(file), MuxError::Unsupported(what));
+    };
+    unsupported(&with(&lossy, 20, lossy[20] | 1), Unsupported::InterFrame);
+    unsupported(
+        &with(&lossy, 20, lossy[20] & !0x10),
+        Unsupported::HiddenFrame,
+    );
+    malformed(&with(&lossy, 23, 0), Malformed::Vp8(Vp8Error::Signature));
+    malformed(&with(&lossy, 22, 0xff), Malformed::Vp8(Vp8Error::TooShort));
+}
+
+/// A still image after the frames of an animation is read, as by libwebp, and
+/// cannot be written.
+#[test]
+fn a_still_among_frames_is_not_written() {
+    let image = lossless(6, 4);
+    let mut mux = Mux::new();
+    mux.push_frame(MuxFrame::new(&image, 10)).unwrap();
+    mux.push_frame(MuxFrame::new(&image, 10)).unwrap();
+    let file = with_chunks(&mux.to_bytes().unwrap(), &[(b"VP8L", &image[20..])]);
+    let rule = Malformed::MisplacedChunk(FourCc(*b"VP8L"));
+    let error = Mux::read(&file).unwrap().to_bytes();
+    assert_eq!(error, Err(MuxError::Malformed(rule)));
 }

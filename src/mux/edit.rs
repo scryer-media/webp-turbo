@@ -8,7 +8,8 @@
 // Changes from the original: translated to Rust; the opaque handle is a struct
 // and its functions are methods; frames are counted from 0; whether data is
 // copied follows from the caller passing it owned or borrowed; a file over
-// 4 GiB is an error where the original asserts.
+// 4 GiB is an error where the original asserts; parts that do not make a file
+// say why.
 
 //! Building a container and writing it out.
 
@@ -21,6 +22,7 @@ use super::internal::{
     chunk_list_disk_size, chunk_list_emit, emit_riff_header, put_le24,
 };
 use super::read::vp8l_check_signature;
+use crate::error::{FourCc, Malformed};
 
 /// The parts of a WebP file: `WebPMux`.
 ///
@@ -49,7 +51,7 @@ fn get_image_data(
 ) -> Result<(Cow<'_, [u8]>, Option<Cow<'_, [u8]>>), MuxError> {
     fn first_image(file: &[u8]) -> Result<(Cow<'_, [u8]>, Option<Cow<'_, [u8]>>), MuxError> {
         let image = Mux::read(file)?.images.into_iter().next();
-        let image = image.ok_or(MuxError::BadData)?;
+        let image = image.ok_or(MuxError::bad(Malformed::MissingImage))?;
         Ok((image.img.data, image.alpha.map(|alpha| alpha.data)))
     }
 
@@ -83,7 +85,7 @@ fn image_from_bitstream(bitstream: Cow<'_, [u8]>) -> Result<MuxImage<'_>, MuxErr
         Chunk { tag, data: image },
         alpha.map(|data| Chunk { tag: ALPH, data }),
     )
-    .ok_or(MuxError::InvalidArgument)
+    .map_err(|_| MuxError::InvalidArgument)
 }
 
 /// `CreateFrameData`: the `ANMF` header for an image of this size.
@@ -277,7 +279,8 @@ impl<'a> Mux<'a> {
         }
         let mut size = (0, 0);
         for image in &self.images {
-            let (x, y) = image.offset().ok_or(MuxError::InvalidArgument)?;
+            let misplaced = Malformed::MisplacedChunk(FourCc(image.img.tag));
+            let (x, y) = (image.offset()).ok_or(MuxError::InvalidParts(misplaced))?;
             size.0 = size.0.max(x + image.width);
             size.1 = size.1.max(y + image.height);
         }
@@ -287,7 +290,8 @@ impl<'a> Mux<'a> {
     /// `CreateVP8XChunk`: replaces the `VP8X` chunk with one that describes
     /// the parts, or with nothing when the simple format can hold them.
     fn create_vp8x_chunk(&mut self) -> Result<(), MuxError> {
-        let first = self.images.first().ok_or(MuxError::InvalidArgument)?;
+        let first = self.images.first();
+        let first = first.ok_or(MuxError::InvalidParts(Malformed::MissingImage))?;
         self.vp8x.clear();
 
         let mut flags = 0;
@@ -308,11 +312,11 @@ impl<'a> Mux<'a> {
 
         let (mut width, mut height) = self.adjusted_canvas_size()?;
         if width == 0 || height == 0 || width > MAX_CANVAS_SIZE || height > MAX_CANVAS_SIZE {
-            return Err(MuxError::InvalidArgument);
+            return Err(MuxError::InvalidParts(Malformed::CanvasSize));
         }
         if self.canvas_width != 0 || self.canvas_height != 0 {
             if width > self.canvas_width || height > self.canvas_height {
-                return Err(MuxError::InvalidArgument);
+                return Err(MuxError::InvalidParts(Malformed::FrameOutsideCanvas));
             }
             (width, height) = (self.canvas_width, self.canvas_height);
         }

@@ -1,6 +1,7 @@
 //! Decoding.
 
 pub use animation::{Animation, FrameInfo};
+pub(crate) use file::lossless_header;
 pub use image::{Image, RgbaImage, decode, read};
 pub use incremental::{IncrementalDecoder, Progress};
 pub use limits::{DecodeLimits, MAX_PIXELS};

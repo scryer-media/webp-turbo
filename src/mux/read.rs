@@ -7,7 +7,8 @@
 // the root of this crate.
 //
 // Changes from the original: translated to Rust; a file that cannot be read
-// gives the reason; frames are counted from 0.
+// gives the reason, with the chunk and what is wrong with it; frames are counted
+// from 0.
 
 //! Taking a container apart.
 
@@ -15,12 +16,15 @@ use std::borrow::Cow;
 
 use super::Mux;
 use super::internal::{
-    ANIM, ANIM_CHUNK_SIZE, ANMF, ANMF_CHUNK_SIZE, AnimParams, Blend, CHUNK_HEADER_SIZE, Chunk,
-    ChunkId, Dispose, Features, Frame, MAX_CHUNK_PAYLOAD, MAX_IMAGE_AREA, MuxError, MuxImage,
-    RIFF_HEADER_SIZE, TAG_SIZE, VP8L, VP8X, VP8X_CHUNK_SIZE, emit_riff_header, get_le24, get_le32,
-    put_le24, size_with_padding,
+    ALPH, ANIM, ANIM_CHUNK_SIZE, ANMF, ANMF_CHUNK_SIZE, AnimParams, Blend, CHUNK_HEADER_SIZE,
+    Chunk, ChunkId, Dispose, Features, Frame, MAX_CHUNK_PAYLOAD, MAX_IMAGE_AREA, MuxError,
+    MuxImage, RIFF_HEADER_SIZE, Refusal, TAG_SIZE, VP8L, VP8X, VP8X_CHUNK_SIZE, emit_riff_header,
+    get_le24, get_le32, put_le24, size_with_padding,
 };
 use crate::Rgba;
+use crate::decode::lossless_header;
+use crate::error::{FourCc, Malformed, Vp8Error};
+use crate::lossy::frame_size;
 
 /// `VP8LCheckSignature`.
 pub(super) fn vp8l_check_signature(data: &[u8]) -> bool {
@@ -61,26 +65,60 @@ fn vp8_get_info(data: &[u8]) -> Option<(u32, u32)> {
         .then_some((width, height))
 }
 
-/// `ChunkVerifyAndAssign`: the chunk at the start of `data`, and the bytes it
-/// takes with its padding.
-fn read_chunk(data: &[u8], riff_size: u64) -> Result<(Chunk<'_>, usize), MuxError> {
-    let (Some(tag), Some(chunk_size)) = (data.first_chunk::<4>(), get_le32(data, TAG_SIZE)) else {
-        return Err(MuxError::NotEnoughData);
+/// Why `VP8GetInfo` or `VP8LGetInfo` refuses the data of an image chunk.
+fn image_error(img: &Chunk<'_>) -> MuxError {
+    let header = if img.tag == VP8L {
+        lossless_header(&img.data).map(|_| ())
+    } else {
+        frame_size(&img.data).map(|_| ())
     };
+    match header {
+        Err(error) => MuxError::bad_image(error),
+        // The decoder looks at the length of the first partition later.
+        Ok(()) => MuxError::bad(Malformed::Vp8(Vp8Error::TooShort)),
+    }
+}
+
+/// The chunk that goes on after the end of `file`, if its header is there.
+fn cut_chunk(file: &[u8]) -> Option<FourCc> {
+    let mut chunk = file.get(RIFF_HEADER_SIZE..)?;
+    loop {
+        let (tag, size) = (chunk.first_chunk::<4>()?, get_le32(chunk, TAG_SIZE)?);
+        let next = usize::try_from(size_with_padding(size.into())).ok();
+        match next.and_then(|next| chunk.get(next..)) {
+            Some(rest) => chunk = rest,
+            None => return Some(FourCc(*tag)),
+        }
+    }
+}
+
+/// `ChunkVerifyAndAssign`: the chunk at the start of `data`, and the bytes it
+/// takes with its padding. `no_header` is what is wrong when `data` is too short
+/// for a header.
+fn read_chunk(
+    data: &[u8],
+    riff_size: u64,
+    no_header: Malformed,
+) -> Result<(Chunk<'_>, usize), MuxError> {
+    let (Some(tag), Some(chunk_size)) = (data.first_chunk::<4>(), get_le32(data, TAG_SIZE)) else {
+        return Err(MuxError::NotEnoughData(no_header.into()));
+    };
+    let wrong_size = Malformed::ChunkSize(FourCc(*tag));
     let chunk_size = chunk_size as usize;
     if chunk_size > MAX_CHUNK_PAYLOAD {
-        return Err(MuxError::BadData);
+        return Err(MuxError::bad(wrong_size));
     }
     let disk_size = size_with_padding(chunk_size as u64);
     if disk_size > riff_size {
-        return Err(MuxError::BadData);
+        return Err(MuxError::bad(wrong_size));
     }
+    // All of the file is there, so that it is the chunk that is too long.
     if disk_size > data.len() as u64 {
-        return Err(MuxError::NotEnoughData);
+        return Err(MuxError::NotEnoughData(wrong_size.into()));
     }
     let payload = data
         .get(CHUNK_HEADER_SIZE..CHUNK_HEADER_SIZE + chunk_size)
-        .ok_or(MuxError::NotEnoughData)?;
+        .ok_or(MuxError::NotEnoughData(wrong_size.into()))?;
     Ok((
         Chunk {
             tag: *tag,
@@ -92,17 +130,18 @@ fn read_chunk(data: &[u8], riff_size: u64) -> Result<(Chunk<'_>, usize), MuxErro
 
 impl<'a> MuxImage<'a> {
     /// `MuxImageFinalize`: reads the image's size, and drops an `ALPH` chunk
-    /// that accompanies a `VP8L` one. `None` when the image chunk is not
-    /// valid.
-    pub(super) fn finalize(img: Chunk<'a>, alpha: Option<Chunk<'a>>) -> Option<Self> {
+    /// that accompanies a `VP8L` one. Fails when the image chunk is not valid.
+    pub(super) fn finalize(img: Chunk<'a>, alpha: Option<Chunk<'a>>) -> Result<Self, MuxError> {
         let (width, height, has_alpha, alpha) = if img.tag == VP8L {
-            let (width, height, has_alpha) = vp8l_get_info(&img.data)?;
+            let info = vp8l_get_info(&img.data);
+            let (width, height, has_alpha) = info.ok_or_else(|| image_error(&img))?;
             (width, height, has_alpha, None)
         } else {
-            let (width, height) = vp8_get_info(&img.data)?;
+            let info = vp8_get_info(&img.data);
+            let (width, height) = info.ok_or_else(|| image_error(&img))?;
             (width, height, alpha.is_some(), alpha)
         };
-        Some(MuxImage {
+        Ok(MuxImage {
             header: None,
             alpha,
             img,
@@ -115,26 +154,26 @@ impl<'a> MuxImage<'a> {
 
     /// `MuxImageParse`: the frame in an `ANMF` payload.
     fn parse(payload: &'a [u8]) -> Result<Self, MuxError> {
+        const WRONG_SIZE: Malformed = Malformed::ChunkSize(FourCc(ANMF));
         let Some((header, mut data)) = payload.split_at_checked(ANMF_CHUNK_SIZE) else {
-            return Err(MuxError::BadData);
+            return Err(MuxError::bad(WRONG_SIZE));
         };
         let mut alpha = None;
         let mut image: Option<MuxImage<'a>> = None;
         while !data.is_empty() {
-            let (chunk, disk_size) = read_chunk(data, data.len() as u64)?;
+            let (chunk, disk_size) = read_chunk(data, data.len() as u64, WRONG_SIZE)?;
             match (ChunkId::from_tag(chunk.tag), &mut image) {
                 // An ALPH chunk belongs before the image it goes with.
                 (ChunkId::Alpha, None) if alpha.is_none() => alpha = Some(chunk),
                 (ChunkId::Image, None) => {
-                    let finalized = MuxImage::finalize(chunk, alpha.take());
-                    image = Some(finalized.ok_or(MuxError::BadData)?);
+                    image = Some(MuxImage::finalize(chunk, alpha.take())?);
                 }
                 (ChunkId::Unknown, Some(image)) => image.unknown.push(chunk),
-                _ => return Err(MuxError::BadData),
+                _ => return Err(MuxError::bad(Malformed::MisplacedChunk(FourCc(chunk.tag)))),
             }
-            data = data.get(disk_size..).ok_or(MuxError::NotEnoughData)?;
+            data = data.get(disk_size..).unwrap_or_default();
         }
-        let mut image = image.ok_or(MuxError::BadData)?;
+        let mut image = image.ok_or(MuxError::bad(Malformed::MissingImage))?;
         image.header = Some(Chunk {
             tag: ANMF,
             data: Cow::Borrowed(header),
@@ -161,7 +200,7 @@ impl<'a> MuxImage<'a> {
                 .flatten()
                 .map(|chunk| chunk.disk_size())
                 .sum::<u64>();
-        let size = u32::try_from(size).map_err(|_| MuxError::BadData)?;
+        let size = u32::try_from(size).map_err(|_| MuxError::bad(Malformed::FileSize))?;
         let mut dst = Vec::with_capacity(size as usize);
         emit_riff_header(size, &mut dst);
         for chunk in chunks.into_iter().flatten() {
@@ -177,50 +216,53 @@ impl<'a> Mux<'a> {
     ///
     /// The images are checked only as far as their headers.
     pub(crate) fn read(file: &'a [u8]) -> Result<Self, MuxError> {
+        let cut = || MuxError::NotEnoughData(Refusal::Truncated(cut_chunk(file)));
+        let riff_size = get_le32(file, TAG_SIZE).ok_or_else(cut)?;
+        // The padding is libwebp's: its demuxer does not add it.
+        let end = size_with_padding(u64::from(riff_size));
         if file.len() < RIFF_HEADER_SIZE + CHUNK_HEADER_SIZE {
-            return Err(MuxError::NotEnoughData);
+            // The header can say so, too, and leave no room for an image.
+            return Err(if end > file.len() as u64 {
+                cut()
+            } else {
+                MuxError::NotEnoughData(Malformed::FileSize.into())
+            });
         }
         if !file.starts_with(b"RIFF") || file.get(8..12) != Some(b"WEBP") {
-            return Err(MuxError::BadData);
+            return Err(MuxError::BadData(Refusal::NotWebP));
         }
-        if !matches!(
-            file.get(12..16),
-            Some(b"VP8 ") | Some(b"VP8L") | Some(b"VP8X")
-        ) {
-            return Err(MuxError::BadData);
+        if let Some(tag) = file.get(12..).and_then(|data| data.first_chunk::<4>())
+            && !matches!(tag, b"VP8 " | b"VP8L" | b"VP8X")
+        {
+            return Err(MuxError::bad(Malformed::MisplacedChunk(FourCc(*tag))));
         }
-        let riff_size = get_le32(file, TAG_SIZE).ok_or(MuxError::NotEnoughData)?;
-        if riff_size as usize > MAX_CHUNK_PAYLOAD {
-            return Err(MuxError::BadData);
+        if riff_size as usize > MAX_CHUNK_PAYLOAD || end < RIFF_HEADER_SIZE as u64 {
+            return Err(MuxError::bad(Malformed::FileSize));
         }
-        // The padding is libwebp's: its demuxer does not add it.
-        let riff_size = size_with_padding(u64::from(riff_size));
-        if riff_size < RIFF_HEADER_SIZE as u64 {
-            return Err(MuxError::BadData);
-        }
+        let riff_size = end;
         if riff_size > file.len() as u64 {
-            return Err(MuxError::NotEnoughData);
+            return Err(cut());
         }
         let mut data = file
             .get(RIFF_HEADER_SIZE..riff_size as usize)
-            .ok_or(MuxError::NotEnoughData)?;
+            .ok_or_else(cut)?;
 
         let mut mux = Mux::new();
-        // An ALPH chunk waiting for its image.
+        // An ALPH chunk waiting for its image, which has to be the next chunk.
+        const LONE_ALPHA: Malformed = Malformed::MisplacedChunk(FourCc(ALPH));
         let mut alpha = None;
         while !data.is_empty() {
-            let (chunk, disk_size) = read_chunk(data, riff_size)?;
+            let (chunk, disk_size) = read_chunk(data, riff_size, Malformed::FileSize)?;
             let id = ChunkId::from_tag(chunk.tag);
             match id {
                 ChunkId::Image => {
-                    let image = MuxImage::finalize(chunk, alpha.take());
-                    mux.images.push(image.ok_or(MuxError::BadData)?);
+                    mux.images.push(MuxImage::finalize(chunk, alpha.take())?);
                 }
-                _ if alpha.is_some() => return Err(MuxError::BadData),
+                _ if alpha.is_some() => return Err(MuxError::bad(LONE_ALPHA)),
                 ChunkId::Alpha => alpha = Some(chunk),
                 ChunkId::Anmf => {
                     let Cow::Borrowed(payload) = chunk.data else {
-                        return Err(MuxError::BadData);
+                        return Err(MuxError::bad(Malformed::MissingImage));
                     };
                     mux.images.push(MuxImage::parse(payload)?);
                 }
@@ -234,17 +276,17 @@ impl<'a> Mux<'a> {
                         let (Some(w), Some(h)) =
                             (get_le24(&chunk.data, 4), get_le24(&chunk.data, 7))
                         else {
-                            return Err(MuxError::BadData);
+                            return Err(MuxError::bad(Malformed::ChunkSize(FourCc(VP8X))));
                         };
                         (mux.canvas_width, mux.canvas_height) = (w + 1, h + 1);
                     }
                     mux.chunk_list_mut(id).push(chunk);
                 }
             }
-            data = data.get(disk_size..).ok_or(MuxError::NotEnoughData)?;
+            data = data.get(disk_size..).unwrap_or_default();
         }
         if alpha.is_some() {
-            return Err(MuxError::BadData);
+            return Err(MuxError::bad(LONE_ALPHA));
         }
         mux.validate()?;
         Ok(mux)
@@ -258,7 +300,7 @@ impl<'a> Mux<'a> {
                 get_le24(&vp8x.data, 4),
                 get_le24(&vp8x.data, 7),
             ) else {
-                return Err(MuxError::BadData);
+                return Err(MuxError::bad(Malformed::ChunkSize(FourCc(VP8X))));
             };
             (w + 1, h + 1, flags)
         } else {
@@ -273,7 +315,7 @@ impl<'a> Mux<'a> {
             (w, h, if alpha { Features::ALPHA } else { 0 })
         };
         if u64::from(width) * u64::from(height) >= MAX_IMAGE_AREA {
-            return Err(MuxError::BadData);
+            return Err(MuxError::bad(Malformed::CanvasSize));
         }
         Ok((width, height, Features(flags)))
     }
@@ -329,7 +371,7 @@ impl<'a> Mux<'a> {
             get_le24(&header.data, 12),
             header.data.get(15),
         ) else {
-            return Err(MuxError::BadData);
+            return Err(MuxError::bad(Malformed::ChunkSize(FourCc(ANMF))));
         };
         Ok(Frame {
             bitstream,
@@ -357,7 +399,7 @@ impl<'a> Mux<'a> {
                 background: Rgba::from_file([b, g, r, a]),
                 loop_count: u16::from_le_bytes([lo, hi]),
             }),
-            None => Err(MuxError::BadData),
+            None => Err(MuxError::bad(Malformed::ChunkSize(FourCc(ANIM)))),
         }
     }
 }

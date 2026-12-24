@@ -22,6 +22,7 @@
 use std::borrow::Cow;
 use std::fmt;
 
+use super::Refusal;
 use super::edit;
 use super::internal::{
     AnimParams, Chunk, ChunkId, EXIF, Frame, ICCP, MAX_CANVAS_SIZE, MAX_CHUNK_PAYLOAD,
@@ -30,22 +31,29 @@ use super::internal::{
 };
 pub use super::internal::{Blend, Dispose};
 use crate::decode::LoopCount;
-use crate::error::FourCc;
+use crate::error::{FourCc, Malformed, Unsupported};
 use crate::pixel::Rgba;
 
 /// Why a file was not read, changed or written.
 ///
-/// `NotWebP`, `Truncated` and `Malformed` are about the file given to
-/// [`Mux::read`], and the rest about the call.
+/// `NotWebP`, `Truncated`, `Malformed` and `Unsupported` are about the file given to
+/// [`Mux::read`], and the rest about the call. They say what
+/// [`DecodeError`](crate::DecodeError) says, and the rule that is broken is the
+/// [`source`](std::error::Error::source) of the error here, too.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum MuxError {
     /// The bytes do not begin with the header of a WebP file.
     NotWebP,
-    /// The file ends early.
-    Truncated,
+    /// The file ends early. With the rest of it, it might be read.
+    Truncated {
+        /// The chunk that ends too early; `None` if it is between two of them.
+        within: Option<FourCc>,
+    },
     /// The file breaks a rule of its format.
-    Malformed,
+    Malformed(Malformed),
+    /// The file has an image that this crate does not read.
+    Unsupported(Unsupported),
     /// What was given as an image is not a WebP file, or the lossy or lossless data
     /// of one.
     InvalidImage,
@@ -100,8 +108,12 @@ impl fmt::Display for MuxError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NotWebP => f.write_str("not a WebP file"),
-            Self::Truncated => f.write_str("WebP file is cut short"),
-            Self::Malformed => f.write_str("malformed WebP container"),
+            Self::Truncated { within: None } => f.write_str("WebP file is cut short"),
+            Self::Truncated { within: Some(kind) } => {
+                write!(f, "WebP chunk '{kind}' is cut short")
+            }
+            Self::Malformed(_) => f.write_str("malformed WebP container"),
+            Self::Unsupported(_) => f.write_str("not supported in a WebP container"),
             Self::InvalidImage => f.write_str("the image is not WebP data"),
             Self::ChunkTooLarge(kind) => write!(f, "too much data for a '{kind}' chunk"),
             Self::ReservedChunk(kind) => write!(f, "'{kind}' chunks cannot be set as unknown ones"),
@@ -131,7 +143,39 @@ impl fmt::Display for MuxError {
     }
 }
 
-impl std::error::Error for MuxError {}
+impl std::error::Error for MuxError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Malformed(error) => Some(error),
+            Self::Unsupported(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<Refusal> for MuxError {
+    fn from(refusal: Refusal) -> Self {
+        match refusal {
+            Refusal::NotWebP => Self::NotWebP,
+            Refusal::Truncated(within) => Self::Truncated { within },
+            Refusal::Malformed(error) => Self::Malformed(error),
+            Refusal::Unsupported(error) => Self::Unsupported(error),
+        }
+    }
+}
+
+/// The error for the container's own, of a file that is read or written.
+fn public_error(error: super::MuxError) -> MuxError {
+    match error {
+        super::MuxError::BadData(refusal) | super::MuxError::NotEnoughData(refusal) => {
+            refusal.into()
+        }
+        super::MuxError::InvalidParts(rule) => MuxError::Malformed(rule),
+        super::MuxError::OutOfMemory => MuxError::OutOfMemory,
+        // Nothing is looked for or given then, but the size of the file.
+        super::MuxError::NotFound | super::MuxError::InvalidArgument => MuxError::FileTooLarge,
+    }
+}
 
 /// One frame of an animation, still compressed.
 ///
@@ -278,7 +322,8 @@ impl<'a> Mux<'a> {
     ///
     /// # Errors
     ///
-    /// [`MuxError::NotWebP`], [`MuxError::Truncated`] or [`MuxError::Malformed`].
+    /// [`MuxError::NotWebP`], [`MuxError::Truncated`], [`MuxError::Malformed`] or
+    /// [`MuxError::Unsupported`].
     pub fn read(file: &'a [u8]) -> Result<Self, MuxError> {
         let header = file.get(..RIFF_HEADER_SIZE).unwrap_or(file);
         let is_webp = header
@@ -289,11 +334,8 @@ impl<'a> Mux<'a> {
         if !is_webp {
             return Err(MuxError::NotWebP);
         }
-        match edit::Mux::read(file) {
-            Ok(parts) => Ok(Self { parts }),
-            Err(super::MuxError::NotEnoughData) => Err(MuxError::Truncated),
-            Err(_) => Err(MuxError::Malformed),
-        }
+        let parts = edit::Mux::read(file).map_err(public_error)?;
+        Ok(Self { parts })
     }
 
     /// The ICC profile. `None` if there is none, or an empty one.
@@ -547,7 +589,8 @@ impl<'a> Mux<'a> {
     ///
     /// [`MuxError::NoImage`], [`MuxError::CanvasSize`],
     /// [`MuxError::FrameOutsideCanvas`] or [`MuxError::FileTooLarge`] when the parts
-    /// do not make a file, and [`MuxError::OutOfMemory`].
+    /// do not make a file, [`MuxError::Malformed`] when what was read does not, and
+    /// [`MuxError::OutOfMemory`].
     pub fn to_bytes(&self) -> Result<Vec<u8>, MuxError> {
         self.check()?;
         // Writing changes the parts, so it gets others with the same data.
@@ -555,11 +598,7 @@ impl<'a> Mux<'a> {
         if parts.anim.is_empty() && parts.num_frames() > 0 {
             parts.set_animation_params(AnimParams::default());
         }
-        parts.assemble().map_err(|error| match error {
-            // Of what is left, this can only be data that was read.
-            super::MuxError::OutOfMemory => MuxError::OutOfMemory,
-            _ => MuxError::Malformed,
-        })
+        parts.assemble().map_err(public_error)
     }
 
     /// Names what keeps the parts from being written.

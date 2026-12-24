@@ -91,14 +91,16 @@ Animation:
 Containers:
  - Added `mux::Mux`, which reads a WebP file, changes its image, frames,
    animation settings and metadata, and writes it again. A change that is refused
-   leaves the container as it was, with a `mux::MuxError` that says why.
+   leaves the container as it was, with a `mux::MuxError` that says why. For a file
+   that cannot be read, that is the chunk it ends in or the rule it breaks, as in
+   `DecodeError`.
 
 Decoding:
  - Added `read`, which gives an `Image` for the bytes of a file, and `decode`,
-   which gives its RGBA pixels at once (`RgbaImage`). The size, the kind of compression, the
-   metadata and an estimate of the memory (`Image::memory_estimate`, for each
-   `DecodeOutput`) are known before anything is decoded, as is the length of its RGBA
-   pixels (`Image::rgba_len`). An animation is decoded to its
+   which gives its RGBA pixels at once (`RgbaImage`). The size, the kind of
+   compression, the metadata, the length of its RGBA pixels (`Image::rgba_len`) and an
+   estimate of the memory (`Image::memory_estimate`, for each `DecodeOutput`) are
+   known before anything is decoded. An animation is decoded to its
    first frame.
  - Pixels can be RGB, BGR, RGBA, BGRA or ARGB, and those with alpha multiplied by
    it. Images are converted straight to the layout, and animations composed in it.
