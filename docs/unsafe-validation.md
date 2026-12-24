@@ -24,6 +24,9 @@ rules:
 - Each `unsafe` block has a `// SAFETY:` comment stating which instruction set
   was detected and why every load and store is in bounds.
 - It loads and stores unaligned unless the comment shows the alignment.
+- One written in assembly, as the dot product and SVE2 kernels are, touches no
+  memory in the assembly, names every register it changes, and gives the same
+  result for every vector length.
 
 ## Capping the instruction set
 
@@ -36,8 +39,9 @@ process.
 | `sse2` | Nothing newer than SSE2; NEON off |
 | `sse41` | Nothing newer than SSE4.1; NEON off |
 | `avx2` | Nothing newer than AVX2; NEON off |
-| `avx512` | Nothing newer than AVX-512; NEON off |
-| `neon` | Nothing newer than NEON; every x86 set off |
+| `avx512` | Nothing newer than AVX-512 (F, BW, DQ and VL); NEON off |
+| `neon` | NEON without dot product or SVE2; every x86 set off |
+| `dotprod` | NEON and dot product without SVE2; every x86 set off |
 | unset, or any other value | Everything the CPU has |
 
 A cap never turns on what the CPU lacks, so a capped run needs a CPU that has
@@ -48,9 +52,9 @@ the named instructions to mean anything.
 | Lane | Scope | Platforms | What it shows |
 | --- | --- | --- | --- |
 | `test` | The whole workspace, no cap | Linux, macOS and Windows, each on x86-64 and AArch64 | The kernels a user of that machine gets agree with libwebp and with the portable versions |
-| `cpu-cap` | The whole workspace under one cap | `portable` on the six platforms above; `sse2` and `sse41` on the three x86-64 ones | The older kernels, which a modern CPU would never choose, give the same results |
+| `cpu-cap` | The whole workspace under one cap | `portable` on the six platforms above; `sse2`, `sse41` and `avx2` on the three x86-64 ones and `avx512` on Linux; `neon` on the three AArch64 ones and `dotprod` on Linux | The older kernels, which a modern CPU would never choose, give the same results |
 | `unsafe-address` | Library tests under `dsp`, AddressSanitizer, instrumented std | Linux x86-64 and AArch64 | Vector loads and stores stay inside their allocations |
-| `unsafe-miri` | Library tests under `dsp` with `portable` in the name, `WEBP_TURBO_CPU=portable`, strict provenance | Linux x86-64 | The portable versions have no undefined behaviour |
+| `unsafe-miri` | Library tests under `dsp` with `portable` in the function's name, `WEBP_TURBO_CPU=portable`, strict provenance | Linux x86-64 | The portable versions have no undefined behaviour |
 | `fuzz` | Decoding, encoding and container targets | Linux x86-64 | Hostile input neither panics nor reads out of bounds, under cargo-fuzz's AddressSanitizer |
 
 `unsafe-complete` fails if an AddressSanitizer or Miri lane fails, is
@@ -66,10 +70,10 @@ buffers cut to the exact size it needs.
 Miri cannot run libwebp, which is C, and is slow. The Miri lane therefore
 selects by name:
 
-- A test under `src/dsp/` whose name contains `portable` runs under Miri. It
-  makes no call into `libwebp_oracle`, touches no file, and keeps its input to
-  a few blocks.
-- Every other test there does not contain `portable` in its name.
+- A test under `src/dsp/` whose function name contains `portable` runs under
+  Miri; the name of its module does not count. It makes no call into
+  `libwebp_oracle`, touches no file, and keeps its input to a few blocks.
+- Every other test there does not contain `portable` in its function name.
 
 To run a lane's selection locally:
 
@@ -78,72 +82,147 @@ WEBP_TURBO_CPU=portable cargo nextest run --locked --workspace
 WEBP_TURBO_CPU=portable \
   MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-env-forward=WEBP_TURBO_CPU" \
   cargo +nightly miri nextest run --locked -p webp-turbo --lib \
-  -E 'test(/^dsp::/) & test(/portable/)'
+  -E 'test(/^dsp::/) & test(/portable\w*$/)'
 ```
 
 ## Kernel inventory
 
-One row for each file with vector kernels, and for a portable file that has
-`unsafe`, kept up to date in the change that adds or removes a kernel.
+One row for each file with vector kernels, and for each other file of
+`src/dsp/` that has `unsafe` for more than calling them, kept up to date in the
+change that adds or removes a kernel.
 **Implements** names what the file has of its own; the rest of its table comes
 from the instruction set before it or from the portable version. **Equals**
 names the file or function whose output it must match, and **Test** the tests
 that show it. A test named after libwebp runs the portable kernels and the
 vector ones the CPU has on the same input and requires libwebp's output from
-each. File names are relative to the directory in the heading.
+each. File names are relative to the directory in the heading. AVX-512 means
+its F, BW, DQ and VL extensions.
+
+The `mod.rs` of each directory builds the table of kernels for the detected
+CPU. Its `unsafe` calls the kernels it has selected, after the length checks.
+
+### `src/dsp/anim`
+
+| Kernel file | Instruction set | Implements | Equals | Test |
+| --- | --- | --- | --- | --- |
+| `neon.rs` | NEON | Blending of a row (`blend_row`), `rgb_to_rgba`, `rgba_to_rgb` | `portable.rs`; for blending, `do_alpha_blending` in `src/alpha_blending.rs` | `every_pair_of_alphas_blends_as_single_pixels_do`, `a_row_is_blended_as_its_pixels`, `rounding_is_that_of_libwebp`, `alpha_is_added_and_dropped` |
+| `sse2.rs` | SSE2 | The same | As above | As above |
+| `sse41.rs` | SSE4.1 | `rgb_to_rgba`, `rgba_to_rgb` | `portable.rs` | `alpha_is_added_and_dropped` |
+| `avx2.rs` | AVX2 | What `sse2.rs` has | As for `neon.rs` | As for `neon.rs` |
+| `avx512.rs` | AVX-512 | What `sse2.rs` has | As for `neon.rs` | As for `neon.rs` |
+
+`tests/anim_dec.rs` compares whole composed canvases with those of libwebp's
+`WebPAnimDecoder`.
 
 ### `src/dsp/dec`
 
 | Kernel file | Instruction set | Implements | Equals | Test |
 | --- | --- | --- | --- | --- |
-| `neon.rs` | NEON | All transforms and loop filters; 16x16 and chroma prediction; 4x4 prediction modes 0, 1, 2, 4 and 6 | `portable.rs` | `vector_kernels_match_the_portable_ones`; also `transforms_match_libwebp`, `predictors_match_libwebp`, `loop_filters_match_libwebp` |
+| `neon.rs` | NEON | All transforms and loop filters; 16x16 and chroma prediction; 4x4 prediction modes 0, 1, 2, 4 and 6 | `portable.rs` | `vector_kernels_match_the_portable_ones`, `transforms_match_libwebp`, `predictors_match_libwebp`, `loop_filters_match_libwebp`, `kernels_stay_within_the_smallest_buffers` |
 | `sse2.rs` | SSE2 | `transform_one`, `transform_two`; all loop filters; 16x16 prediction; chroma prediction but for mode 3; 4x4 prediction modes 1, 2 and 4 to 7 | `portable.rs` | As above |
-| `sse41.rs` | SSE4.1 | 16x16 prediction mode 3 (`he16`) | `portable.rs` | `vector_kernels_match_the_portable_ones`, `predictors_match_libwebp` |
-| `yuv/neon.rs` | NEON | Upsampling and sampling to RGB, RGBA and BGRA | `upsample_line_pair` and `sample_row` in `yuv/portable.rs` | `rows_of_every_length_match_libwebp`, `every_colour_converts_as_in_libwebp` |
-| `yuv/sse2.rs` | SSE2 | Upsampling and sampling to RGB, RGBA and BGRA | As above | As above |
-| `yuv/sse41.rs` | SSE4.1 | Upsampling and sampling to RGB | As above | As above |
+| `sse41.rs` | SSE4.1 | 16x16 prediction mode 3 (`he16`) | `portable.rs` | `vector_kernels_match_the_portable_ones`, `predictors_match_libwebp`, `kernels_stay_within_the_smallest_buffers` |
+| `avx2.rs` | AVX2 | `transform_two`; 16x16 prediction modes 1 and 3. `transform_one`, all loop filters and prediction mode 1 for 4x4 and chroma are the kernels of `sse2.rs` compiled for AVX2 | `portable.rs` | As for `sse2.rs` |
+
+### `src/dsp/dec/yuv`
+
+| Kernel file | Instruction set | Implements | Equals | Test |
+| --- | --- | --- | --- | --- |
+| `neon.rs` | NEON | Upsampling and sampling to RGB, RGBA and BGRA | `upsample_line_pair` and `sample_row` in `portable.rs` | `rows_of_every_length_match_libwebp`, `every_colour_converts_as_in_libwebp` |
+| `sse2.rs` | SSE2 | The same | As above | As above |
+| `sse41.rs` | SSE4.1 | Upsampling and sampling to RGB | As above | As above |
+| `avx2.rs` | AVX2 | What `sse2.rs` has | As above | As above |
+| `avx512.rs` | AVX-512 | What `sse2.rs` has | As above | As above |
 
 ### `src/dsp/enc`
 
 | Kernel file | Instruction set | Implements | Equals | Test |
 | --- | --- | --- | --- | --- |
-| `neon.rs` | NEON | Transforms; 4x4 and 16x16 prediction; squared error; spectral distortion; quantisation; coefficient histogram; residual cost and last non-zero coefficient | `portable.rs`; `get_residual_cost` and `last_non_zero` in `cost.rs` | `transforms_match_libwebp`, `predictions_match_libwebp`, `metrics_match_libwebp`, `quantisation_matches_libwebp`, `residual_costs_match_libwebp` |
-| `sse2.rs` | SSE2 | The same, with chroma prediction, `mean16x4`, `ssim_get` and `accumulate_sse` | `portable.rs`; the same two in `cost.rs`; `ssim_get` and `accumulate_sse` in `ssim.rs` | As above |
-| `sse41.rs` | SSE4.1 | Spectral distortion, quantisation, coefficient histogram | `portable.rs` | `metrics_match_libwebp`, `quantisation_matches_libwebp` |
+| `neon.rs` | NEON | Transforms; 4x4 and 16x16 prediction; squared error; spectral distortion; quantisation; the trials of all 4x4 predictions (`transform_modes`, `quantize_modes`, `score_modes`, `sse_modes`); coefficient histogram; residual cost and last non-zero coefficient | `portable.rs`; `get_residual_cost` and `last_non_zero` in `cost.rs` | `transforms_match_libwebp`, `predictions_match_libwebp`, `metrics_match_libwebp`, `quantisation_matches_libwebp`, `trials_of_4x4_predictions_match_libwebp`, `residual_costs_match_libwebp`, `kernels_stay_within_the_smallest_slices` |
+| `neon_dotprod.rs` | NEON with dot product, in assembly | `sse16x16`, `sse16x8`, `sse4x4`, `mean16x4` | `portable.rs` | `dotprod_kernels_match_plain_code`, `metrics_match_libwebp`, `kernels_stay_within_the_smallest_slices` |
+| `sve2.rs` | SVE2, in assembly | The same, with `collect_histogram` | `portable.rs` | `sve2_kernels_match_plain_code`, `metrics_match_libwebp`, `kernels_stay_within_the_smallest_slices` |
+| `sse2.rs` | SSE2 | What `neon.rs` has, with chroma prediction, `mean16x4`, `ssim_get` and `accumulate_sse` | As for `neon.rs`; `ssim_get` and `accumulate_sse` in `ssim.rs` | As for `neon.rs` |
+| `sse41.rs` | SSE4.1 | Spectral distortion, quantisation, the trials of all 4x4 predictions, coefficient histogram | `portable.rs` | `metrics_match_libwebp`, `quantisation_matches_libwebp`, `trials_of_4x4_predictions_match_libwebp`, `kernels_stay_within_the_smallest_slices` |
+| `avx2.rs` | AVX2 | What `sse2.rs` has; the kernels that gain nothing from the width are those of `sse2.rs` compiled for AVX2 | As for `sse2.rs` | As for `sse2.rs`, `avx2_quantises_the_full_range` |
 
 ### `src/dsp/lossless`
 
 | Kernel file | Instruction set | Implements | Equals | Test |
 | --- | --- | --- | --- | --- |
+| `mod.rs` | None | The loops over rows and tiles of the inverse transforms, colour indexing among them, through pointers | libwebp | `row_transforms_match_libwebp`, `color_indexing_matches_libwebp`, `the_portable_kernels_give_known_pixels` |
 | `portable.rs` | None | Predictors 0 to 13, subtract-green and colour transform inverses, RGB and RGBA output, all through pointers | libwebp | `predictors_match_libwebp`, `pixel_kernels_match_libwebp`, `row_transforms_match_libwebp`, `the_portable_kernels_give_known_pixels` |
-| `neon.rs` | NEON | All of the above | `portable.rs` | `predictors_match_libwebp`, `pixel_kernels_match_libwebp`, `row_transforms_match_libwebp` |
-| `sse2.rs` | SSE2 | All of the above | `portable.rs` | As above |
+| `neon.rs` | NEON | What `portable.rs` has | `portable.rs` | `predictors_match_libwebp`, `pixel_kernels_match_libwebp`, `row_transforms_match_libwebp` |
+| `sse2.rs` | SSE2 | What `portable.rs` has | `portable.rs` | As above, `predictors_12_and_13_work_on_bytes` |
 | `sse41.rs` | SSE4.1 | Colour transform inverse, RGB output | `portable.rs` | `pixel_kernels_match_libwebp`, `row_transforms_match_libwebp` |
-| `avx2.rs` | AVX2 | Predictors 0 to 4 and 8 to 12, subtract-green and colour transform inverses, RGBA output | `portable.rs` | `predictors_match_libwebp`, `pixel_kernels_match_libwebp`, `row_transforms_match_libwebp` |
+| `avx2.rs` | AVX2 | Predictors 0 to 4 and 8 to 11, subtract-green and colour transform inverses, RGBA output | `portable.rs` | `predictors_match_libwebp`, `pixel_kernels_match_libwebp`, `row_transforms_match_libwebp` |
+| `avx512.rs` | AVX-512 | Predictors 0 to 4, 8 and 9, subtract-green and colour transform inverses, RGB and RGBA output | `portable.rs` | As above |
 
 ### `src/dsp/lossless_enc`
 
 | Kernel file | Instruction set | Implements | Equals | Test |
 | --- | --- | --- | --- | --- |
-| `neon.rs` | NEON | `subtract_green`, `transform_color` | `portable.rs` | `colour_transforms_match_libwebp` |
-| `sse2.rs` | SSE2 | The same, with `collect_color_blue`, `collect_color_red`, `add_vector`, `add_vector_eq`, `combined_shannon_entropy`, `vector_mismatch`, `bundle_color_map` and `predictors_sub` | `portable.rs` | `colour_transforms_match_libwebp`, `vector_helpers_match_libwebp`, `entropies_match_libwebp`, `predictors_match_libwebp` |
-| `sse41.rs` | SSE4.1 | `extra_cost`, `subtract_green`, `collect_color_blue`, `collect_color_red` | `portable.rs` | `entropies_match_libwebp`, `colour_transforms_match_libwebp` |
+| `neon.rs` | NEON | `subtract_green`, `transform_color` | `portable.rs` | `colour_transforms_match_libwebp`, `pixel_kernels_match_plain_code` |
+| `neon_more.rs` | NEON | `collect_color_blue`, `collect_color_red`, `added_slog2`, `get_entropy_unrefined`, `get_combined_entropy_unrefined`, `vector_mismatch`, `predictors_sub` | `portable.rs` | `colour_transforms_match_libwebp`, `colour_histograms_match_plain_code`, `entropies_match_libwebp`, `entropies_match_plain_code`, `vector_helpers_match_libwebp`, `vector_helpers_match_plain_code`, `predictors_match_libwebp`, `pixel_kernels_match_plain_code` |
+| `sse2.rs` | SSE2 | `subtract_green`, `transform_color`, `collect_color_blue`, `collect_color_red`, `add_vector`, `add_vector_eq`, `added_slog2`, `vector_mismatch`, `bundle_color_map`, `predictors_sub` | `portable.rs` | As above |
+| `sse2_more.rs` | SSE2 | `get_entropy_unrefined`, `get_combined_entropy_unrefined` | `portable.rs` | `entropies_match_libwebp`, `entropies_match_plain_code` |
+| `sse41.rs` | SSE4.1 | `extra_cost`, `subtract_green`, `collect_color_blue`, `collect_color_red` | `portable.rs` | `entropies_match_libwebp`, `entropies_match_plain_code`, `colour_transforms_match_libwebp`, `pixel_kernels_match_plain_code`, `colour_histograms_match_plain_code` |
 | `avx2.rs` | AVX2 | What `sse2.rs` has | `portable.rs` | As for `sse2.rs` |
+| `avx2_more.rs` | AVX2 | What `sse2_more.rs` has | `portable.rs` | As for `sse2_more.rs` |
+| `avx512.rs` | AVX-512 | What `sse2.rs` and `sse2_more.rs` have, with `shannon_entropy` | `portable.rs` | As for `sse2.rs` and `sse2_more.rs` |
 
 ### `src/dsp/picture`
 
 | Kernel file | Instruction set | Implements | Equals | Test |
 | --- | --- | --- | --- | --- |
-| `neon.rs`, `x86.rs` | NEON, SSE2 | The bounds-checked loads and stores of the files below | None; they compute nothing | Those of the files below |
-| `alpha/neon.rs` | NEON | `apply_alpha_multiply`, `dispatch_alpha`, `dispatch_alpha_to_green`, `extract_alpha`, `extract_green` | `alpha/portable.rs` | `premultiplied_output_modes_match_libwebp`, `alpha_moves_as_in_libwebp`, `green_is_extracted_as_in_libwebp` |
-| `alpha/sse2.rs` | SSE2 | The same, with `mult_argb_row`, `mult_row`, `has_alpha_8b`, `has_alpha_32b` and `alpha_replace` | `alpha/portable.rs` | As above, `premultiplication_matches_libwebp`, `transparent_pixels_are_replaced_as_in_libwebp` |
-| `alpha/sse41.rs` | SSE4.1 | `extract_alpha` | `alpha/portable.rs` | `alpha_moves_as_in_libwebp` |
-| `filters/neon.rs` | NEON | The three filters and their inverses | `filters/portable.rs` | `filters_match_libwebp_and_can_be_undone` |
-| `filters/sse2.rs` | SSE2 | The three filters and their inverses | `filters/portable.rs` | As above |
-| `rescaler/neon.rs` | NEON | `export_row_expand`, `export_row_shrink` | `rescaler/portable.rs` | `rescaling_matches_libwebp` |
-| `rescaler/sse2.rs` | SSE2 | The same, with `import_row_expand` and `import_row_shrink` | `rescaler/portable.rs` | As above |
-| `sharpyuv/neon.rs` | NEON | `update_y`, `update_rgb`, `filter_row` | `sharpyuv/portable.rs` | `kernels_match_libwebp` |
-| `sharpyuv/sse2.rs` | SSE2 | `update_y`, `update_rgb`, `filter_row` | `sharpyuv/portable.rs` | As above |
-| `yuv/neon.rs` | NEON | Luma from RGB, BGR and ARGB; chroma from ARGB and from summed pixels | `yuv/portable.rs` | `luma_rows_match_libwebp`, `chroma_rows_match_libwebp`, `accumulated_chroma_rows_match_libwebp` |
-| `yuv/sse2.rs` | SSE2 | The same | `yuv/portable.rs` | As above |
-| `yuv/sse41.rs` | SSE4.1 | The same | `yuv/portable.rs` | As above |
+| `mod.rs` | None | Zeroed buffers whose allocation can fail, and views of ARGB pixels as bytes | None; they compute nothing | Those of the directories below |
+| `neon.rs`, `x86.rs`, `avx2.rs`, `avx512.rs` | NEON, SSE2, AVX2, AVX-512 | The bounds-checked loads and stores of the files below | None; they compute nothing | Those of the directories below |
+
+### `src/dsp/picture/alpha`
+
+| Kernel file | Instruction set | Implements | Equals | Test |
+| --- | --- | --- | --- | --- |
+| `neon.rs` | NEON | `apply_alpha_multiply`, `dispatch_alpha`, `dispatch_alpha_to_green`, `extract_alpha`, `extract_green`, `has_alpha_8b`, `has_alpha_32b`, `alpha_replace`, `pack_rgb24` | `portable.rs` | `every_value_and_alpha_is_multiplied_alike`, `premultiplied_output_modes_match_libwebp`, `alpha_moves_as_in_libwebp`, `green_is_extracted_as_in_libwebp`, `transparent_pixels_are_replaced_as_in_libwebp`, `packed_pixels_are_opaque_and_in_order` |
+| `sse2.rs` | SSE2 | The same but for `pack_rgb24`, with `mult_argb_row` and `mult_row` | `portable.rs` | As above, `premultiplication_matches_libwebp` |
+| `sse41.rs` | SSE4.1 | `extract_alpha`, `pack_rgb24` | `portable.rs` | `alpha_moves_as_in_libwebp`, `packed_pixels_are_opaque_and_in_order` |
+| `avx2.rs` | AVX2 | What `sse2.rs` has, with `pack_rgb24` | `portable.rs` | As for `sse2.rs` |
+| `avx512.rs` | AVX-512 | What `avx2.rs` has | `portable.rs` | As for `sse2.rs` |
+
+### `src/dsp/picture/filters`
+
+| Kernel file | Instruction set | Implements | Equals | Test |
+| --- | --- | --- | --- | --- |
+| `neon.rs` | NEON | The horizontal, vertical and gradient filters and their inverses | `portable.rs` | `filters_match_libwebp_and_can_be_undone`, `gradients_with_little_clipping_are_undone_like_libwebp_does` |
+| `sse2.rs` | SSE2 | The same | `portable.rs` | As above |
+| `avx2.rs` | AVX2 | The same | `portable.rs` | As above |
+| `avx512.rs` | AVX-512 | The three filters and the inverse of the vertical one | `portable.rs` | As above |
+
+### `src/dsp/picture/rescaler`
+
+| Kernel file | Instruction set | Implements | Equals | Test |
+| --- | --- | --- | --- | --- |
+| `neon.rs` | NEON | `export_row_expand`, `export_row_shrink` | `portable.rs` | `rescaling_matches_libwebp`, `rows_shrink_by_small_ratios_as_in_the_reference` |
+| `sse2.rs` | SSE2 | The same, with `import_row_expand` and `import_row_shrink` | `portable.rs` | As above |
+| `avx2.rs` | AVX2 | What `sse2.rs` has | `portable.rs` | As above, `wide_exports_take_any_values` |
+| `avx512.rs` | AVX-512 | `export_row_expand`, `export_row_shrink` | `portable.rs` | As for `avx2.rs` |
+
+### `src/dsp/picture/sharpyuv`
+
+| Kernel file | Instruction set | Implements | Equals | Test |
+| --- | --- | --- | --- | --- |
+| `neon.rs` | NEON | `update_y`, `update_rgb`, `filter_row` | `portable.rs` | `kernels_match_libwebp` |
+| `sse2.rs` | SSE2 | `update_y`, `update_rgb`, `filter_row` | `portable.rs` | `kernels_match_libwebp` |
+| `gray_sse2.rs` | SSE2 | `gray`, `average`, `subtract_gray` | `portable.rs` | `linear_rows_match_the_formulas` |
+| `avx2.rs` | AVX2 | What `sse2.rs` and `gray_sse2.rs` have, with `import_bytes`, `luma_bytes` and `chroma_bytes` | `portable.rs` | `kernels_match_libwebp`, `linear_rows_match_the_formulas`, `bytes_are_read_and_written_as_the_formulas_say` |
+| `avx512.rs` | AVX-512 | What `sse2.rs` and `gray_sse2.rs` have | `portable.rs` | `kernels_match_libwebp`, `linear_rows_match_the_formulas` |
+
+### `src/dsp/picture/yuv`
+
+`convert_rows` makes luma and gamma-corrected chroma from two rows in one pass,
+and must give what the kernels for one row at a time give.
+
+| Kernel file | Instruction set | Implements | Equals | Test |
+| --- | --- | --- | --- | --- |
+| `neon.rs` | NEON | Luma from RGB, BGR and ARGB; chroma from ARGB and from summed pixels; `convert_rows` | `portable.rs` | `luma_rows_match_libwebp`, `chroma_rows_match_libwebp`, `accumulated_chroma_rows_match_libwebp`, `pairs_of_rows_match_single_kernels` |
+| `sse2.rs`, `rows_sse2.rs` | SSE2 | The same; `convert_rows` is in the second file | `portable.rs` | As above |
+| `sse41.rs`, `rows_sse41.rs` | SSE4.1 | The same | `portable.rs` | As above |
+| `avx2.rs`, `rows_avx2.rs` | AVX2 | The same | `portable.rs` | As above |
+| `avx512.rs`, `rows_avx512.rs` | AVX-512 | The same | `portable.rs` | As above |
