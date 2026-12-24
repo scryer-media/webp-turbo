@@ -36,3 +36,9 @@ rand = "0.8.5"
 # never a dependency of the published crate, and has no version so that
 # `cargo publish` drops it.
 libwebp-oracle = { path = "tools/libwebp-oracle" }
+
+# The reference is libwebp as it is shipped, optimised. That matters for more
+# than speed: on AArch64, GCC fuses a multiplication and an addition only when
+# it optimises, which changes the last bit of libwebp's logarithms.
+[profile.dev.package.libwebp-sys]
+opt-level = 3
