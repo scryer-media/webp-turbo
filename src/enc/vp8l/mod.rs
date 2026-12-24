@@ -23,3 +23,11 @@ pub(crate) fn encode_stream(
     let _ = (config, picture, out);
     Err(EncodeError::InvalidConfiguration)
 }
+
+/// The equivalent of libwebp's `VP8LEncodeImage`: the complete WebP file of
+/// an ARGB picture.
+pub(crate) fn encode(config: &Config, picture: &Picture) -> Result<Vec<u8>, EncodeError> {
+    // Placeholder until the lossless encoder lands.
+    let _ = (config, picture);
+    Err(EncodeError::InvalidConfiguration)
+}
