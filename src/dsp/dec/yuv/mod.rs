@@ -35,9 +35,17 @@ mod neon;
 mod avx2;
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 mod avx512;
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(any(
+    target_arch = "x86",
+    target_arch = "x86_64",
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
 mod sse2;
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(any(
+    target_arch = "x86",
+    target_arch = "x86_64",
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
 mod sse41;
 
 #[cfg(test)]
@@ -148,6 +156,11 @@ impl YuvDsp {
             if features.avx512 {
                 avx512::init(&mut dsp);
             }
+        }
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        if features.simd128 {
+            sse2::init(&mut dsp);
+            sse41::init(&mut dsp);
         }
         let _ = features;
         dsp

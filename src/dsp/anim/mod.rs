@@ -11,9 +11,17 @@ mod avx512;
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 mod neon;
 mod portable;
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(any(
+    target_arch = "x86",
+    target_arch = "x86_64",
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
 mod sse2;
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(any(
+    target_arch = "x86",
+    target_arch = "x86_64",
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
 mod sse41;
 
 /// The kernels for one instruction set. The two arguments of each hold the same
@@ -54,6 +62,10 @@ fn select(features: CpuFeatures) -> &'static AnimKernels {
             return &sse2::KERNELS;
         }
     }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    if features.simd128 {
+        return &sse41::KERNELS;
+    }
     let _ = features;
     &portable::KERNELS
 }
@@ -75,9 +87,11 @@ mod tests {
         };
         let mut only = CpuFeatures {
             neon: features.neon,
+            simd128: features.simd128,
             ..CpuFeatures::default()
         };
         add("neon", features.neon, only);
+        add("simd128", features.simd128, only);
         only.sse2 = true;
         add("sse2", features.sse2, only);
         only.sse41 = true;

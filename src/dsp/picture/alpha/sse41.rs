@@ -7,10 +7,7 @@
 //
 // Changes from the original: translated to Rust, on slices.
 
-#[cfg(target_arch = "x86")]
-use std::arch::x86::*;
-#[cfg(target_arch = "x86_64")]
-use std::arch::x86_64::*;
+use crate::dsp::sse::*;
 
 use super::{AlphaKernels, portable, sse2};
 use crate::dsp::picture::x86::*;
@@ -28,7 +25,7 @@ pub(super) static KERNELS: AlphaKernels = AlphaKernels {
     ..sse2::KERNELS
 };
 
-#[target_feature(enable = "sse4.1")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse4.1"))]
 fn extract_alpha(
     argb: &[u8],
     argb_stride: usize,
@@ -70,7 +67,7 @@ fn extract_alpha(
 }
 
 /// Not in libwebp, which has this loop in C only.
-#[target_feature(enable = "sse4.1")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse4.1"))]
 fn pack_rgb24(rgb: &[u8], out: &mut [u32]) {
     let width = out.len();
     let rgb = &rgb[..3 * width];

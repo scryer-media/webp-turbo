@@ -32,17 +32,31 @@ mod portable;
 #[cfg(any(
     target_arch = "x86",
     target_arch = "x86_64",
-    all(target_arch = "aarch64", target_endian = "little")
+    all(target_arch = "aarch64", target_endian = "little"),
+    all(target_arch = "wasm32", target_feature = "simd128")
 ))]
 mod run_counter;
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(any(
+    target_arch = "x86",
+    target_arch = "x86_64",
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
 mod sse2;
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(any(
+    target_arch = "x86",
+    target_arch = "x86_64",
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
 mod sse2_more;
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(any(
+    target_arch = "x86",
+    target_arch = "x86_64",
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
 mod sse41;
 mod tables;
 #[cfg(test)]
+#[cfg_attr(target_family = "wasm", allow(dead_code, unused_imports))]
 mod tests;
 
 pub(crate) use portable::{bits_entropy_unrefined, predict};
@@ -202,6 +216,17 @@ impl LosslessEncDsp {
             unsafe {
                 neon::init(&mut dsp);
                 neon_more::init(&mut dsp);
+            }
+        }
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        if features.simd128 {
+            // SAFETY: the kernels are compiled for `simd128` here, which the
+            // engine had to have to accept the module.
+            unsafe {
+                sse2::init(&mut dsp);
+                sse2_more::init(&mut dsp);
+                sse2_more::init_popcnt(&mut dsp);
+                sse41::init(&mut dsp);
             }
         }
         let _ = features;

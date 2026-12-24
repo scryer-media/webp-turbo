@@ -10,10 +10,7 @@
 
 //! The kernels SSE4.1 improves on over SSE2.
 
-#[cfg(target_arch = "x86")]
-use std::arch::x86::*;
-#[cfg(target_arch = "x86_64")]
-use std::arch::x86_64::*;
+use crate::dsp::sse::*;
 
 use super::sse2::cst;
 use super::{Colors, MAX_COLORS_X86, Multipliers, portable};
@@ -21,7 +18,7 @@ use super::{Colors, MAX_COLORS_X86, Multipliers, portable};
 /// # Safety
 ///
 /// As for [`super::TransformColorInverse`].
-#[target_feature(enable = "sse4.1")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse4.1"))]
 pub(super) unsafe fn transform_color_inverse(
     m: Multipliers,
     src: *const u32,
@@ -56,7 +53,7 @@ pub(super) unsafe fn transform_color_inverse(
 /// # Safety
 ///
 /// As for [`super::Convert`], with three bytes per pixel.
-#[target_feature(enable = "sse4.1")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse4.1"))]
 pub(super) unsafe fn convert_bgra_to_rgb(src: *const u32, num_pixels: usize, dst: *mut u8) {
     let perm0 = _mm_setr_epi8(2, 1, 0, 6, 5, 4, 10, 9, 8, 14, 13, 12, -1, -1, -1, -1);
     let perm1 = _mm_shuffle_epi32::<0x39>(perm0);
@@ -88,7 +85,7 @@ pub(super) unsafe fn convert_bgra_to_rgb(src: *const u32, num_pixels: usize, dst
 /// # Safety
 ///
 /// As for [`super::LookUp`], with three bytes per pixel.
-#[target_feature(enable = "sse4.1")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse4.1"))]
 pub(super) unsafe fn look_up_rgb(colors: &Colors, src: *const u8, num_pixels: usize, dst: *mut u8) {
     // SAFETY: what the caller vouches for is the same, and the number of tables
     // is right for the number of colours.
@@ -105,7 +102,7 @@ pub(super) unsafe fn look_up_rgb(colors: &Colors, src: *const u8, num_pixels: us
 /// # Safety
 ///
 /// As for [`super::LookUp`], with four bytes per pixel.
-#[target_feature(enable = "sse4.1")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse4.1"))]
 pub(super) unsafe fn look_up_rgba(
     colors: &Colors,
     src: *const u8,
@@ -131,7 +128,7 @@ pub(super) unsafe fn look_up_rgba(
 ///
 /// As for [`super::LookUp`].
 #[inline]
-#[target_feature(enable = "sse4.1")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse4.1"))]
 unsafe fn look_up<const N: usize, const BYTES: usize>(
     colors: &Colors,
     src: *const u8,
@@ -155,9 +152,10 @@ unsafe fn look_up<const N: usize, const BYTES: usize>(
             let index = _mm_loadu_si128(src.add(i).cast());
             let mut v = [zero; 4];
             for k in 0..N {
-                // Below 128 only for the indices of this table, which keep their
-                // low four bits. The others give 0.
+                // Below 16 only for the indices of this table. The others give 0:
+                // in WebAssembly as they are, in SSSE3 from 128 on.
                 let index = _mm_sub_epi8(index, _mm_set1_epi8(16 * k as i8));
+                #[cfg(not(target_arch = "wasm32"))]
                 let index = _mm_adds_epu8(index, _mm_set1_epi8(0x70));
                 for (value, tables) in v.iter_mut().zip(&tables) {
                     *value = _mm_or_si128(*value, _mm_shuffle_epi8(tables[k], index));

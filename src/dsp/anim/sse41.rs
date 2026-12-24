@@ -1,10 +1,7 @@
 //! The animation kernels with SSE4.1, whose shuffles serve the ones that add and
 //! drop alpha. Blending is that of SSE2.
 
-#[cfg(target_arch = "x86")]
-use std::arch::x86::*;
-#[cfg(target_arch = "x86_64")]
-use std::arch::x86_64::*;
+use crate::dsp::sse::*;
 
 use super::sse2::{self, BLOCK, join, load, store};
 use super::{AnimKernels, portable};
@@ -19,7 +16,7 @@ pub(super) static KERNELS: AnimKernels = AnimKernels {
     rgba_to_rgb: |rgba, rgb| unsafe { rgba_to_rgb(rgba, rgb) },
 };
 
-#[target_feature(enable = "sse4.1")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse4.1"))]
 fn rgb_to_rgba(rgb: &[u8], rgba: &mut [u8]) {
     let (rgb, rgb_rest) = rgb.as_chunks::<{ 3 * BLOCK }>();
     let (rgba, rgba_rest) = rgba.as_chunks_mut::<{ 4 * BLOCK }>();
@@ -37,7 +34,7 @@ fn rgb_to_rgba(rgb: &[u8], rgba: &mut [u8]) {
     (portable::KERNELS.rgb_to_rgba)(rgb_rest, rgba_rest);
 }
 
-#[target_feature(enable = "sse4.1")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse4.1"))]
 fn rgba_to_rgb(rgba: &[u8], rgb: &mut [u8]) {
     let (rgba, rgba_rest) = rgba.as_chunks::<{ 4 * BLOCK }>();
     let (rgb, rgb_rest) = rgb.as_chunks_mut::<{ 3 * BLOCK }>();

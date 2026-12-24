@@ -43,9 +43,17 @@ mod neon;
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 mod neon_dotprod;
 mod portable;
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(any(
+    target_arch = "x86",
+    target_arch = "x86_64",
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
 mod sse2;
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(any(
+    target_arch = "x86",
+    target_arch = "x86_64",
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
 mod sse41;
 pub(crate) mod ssim;
 #[cfg(test)]
@@ -389,6 +397,10 @@ pub(crate) fn dsp() -> &'static EncDsp {
         } else if features.sse2 {
             return sse2::TABLE;
         }
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        if features.simd128 {
+            return sse41::TABLE;
+        }
         let _ = features;
         PORTABLE
     })
@@ -399,13 +411,23 @@ pub(crate) fn dsp() -> &'static EncDsp {
 /// Of a histogram, only the largest count and the last bin that is not empty are
 /// used. Most coefficients are in the first bins. A kernel therefore counts one bin
 /// after the other, until fewer coefficients are left than the largest count.
-#[cfg(any(target_arch = "aarch64", target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(any(
+    target_arch = "aarch64",
+    target_arch = "x86",
+    target_arch = "x86_64",
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
 pub(crate) struct Bins {
     bins: [[u8; 16]; DSP_SCAN.len()],
     len: usize,
 }
 
-#[cfg(any(target_arch = "aarch64", target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(any(
+    target_arch = "aarch64",
+    target_arch = "x86",
+    target_arch = "x86_64",
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
 impl Bins {
     /// What the bytes after the blocks are, which is no bin.
     const NONE: u8 = 0xff;

@@ -10,10 +10,7 @@
 // with row widths taken from the slices. The arithmetic, the same in both
 // versions, is shared with the SSE2 kernels.
 
-#[cfg(target_arch = "x86")]
-use std::arch::x86::*;
-#[cfg(target_arch = "x86_64")]
-use std::arch::x86_64::*;
+use crate::dsp::sse::*;
 
 use super::{
     YuvKernels, portable,
@@ -46,7 +43,7 @@ pub(super) static KERNELS: YuvKernels = YuvKernels {
 
 /// Gathers one channel of 32 packed pixels into two registers.
 #[inline]
-#[target_feature(enable = "sse4.1")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse4.1"))]
 fn gather(a: [__m128i; 6], shuff: [__m128i; 3]) -> [__m128i; 2] {
     let tmp0 = _mm_shuffle_epi8(a[0], shuff[0]);
     let tmp1 = _mm_shuffle_epi8(a[1], shuff[1]);
@@ -62,7 +59,7 @@ fn gather(a: [__m128i; 6], shuff: [__m128i; 3]) -> [__m128i; 2] {
 
 /// Unpacks 32 pixels `rgbrgbrgb...` to two registers of each channel in turn.
 #[inline]
-#[target_feature(enable = "sse4.1")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse4.1"))]
 pub(super) fn rgb24_packed_to_planar(rgb: &[u8], at: usize) -> [__m128i; 6] {
     let a = [
         load_u8x16(rgb, at),
@@ -101,7 +98,7 @@ pub(super) fn rgb24_packed_to_planar(rgb: &[u8], at: usize) -> [__m128i; 6] {
 
 /// Unpacks 16 ARGB pixels to 16-bit values, two registers of each of R, G, B.
 #[inline]
-#[target_feature(enable = "sse4.1")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse4.1"))]
 fn rgb32_packed_to_planar(argb: &[u32], at: usize) -> [__m128i; 6] {
     let zero = _mm_setzero_si128();
     // Groups the bytes of each register by channel: aaaarrrrggggbbbb.
@@ -127,7 +124,7 @@ fn rgb32_packed_to_planar(argb: &[u32], at: usize) -> [__m128i; 6] {
     ]
 }
 
-#[target_feature(enable = "sse4.1")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse4.1"))]
 fn rgb24_to_y<const BGR: bool>(rgb: &[u8], y: &mut [u8]) {
     let width = y.len();
     let rgb = &rgb[..3 * width];
@@ -145,7 +142,7 @@ fn rgb24_to_y<const BGR: bool>(rgb: &[u8], y: &mut [u8]) {
     }
 }
 
-#[target_feature(enable = "sse4.1")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse4.1"))]
 fn argb_to_y(argb: &[u32], y: &mut [u8]) {
     let width = y.len();
     let argb = &argb[..width];
@@ -160,7 +157,7 @@ fn argb_to_y(argb: &[u32], y: &mut [u8]) {
     portable::argb_to_y(&argb[i..], &mut y[i..]);
 }
 
-#[target_feature(enable = "sse4.1")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse4.1"))]
 fn argb_to_uv(argb: &[u32], u: &mut [u8], v: &mut [u8], do_store: bool) {
     let src_width = argb.len();
     let mut i = 0;
@@ -182,7 +179,7 @@ fn argb_to_uv(argb: &[u32], u: &mut [u8], v: &mut [u8], do_store: bool) {
 
 /// Unpacks 8 pixels of four 16-bit values to R, G and B.
 #[inline]
-#[target_feature(enable = "sse4.1")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse4.1"))]
 fn rgba32_packed_to_planar_16b(rgbx: &[u16], at: usize) -> [__m128i; 3] {
     let in0 = load_u16x8(rgbx, at); // r0 | g0 | b0 | x | r1 | g1 | b1 | x
     let in1 = load_u16x8(rgbx, at + 8); // r2 | g2 | b2 | x | r3 | g3 | b3 | x
@@ -207,7 +204,7 @@ fn rgba32_packed_to_planar_16b(rgbx: &[u16], at: usize) -> [__m128i; 3] {
     ]
 }
 
-#[target_feature(enable = "sse4.1")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse4.1"))]
 fn rgba32_to_uv(rgba: &[u16], u: &mut [u8], v: &mut [u8]) {
     let width = u.len();
     let rgba = &rgba[..4 * width];

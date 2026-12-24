@@ -15,10 +15,7 @@
 // `unsafe` to call the functions that use them.
 #![allow(unused_unsafe)]
 
-#[cfg(target_arch = "x86")]
-use std::arch::x86::*;
-#[cfg(target_arch = "x86_64")]
-use std::arch::x86_64::*;
+use crate::dsp::sse::*;
 
 use super::{LosslessEncDsp, portable};
 
@@ -84,7 +81,7 @@ fn collect_color_red(
 }
 
 #[inline]
-#[target_feature(enable = "sse4.1")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse4.1"))]
 fn load(values: &[u32; 4]) -> __m128i {
     // SAFETY: the array holds the 16 bytes read, and the load needs no
     // alignment.
@@ -92,7 +89,7 @@ fn load(values: &[u32; 4]) -> __m128i {
 }
 
 #[inline]
-#[target_feature(enable = "sse4.1")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse4.1"))]
 fn store(out: &mut [u32; 4], value: __m128i) {
     // SAFETY: the array holds the 16 bytes written, and the store needs no
     // alignment.
@@ -107,7 +104,7 @@ fn cst_5b(x: i32) -> i32 {
 
 /// Repeats a pair of 16-bit values.
 #[inline]
-#[target_feature(enable = "sse4.1")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse4.1"))]
 fn mk_cst_16(high: i32, low: i32) -> __m128i {
     _mm_set1_epi32((high << 16) | (low & 0xFFFF))
 }
@@ -116,14 +113,14 @@ fn mk_cst_16(high: i32, low: i32) -> __m128i {
 // Cost operations.
 
 #[inline]
-#[target_feature(enable = "sse4.1")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse4.1"))]
 fn horizontal_sum(cost: __m128i) -> u32 {
     let cost = _mm_add_epi32(cost, _mm_srli_si128::<8>(cost));
     let cost = _mm_add_epi32(cost, _mm_srli_si128::<4>(cost));
     _mm_cvtsi128_si32(cost) as u32
 }
 
-#[target_feature(enable = "sse4.1")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse4.1"))]
 fn extra_cost_sse41(population: &[u32]) -> u32 {
     debug_assert_eq!(population.len() % 8, 0);
     let (first, rest) = population.split_at(8);
@@ -146,7 +143,7 @@ fn extra_cost_sse41(population: &[u32]) -> u32 {
 //------------------------------------------------------------------------------
 // Subtract-Green Transform
 
-#[target_feature(enable = "sse4.1")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse4.1"))]
 pub(super) fn subtract_green_sse41(argb_data: &mut [u32]) {
     let shuffle = _mm_setr_epi8(1, -1, 1, -1, 5, -1, 5, -1, 9, -1, 9, -1, 13, -1, 13, -1);
     let (chunks, rest) = argb_data.as_chunks_mut::<4>();
@@ -164,7 +161,7 @@ pub(super) fn subtract_green_sse41(argb_data: &mut [u32]) {
 /// The new blue of each pixel if `BLUE` is set, or its new red, in the lowest
 /// byte of the pixel.
 #[inline]
-#[target_feature(enable = "sse4.1")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse4.1"))]
 fn new_color<const BLUE: bool>(a: __m128i, mult: __m128i) -> __m128i {
     if BLUE {
         let perm = _mm_setr_epi8(-1, 1, -1, 2, -1, 5, -1, 6, -1, 9, -1, 10, -1, 13, -1, 14);
@@ -192,7 +189,7 @@ struct Tile<'a> {
 /// Counts the new blue or red of the pixels of a tile, but for the last ones of
 /// each row that do not fill a vector.
 #[inline]
-#[target_feature(enable = "sse4.1")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse4.1"))]
 fn count_tile<const BLUE: bool>(tile: Tile<'_>, mult: __m128i, histo: &mut [u32; 256]) {
     // Values next to each other go to separate histograms where there are
     // enough of them: an increment of a count that was just stored has to wait
@@ -217,7 +214,7 @@ fn count_tile<const BLUE: bool>(tile: Tile<'_>, mult: __m128i, histo: &mut [u32;
 }
 
 #[inline]
-#[target_feature(enable = "sse4.1")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse4.1"))]
 fn count_rows<const BLUE: bool, const PARTS: usize>(
     tile: Tile<'_>,
     mult: __m128i,
@@ -234,7 +231,7 @@ fn count_rows<const BLUE: bool, const PARTS: usize>(
     }
 }
 
-#[target_feature(enable = "sse4.1")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse4.1"))]
 pub(super) fn collect_color_blue_sse41(
     argb: &[u32],
     stride: usize,
@@ -266,7 +263,7 @@ pub(super) fn collect_color_blue_sse41(
     }
 }
 
-#[target_feature(enable = "sse4.1")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse4.1"))]
 pub(super) fn collect_color_red_sse41(
     argb: &[u32],
     stride: usize,

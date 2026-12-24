@@ -15,10 +15,7 @@
 // `unsafe` to call the functions that use them.
 #![allow(unused_unsafe)]
 
-#[cfg(target_arch = "x86")]
-use std::arch::x86::*;
-#[cfg(target_arch = "x86_64")]
-use std::arch::x86_64::*;
+use crate::dsp::sse::*;
 
 use super::{ARGB_BLACK, LosslessEncDsp, Multipliers, fast_slog2, portable};
 
@@ -143,7 +140,7 @@ fn predictor_sub<const MODE: usize>(input: &[u32], upper: &[u32], out: &mut [u32
 }
 
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 pub(super) fn load(values: &[u32; 4]) -> __m128i {
     // SAFETY: the array holds the 16 bytes read, and the load needs no
     // alignment.
@@ -151,7 +148,7 @@ pub(super) fn load(values: &[u32; 4]) -> __m128i {
 }
 
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn load_bytes(values: &[u8; 16]) -> __m128i {
     // SAFETY: the array holds the 16 bytes read, and the load needs no
     // alignment.
@@ -159,7 +156,7 @@ fn load_bytes(values: &[u8; 16]) -> __m128i {
 }
 
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn store(out: &mut [u32; 4], value: __m128i) {
     // SAFETY: the array holds the 16 bytes written, and the store needs no
     // alignment.
@@ -174,7 +171,7 @@ fn cst_5b(x: i32) -> i32 {
 
 /// Repeats a pair of 16-bit values.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn mk_cst_16(high: i32, low: i32) -> __m128i {
     _mm_set1_epi32((high << 16) | (low & 0xFFFF))
 }
@@ -182,7 +179,7 @@ fn mk_cst_16(high: i32, low: i32) -> __m128i {
 //------------------------------------------------------------------------------
 // Subtract-Green Transform
 
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 pub(super) fn subtract_green_sse2(argb_data: &mut [u32]) {
     let (chunks, rest) = argb_data.as_chunks_mut::<4>();
     for pixels in chunks {
@@ -198,7 +195,7 @@ pub(super) fn subtract_green_sse2(argb_data: &mut [u32]) {
 //------------------------------------------------------------------------------
 // Color Transform
 
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 pub(super) fn transform_color_sse2(m: &Multipliers, argb_data: &mut [u32]) {
     let mults_rb = mk_cst_16(
         cst_5b(i32::from(m.green_to_red)),
@@ -230,7 +227,7 @@ const SPAN: usize = 8;
 
 /// Counts eight values, held in 16 bits each and all below 256.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn count(values: __m128i, histo: &mut [u32; 256]) {
     let mut unpacked = [0u16; SPAN];
     // SAFETY: the array holds the 16 bytes written, and the store needs no
@@ -241,7 +238,7 @@ fn count(values: __m128i, histo: &mut [u32; 256]) {
     }
 }
 
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn collect_color_blue_sse2(
     argb: &[u32],
     stride: usize,
@@ -293,7 +290,7 @@ fn collect_color_blue_sse2(
     }
 }
 
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn collect_color_red_sse2(
     argb: &[u32],
     stride: usize,
@@ -338,7 +335,7 @@ fn collect_color_red_sse2(
 
 //------------------------------------------------------------------------------
 
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn add_vector_sse2(a: &[u32], b: &[u32], out: &mut [u32]) {
     let size = out.len().min(a.len()).min(b.len());
     let (a, a_rest) = a[..size].as_chunks::<4>();
@@ -350,7 +347,7 @@ fn add_vector_sse2(a: &[u32], b: &[u32], out: &mut [u32]) {
     portable::add_vector(a_rest, b_rest, out_rest);
 }
 
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn add_vector_eq_sse2(a: &[u32], out: &mut [u32]) {
     let size = out.len().min(a.len());
     let (a, a_rest) = a[..size].as_chunks::<4>();
@@ -367,7 +364,7 @@ fn add_vector_eq_sse2(a: &[u32], out: &mut [u32]) {
 
 /// A bit for each of 16 counts, set where it is not zero.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn nonzero_mask(counts: &[u32; 16]) -> u32 {
     let (counts, _) = counts.as_chunks::<4>();
     let lo = _mm_packs_epi32(load(&counts[0]), load(&counts[1]));
@@ -378,7 +375,7 @@ fn nonzero_mask(counts: &[u32; 16]) -> u32 {
     !(_mm_movemask_epi8(_mm_cmpeq_epi8(packed, _mm_setzero_si128())) as u32) & 0xFFFF
 }
 
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn added_slog2_sse2(x: &[u32; 256], y: &[u32; 256], slog2_y: &[u64; 256]) -> u64 {
     let mut sum = 0u64;
     let y = y.as_chunks::<16>().0;
@@ -400,7 +397,7 @@ fn added_slog2_sse2(x: &[u32; 256], y: &[u32; 256], slog2_y: &[u64; 256]) -> u64
 //------------------------------------------------------------------------------
 
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 pub(super) fn vector_mismatch_sse2(array1: &[u32], array2: &[u32]) -> usize {
     let length = array1.len().min(array2.len());
     let (array1, array2) = (&array1[..length], &array2[..length]);
@@ -431,7 +428,7 @@ pub(super) fn vector_mismatch_sse2(array1: &[u32], array2: &[u32]) -> usize {
 }
 
 /// Bundles multiple (1, 2, 4 or 8) pixels into a single pixel.
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 pub(super) fn bundle_color_map_sse2(row: &[u8], xbits: u32, dst: &mut [u32]) {
     let (chunks, rest) = row.as_chunks::<16>();
     match xbits {
@@ -498,7 +495,7 @@ pub(super) fn bundle_color_map_sse2(row: &[u8], xbits: u32, dst: &mut [u32]) {
 // Batch version of Predictor Transform subtraction
 
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn average2(a0: __m128i, a1: __m128i) -> __m128i {
     // (a + b) >> 1 = ((a + b + 1) >> 1) - ((a ^ b) & 1)
     let ones = _mm_set1_epi8(1);
@@ -509,7 +506,7 @@ fn average2(a0: __m128i, a1: __m128i) -> __m128i {
 
 /// The sum over each pixel's components of their absolute differences.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn get_sum_abs_diff32(a: __m128i, b: __m128i) -> __m128i {
     // We can unpack with any value on the upper 32 bits, provided it's the same
     // on both operands (so that their sum of abs diff is zero). Here we use a.
@@ -524,7 +521,7 @@ fn get_sum_abs_diff32(a: __m128i, b: __m128i) -> __m128i {
 
 /// Predictor11: select.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn select(l: __m128i, tl: __m128i, t: __m128i) -> __m128i {
     let pa = get_sum_abs_diff32(t, tl); // pa = sum |T-TL|
     let pb = get_sum_abs_diff32(l, tl); // pb = sum |L-TL|
@@ -535,7 +532,7 @@ fn select(l: __m128i, tl: __m128i, t: __m128i) -> __m128i {
 
 /// Predictor12: ClampedAddSubtractFull.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn clamped_add_subtract_full(l: __m128i, tl: __m128i, t: __m128i) -> __m128i {
     // One of the two differences is zero.
     let up = _mm_adds_epu8(l, _mm_subs_epu8(t, tl));
@@ -544,7 +541,7 @@ fn clamped_add_subtract_full(l: __m128i, tl: __m128i, t: __m128i) -> __m128i {
 
 /// Predictor13: ClampedAddSubtractHalf.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn clamped_add_subtract_half(l: __m128i, tl: __m128i, t: __m128i) -> __m128i {
     let avg = average2(l, t);
     // Half of an unsigned difference, which rounds towards zero either way.
@@ -557,7 +554,7 @@ fn clamped_add_subtract_half(l: __m128i, tl: __m128i, t: __m128i) -> __m128i {
 /// The prediction `MODE` from the pixels to the left, above to the left,
 /// above, and above to the right.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn predictor<const MODE: usize>(l: __m128i, tl: __m128i, t: __m128i, tr: __m128i) -> __m128i {
     match MODE {
         1 => l,
@@ -577,7 +574,7 @@ fn predictor<const MODE: usize>(l: __m128i, tl: __m128i, t: __m128i, tr: __m128i
     }
 }
 
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 pub(super) fn predictor_sub_sse2<const MODE: usize>(input: &[u32], upper: &[u32], out: &mut [u32]) {
     let num_pixels = out.len();
     let src = input[1..=num_pixels].as_chunks::<4>().0;

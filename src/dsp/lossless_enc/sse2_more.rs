@@ -4,10 +4,7 @@
 // `unsafe` to call the functions that use them.
 #![allow(unused_unsafe)]
 
-#[cfg(target_arch = "x86")]
-use std::arch::x86::*;
-#[cfg(target_arch = "x86_64")]
-use std::arch::x86_64::*;
+use crate::dsp::sse::*;
 
 use super::{
     BitEntropy, LosslessEncDsp, Streaks, fast_slog2,
@@ -33,7 +30,7 @@ pub(super) unsafe fn init(dsp: &mut LosslessEncDsp) {
 ///
 /// # Safety
 ///
-/// The CPU has SSE2 and POPCNT.
+/// The CPU has SSE2 and POPCNT, or is a WebAssembly engine, which has both.
 pub(super) unsafe fn init_popcnt(dsp: &mut LosslessEncDsp) {
     dsp.combined_streaks = |x, y| {
         // SAFETY: only this function hands the closure out, and its caller
@@ -99,14 +96,14 @@ pub(super) const DIFFERENCES: [u32; 4] = [1 << 24, 1 << 16, 1 << 8, 1];
 
 /// The largest of each pair of signed values.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn max(a: __m128i, b: __m128i) -> __m128i {
     let greater = _mm_cmpgt_epi32(a, b);
     _mm_or_si128(_mm_and_si128(greater, a), _mm_andnot_si128(greater, b))
 }
 
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 pub(super) fn closest_tag_sse2(
     tags: &[u32],
     positions: &[u32],
@@ -163,7 +160,7 @@ pub(super) fn closest_tag_sse2(
 }
 
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 pub(super) fn find_last_tag_sse2(tags: &[u32], tag: u32, limit: u32) -> Option<usize> {
     let tag_v = _mm_set1_epi32((tag ^ SIGN) as i32);
     let limit_v = _mm_set1_epi32((limit ^ SIGN) as i32);
@@ -194,7 +191,7 @@ pub(crate) fn same_tags(tags: &[u32], tag: u32) -> u64 {
 
 #[cfg(target_feature = "sse2")]
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn same_tags_sse2(tags: &[u32], tag: u32) -> u64 {
     let (blocks, rest) = tags[..tags.len().min(64)].as_chunks::<8>();
     let tag_v = _mm_set1_epi32(tag as i32);
@@ -330,7 +327,7 @@ impl<'a, const COMBINED: bool> Runs<'a, COMBINED> {
 
 /// Four values of X from a position on, or of X + Y.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn load_values<const COMBINED: bool>(x: &[u32; 17], y: &[u32; 17], at: usize) -> __m128i {
     assert!(at + 4 <= 17);
     // SAFETY: the 16 bytes from `at` on are in the arrays, as just checked,
@@ -348,7 +345,7 @@ fn load_values<const COMBINED: bool>(x: &[u32; 17], y: &[u32; 17], at: usize) ->
 /// All bits set for each of the four values after `at` that is the same as the
 /// one before it.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn same<const COMBINED: bool>(x: &[u32; 17], y: &[u32; 17], at: usize) -> __m128i {
     _mm_cmpeq_epi32(
         load_values::<COMBINED>(x, y, at),
@@ -359,7 +356,7 @@ fn same<const COMBINED: bool>(x: &[u32; 17], y: &[u32; 17], at: usize) -> __m128
 /// A bit for each of 16 values, the first one the lowest. The masks have all
 /// or no bits set for each value.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn to_bits([a, b, c, d]: [__m128i; 4]) -> u16 {
     // The masks are 0 or -1, which packing with signed saturation keeps.
     let (low, high) = (_mm_packs_epi32(a, b), _mm_packs_epi32(c, d));
@@ -369,7 +366,7 @@ fn to_bits([a, b, c, d]: [__m128i; 4]) -> u16 {
 /// A bit for each value but the first, set where it differs from the one
 /// before.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn changes<const COMBINED: bool>(x: &[u32; 17], y: &[u32; 17]) -> u64 {
     let same = to_bits([
         same::<COMBINED>(x, y, 0),
@@ -380,7 +377,7 @@ fn changes<const COMBINED: bool>(x: &[u32; 17], y: &[u32; 17]) -> u64 {
     u64::from(!same)
 }
 
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn entropy_of_runs<const COMBINED: bool>(
     x: &[u32],
     y: &[u32],
@@ -413,7 +410,7 @@ fn entropy_of_runs<const COMBINED: bool>(
     runs.finish(bit_entropy, stats);
 }
 
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn combined_streaks_sse2(x: &[u32], y: &[u32]) -> Streaks {
     streaks_of_sums(x, y, _mm_setzero_si128(), |x, y, last| {
         // SAFETY: the caller has SSE2, as the target feature says.
@@ -422,7 +419,7 @@ fn combined_streaks_sse2(x: &[u32], y: &[u32]) -> Streaks {
 }
 
 /// The one above with an instruction to count bits.
-#[target_feature(enable = "sse2,popcnt")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2,popcnt"))]
 fn combined_streaks_popcnt(x: &[u32], y: &[u32]) -> Streaks {
     streaks_of_sums(x, y, _mm_setzero_si128(), |x, y, last| {
         // SAFETY: the caller has SSE2, as the target feature says.
@@ -433,7 +430,7 @@ fn combined_streaks_popcnt(x: &[u32], y: &[u32]) -> Streaks {
 /// Which of 64 sums are the same as the one before them, and which are not
 /// zero. `last` has the last sums of the block before.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn compare_sums(x: &[u32; 64], y: &[u32; 64], last: &mut __m128i) -> (u64, u64) {
     let zero = _mm_setzero_si128();
     let (mut same, mut nonzero) = (0, 0);

@@ -4,7 +4,11 @@ use std::sync::OnceLock;
 
 use crate::dsp::cpu::{self, CpuFeatures};
 
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(any(
+    target_arch = "x86",
+    target_arch = "x86_64",
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
 mod alpha_x86;
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 mod avx2;
@@ -18,13 +22,29 @@ mod portable;
 mod rows_avx2;
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 mod rows_avx512;
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(any(
+    target_arch = "x86",
+    target_arch = "x86_64",
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
 mod rows_sse2;
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(any(
+    target_arch = "x86",
+    target_arch = "x86_64",
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
 mod rows_sse41;
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(any(
+    target_arch = "x86",
+    target_arch = "x86_64",
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
 mod sse2;
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(any(
+    target_arch = "x86",
+    target_arch = "x86_64",
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
 mod sse41;
 
 pub(crate) use gamma::GammaTables;
@@ -114,13 +134,20 @@ fn select(features: CpuFeatures) -> &'static YuvKernels {
             return &sse2::KERNELS;
         }
     }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    if features.simd128 {
+        return &sse41::KERNELS;
+    }
     let _ = features;
     &portable::KERNELS
 }
 
 #[cfg(test)]
 mod tests {
+    #[cfg(not(target_family = "wasm"))]
     use libwebp_oracle::picture as oracle;
+    #[cfg(target_family = "wasm")]
+    mod oracle;
 
     use super::*;
     use crate::dsp::picture::test_util::{Random, WIDTHS};

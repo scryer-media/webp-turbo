@@ -2,9 +2,15 @@
 //!
 //! Detected once. `WEBP_TURBO_CPU` caps the answer for testing: `portable`
 //! turns every vector path off; `sse2`, `sse41`, `avx2` and `avx512` on x86,
-//! and `neon` and `dotprod` on AArch64, allow nothing newer than the one named. A
-//! name from the other architecture turns every vector path off, and any other
-//! value caps nothing. It is read once, with the first detection.
+//! `neon` and `dotprod` on AArch64, and `simd128` on WebAssembly, allow nothing
+//! newer than the one named. A name from another architecture turns every vector
+//! path off, and any other value caps nothing. It is read once, with the first
+//! detection.
+//!
+//! WebAssembly has no way to ask what the engine can do: a module with an
+//! instruction the engine lacks does not load. Its vector kernels are therefore in
+//! the build or not, as `-C target-feature=+simd128` says, and are used whenever
+//! they are there and the cap allows them.
 
 use std::sync::OnceLock;
 
@@ -27,6 +33,8 @@ pub(crate) struct CpuFeatures {
     pub(crate) neon: bool,
     /// The AArch64 dot product extension. Implies `neon`.
     pub(crate) dotprod: bool,
+    /// The 128-bit vectors of WebAssembly, if the crate is built for them.
+    pub(crate) simd128: bool,
 }
 
 /// Whether the compiler has vector instructions for plain Rust. Where it does
@@ -53,6 +61,7 @@ enum Cap {
     Avx512,
     Neon,
     Dotprod,
+    Simd128,
     Native,
 }
 
@@ -66,6 +75,7 @@ impl Cap {
             "avx512" => Cap::Avx512,
             "neon" => Cap::Neon,
             "dotprod" => Cap::Dotprod,
+            "simd128" => Cap::Simd128,
             _ => Cap::Native,
         }
     }
@@ -103,23 +113,38 @@ impl CpuFeatures {
                 ..CpuFeatures::default()
             }
         }
-        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
+        #[cfg(target_arch = "wasm32")]
+        {
+            CpuFeatures {
+                simd128: cfg!(target_feature = "simd128"),
+                ..CpuFeatures::default()
+            }
+        }
+        #[cfg(not(any(
+            target_arch = "x86",
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "wasm32"
+        )))]
         {
             CpuFeatures::default()
         }
     }
 
     fn capped(self, cap: Cap) -> CpuFeatures {
-        // Each architecture has its own ladder; `Native` tops both.
-        let x86 = |level: Cap| cap == Cap::Native || (cap >= level && cap <= Cap::Avx512);
+        // Each architecture has its own ladder; `Native` tops them all.
+        let within = |level: Cap, top: Cap| cap == Cap::Native || (level..=top).contains(&cap);
+        let x86 = |level: Cap| within(level, Cap::Avx512);
+        let arm = |level: Cap| within(level, Cap::Dotprod);
         CpuFeatures {
             sse2: self.sse2 && x86(Cap::Sse2),
             sse41: self.sse41 && x86(Cap::Sse41),
             popcnt: self.popcnt && x86(Cap::Sse41),
             avx2: self.avx2 && x86(Cap::Avx2),
             avx512: self.avx512 && x86(Cap::Avx512),
-            neon: self.neon && cap >= Cap::Neon,
-            dotprod: self.dotprod && cap >= Cap::Dotprod,
+            neon: self.neon && arm(Cap::Neon),
+            dotprod: self.dotprod && arm(Cap::Dotprod),
+            simd128: self.simd128 && within(Cap::Simd128, Cap::Simd128),
         }
     }
 }
@@ -145,6 +170,7 @@ mod tests {
         avx512: true,
         neon: true,
         dotprod: true,
+        simd128: true,
     };
 
     #[test]
@@ -172,6 +198,7 @@ mod tests {
                 avx512: false,
                 neon: false,
                 dotprod: false,
+                simd128: false,
                 ..ALL
             }
         );
@@ -187,6 +214,13 @@ mod tests {
             CpuFeatures {
                 neon: true,
                 dotprod: true,
+                ..CpuFeatures::default()
+            }
+        );
+        assert_eq!(
+            ALL.capped(Cap::Simd128),
+            CpuFeatures {
+                simd128: true,
                 ..CpuFeatures::default()
             }
         );
@@ -216,5 +250,6 @@ mod tests {
         assert_eq!(Cap::parse("avx512"), Cap::Avx512);
         assert_eq!(Cap::parse("neon"), Cap::Neon);
         assert_eq!(Cap::parse("dotprod"), Cap::Dotprod);
+        assert_eq!(Cap::parse("simd128"), Cap::Simd128);
     }
 }

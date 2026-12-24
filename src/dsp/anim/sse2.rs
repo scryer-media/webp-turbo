@@ -1,9 +1,6 @@
 //! The animation kernels with SSE2.
 
-#[cfg(target_arch = "x86")]
-use std::arch::x86::*;
-#[cfg(target_arch = "x86_64")]
-use std::arch::x86_64::*;
+use crate::dsp::sse::*;
 
 use super::{AnimKernels, portable};
 
@@ -26,7 +23,7 @@ const ALPHA: i32 = 0xFF00_0000_u32 as i32;
 
 /// Loads part `i` of `bytes`, in parts of 16.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 pub(super) fn load(bytes: &[u8], i: usize) -> __m128i {
     let part = &bytes[16 * i..][..16];
     // SAFETY: `part` is 16 bytes, and the load needs no alignment.
@@ -35,7 +32,7 @@ pub(super) fn load(bytes: &[u8], i: usize) -> __m128i {
 
 /// Stores part `i` of `bytes`, in parts of 16.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 pub(super) fn store(bytes: &mut [u8], i: usize, value: __m128i) {
     let part = &mut bytes[16 * i..][..16];
     // SAFETY: `part` is 16 bytes, and the store needs no alignment.
@@ -44,14 +41,14 @@ pub(super) fn store(bytes: &mut [u8], i: usize, value: __m128i) {
 
 /// `a` where the bits of `mask` are set, `b` elsewhere.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn select(mask: __m128i, a: __m128i, b: __m128i) -> __m128i {
     _mm_or_si128(_mm_and_si128(mask, a), _mm_andnot_si128(mask, b))
 }
 
 /// Whether the alpha of each of four pixels is `alpha`, which is in its place.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn all_have_alpha(pixels: __m128i, alpha: i32) -> bool {
     let pixels = _mm_and_si128(pixels, _mm_set1_epi32(ALPHA));
     _mm_movemask_epi8(_mm_cmpeq_epi32(pixels, _mm_set1_epi32(alpha))) == 0xFFFF
@@ -60,7 +57,7 @@ fn all_have_alpha(pixels: __m128i, alpha: i32) -> bool {
 /// `blended` but for the pixels that are opaque or fully transparent, which are
 /// those of `src` and `dst`.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn keep_whole(src: __m128i, dst: __m128i, blended: __m128i) -> __m128i {
     let alpha = _mm_srli_epi32::<24>(src);
     let opaque = _mm_cmpeq_epi32(alpha, _mm_set1_epi32(255));
@@ -70,7 +67,7 @@ fn keep_whole(src: __m128i, dst: __m128i, blended: __m128i) -> __m128i {
 
 /// Blends pixels over opaque ones.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn blend_over_opaque(src: __m128i, dst: __m128i) -> __m128i {
     let zero = _mm_setzero_si128();
     // Two pixels, as words.
@@ -93,7 +90,7 @@ fn blend_over_opaque(src: __m128i, dst: __m128i) -> __m128i {
 /// The top byte of each `sum * scale`, in the lowest byte. `sum` is below 2^16,
 /// `scale` is at most 2^24, and their product is below 2^32.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn descale(sum: __m128i, scale: __m128i) -> __m128i {
     // The low words of the products with both halves of the scale.
     let twice = _mm_or_si128(sum, _mm_slli_epi32::<16>(sum));
@@ -105,7 +102,7 @@ fn descale(sum: __m128i, scale: __m128i) -> __m128i {
 
 /// Blends pixels over any others.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn blend_over_any(src: __m128i, dst: __m128i) -> __m128i {
     let (src_alpha, dst_alpha) = (_mm_srli_epi32::<24>(src), _mm_srli_epi32::<24>(dst));
     let rest = _mm_sub_epi32(_mm_set1_epi32(256), src_alpha);
@@ -133,7 +130,7 @@ fn blend_over_any(src: __m128i, dst: __m128i) -> __m128i {
     keep_whole(src, dst, blended)
 }
 
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn blend_row(frame: &[u8], canvas: &mut [u8]) {
     let (blocks, frame) = frame.as_chunks::<{ 4 * BLOCK }>();
     let (canvas_blocks, canvas) = canvas.as_chunks_mut::<{ 4 * BLOCK }>();
@@ -181,7 +178,7 @@ fn blend_row(frame: &[u8], canvas: &mut [u8]) {
 
 /// Makes four pixels opaque out of the first 12 bytes.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn expand(rgb: __m128i) -> __m128i {
     let pixels = [
         _mm_and_si128(rgb, _mm_setr_epi32(0xFF_FFFF, 0, 0, 0)),
@@ -198,7 +195,7 @@ fn expand(rgb: __m128i) -> __m128i {
     )
 }
 
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn rgb_to_rgba(rgb: &[u8], rgba: &mut [u8]) {
     let (rgb, rgb_rest) = rgb.as_chunks::<{ 3 * BLOCK }>();
     let (rgba, rgba_rest) = rgba.as_chunks_mut::<{ 4 * BLOCK }>();
@@ -218,7 +215,7 @@ fn rgb_to_rgba(rgb: &[u8], rgba: &mut [u8]) {
 /// Stores 16 RGB pixels, of which each part holds four in its first 12 bytes,
 /// and zeros after them.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 pub(super) fn join(a: __m128i, b: __m128i, c: __m128i, d: __m128i, rgb: &mut [u8; 3 * BLOCK]) {
     let second = _mm_or_si128(_mm_srli_si128::<4>(b), _mm_slli_si128::<8>(c));
     let third = _mm_or_si128(_mm_srli_si128::<8>(c), _mm_slli_si128::<4>(d));
@@ -229,7 +226,7 @@ pub(super) fn join(a: __m128i, b: __m128i, c: __m128i, d: __m128i, rgb: &mut [u8
 
 /// The colours of four pixels in the first 12 bytes, and zeros after them.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn compress(rgba: __m128i) -> __m128i {
     // Six bytes at the start of each half.
     let first = _mm_and_si128(rgba, _mm_setr_epi32(0xFF_FFFF, 0, 0xFF_FFFF, 0));
@@ -239,7 +236,7 @@ fn compress(rgba: __m128i) -> __m128i {
     _mm_or_si128(_mm_move_epi64(halves), _mm_srli_si128::<2>(high))
 }
 
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn rgba_to_rgb(rgba: &[u8], rgb: &mut [u8]) {
     let (rgba, rgba_rest) = rgba.as_chunks::<{ 4 * BLOCK }>();
     let (rgb, rgb_rest) = rgb.as_chunks_mut::<{ 3 * BLOCK }>();

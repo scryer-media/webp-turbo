@@ -16,7 +16,11 @@
 /// compiled without them, so the compiler cannot inline the one into the other.
 /// What is left is a call for each element, with the vectors passed through
 /// memory.
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(any(
+    target_arch = "x86",
+    target_arch = "x86_64",
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
 macro_rules! each {
     ($x:pat in [$($value:expr),+ $(,)?] => $body:expr) => {
         [$({
@@ -38,10 +42,15 @@ mod avx2;
 mod avx512;
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 mod neon;
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(any(
+    target_arch = "x86",
+    target_arch = "x86_64",
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
 mod x86;
 
 #[cfg(test)]
+#[cfg_attr(target_family = "wasm", allow(dead_code, unused_imports))]
 pub(crate) mod test_util;
 
 /// Values for which zero bytes are a valid zero.
