@@ -10,7 +10,8 @@
 // point they are found instead of a status; storage for Huffman codes grows as
 // they are read; alpha comes out unfiltered; the pixels are decoded in a window
 // as long as the longest copy distance instead of a whole image; the loop over
-// them is split into runs of literals and what ends them.
+// them is split into runs of literals and what ends them; most literals are
+// read with a `Lookahead`.
 
 //! Decoding of lossless WebP images
 //!
@@ -26,11 +27,12 @@ use super::{CODE_LENGTH_CODE_ORDER, CODE_LENGTH_CODES};
 use crate::decoder::DecodingError;
 use crate::dsp::lossless::{self as dsp, Kernels, Source, Transform, TransformType};
 use crate::dsp::picture::alpha;
-use bit_reader::BitReader;
+use bit_reader::{BitReader, Lookahead};
 use color_cache::{ColorCache, MAX_CACHE_BITS};
 use huffman::{
     ALPHA, BLUE, CodeReader, DIST, GREEN, HTreeGroup, HUFFMAN_CODES_PER_META_CODE,
     HUFFMAN_PACKED_BITS, HuffmanTables, LengthsTable, NUM_LITERAL_CODES, PackedSymbol, RED,
+    root_entry,
 };
 
 /// Rows transformed and output at a time.
@@ -816,7 +818,11 @@ impl Pixel for u32 {
                 *pixel = group.literal_arb | ((code as u32) << 8);
             }
         } else {
-            for (i, pixel) in out.iter_mut().enumerate() {
+            let (done, code) = read_literals_ahead(group, tables, br, out);
+            if code.is_some() {
+                return (done, code);
+            }
+            for (i, pixel) in out.iter_mut().enumerate().skip(done) {
                 br.fill_bit_window();
                 let code = tables.read_symbol(group.htrees[GREEN], br);
                 if code >= NUM_LITERAL_CODES {
@@ -844,6 +850,63 @@ impl Pixel for u32 {
     fn lookup(cache: &ColorCache, key: usize) -> u32 {
         cache.lookup(key)
     }
+}
+
+/// The part of [`Pixel::read_literals`] that is far from the end of the data,
+/// for groups with a code for each channel.
+#[inline(always)]
+fn read_literals_ahead(
+    group: &HTreeGroup,
+    tables: &HuffmanTables,
+    br: &mut BitReader<'_>,
+    out: &mut [u32],
+) -> (usize, Option<usize>) {
+    let [green, red, blue, alpha, _] = group.htrees;
+    let (Some(greens), Some(reds), Some(blues), Some(alphas)) = (
+        tables.root(green),
+        tables.root(red),
+        tables.root(blue),
+        tables.root(alpha),
+    ) else {
+        return (0, None);
+    };
+    let Some(mut ahead) = Lookahead::new(br) else {
+        return (0, None);
+    };
+    // Most images are opaque, and their alpha takes no bits.
+    let only_alpha = (alphas[0].bits() == 0).then(|| (alphas[0].value() as u32) << 24);
+
+    let mut done = 0;
+    let mut non_literal = None;
+    for pixel in out {
+        if !ahead.can_refill() {
+            break;
+        }
+        // The last pixel left 11 bits or more, so that the entry can be loaded
+        // while more bits are.
+        let code = root_entry(greens, &ahead);
+        ahead.refill();
+        let code = tables.finish_symbol(green, code, &mut ahead);
+        if code >= NUM_LITERAL_CODES {
+            non_literal = Some(code);
+            break;
+        }
+        let entry = root_entry(reds, &ahead);
+        let red = tables.finish_symbol(red, entry, &mut ahead);
+        if only_alpha.is_none() {
+            ahead.refill();
+        }
+        let entry = root_entry(blues, &ahead);
+        let blue = tables.finish_symbol(blue, entry, &mut ahead);
+        let alpha = only_alpha.unwrap_or_else(|| {
+            let entry = root_entry(alphas, &ahead);
+            (tables.finish_symbol(alpha, entry, &mut ahead) as u32) << 24
+        });
+        *pixel = alpha | ((red as u32) << 16) | ((code as u32) << 8) | (blue as u32);
+        done += 1;
+    }
+    ahead.finish(br);
+    (done, non_literal)
 }
 
 /// Only green, for images where [`Metadata::is_8b_optimizable`].

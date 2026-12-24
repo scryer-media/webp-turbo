@@ -8,8 +8,9 @@
 // Changes from the original: translated to Rust.
 
 //! The kernels AVX2 improves on. Each does blocks of eight pixels and leaves
-//! the rest of the row to the SSE version. Predictors 5 to 7 and 13 have no
-//! wider form: averages round, so they cannot be accumulated in parallel.
+//! the rest of the row to the SSE version. Predictors 5 to 7, 12 and 13
+//! have no wider form: they round or saturate, so they cannot be accumulated in
+//! parallel.
 
 #[cfg(target_arch = "x86")]
 use std::arch::x86::*;
@@ -300,60 +301,6 @@ pub(super) unsafe fn predictor_add11(
             i += 8;
         }
         sse2::predictor_add11(input.add(i), upper.add(i), num_pixels - i, out.add(i));
-    }
-}
-
-/// Predictor12: ClampedAddSubtractFull.
-///
-/// # Safety
-///
-/// As for [`super::PredictorAdd`].
-#[target_feature(enable = "avx2")]
-pub(super) unsafe fn predictor_add12(
-    input: *const u32,
-    upper: *const u32,
-    num_pixels: usize,
-    out: *mut u32,
-) {
-    let zero = _mm256_setzero_si256();
-    let mut i = 0;
-    // SAFETY: as for `predictor_add10`.
-    unsafe {
-        let mut l = _mm256_unpacklo_epi8(load1(out.sub(1)), zero);
-        while i + 8 <= num_pixels {
-            let src = load(input.add(i));
-            let t = load(upper.add(i));
-            let tl = load(upper.add(i).sub(1));
-            let diff_lo = _mm256_sub_epi16(
-                _mm256_unpacklo_epi8(t, zero),
-                _mm256_unpacklo_epi8(tl, zero),
-            );
-            let diff_hi = _mm256_sub_epi16(
-                _mm256_unpackhi_epi8(t, zero),
-                _mm256_unpackhi_epi8(tl, zero),
-            );
-            let halves = [
-                (src, diff_lo, diff_hi),
-                (swap_halves(src), swap_halves(diff_lo), swap_halves(diff_hi)),
-            ];
-            for (half, (mut src, diff_lo, diff_hi)) in halves.into_iter().enumerate() {
-                let diffs = [
-                    diff_lo,
-                    _mm256_srli_si256::<8>(diff_lo),
-                    diff_hi,
-                    _mm256_srli_si256::<8>(diff_hi),
-                ];
-                for (j, diff) in diffs.into_iter().enumerate() {
-                    let all = _mm256_add_epi16(l, diff);
-                    let res = _mm256_add_epi8(src, _mm256_packus_epi16(all, all));
-                    *out.add(i + 4 * half + j) = low_pixel(res);
-                    l = _mm256_unpacklo_epi8(res, zero);
-                    src = _mm256_srli_si256::<4>(src);
-                }
-            }
-            i += 8;
-        }
-        sse2::predictor_add12(input.add(i), upper.add(i), num_pixels - i, out.add(i));
     }
 }
 

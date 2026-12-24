@@ -8,7 +8,7 @@
 //
 // Changes from the original: translated to Rust; the unread bytes are a slice
 // that shrinks instead of a buffer and a position; `ShiftBytes` takes all its
-// bytes at once when 8 are left.
+// bytes at once when 8 are left; `Lookahead` is new.
 
 //! The bit reader for lossless images.
 
@@ -105,7 +105,8 @@ impl<'a> BitReader<'a> {
     /// Reloads the bytes used up: `ShiftBytes`.
     #[inline]
     fn shift_bytes(&mut self) {
-        let used = self.bit_pos >> 3;
+        // Leaves 1 to 8 bits used, which is what `Lookahead` can start from.
+        let used = self.bit_pos.saturating_sub(1) >> 3;
         if used < 8
             && let Some(next) = self.rest.first_chunk::<8>()
         {
@@ -113,7 +114,7 @@ impl<'a> BitReader<'a> {
             // In two steps, for a shift by 64 when nothing is used up.
             self.val = (self.val >> (8 * used)) | ((next << (LBITS - 1 - 8 * used)) << 1);
             self.rest = &self.rest[used as usize..];
-            self.bit_pos &= 7;
+            self.bit_pos -= 8 * used;
             return;
         }
         self.shift_last_bytes();
@@ -157,6 +158,83 @@ impl<'a> BitReader<'a> {
     #[inline]
     pub(super) fn read_flag(&mut self) -> bool {
         self.read_bits(1) != 0
+    }
+}
+
+/// Bytes a [`Lookahead`] needs to have left for its next refills.
+const LOOKAHEAD_BYTES: usize = 24;
+
+/// A [`BitReader`] away from the end of the data, for loops that read many
+/// symbols.
+///
+/// It is filled without a branch, and what was read is shifted out, so that a
+/// symbol's bits are there one shift after its table entry.
+pub(super) struct Lookahead<'a> {
+    /// Bits not yet read, from the lowest on. Those from `num_bits` on are
+    /// either zero or already those of `rest`.
+    val: u64,
+    /// At most 63.
+    num_bits: u32,
+    rest: &'a [u8],
+}
+
+impl<'a> Lookahead<'a> {
+    /// Takes over from `br`, with 56 bits or more. Nothing near the end of the
+    /// data, or if no bit of `br.val` was used, which is rare after a read.
+    #[inline(always)]
+    pub(super) fn new(br: &BitReader<'a>) -> Option<Self> {
+        if br.rest.len() < LOOKAHEAD_BYTES || br.bit_pos >= LBITS || br.bit_pos == 0 {
+            return None;
+        }
+        let mut lookahead = Self {
+            val: br.val >> br.bit_pos,
+            num_bits: LBITS - br.bit_pos,
+            rest: br.rest,
+        };
+        lookahead.refill();
+        Some(lookahead)
+    }
+
+    /// Hands back to `br`, which may then need its window filled, as after
+    /// [`BitReader::skip_bits`].
+    ///
+    /// At least 8 bytes are left to be moved into `br.val`, so that nothing
+    /// that was in it before can be seen past the end of the data.
+    #[inline(always)]
+    pub(super) fn finish(self, br: &mut BitReader<'a>) {
+        br.bit_pos = LBITS - self.num_bits;
+        br.val = self.val << (br.bit_pos & (LBITS - 1));
+        br.rest = self.rest;
+    }
+
+    /// Whether [`Self::refill`] can be called twice.
+    #[inline(always)]
+    pub(super) fn can_refill(&self) -> bool {
+        self.rest.len() >= LOOKAHEAD_BYTES
+    }
+
+    /// Makes at least 56 bits available. Bits seen before stay the same.
+    #[inline(always)]
+    pub(super) fn refill(&mut self) {
+        if let Some(next) = self.rest.first_chunk::<8>() {
+            self.val |= u64::from_le_bytes(*next) << (self.num_bits & (LBITS - 1));
+            let used = ((self.num_bits ^ (LBITS - 1)) & (LBITS - 1)) >> 3;
+            self.rest = &self.rest[used as usize..];
+            self.num_bits |= LBITS - 8;
+        }
+    }
+
+    /// The next bits.
+    #[inline(always)]
+    pub(super) fn bits(&self) -> u64 {
+        self.val
+    }
+
+    /// Steps over at most as many bits as are available, fewer than 64.
+    #[inline(always)]
+    pub(super) fn skip_bits(&mut self, n_bits: u32) {
+        self.val >>= n_bits & (LBITS - 1);
+        self.num_bits = self.num_bits.wrapping_sub(n_bits);
     }
 }
 
@@ -206,6 +284,39 @@ mod tests {
                 filled.skip_bits(step);
                 assert_eq!(bits, read.read_bits(step));
                 assert!(!filled.is_end_of_stream());
+            }
+        }
+    }
+
+    #[test]
+    fn a_lookahead_reads_the_same_bits() {
+        let data: Vec<u8> = (0..90u32).map(|i| (i * i * 37 + 11) as u8).collect();
+        for step in 1..=28 {
+            for skipped in 1..64 {
+                let mut expected = BitReader::new(&data);
+                let mut br = BitReader::new(&data);
+                for n in [skipped / 3, skipped / 3, skipped - 2 * (skipped / 3)] {
+                    expected.read_bits(n);
+                }
+                br.skip_bits(skipped);
+                let mut ahead = Lookahead::new(&br).unwrap();
+                while ahead.can_refill() {
+                    ahead.refill();
+                    for _ in 0..2 {
+                        let bits = ahead.bits() as u32 & ((1 << step) - 1);
+                        ahead.skip_bits(step);
+                        let low = expected.read_bits(step.min(14));
+                        let high = expected.read_bits(step - step.min(14));
+                        assert_eq!(bits, low | (high << step.min(14)));
+                    }
+                }
+                ahead.finish(&mut br);
+                assert!(Lookahead::new(&br).is_none());
+                br.fill_bit_window();
+                for _ in 0..30 {
+                    assert_eq!(br.read_bits(9), expected.read_bits(9));
+                    assert_eq!(br.is_end_of_stream(), expected.is_end_of_stream());
+                }
             }
         }
     }

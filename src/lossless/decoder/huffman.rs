@@ -11,11 +11,12 @@
 // that grows as codes are read, instead of a chain of segments sized from the
 // number of groups the header asks for, and a table is known by its index; a
 // code is checked from the number of codes of each length, and its table filled
-// in one pass that doubles the part done with each length.
+// in one pass that doubles the part done with each length; reading with a
+// `Lookahead` is new.
 
 //! Huffman codes, decoded through two-level lookup tables.
 
-use super::bit_reader::BitReader;
+use super::bit_reader::{BitReader, Lookahead};
 
 /// Longest code the format allows.
 pub(super) const MAX_ALLOWED_CODE_LENGTH: usize = 15;
@@ -200,6 +201,15 @@ fn check_code(count: &LengthCounts, num_codes: usize) -> Option<()> {
     (num_open == 0).then_some(())
 }
 
+/// The first level of a table.
+pub(super) type RootTable = [HuffmanCode; 1 << HUFFMAN_TABLE_BITS];
+
+/// The entry for the next bits.
+#[inline(always)]
+pub(super) fn root_entry(root: &RootTable, br: &Lookahead<'_>) -> HuffmanCode {
+    root[usize::from(br.bits() as u8)]
+}
+
 /// Lookup tables, one after the other.
 #[derive(Clone, Debug, Default)]
 pub(super) struct HuffmanTables(Vec<HuffmanCode>);
@@ -229,6 +239,32 @@ impl HuffmanTables {
             let mask = (1u32 << ((code.bits() - HUFFMAN_TABLE_BITS) & 31)) - 1;
             index += code.value() + (br.prefetch_bits() & mask) as usize;
             code = self.get(index);
+        }
+        br.skip_bits(code.bits());
+        code.value()
+    }
+
+    /// The first level of the table that starts at `table`.
+    #[inline(always)]
+    pub(super) fn root(&self, table: u32) -> Option<&RootTable> {
+        self.0.get(table as usize..)?.first_chunk()
+    }
+
+    /// The rest of [`Self::read_symbol`] for the table that starts at `table`,
+    /// from the first-level entry for the next bits.
+    #[inline(always)]
+    pub(super) fn finish_symbol(
+        &self,
+        table: u32,
+        mut code: HuffmanCode,
+        br: &mut Lookahead<'_>,
+    ) -> usize {
+        if code.bits() > HUFFMAN_TABLE_BITS {
+            let root = (br.bits() as u32 & HUFFMAN_TABLE_MASK) as usize;
+            br.skip_bits(HUFFMAN_TABLE_BITS);
+            let mask = (1u32 << ((code.bits() - HUFFMAN_TABLE_BITS) & 31)) - 1;
+            let offset = code.value() + (br.bits() as u32 & mask) as usize;
+            code = self.get(table as usize + root + offset);
         }
         br.skip_bits(code.bits());
         code.value()

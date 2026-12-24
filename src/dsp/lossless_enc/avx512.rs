@@ -677,36 +677,9 @@ fn select(left: __m512i, top_left: __m512i, top: __m512i) -> __m512i {
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
 fn clamped_add_subtract_full(left: __m512i, top_left: __m512i, top: __m512i) -> __m512i {
-    let zero = _mm512_setzero_si512();
-    // Unpacking and packing work on each lane alike, which leaves the bytes
-    // where they were.
-    let low = _mm512_sub_epi16(
-        _mm512_add_epi16(
-            _mm512_unpacklo_epi8(left, zero),
-            _mm512_unpacklo_epi8(top, zero),
-        ),
-        _mm512_unpacklo_epi8(top_left, zero),
-    );
-    let high = _mm512_sub_epi16(
-        _mm512_add_epi16(
-            _mm512_unpackhi_epi8(left, zero),
-            _mm512_unpackhi_epi8(top, zero),
-        ),
-        _mm512_unpackhi_epi8(top_left, zero),
-    );
-    // From signed values, -255 to 510, to unsigned bytes with saturation.
-    _mm512_packus_epi16(low, high)
-}
-
-/// `average + (average - top_left) / 2` for 16-bit values.
-#[inline]
-#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-fn add_subtract_half(average: __m512i, top_left: __m512i) -> __m512i {
-    let diff = _mm512_sub_epi16(average, top_left);
-    // The shift rounds down. One more for negative values makes it round
-    // towards zero, as the division does.
-    let diff = _mm512_add_epi16(diff, _mm512_srli_epi16::<15>(diff));
-    _mm512_add_epi16(average, _mm512_srai_epi16::<1>(diff))
+    // One of the two differences is zero.
+    let up = _mm512_adds_epu8(left, _mm512_subs_epu8(top, top_left));
+    _mm512_subs_epu8(up, _mm512_subs_epu8(top_left, top))
 }
 
 /// The average of left and top, plus half of what it is above top left, each
@@ -714,17 +687,12 @@ fn add_subtract_half(average: __m512i, top_left: __m512i) -> __m512i {
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
 fn clamped_add_subtract_half(left: __m512i, top_left: __m512i, top: __m512i) -> __m512i {
-    let zero = _mm512_setzero_si512();
     let average = average2(left, top);
-    let low = add_subtract_half(
-        _mm512_unpacklo_epi8(average, zero),
-        _mm512_unpacklo_epi8(top_left, zero),
-    );
-    let high = add_subtract_half(
-        _mm512_unpackhi_epi8(average, zero),
-        _mm512_unpackhi_epi8(top_left, zero),
-    );
-    _mm512_packus_epi16(low, high)
+    // Half of an unsigned difference, which rounds towards zero either way.
+    let half = |diff| _mm512_and_si512(_mm512_srli_epi16::<1>(diff), _mm512_set1_epi8(0x7f));
+    // One of the two differences is zero.
+    let up = _mm512_adds_epu8(average, half(_mm512_subs_epu8(average, top_left)));
+    _mm512_subs_epu8(up, half(_mm512_subs_epu8(top_left, average)))
 }
 
 /// The prediction `MODE` from the pixels to the left, above to the left,

@@ -9,7 +9,8 @@
 //
 // Changes from the original: translated to Rust; only the kernels the decoder
 // calls are here; predictors 5 to 7 and 13 keep the left pixel in a register;
-// the conversion to RGBA does four pixels at a time, not eight.
+// predictor 12 works on bytes; the conversion to RGBA does four pixels at a
+// time, not eight.
 
 //! SSE2 kernels. Each does blocks of pixels and leaves the rest of the row to
 //! the portable version.
@@ -335,6 +336,10 @@ pub(super) unsafe fn predictor_add11(
 
 /// Predictor12: ClampedAddSubtractFull.
 ///
+/// With `d = T - TL`, `L + d` is held to `0..=255` by holding `L` to
+/// `-d..=255 - d` first. Everything but `L` is ready early, and nothing is
+/// widened.
+///
 /// # Safety
 ///
 /// As for [`super::PredictorAdd`].
@@ -345,33 +350,23 @@ pub(super) unsafe fn predictor_add12(
     num_pixels: usize,
     out: *mut u32,
 ) {
-    let zero = _mm_setzero_si128();
-    let mut i = 0;
-    // SAFETY: as for `predictor_add10`.
+    let ones = _mm_set1_epi8(-1);
+    // SAFETY: `x < num_pixels`, so that this reads `upper[-1..num_pixels]`,
+    // `out[-1]` and `input[..num_pixels]` and writes `out[..num_pixels]`. A
+    // residual is read before its pixel is written.
     unsafe {
-        let mut l = _mm_unpacklo_epi8(load1(out.sub(1)), zero);
-        while i + 4 <= num_pixels {
-            let mut src = load(input.add(i));
-            let t = load(upper.add(i));
-            let tl = load(upper.add(i).sub(1));
-            let diff_lo = _mm_sub_epi16(_mm_unpacklo_epi8(t, zero), _mm_unpacklo_epi8(tl, zero));
-            let diff_hi = _mm_sub_epi16(_mm_unpackhi_epi8(t, zero), _mm_unpackhi_epi8(tl, zero));
-            let diffs = [
-                diff_lo,
-                _mm_srli_si128::<8>(diff_lo),
-                diff_hi,
-                _mm_srli_si128::<8>(diff_hi),
-            ];
-            for (j, diff) in diffs.into_iter().enumerate() {
-                let all = _mm_add_epi16(l, diff);
-                let res = _mm_add_epi8(src, _mm_packus_epi16(all, all));
-                *out.add(i + j) = low_pixel(res);
-                l = _mm_unpacklo_epi8(res, zero);
-                src = _mm_srli_si128::<4>(src);
-            }
-            i += 4;
+        let mut left = load1(out.sub(1));
+        let mut top_left = load1(upper.sub(1));
+        for x in 0..num_pixels {
+            let top = load1(upper.add(x));
+            let lowest = _mm_subs_epu8(top_left, top);
+            let highest = _mm_xor_si128(_mm_subs_epu8(top, top_left), ones);
+            let change = _mm_add_epi8(_mm_sub_epi8(top, top_left), load1(input.add(x)));
+            left = _mm_max_epu8(_mm_min_epu8(left, highest), lowest);
+            left = _mm_add_epi8(left, change);
+            *out.add(x) = low_pixel(left);
+            top_left = top;
         }
-        portable::predictor_add12(input.add(i), upper.add(i), num_pixels - i, out.add(i));
     }
 }
 

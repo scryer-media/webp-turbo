@@ -8,12 +8,14 @@
 //
 // Changes from the original: translated to Rust; AArch64 only, so the green
 // shuffles are always one table lookup; only the kernels the decoder calls are
-// here.
+// here; Predictor11 works on two possible pixels at a time; Predictors 12 and
+// 13 work on bytes.
 
 //! NEON kernels. Each does blocks of 4 or 16 pixels and leaves the rest of the
 //! row to the portable version.
 
 use std::arch::aarch64::*;
+use std::arch::asm;
 
 use super::Multipliers;
 use super::portable::{self, ARGB_BLACK};
@@ -229,32 +231,87 @@ predictor_from_left! {
         let tl = load(top.sub(1));
         let avg_ttr = vhaddq_u8(load(top), load(top.add(1)));
     } vaddq_u8(vhaddq_u8(avg_ttr, vhaddq_u8(l, tl)), src);
-    /// Predictor11: select.
-    predictor_add11: |l, top, src| {
-        let t = load(top);
-        let tl = load(top.sub(1));
-        // |T - TL|
-        let pb = sum_components(vabdq_u8(t, tl));
-        // in + T
-        let sum_tin = vaddq_u8(t, src);
-    } {
-        // in + L
-        let sum_lin = vaddq_u8(l, src);
-        // |L - TL|
-        let pa = sum_components(vabdq_u8(l, tl));
-        let mask = vcleq_u32(pa, pb);
-        vbslq_u8(vreinterpretq_u8_u32(mask), sum_tin, sum_lin)
-    };
 }
 
-/// The sum of each pixel's four components.
+/// The pixel at `p` in the low lane, and zeros.
+///
+/// # Safety
+///
+/// `p` is readable.
 #[inline]
 #[target_feature(enable = "neon")]
-fn sum_components(v: uint8x16_t) -> uint32x4_t {
-    vpaddlq_u16(vpaddlq_u8(v))
+unsafe fn load1(p: *const u32) -> uint8x8_t {
+    // SAFETY: the caller vouches for the pixel.
+    vcreate_u8(u64::from(unsafe { *p }))
+}
+
+/// The sum of the absolute differences of two pixels in the low lanes, whose
+/// other lanes are zero.
+#[inline]
+#[target_feature(enable = "neon")]
+fn distance(a: uint8x8_t, b: uint8x8_t) -> uint64x1_t {
+    let sum: uint64x1_t;
+    // SAFETY: the instruction is in NEON and changes only its output register.
+    // The intrinsic for it moves the sum to a general register.
+    unsafe {
+        asm!(
+            "uaddlv {sum:h}, {diff:v}.8b",
+            sum = lateout(vreg) sum,
+            diff = in(vreg) vabd_u8(a, b),
+            options(pure, nomem, nostack, preserves_flags),
+        );
+    }
+    sum
+}
+
+/// Predictor11: select.
+///
+/// Whether a pixel is predicted from its left or its top depends on the pixel
+/// before it, and that on how the one before it was predicted. Here a pixel's
+/// choice is worked out for both choices of the pixel before it, while that is
+/// not known yet, so that it takes the time of one selection once it is.
+///
+/// # Safety
+///
+/// As for [`super::PredictorAdd`].
+#[target_feature(enable = "neon")]
+pub(super) unsafe fn predictor_add11(
+    input: *const u32,
+    upper: *const u32,
+    num_pixels: usize,
+    out: *mut u32,
+) {
+    // SAFETY: `i < num_pixels`, so that this reads `upper[-1..=num_pixels]`,
+    // `out[-1]` and `input[..num_pixels]` and writes `out[..num_pixels]`. A
+    // residual is read before its pixel is written.
+    unsafe {
+        let mut left = load1(out.sub(1));
+        let top_left = load1(upper.sub(1));
+        let mut top = load1(upper);
+        // Whether this pixel is predicted from the top: |L - TL| <= |T - TL|.
+        let mut from_top = vcle_u64(distance(left, top_left), distance(top, top_left));
+        for i in 0..num_pixels {
+            let src = load1(input.add(i));
+            let if_top = vadd_u8(top, src);
+            let if_left = vadd_u8(left, src);
+            left = vbsl_u8(vreinterpret_u8_u64(from_top), if_top, if_left);
+            vst1_lane_u32::<0>(out.add(i), vreinterpret_u32_u8(left));
+
+            let top_left = top;
+            top = load1(upper.add(i + 1));
+            let top_distance = distance(top, top_left);
+            let next_if_top = vcle_u64(distance(if_top, top_left), top_distance);
+            let next_if_left = vcle_u64(distance(if_left, top_left), top_distance);
+            from_top = vbsl_u64(from_top, next_if_top, next_if_left);
+        }
+    }
 }
 
 /// Predictor12: ClampedAddSubtractFull.
+///
+/// With `d = T - TL`, `L + d` is held to `0..=255` by holding `L` to
+/// `-d..=255 - d` first. Everything but `L` is ready early, and nothing is
+/// widened.
 ///
 /// # Safety
 ///
@@ -266,37 +323,21 @@ pub(super) unsafe fn predictor_add12(
     num_pixels: usize,
     out: *mut u32,
 ) {
-    let mut i = 0;
-    // SAFETY: `out[-1]` is readable. A block is pixels `i..i + 4` with
-    // `i + 4 <= num_pixels`, so it reads no further than
-    // `upper[-1..num_pixels]` and `input[..num_pixels]`, and writes inside
-    // `out[..num_pixels]`. The portable version gets the ranges that are left.
+    // SAFETY: `i < num_pixels`, so that this reads `upper[-1..num_pixels]`,
+    // `out[-1]` and `input[..num_pixels]` and writes `out[..num_pixels]`. A
+    // residual is read before its pixel is written.
     unsafe {
-        let mut l = vmovl_u8(vget_low_u8(splat(*out.sub(1))));
-        macro_rules! do_pred12 {
-            ($diff:expr, $src:expr, $lane:literal, $half_lane:literal) => {
-                let pred = vqmovun_s16(vaddq_s16(vreinterpretq_s16_u16(l), $diff));
-                let res = vadd_u8(pred, $src);
-                let res16 = vmovl_u8(res);
-                vst1_lane_u32::<$half_lane>(out.add(i + $lane), vreinterpret_u32_u8(res));
-                // Rotate in the left predictor for the next pixel.
-                l = vextq_u16::<4>(res16, res16);
-            };
+        let mut left = load1(out.sub(1));
+        let mut top_left = load1(upper.sub(1));
+        for i in 0..num_pixels {
+            let top = load1(upper.add(i));
+            let lowest = vqsub_u8(top_left, top);
+            let highest = vmvn_u8(vqsub_u8(top, top_left));
+            let change = vadd_u8(vsub_u8(top, top_left), load1(input.add(i)));
+            left = vadd_u8(vmax_u8(vmin_u8(left, highest), lowest), change);
+            vst1_lane_u32::<0>(out.add(i), vreinterpret_u32_u8(left));
+            top_left = top;
         }
-        while i + 4 <= num_pixels {
-            let src = load(input.add(i));
-            // Precompute the difference T - TL once for all, stored as s16.
-            let tl = load(upper.add(i).sub(1));
-            let t = load(upper.add(i));
-            let diff_lo = vreinterpretq_s16_u16(vsubl_u8(vget_low_u8(t), vget_low_u8(tl)));
-            let diff_hi = vreinterpretq_s16_u16(vsubl_u8(vget_high_u8(t), vget_high_u8(tl)));
-            do_pred12!(diff_lo, vget_low_u8(src), 0, 0);
-            do_pred12!(diff_lo, vget_low_u8(src), 1, 1);
-            do_pred12!(diff_hi, vget_high_u8(src), 2, 0);
-            do_pred12!(diff_hi, vget_high_u8(src), 3, 1);
-            i += 4;
-        }
-        portable::predictor_add12(input.add(i), upper.add(i), num_pixels - i, out.add(i));
     }
 }
 
@@ -312,37 +353,23 @@ pub(super) unsafe fn predictor_add13(
     num_pixels: usize,
     out: *mut u32,
 ) {
-    let mut i = 0;
     // SAFETY: as for `predictor_add12`.
     unsafe {
-        let mut l = splat(*out.sub(1));
-        macro_rules! do_pred13 {
-            ($t:ident, $tl:ident, $src:ident, $low_or_high:ident, $lane:literal,
-             $half_lane:literal) => {
-                let avg = vhaddq_u8(l, $t);
-                let cmp = vcgtq_u8($tl, avg);
-                let tl_1 = vaddq_u8($tl, cmp);
-                // Compute half of the difference between avg and TL'.
-                let diff_avg = vreinterpret_s8_u8($low_or_high(vhsubq_u8(avg, tl_1)));
-                // Compute the sum with avg and saturate.
-                let avg_16 = vreinterpretq_s16_u16(vmovl_u8($low_or_high(avg)));
-                let delta = vqmovun_s16(vaddw_s8(avg_16, diff_avg));
-                let res = vadd_u8($low_or_high($src), delta);
-                vst1_lane_u32::<$half_lane>(out.add(i + $lane), vreinterpret_u32_u8(res));
-                l = rotate32_left(vcombine_u8(res, res));
-            };
+        let mut left = load1(out.sub(1));
+        let mut top_left = load1(upper.sub(1));
+        for i in 0..num_pixels {
+            let top = load1(upper.add(i));
+            let average = vhadd_u8(left, top);
+            // Half the difference, rounded down, and rounded up for where it
+            // is below zero, and TL is not zero.
+            let down = vhsub_u8(average, top_left);
+            let up = vhsub_u8(average, vsub_u8(top_left, vdup_n_u8(1)));
+            let half = vbsl_u8(vcgt_u8(top_left, average), up, down);
+            let prediction = vsqadd_u8(average, vreinterpret_s8_u8(half));
+            left = vadd_u8(prediction, load1(input.add(i)));
+            vst1_lane_u32::<0>(out.add(i), vreinterpret_u32_u8(left));
+            top_left = top;
         }
-        while i + 4 <= num_pixels {
-            let src = load(input.add(i));
-            let t = load(upper.add(i));
-            let tl = load(upper.add(i).sub(1));
-            do_pred13!(t, tl, src, vget_low_u8, 0, 0);
-            do_pred13!(t, tl, src, vget_low_u8, 1, 1);
-            do_pred13!(t, tl, src, vget_high_u8, 2, 0);
-            do_pred13!(t, tl, src, vget_high_u8, 3, 1);
-            i += 4;
-        }
-        portable::predictor_add13(input.add(i), upper.add(i), num_pixels - i, out.add(i));
     }
 }
 

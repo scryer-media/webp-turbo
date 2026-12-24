@@ -102,6 +102,8 @@ mod cost_tables;
 pub(crate) mod filter;
 #[cfg(target_arch = "aarch64")]
 mod neon;
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+mod neon_dotprod;
 mod portable;
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 mod sse2;
@@ -371,6 +373,8 @@ pub(crate) fn dsp() -> &'static EncDsp {
         #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
         if features.sve2 {
             return sve2::TABLE;
+        } else if features.dotprod {
+            return neon_dotprod::TABLE;
         }
         #[cfg(target_arch = "aarch64")]
         if features.neon {
