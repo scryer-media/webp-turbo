@@ -5,7 +5,9 @@
 // The licence is in LICENSE-BSD-3-Clause and the patent grant in PATENTS, at
 // the root of this crate.
 //
-// Changes from the original: translated to Rust, on slices.
+// Changes from the original: translated to Rust, on slices; the channels of a
+// pixel are imported together instead of one after the other, and one channel
+// that shrinks to half or less by runs of a fixed length.
 
 use super::{ONE, RFIX, ROUNDER, Rescaler, RescalerKernels, frac};
 
@@ -32,65 +34,106 @@ fn clip(v: u32) -> u8 {
 }
 
 pub(super) fn import_row_expand(wrk: &mut Rescaler, src: &[u8]) {
-    let x_stride = wrk.num_channels;
-    let x_out_max = wrk.dst_width * x_stride;
+    match wrk.num_channels {
+        4 => expand_pixels::<4>(wrk, src),
+        _ => expand_pixels::<1>(wrk, src),
+    }
+}
+
+/// [`import_row_expand`] for `N` channels, all of a pixel's at once.
+#[inline(always)]
+fn expand_pixels<const N: usize>(wrk: &mut Rescaler, src: &[u8]) {
+    let mut pixels = src.as_chunks::<N>().0.iter().map(|p| p.map(u32::from));
+    let out = &mut wrk.frow.as_chunks_mut::<N>().0[..wrk.dst_width];
     let x_add = wrk.x_add as u32;
-    for channel in 0..x_stride {
-        let mut x_in = channel;
-        let mut x_out = channel;
-        // Simple bilinear interpolation.
-        let mut accum = wrk.x_add;
-        let mut left = u32::from(src[x_in]);
-        let mut right = if wrk.src_width > 1 {
-            u32::from(src[x_in + x_stride])
-        } else {
-            left
-        };
-        x_in += x_stride;
-        loop {
-            wrk.frow[x_out] = right
-                .wrapping_mul(x_add)
-                .wrapping_add(left.wrapping_sub(right).wrapping_mul(accum as u32));
-            x_out += x_stride;
-            if x_out >= x_out_max {
-                break;
-            }
+    // Simple bilinear interpolation.
+    let mut accum = wrk.x_add;
+    let mut left = pixels.next().unwrap_or([0; N]);
+    let mut right = pixels.next().unwrap_or(left);
+    for (x, out) in out.iter_mut().enumerate() {
+        if x > 0 {
             accum -= wrk.x_sub;
             if accum < 0 {
                 left = right;
-                x_in += x_stride;
-                right = src[x_in].into();
+                right = pixels.next().unwrap_or(left);
                 accum += wrk.x_add;
             }
+        }
+        for ((out, left), right) in out.iter_mut().zip(left).zip(right) {
+            *out = right
+                .wrapping_mul(x_add)
+                .wrapping_add(left.wrapping_sub(right).wrapping_mul(accum as u32));
         }
     }
 }
 
 pub(super) fn import_row_shrink(wrk: &mut Rescaler, src: &[u8]) {
-    let x_stride = wrk.num_channels;
-    let x_out_max = wrk.dst_width * x_stride;
-    let x_sub = wrk.x_sub as u32;
-    for channel in 0..x_stride {
-        let mut x_in = channel;
-        let mut x_out = channel;
-        let mut sum = 0_u32;
-        let mut accum = 0;
-        while x_out < x_out_max {
-            let mut base = 0;
-            accum += wrk.x_add;
-            while accum > 0 {
-                accum -= wrk.x_sub;
-                base = u32::from(src[x_in]);
-                sum = sum.wrapping_add(base);
-                x_in += x_stride;
+    match wrk.num_channels {
+        4 => shrink_pixels::<4>(wrk, src),
+        _ if wrk.x_add / 2 >= wrk.x_sub => shrink_samples(wrk, src),
+        _ => shrink_pixels::<1>(wrk, src),
+    }
+}
+
+/// [`import_row_shrink`] for `N` channels, all of a pixel's at once.
+#[inline(always)]
+fn shrink_pixels<const N: usize>(wrk: &mut Rescaler, src: &[u8]) {
+    let mut pixels = src.as_chunks::<N>().0.iter();
+    let out = &mut wrk.frow.as_chunks_mut::<N>().0[..wrk.dst_width];
+    let (x_add, x_sub, fx_scale) = (wrk.x_add, wrk.x_sub, wrk.fx_scale);
+    let mut sum = [0_u32; N];
+    let mut accum = 0;
+    for out in out {
+        let mut base = [0; N];
+        accum += x_add;
+        while accum > 0 {
+            accum -= x_sub;
+            base = pixels.next().map_or([0; N], |p| p.map(u32::from));
+            for (sum, base) in sum.iter_mut().zip(base) {
+                *sum = sum.wrapping_add(base);
             }
-            // Emit the next horizontal pixel.
-            let frac = base.wrapping_mul(accum.unsigned_abs());
-            wrk.frow[x_out] = sum.wrapping_mul(x_sub).wrapping_sub(frac);
-            // The fractional start of the next pixel.
-            sum = mult_fix(frac, wrk.fx_scale);
-            x_out += x_stride;
         }
+        // Emit the next horizontal pixel.
+        for ((out, sum), base) in out.iter_mut().zip(&mut sum).zip(base) {
+            let frac = base.wrapping_mul(accum.unsigned_abs());
+            *out = sum.wrapping_mul(x_sub as u32).wrapping_sub(frac);
+            // The fractional start of the next pixel.
+            *sum = mult_fix(frac, fx_scale);
+        }
+    }
+}
+
+/// [`import_row_shrink`] for one channel. Every sample of output takes the
+/// same number of input or one more, which a loop over that number uses to have
+/// a length that branch prediction can learn.
+fn shrink_samples(wrk: &mut Rescaler, src: &[u8]) {
+    let (x_sub, fx_scale) = (wrk.x_sub, wrk.fx_scale);
+    let count = (wrk.x_add / x_sub) as usize;
+    let rest = wrk.x_add % x_sub;
+    let mut samples = src;
+    let mut sum = 0_u32;
+    let mut accum = 0;
+    for out in &mut wrk.frow {
+        let (whole, after) = samples.split_at(count);
+        let mut base = 0;
+        for &sample in whole {
+            base = u32::from(sample);
+            sum = sum.wrapping_add(base);
+        }
+        samples = after;
+        accum += rest;
+        if accum > 0
+            && let Some((&sample, after)) = samples.split_first()
+        {
+            accum -= x_sub;
+            base = u32::from(sample);
+            sum = sum.wrapping_add(base);
+            samples = after;
+        }
+        // As above.
+        let frac = base.wrapping_mul(accum.unsigned_abs());
+        *out = sum.wrapping_mul(x_sub as u32).wrapping_sub(frac);
+        sum = mult_fix(frac, fx_scale);
     }
 }
 
