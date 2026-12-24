@@ -162,7 +162,7 @@ impl Image {
     }
 }
 
-fn to_libwebp(config: &Config) -> sys::WebPConfig {
+pub(super) fn to_libwebp(config: &Config) -> sys::WebPConfig {
     let mut c = libwebp_oracle::config();
     c.lossless = config.lossless.into();
     c.quality = config.quality;
@@ -180,7 +180,7 @@ fn to_libwebp(config: &Config) -> sys::WebPConfig {
     c
 }
 
-fn lossless(method: u8, quality: f32) -> Config {
+pub(super) fn lossless(method: u8, quality: f32) -> Config {
     Config {
         lossless: true,
         method,

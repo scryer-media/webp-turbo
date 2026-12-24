@@ -26,6 +26,8 @@ mod histogram;
 mod huffman_encode;
 mod near_lossless;
 mod palette;
+#[cfg(test)]
+mod perf;
 mod predictor;
 #[cfg(test)]
 mod tests;
