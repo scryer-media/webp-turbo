@@ -18,6 +18,8 @@ use crate::dsp::cpu::{self, CpuFeatures};
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 mod avx2;
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+mod avx512;
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 mod neon;
 mod portable;
@@ -86,6 +88,9 @@ fn select(features: CpuFeatures) -> &'static RescalerKernels {
     }
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
+        if features.avx512 {
+            return &avx512::KERNELS;
+        }
         if features.avx2 {
             return &avx2::KERNELS;
         }
@@ -288,15 +293,20 @@ mod tests {
     use libwebp_oracle::picture as oracle;
 
     use super::*;
-    use crate::dsp::picture::test_util::Random;
+    use crate::dsp::picture::test_util::{Random, WIDTHS};
 
     /// Every table the CPU can run, the portable one included.
-    fn tables() -> [&'static RescalerKernels; 3] {
+    fn tables() -> [&'static RescalerKernels; 4] {
         let features = cpu::features();
         [
             &portable::KERNELS,
             select(CpuFeatures {
                 avx2: false,
+                avx512: false,
+                ..features
+            }),
+            select(CpuFeatures {
+                avx512: false,
                 ..features
             }),
             select(features),
@@ -363,17 +373,43 @@ mod tests {
         }
     }
 
-    /// The AVX2 kernels promise the portable result for any values in the work
+    /// Each sample is the sum of a few others, whose number changes along the
+    /// row. The last ones end with the row.
+    #[test]
+    fn rows_shrink_by_small_ratios_as_in_the_reference() {
+        let mut random = Random::new(3);
+        for &width in WIDTHS {
+            for ratio in 1..=9 {
+                let src_width = ratio * width + random.below(width as u32) as usize;
+                let src = random.bytes(src_width);
+                let import = |table: &RescalerKernels| {
+                    let mut wrk = Rescaler::new((src_width, 2), (width, 2), 1).unwrap();
+                    (table.import_row_shrink)(&mut wrk, &src);
+                    wrk.frow
+                };
+                let expected = import(&portable::KERNELS);
+                for table in tables() {
+                    assert_eq!(import(table), expected, "{src_width} to {width}");
+                }
+            }
+        }
+    }
+
+    /// The AVX2 and AVX-512 kernels promise the portable result for any values in the work
     /// rows and any scale, not only those that a rescaling leads to.
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     #[test]
-    fn avx2_exports_any_values() {
+    fn wide_exports_take_any_values() {
         let features = cpu::features();
         if !features.avx2 {
             return;
         }
+        let avx2 = select(CpuFeatures {
+            avx512: false,
+            ..features
+        });
         let mut random = Random::new(2);
-        for width in (1..=70).chain([95, 96, 97, 130]) {
+        for &width in WIDTHS {
             // One height grows and the other shrinks.
             for heights in [(5, 9), (9, 5)] {
                 for y_accum in [0, -1, -3] {
@@ -397,9 +433,11 @@ mod tests {
                     };
                     let (irow, frow) = (wrk.irow.clone(), wrk.frow.clone());
                     let expected = run(&portable::KERNELS, &mut wrk);
-                    (wrk.irow, wrk.frow) = (irow, frow);
-                    let out = run(select(features), &mut wrk);
-                    assert_eq!(out, expected, "width {width}, {heights:?}, {y_accum}");
+                    for table in [avx2, select(features)] {
+                        (wrk.irow, wrk.frow) = (irow.clone(), frow.clone());
+                        let out = run(table, &mut wrk);
+                        assert_eq!(out, expected, "width {width}, {heights:?}, {y_accum}");
+                    }
                 }
             }
         }

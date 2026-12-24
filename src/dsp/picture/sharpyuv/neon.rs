@@ -27,6 +27,12 @@ pub(super) static KERNELS: SharpYuvKernels = SharpYuvKernels {
             filter_row_32(a, b, best_y, out, bit_depth);
         }
     },
+    gray: portable::gray,
+    average: portable::average,
+    subtract_gray: portable::subtract_gray,
+    import_bytes: portable::import_bytes,
+    luma_bytes: portable::luma_bytes,
+    chroma_bytes: portable::chroma_bytes,
 };
 
 #[target_feature(enable = "neon")]

@@ -14,6 +14,14 @@ pub(super) fn first(n: usize) -> u64 {
     if n >= 64 { u64::MAX } else { (1 << n) - 1 }
 }
 
+/// Where part `i` of a step starts and how many elements it has, if a part
+/// has `size` and `left` remain from `at` on. A part past the end has none.
+#[inline(always)]
+pub(super) fn part(at: usize, left: usize, size: usize, i: usize) -> (usize, usize) {
+    let start = (size * i).min(left);
+    (at + start, (left - start).min(size))
+}
+
 macro_rules! access {
     ($load:ident, $store:ident, $elem:ty, $lanes:expr) => {
         #[inline]
@@ -111,4 +119,31 @@ pub(super) fn pack_64([a, b, c, d]: [__m512i; 4]) -> __m512i {
     let abcd = _mm512_packus_epi16(ab, cd);
     let order = _mm512_setr_epi32(0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15);
     _mm512_permutexvar_epi32(order, abcd)
+}
+
+/// Loads `n` values, at most 32. The others are zero.
+#[inline]
+#[target_feature(enable = "avx512f,avx512bw")]
+pub(super) fn load_first_s16(src: &[i16], at: usize, n: usize) -> __m512i {
+    let src = &src[at..at + n.min(32)];
+    // SAFETY: as in `load_first_u16`.
+    unsafe { _mm512_maskz_loadu_epi16(first(n) as __mmask32, src.as_ptr()) }
+}
+
+/// Stores the first `n` values, at most 32.
+#[inline]
+#[target_feature(enable = "avx512f,avx512bw")]
+pub(super) fn store_first_u16(dst: &mut [u16], at: usize, n: usize, value: __m512i) {
+    let dst = &mut dst[at..at + n.min(32)];
+    // SAFETY: as in `store_masked_u8`; the cast drops the bits past lane 31.
+    unsafe { _mm512_mask_storeu_epi16(dst.as_mut_ptr().cast(), first(n) as __mmask32, value) }
+}
+
+/// Stores the first `n` values, at most 32.
+#[inline]
+#[target_feature(enable = "avx512f,avx512bw")]
+pub(super) fn store_first_s16(dst: &mut [i16], at: usize, n: usize, value: __m512i) {
+    let dst = &mut dst[at..at + n.min(32)];
+    // SAFETY: as in `store_first_u16`.
+    unsafe { _mm512_mask_storeu_epi16(dst.as_mut_ptr(), first(n) as __mmask32, value) }
 }

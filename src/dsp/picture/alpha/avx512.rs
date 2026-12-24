@@ -14,7 +14,7 @@ use crate::dsp::picture::{avx512::*, x86::*};
 
 /// Only for CPUs with AVX-512: `select` hands this out after checking.
 pub(super) static KERNELS: AlphaKernels = AlphaKernels {
-    // SAFETY: (all ten) this table is private to `alpha` and only returned
+    // SAFETY: (all eleven) this table is private to `alpha` and only returned
     // when the CPU has AVX-512 F and BW, the features these functions need.
     mult_argb_row: |row, inverse| unsafe { mult_argb_row(row, inverse) },
     // SAFETY: as above.
@@ -24,7 +24,8 @@ pub(super) static KERNELS: AlphaKernels = AlphaKernels {
         apply_alpha_multiply(rgba, alpha_first, width, height, stride)
     },
     apply_alpha_multiply_4444: portable::apply_alpha_multiply_4444,
-    pack_rgb24: portable::pack_rgb24,
+    // SAFETY: as above.
+    pack_rgb24: |rgb, out| unsafe { pack_rgb24(rgb, out) },
     // SAFETY: as above.
     dispatch_alpha: |alpha, alpha_stride, width, height, dst, dst_stride| unsafe {
         dispatch_alpha(alpha, alpha_stride, width, height, dst, dst_stride)
@@ -389,5 +390,27 @@ fn alpha_replace(row: &mut [u32], color: u32) {
         let n = width - i;
         let out = replace(load_first_u32(row, i, n));
         store_first_u32(row, i, n, out);
+    }
+}
+
+#[target_feature(enable = "avx512f,avx512bw")]
+fn pack_rgb24(rgb: &[u8], out: &mut [u32]) {
+    let width = out.len();
+    let rgb = &rgb[..3 * width];
+    // Gives each lane the 12 bytes of its four pixels.
+    let lanes = _mm512_setr_epi32(0, 1, 2, 2, 3, 4, 5, 5, 6, 7, 8, 8, 9, 10, 11, 11);
+    // In memory a result is B, G, R, A.
+    let order = _mm512_broadcast_i32x4(_mm_setr_epi8(
+        2, 1, 0, -1, 5, 4, 3, -1, 8, 7, 6, -1, 11, 10, 9, -1,
+    ));
+    let opaque = _mm512_set1_epi32(0xFF00_0000_u32 as i32);
+    let mut i = 0;
+    while i < width {
+        // 16 pixels are 48 bytes, and no more than those are read.
+        let n = (width - i).min(16);
+        let pixels = _mm512_permutexvar_epi32(lanes, load_first_u8(rgb, 3 * i, 3 * n));
+        let argb = _mm512_or_si512(_mm512_shuffle_epi8(pixels, order), opaque);
+        store_first_u32(out, i, n, argb);
+        i += n;
     }
 }

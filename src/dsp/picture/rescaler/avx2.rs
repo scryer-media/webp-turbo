@@ -80,7 +80,14 @@ fn import_row_shrink(wrk: &mut Rescaler, src: &[u8]) {
     if wrk.num_channels == 4 {
         import_row_shrink_4(wrk, src);
     } else if wrk.num_channels == 1 && wrk.x_add / wrk.x_sub >= 8 {
-        import_row_shrink_1(wrk, src);
+        import_row_shrink_1(wrk, src, |src, at, count| {
+            let samples = &src[at..at + count];
+            (sum_bytes(samples), samples[count - 1])
+        });
+    } else if wrk.num_channels == 1 {
+        // A step takes at least one sample, and with a ratio of under 8 no
+        // more than eight.
+        import_row_shrink_1(wrk, src, |src, at, count| sum_up_to_8(src, at, count));
     } else {
         // Too few samples to add up for a vector.
         portable::import_row_shrink(wrk, src);
@@ -165,25 +172,51 @@ fn sum_pixels(src: &[u8]) -> __m128i {
     _mm_add_epi32(sum, sum_4(last))
 }
 
+/// `take(src, at, count)` gives the sum of the `count` samples at `at`, and the
+/// last of them.
 #[inline]
 #[target_feature(enable = "avx2")]
-fn import_row_shrink_1(wrk: &mut Rescaler, src: &[u8]) {
+fn import_row_shrink_1(
+    wrk: &mut Rescaler,
+    src: &[u8],
+    take: impl Fn(&[u8], usize, usize) -> (u32, u8),
+) {
     let mut steps = Steps::new(wrk);
     let x_sub = wrk.x_sub as u32;
     let mut sum = 0_u32;
     let mut at = 0;
     for frow in &mut wrk.frow[..wrk.dst_width] {
         let (count, left_over) = steps.next();
-        let samples = &src[at..at + count];
+        let (samples, last) = take(src, at, count);
         at += count;
-        let base = u32::from(samples[count - 1]);
-        sum = sum.wrapping_add(sum_bytes(samples));
+        let base = u32::from(last);
+        sum = sum.wrapping_add(samples);
         // Emit the next sample, and keep its fractional rest for the one after.
         let frac = base.wrapping_mul(left_over);
         *frow = sum.wrapping_mul(x_sub).wrapping_sub(frac);
         let scaled = u64::from(frac) * u64::from(wrk.fx_scale);
         sum = ((scaled + ROUNDER) >> RFIX) as u32;
     }
+}
+
+/// The sum of the `count` samples at `at`, 1 to 8 of them, and the last one.
+///
+/// The count changes from step to step in a way that is hard to predict, so
+/// there is no branch on it: eight samples are read, if the row has that many
+/// left, and those of later steps are masked off.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn sum_up_to_8(src: &[u8], at: usize, count: usize) -> (u32, u8) {
+    let Some(eight) = src[at..].first_chunk::<8>() else {
+        let samples = &src[at..at + count];
+        let sum = samples.iter().map(|&v| u32::from(v)).sum();
+        return (sum, samples[count - 1]);
+    };
+    // The first sample is the lowest byte.
+    let samples = u64::from_le_bytes(*eight) & (u64::MAX >> (64 - 8 * count));
+    let last = (samples >> (8 * (count - 1))) as u8;
+    let sum = _mm_sad_epu8(_mm_set_epi64x(0, samples as i64), _mm_setzero_si128());
+    (_mm_cvtsi128_si32(sum) as u32, last)
 }
 
 #[inline]

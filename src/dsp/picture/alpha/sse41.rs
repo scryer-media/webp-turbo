@@ -18,11 +18,13 @@ use crate::dsp::picture::x86::*;
 /// Only for CPUs with SSE4.1, and so SSE2: `select` hands this out after
 /// checking.
 pub(super) static KERNELS: AlphaKernels = AlphaKernels {
-    // SAFETY: this table is private to `alpha` and only returned when the CPU
-    // has SSE4.1, the one feature the function needs.
+    // SAFETY: (both) this table is private to `alpha` and only returned when
+    // the CPU has SSE4.1, the one feature these functions need.
     extract_alpha: |argb, argb_stride, width, height, alpha, alpha_stride| unsafe {
         extract_alpha(argb, argb_stride, width, height, alpha, alpha_stride)
     },
+    // SAFETY: as above.
+    pack_rgb24: |rgb, out| unsafe { pack_rgb24(rgb, out) },
     ..sse2::KERNELS
 };
 
@@ -65,4 +67,31 @@ fn extract_alpha(
         }
     }
     mask == 0xFF && sse2::all_ones(mask16)
+}
+
+/// Not in libwebp, which has this loop in C only.
+#[target_feature(enable = "sse4.1")]
+fn pack_rgb24(rgb: &[u8], out: &mut [u32]) {
+    let width = out.len();
+    let rgb = &rgb[..3 * width];
+    // In memory a result is B, G, R, A.
+    let order = _mm_setr_epi8(2, 1, 0, -1, 5, 4, 3, -1, 8, 7, 6, -1, 11, 10, 9, -1);
+    // The same for pixels that start 4 bytes into the register.
+    let order_4 = _mm_setr_epi8(6, 5, 4, -1, 9, 8, 7, -1, 12, 11, 10, -1, 15, 14, 13, -1);
+    let opaque = _mm_set1_epi32(0xFF00_0000_u32 as i32);
+    let mut i = 0;
+    while i + 16 <= width {
+        // Four pixels take 12 bytes. The last four are read from 32, not 36,
+        // so as to end with the last pixel.
+        for (j, (offset, order)) in [(0, order), (12, order), (24, order), (32, order_4)]
+            .into_iter()
+            .enumerate()
+        {
+            let pixels = load_u8x16(rgb, 3 * i + offset);
+            let argb = _mm_or_si128(_mm_shuffle_epi8(pixels, order), opaque);
+            store_u32x4(out, i + 4 * j, argb);
+        }
+        i += 16;
+    }
+    portable::pack_rgb24(&rgb[3 * i..], &mut out[i..]);
 }

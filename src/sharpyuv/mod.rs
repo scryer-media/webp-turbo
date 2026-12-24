@@ -41,6 +41,39 @@ pub(crate) trait Sample: Copy + Into<i32> {
     fn holds(bit_depth: u32) -> bool;
     /// Clips a value to `bit_depth` bits.
     fn clip(v: i16, bit_depth: u32) -> Self;
+
+    /// Reads one channel of a row, whose samples are `step` apart, and shifts
+    /// the values by `precision`. The last sample ends `src`.
+    fn import_row(_: &SharpYuvKernels, src: &[Self], step: usize, dst: &mut [u16], precision: i32) {
+        dsp::import_row(src, step, dst, |v| shift(v.into(), precision) as u16);
+    }
+
+    /// See `SharpYuvKernels::luma_bytes`.
+    fn store_luma(
+        _: &SharpYuvKernels,
+        luma: &[u16],
+        chroma: [&[i16]; 3],
+        coeffs: &[i32; 4],
+        descale: u32,
+        dst: &mut [Self],
+        bit_depth: u32,
+    ) {
+        dsp::luma_row(luma, chroma, coeffs, descale, dst, |v| {
+            Self::clip(v, bit_depth)
+        });
+    }
+
+    /// See `SharpYuvKernels::chroma_bytes`.
+    fn store_chroma(
+        _: &SharpYuvKernels,
+        chroma: [&[i16]; 3],
+        coeffs: [&[i32; 4]; 2],
+        descale: u32,
+        dst: [&mut [Self]; 2],
+        bit_depth: u32,
+    ) {
+        dsp::chroma_row(chroma, coeffs, descale, dst, |v| Self::clip(v, bit_depth));
+    }
 }
 
 impl Sample for u8 {
@@ -50,6 +83,40 @@ impl Sample for u8 {
 
     fn clip(v: i16, _: u32) -> u8 {
         v.clamp(0, 255) as u8
+    }
+
+    fn import_row(
+        kernels: &SharpYuvKernels,
+        src: &[u8],
+        step: usize,
+        dst: &mut [u16],
+        precision: i32,
+    ) {
+        // Samples of 8 bits always get more precision, never less.
+        (kernels.import_bytes)(src, step, dst, precision as u32);
+    }
+
+    fn store_luma(
+        kernels: &SharpYuvKernels,
+        luma: &[u16],
+        chroma: [&[i16]; 3],
+        coeffs: &[i32; 4],
+        descale: u32,
+        dst: &mut [u8],
+        _: u32,
+    ) {
+        (kernels.luma_bytes)(luma, chroma, coeffs, descale, dst);
+    }
+
+    fn store_chroma(
+        kernels: &SharpYuvKernels,
+        chroma: [&[i16]; 3],
+        coeffs: [&[i32; 4]; 2],
+        descale: u32,
+        dst: [&mut [u8]; 2],
+        _: u32,
+    ) {
+        (kernels.chroma_bytes)(chroma, coeffs, descale, dst);
     }
 }
 
@@ -168,6 +235,7 @@ fn update_chroma(src1: &[u16], src2: &[u16], dst: &mut [i16], gamma: &Gamma) {
 /// Works out the luma and chroma of pairs of rows, as [`update_w`] and
 /// [`update_chroma`] do.
 struct RowUpdater {
+    kernels: &'static SharpYuvKernels,
     gamma: Gamma,
     direct: Option<&'static DirectTables>,
     /// The linear values of two rows, or nothing without `direct`.
@@ -178,10 +246,15 @@ struct RowUpdater {
 
 impl RowUpdater {
     /// For rows of `w` pixels, an even number.
-    fn new(gamma: Gamma, w: usize) -> Result<Self, SharpYuvError> {
+    fn new(
+        kernels: &'static SharpYuvKernels,
+        gamma: Gamma,
+        w: usize,
+    ) -> Result<Self, SharpYuvError> {
         let direct = gamma.direct();
         let row = if direct.is_some() { 3 * w } else { 0 };
         Ok(RowUpdater {
+            kernels,
             gamma,
             direct,
             linear: zeroed(row, 2)?,
@@ -206,49 +279,19 @@ impl RowUpdater {
             *linear = direct.to_linear(v);
         }
         for (linear, luma) in self.linear.chunks_exact(row).zip(luma.chunks_exact_mut(w)) {
-            store_gray(linear, luma);
+            (self.kernels.gray)(linear, luma);
         }
         for v in luma {
             *v = direct.from_linear(*v);
         }
 
         let (linear1, linear2) = self.linear.split_at(row);
-        let pairs = linear1.chunks_exact(2).zip(linear2.chunks_exact(2));
-        for (average, (a, b)) in self.average.iter_mut().zip(pairs) {
-            let sum = u32::from(a[0]) + u32::from(a[1]) + u32::from(b[0]) + u32::from(b[1]);
-            *average = ((sum + 2) >> 2) as u16;
-        }
+        (self.kernels.average)([linear1, linear2], &mut self.average);
         for v in &mut self.average {
             *v = direct.from_linear(*v);
         }
-        let uv_w = chroma.len() / 3;
-        let (r, g, b) = channels(&self.average);
-        let (dst_r, dst_gb) = chroma.split_at_mut(uv_w);
-        let (dst_g, dst_b) = dst_gb.split_at_mut(uv_w);
-        let src = r.iter().zip(g).zip(b);
-        let dst = dst_r.iter_mut().zip(dst_g).zip(dst_b);
-        for (((&r, &g), &b), ((dst_r, dst_g), dst_b)) in src.zip(dst) {
-            let w = gray(r, g, b);
-            // The values have too few bits for the differences to wrap.
-            *dst_r = r.wrapping_sub(w) as i16;
-            *dst_g = g.wrapping_sub(w) as i16;
-            *dst_b = b.wrapping_sub(w) as i16;
-        }
-    }
-}
-
-/// `rgb_to_gray` for 16-bit values, for which 32 bits are enough: the
-/// coefficients add up to `1 << 16`.
-#[inline]
-fn gray(r: u16, g: u16, b: u16) -> u16 {
-    let luma = 13933 * u32::from(r) + 46871 * u32::from(g) + 4732 * u32::from(b);
-    ((luma + (1 << (YUV_FIX - 1))) >> YUV_FIX) as u16
-}
-
-fn store_gray(rgb: &[u16], y: &mut [u16]) {
-    let (r, g, b) = channels(rgb);
-    for (((y, &r), &g), &b) in y.iter_mut().zip(r).zip(g).zip(b) {
-        *y = gray(r, g, b);
+        // The values have too few bits for the differences to wrap.
+        (self.kernels.subtract_gray)(&self.average, chroma);
     }
 }
 
@@ -257,35 +300,20 @@ fn filter_2(a: i16, b: i16, w0: u16, bit_depth: u32) -> u16 {
     (v0 + i32::from(w0)).clamp(0, (1 << bit_depth) - 1) as u16
 }
 
-/// Reads one channel of a row whose samples are `STEP` apart. A constant step
-/// is what lets the compiler vectorize this. The last sample ends `src`.
-#[inline]
-fn import_channel<S: Sample, const STEP: usize>(src: &[S], dst: &mut [u16], precision: i32) {
-    let import = |v: S| shift(v.into(), precision) as u16;
-    let last = dst.len() - 1;
-    for (dst, src) in dst.iter_mut().zip(src.chunks_exact(STEP)) {
-        *dst = import(src[0]);
-    }
-    dst[last] = import(src[last * STEP]);
-}
-
 /// Reads row `y` of the source, with its last pixel repeated when the width is
 /// odd.
-fn import_one_row<S: Sample>(rgb: &RgbSource<'_, S>, y: usize, width: usize, dst: &mut [u16]) {
+fn import_one_row<S: Sample>(
+    kernels: &SharpYuvKernels,
+    rgb: &RgbSource<'_, S>,
+    y: usize,
+    width: usize,
+    dst: &mut [u16],
+) {
     let precision = precision_shift(rgb.bit_depth);
     let w = dst.len() / 3;
     for (channel, dst) in [rgb.r, rgb.g, rgb.b].into_iter().zip(dst.chunks_mut(w)) {
         let src = &channel[y * rgb.stride..][..(width - 1) * rgb.step + 1];
-        let dst_row = &mut dst[..width];
-        match rgb.step {
-            3 => import_channel::<_, 3>(src, dst_row, precision),
-            4 => import_channel::<_, 4>(src, dst_row, precision),
-            step => {
-                for (dst, &src) in dst_row.iter_mut().zip(src.iter().step_by(step)) {
-                    *dst = shift(src.into(), precision) as u16;
-                }
-            }
-        }
+        S::import_row(kernels, src, rgb.step, &mut dst[..width], precision);
         if width < w {
             dst[width] = dst[width - 1];
         }
@@ -322,15 +350,8 @@ fn interpolate_two_rows(
     }
 }
 
-#[inline]
-fn rgb_to_yuv_component(r: i32, g: i32, b: i32, coeffs: &[i32; 4], sfix: i32) -> i16 {
-    let descale = YUV_FIX as i32 + sfix;
-    let rounder = 1 << (descale - 1);
-    let luma = coeffs[0] * r + coeffs[1] * g + coeffs[2] * b + coeffs[3] + rounder;
-    (luma >> descale) as i16
-}
-
 fn convert_wrgb_to_yuv<D: Sample>(
+    kernels: &SharpYuvKernels,
     best_y: &[u16],
     best_uv: &[i16],
     yuv: &mut YuvPlanes<'_, D>,
@@ -341,28 +362,14 @@ fn convert_wrgb_to_yuv<D: Sample>(
 ) {
     let w = width.next_multiple_of(2);
     let uv_w = w / 2;
-    let sfix = precision_shift(rgb_bit_depth);
+    let descale = (YUV_FIX as i32 + precision_shift(rgb_bit_depth)) as u32;
     let bit_depth = yuv.bit_depth;
 
     for (j, best_y) in best_y.chunks_exact(w).take(height).enumerate() {
         let (r, g, b) = channels(&best_uv[(j / 2) * 3 * uv_w..][..3 * uv_w]);
         let dst = &mut yuv.y[j * yuv.y_stride..][..width];
-        // Two samples of luma for each of chroma, and maybe one at the end.
-        let convert = |luma: u16, r: i16, g: i16, b: i16| {
-            let [r, g, b] = [r, g, b].map(|v| i32::from(v) + i32::from(luma));
-            let y = rgb_to_yuv_component(r, g, b, &matrix.rgb_to_y, sfix);
-            D::clip(y, bit_depth)
-        };
-        let chroma = r.iter().zip(g).zip(b);
-        let mut pairs = dst.chunks_exact_mut(2);
-        for ((dst, luma), ((&r, &g), &b)) in (&mut pairs).zip(best_y.chunks_exact(2)).zip(chroma) {
-            dst[0] = convert(luma[0], r, g, b);
-            dst[1] = convert(luma[1], r, g, b);
-        }
-        if let [dst] = pairs.into_remainder() {
-            let i = uv_w - 1;
-            *dst = convert(best_y[2 * i], r[i], g[i], b[i]);
-        }
+        let coeffs = &matrix.rgb_to_y;
+        D::store_luma(kernels, best_y, [r, g, b], coeffs, descale, dst, bit_depth);
     }
 
     for (j, best_uv) in best_uv.chunks_exact(3 * uv_w).enumerate() {
@@ -371,14 +378,9 @@ fn convert_wrgb_to_yuv<D: Sample>(
         let (r, g, b) = channels(best_uv);
         let dst_u = &mut yuv.u[j * yuv.uv_stride..][..uv_w];
         let dst_v = &mut yuv.v[j * yuv.uv_stride..][..uv_w];
-        let dst = dst_u.iter_mut().zip(dst_v);
-        for ((dst_u, dst_v), ((&r, &g), &b)) in dst.zip(r.iter().zip(g).zip(b)) {
-            let (r, g, b) = (r.into(), g.into(), b.into());
-            let u = rgb_to_yuv_component(r, g, b, &matrix.rgb_to_u, sfix);
-            let v = rgb_to_yuv_component(r, g, b, &matrix.rgb_to_v, sfix);
-            *dst_u = D::clip(u, bit_depth);
-            *dst_v = D::clip(v, bit_depth);
-        }
+        let coeffs = [&matrix.rgb_to_u, &matrix.rgb_to_v];
+        let dst = [dst_u, dst_v];
+        D::store_chroma(kernels, [r, g, b], coeffs, descale, dst, bit_depth);
     }
 }
 
@@ -402,8 +404,8 @@ fn do_sharp_argb_to_yuv<S: Sample, D: Sample>(
     let uv_w = w / 2;
     let uv_h = h / 2;
     let y_bit_depth = (rgb.bit_depth as i32 + precision_shift(rgb.bit_depth)) as u32;
-    let mut updater = RowUpdater::new(Gamma::new(transfer, y_bit_depth), w)?;
     let kernels = dsp::kernels();
+    let mut updater = RowUpdater::new(kernels, Gamma::new(transfer, y_bit_depth), w)?;
 
     let mut tmp_buffer = zeroed::<u16>(w * 3, 2)?;
     let mut best_y = zeroed::<u16>(w, h)?;
@@ -422,14 +424,14 @@ fn do_sharp_argb_to_yuv<S: Sample, D: Sample>(
         .enumerate()
     {
         let (src1, src2) = tmp_buffer.split_at_mut(3 * w);
-        import_one_row(rgb, 2 * j, width, src1);
+        import_one_row(kernels, rgb, 2 * j, width, src1);
         if 2 * j + 1 < height {
-            import_one_row(rgb, 2 * j + 1, width, src2);
+            import_one_row(kernels, rgb, 2 * j + 1, width, src2);
         } else {
             src2.copy_from_slice(src1);
         }
-        store_gray(src1, &mut best_y[..w]);
-        store_gray(src2, &mut best_y[w..]);
+        (kernels.gray)(src1, &mut best_y[..w]);
+        (kernels.gray)(src2, &mut best_y[w..]);
         updater.update(&tmp_buffer, target_y, target_uv);
     }
     best_uv.copy_from_slice(&target_uv);
@@ -458,7 +460,16 @@ fn do_sharp_argb_to_yuv<S: Sample, D: Sample>(
         prev_diff_y_sum = diff_y_sum;
     }
 
-    convert_wrgb_to_yuv(&best_y, &best_uv, yuv, rgb.bit_depth, width, height, matrix);
+    convert_wrgb_to_yuv(
+        kernels,
+        &best_y,
+        &best_uv,
+        yuv,
+        rgb.bit_depth,
+        width,
+        height,
+        matrix,
+    );
     Ok(())
 }
 

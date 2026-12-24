@@ -6,14 +6,20 @@ use crate::dsp::cpu::{self, CpuFeatures};
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 mod avx2;
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+mod avx512;
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+mod gray_sse2;
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 mod neon;
 mod portable;
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 mod sse2;
 
-/// The conversion kernels for one instruction set. Samples have at most 14
-/// bits.
+pub(crate) use portable::{chroma_row, import_row, luma_row};
+
+/// The conversion kernels for one instruction set. The samples of the first
+/// three have at most 14 bits.
 pub(crate) struct SharpYuvKernels {
     /// Adds `reference - src` to each value of `dst`, clipped to `bit_depth`
     /// bits. Returns the sum of the absolute differences.
@@ -25,6 +31,27 @@ pub(crate) struct SharpYuvKernels {
     /// has two values for each pair of neighbours in `a`.
     pub(crate) filter_row:
         fn(a: &[i16], b: &[i16], best_y: &[u16], out: &mut [u16], bit_depth: u32),
+    /// The luma of a row of RGB, whose three channels follow each other in
+    /// `rgb`, each as long as `y`. Values of any size.
+    pub(crate) gray: fn(rgb: &[u16], y: &mut [u16]),
+    /// The rounded average of each 2x2 block of two rows of values of any
+    /// size, one for each value of `out`.
+    pub(crate) average: fn(rows: [&[u16]; 2], out: &mut [u16]),
+    /// Each channel less the luma, modulo 2^16. The channels follow each other
+    /// in both `rgb` and `dst`.
+    pub(crate) subtract_gray: fn(rgb: &[u16], dst: &mut [i16]),
+    /// Shifts samples up by `shift` that are `step` apart, one for each value
+    /// of `dst`, which has at least one. The last one ends `src`.
+    pub(crate) import_bytes: fn(src: &[u8], step: usize, dst: &mut [u16], shift: u32),
+    /// Luma from an approximation of it and the differences of the three
+    /// channels from that, one for two pixels: the dot product with the first
+    /// three coefficients plus the fourth, shifted down by `descale` with
+    /// rounding and clipped.
+    pub(crate) luma_bytes:
+        fn(luma: &[u16], chroma: [&[i16]; 3], coeffs: &[i32; 4], descale: u32, dst: &mut [u8]),
+    /// U and V from the differences, likewise.
+    pub(crate) chroma_bytes:
+        fn(chroma: [&[i16]; 3], coeffs: [&[i32; 4]; 2], descale: u32, dst: [&mut [u8]; 2]),
 }
 
 /// The kernels for the running CPU.
@@ -40,6 +67,9 @@ fn select(features: CpuFeatures) -> &'static SharpYuvKernels {
     }
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
+        if features.avx512 {
+            return &avx512::KERNELS;
+        }
         if features.avx2 {
             return &avx2::KERNELS;
         }
@@ -59,12 +89,17 @@ mod tests {
     use crate::dsp::picture::test_util::{Random, WIDTHS};
 
     /// Every table the CPU can run, the portable one included.
-    fn tables() -> [&'static SharpYuvKernels; 3] {
+    fn tables() -> [&'static SharpYuvKernels; 4] {
         let features = cpu::features();
         [
             &portable::KERNELS,
             select(CpuFeatures {
                 avx2: false,
+                avx512: false,
+                ..features
+            }),
+            select(CpuFeatures {
+                avx512: false,
                 ..features
             }),
             select(features),
@@ -129,6 +164,111 @@ mod tests {
         }
     }
 
+    /// Values of 16 bits, many of them at the ends of the range or of a half
+    /// of it, where signed arithmetic turns.
+    fn values(random: &mut Random, len: usize) -> Vec<u16> {
+        (0..len)
+            .map(|_| match random.below(10) {
+                0 => 0,
+                1 => u16::MAX,
+                2 => 0x7FFF,
+                3 => 0x8000,
+                _ => random.next() as u16,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn linear_rows_match_the_formulas() {
+        let mut random = Random::new(2);
+        for &width in WIDTHS {
+            let noise = values(&mut random, 3 * width);
+            for rgb in [noise, vec![0; 3 * width], vec![u16::MAX; 3 * width]] {
+                let gray = |i: usize| {
+                    let [r, g, b] = [0, 1, 2].map(|c| u64::from(rgb[c * width + i]));
+                    (13933 * r + 46871 * g + 4732 * b + 32768) >> 16
+                };
+                let expected_y: Vec<u16> = (0..width).map(|i| gray(i) as u16).collect();
+                let expected_rgb: Vec<i16> = (0..3 * width)
+                    .map(|i| rgb[i].wrapping_sub(expected_y[i % width]) as i16)
+                    .collect();
+                for table in tables() {
+                    let mut y = vec![0; width];
+                    (table.gray)(&rgb, &mut y);
+                    assert_eq!(y, expected_y, "width {width}");
+                    let mut out = vec![0; 3 * width];
+                    (table.subtract_gray)(&rgb, &mut out);
+                    assert_eq!(out, expected_rgb, "width {width}");
+                }
+            }
+
+            let noise = [(); 2].map(|()| values(&mut random, 2 * width));
+            let full = [(); 2].map(|()| vec![u16::MAX; 2 * width]);
+            for [row0, row1] in [noise, full] {
+                let expected: Vec<u16> = (0..width)
+                    .map(|i| {
+                        let block = [row0[2 * i], row0[2 * i + 1], row1[2 * i], row1[2 * i + 1]];
+                        ((block.map(u32::from).iter().sum::<u32>() + 2) >> 2) as u16
+                    })
+                    .collect();
+                for table in tables() {
+                    let mut out = vec![0; width];
+                    (table.average)([&row0, &row1], &mut out);
+                    assert_eq!(out, expected, "width {width}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bytes_are_read_and_written_as_the_formulas_say() {
+        // The matrix that WebP uses, with the offsets for two more bits.
+        const Y: [i32; 4] = [16839, 33059, 6420, 16 << 18];
+        const U: [i32; 4] = [-9719, -19081, 28800, 128 << 18];
+        const V: [i32; 4] = [28800, -24116, -4684, 128 << 18];
+        let component = |rgb: [i64; 3], coeffs: [i32; 4]| {
+            let sum: i64 = rgb
+                .into_iter()
+                .zip(coeffs)
+                .map(|(v, c)| v * i64::from(c))
+                .sum();
+            ((sum + i64::from(coeffs[3]) + (1 << 17)) >> 18).clamp(0, 255) as u8
+        };
+        let mut random = Random::new(3);
+        for &width in WIDTHS {
+            for step in 1..=5 {
+                let src = random.bytes((width - 1) * step + 1);
+                let expected: Vec<u16> = (0..width).map(|i| 4 * u16::from(src[i * step])).collect();
+                for table in tables() {
+                    let mut out = vec![0; width];
+                    (table.import_bytes)(&src, step, &mut out, 2);
+                    assert_eq!(out, expected, "width {width}, step {step}");
+                }
+            }
+
+            let uv_width = width.div_ceil(2);
+            let luma = samples(&mut random, 2 * uv_width, 10);
+            let chroma = [(); 3].map(|()| differences(&mut random, uv_width, 10));
+            let rgb = |i: usize| [0, 1, 2].map(|c: usize| i64::from(chroma[c][i]));
+            let expected_y: Vec<u8> = (0..width)
+                .map(|i| component(rgb(i / 2).map(|v| v + i64::from(luma[i])), Y))
+                .collect();
+            let [expected_u, expected_v] =
+                [U, V].map(|coeffs| (0..uv_width).map(|i| component(rgb(i), coeffs)).collect());
+            let expected_uv: [Vec<u8>; 2] = [expected_u, expected_v];
+            let chroma = chroma.each_ref().map(|channel| &channel[..]);
+            for table in tables() {
+                let mut y = vec![0; width];
+                (table.luma_bytes)(&luma, chroma, &Y, 18, &mut y);
+                assert_eq!(y, expected_y, "width {width}");
+                let mut uv = [vec![0; uv_width], vec![0; uv_width]];
+                let [u, v] = &mut uv;
+                (table.chroma_bytes)(chroma, [&U, &V], 18, [u, v]);
+                assert_eq!(uv, expected_uv, "width {width}");
+            }
+        }
+    }
+
     /// Values worked out by hand, so that this runs without libwebp.
     #[test]
     fn the_portable_kernels_give_known_values() {
@@ -142,5 +282,11 @@ mod tests {
         let mut out = [0; 4];
         (table.filter_row)(&[16; 3], &[16; 3], &[0, 1000, 1023, 7], &mut out, 10);
         assert_eq!(out, [16, 1016, 1023, 23]);
+        let mut gray = [0; 2];
+        (table.gray)(&[65535, 0, 65535, 100, 65535, 0], &mut gray);
+        assert_eq!(gray, [65535, 72]);
+        let mut average = [0];
+        (table.average)([&[1, 2], &[3, 4]], &mut average);
+        assert_eq!(average, [3]);
     }
 }
