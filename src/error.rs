@@ -64,9 +64,10 @@ pub enum DecodeError {
     },
     /// An allocation failed.
     OutOfMemory,
-    /// The output buffer is too small.
+    /// The output buffer is too short, or has another length than
+    /// [`Image::write_rgba8`](crate::Image::write_rgba8) takes.
     BufferLength {
-        /// The bytes the output needs, at least.
+        /// The bytes the output needs.
         expected: usize,
         /// The bytes the buffer holds.
         actual: usize,

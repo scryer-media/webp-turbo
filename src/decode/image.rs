@@ -251,13 +251,18 @@ impl<'a> Image<'a> {
         self.to_pixels(&rgba8(alpha))
     }
 
-    /// Decodes to red, green, blue and alpha, in rows without padding, at the start
-    /// of `out`, which has at least [`rgba_len`](Self::rgba_len) bytes.
+    /// Decodes to red, green, blue and alpha, in rows without padding, to `out`, which has
+    /// exactly [`rgba_len`](Self::rgba_len) bytes.
     ///
     /// # Errors
     ///
-    /// Those of [`write_pixels`](Self::write_pixels).
+    /// [`BufferLength`](DecodeError::BufferLength) if `out` has any other length. It is
+    /// unchanged then. Otherwise those of [`write_pixels`](Self::write_pixels).
     pub fn write_rgba8(&self, out: &mut [u8], alpha: AlphaOutput) -> Result<(), DecodeError> {
+        let (expected, actual) = (self.rgba_len(), out.len());
+        if actual != expected {
+            return Err(DecodeError::BufferLength { expected, actual });
+        }
         self.write_pixels(out, &rgba8(alpha))
     }
 
@@ -299,8 +304,9 @@ impl<'a> Image<'a> {
         Ok(pixels)
     }
 
-    /// Decodes to `out`, which can be longer than the
-    /// [`output_size`](Self::output_size). The rest of it is left as it is.
+    /// Decodes to the start of `out`, which has at least as many bytes as the
+    /// [`len`](OutputSize::len) of [`output_size`](Self::output_size) for the same options.
+    /// The rest of it is left as it is, and so is the padding that a stride makes.
     ///
     /// ```
     /// use webp_turbo::{AlphaOutput, DecodeLimits, DecodeOptions, PixelFormat, read};

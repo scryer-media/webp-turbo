@@ -112,6 +112,8 @@ Decoding:
  - Added `DecodeOptions` with `PixelFormat`, `AlphaOutput`, `Crop` and
    `Upsampling`, and a stride: rows can be written into a larger buffer, whose
    padding is left alone.
+ - Added `Image::write_rgba8`, for a buffer of exactly `Image::rgba_len` bytes, and
+   `Image::write_pixels`, for one of at least the `len` that `Image::output_size` gives.
  - Added `Animation`, from `Image::animation`: each frame is written as a whole
    canvas, with its number, time and duration (`FrameInfo`). Times are in milliseconds,
    as `u64`, wherever they are given or taken.
@@ -237,7 +239,7 @@ Moving from image-webp:
 | `WebPDecoder::new(reader)` | `read_from(reader, limits)`, or `decode_from(reader, limits, &options)` for the pixels |
 | `dimensions()` | `width()`, `height()` |
 | `output_buffer_size()` | `output_size(&options)?.len` |
-| `read_image(&mut buf)` | `write_rgba8(&mut buf, alpha)`, or `write_pixels(&mut buf, &DecodeOptions::new(image.native_format()))` for the same layout |
+| `read_image(&mut buf)` | `write_rgba8(&mut buf, alpha)` with `rgba_len()` bytes, or `write_pixels(&mut buf, &DecodeOptions::new(image.native_format()))` for the same layout |
 | `set_lossy_upsampling(Bilinear)`, `(Simple)` | `DecodeOptions::with_upsampling(Upsampling::Fancy)`, `(Upsampling::Nearest)` |
 | `set_memory_limit(n)` | `DecodeLimits::default().with_max_memory(n)` |
 | `is_lossy()` | `compression()` |
