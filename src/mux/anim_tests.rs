@@ -1,26 +1,16 @@
 //! The animation encoder against libwebp's, with libwebp's still encoder in
 //! both, so that every difference is in the choice of frames.
 
+use libwebp_oracle::Yuva;
 use libwebp_oracle::mux as oracle;
 use libwebp_oracle::mux::AnimPicture;
-use libwebp_oracle::{Yuva, sys};
 
 use super::anim::refine_rect;
 use super::tests::Rng;
 use super::{AnimEncodeError, AnimEncoder, AnimEncoderOptions, AnimParams, Mux};
-use crate::enc::{Config, EncodeError, Picture};
-
-/// The settings that these tests vary, as libwebp's own struct.
-fn to_libwebp(config: &Config) -> sys::WebPConfig {
-    let mut c = libwebp_oracle::config();
-    c.lossless = config.lossless.into();
-    c.quality = config.quality;
-    c.method = config.method.into();
-    c.filter_strength = config.filter_strength.into();
-    c.autofilter = config.autofilter.into();
-    c.exact = config.exact.into();
-    c
-}
+use crate::enc::test_util::to_libwebp;
+use crate::enc::{Config, ConfigField, EncodeError, Picture};
+use crate::encoder::EncodingError;
 
 fn encode(config: &Config, picture: &Picture) -> Result<Vec<u8>, EncodeError> {
     assert_eq!(picture.argb_stride, picture.width);
@@ -495,15 +485,15 @@ fn refined_rectangles_match_libwebp() {
 fn misuse_is_an_error() {
     let options = AnimEncoderOptions::default();
     let new = |width, height| AnimEncoder::new(width, height, options, encode);
-    assert_eq!(new(0, 5).err(), Some(AnimEncodeError::BadCanvas));
-    assert_eq!(
-        new(1 << 16, 1 << 16).err(),
-        Some(AnimEncodeError::BadCanvas)
-    );
-    assert_eq!(
+    assert!(matches!(new(0, 5), Err(AnimEncodeError::BadCanvas)));
+    assert!(matches!(
+        new(1 << 16, 1 << 16),
+        Err(AnimEncodeError::BadCanvas)
+    ));
+    assert!(matches!(
         new(4, 4).unwrap().assemble(),
         Err(AnimEncodeError::NoFrames)
-    );
+    ));
 
     let mut encoder = new(4, 4).unwrap();
     let picture = argb_picture(4, 4, &[0xff00_00ff; 16]);
@@ -511,21 +501,25 @@ fn misuse_is_an_error() {
     let mut short = picture.clone();
     short.argb.pop();
     for bad in [&small, &short] {
-        assert_eq!(encoder.add(bad, 0, None), Err(AnimEncodeError::BadPicture));
+        assert!(matches!(
+            encoder.add(bad, 0, None),
+            Err(AnimEncodeError::BadPicture)
+        ));
     }
     encoder.add(&picture, 100, None).unwrap();
-    assert_eq!(
+    assert!(matches!(
         encoder.add(&picture, 99, None),
         Err(AnimEncodeError::BadTimestamp)
-    );
+    ));
     let config = Config {
         quality: 101.0,
         ..Config::default()
     };
-    assert_eq!(
+    assert!(matches!(
         encoder.add(&picture, 100, Some(&config)),
-        Err(AnimEncodeError::Encode(EncodeError::InvalidConfiguration))
-    );
+        Err(AnimEncodeError::Encode(EncodingError::InvalidConfig(error)))
+            if error.field() == ConfigField::Quality
+    ));
     encoder.assemble().unwrap();
 }
 
@@ -546,10 +540,10 @@ fn a_picture_the_still_encoder_refuses_leaves_the_rest() {
         encoder.add(&blue, 0, None).unwrap();
         if refuse {
             failing.set(true);
-            assert_eq!(
+            assert!(matches!(
                 encoder.add(&red, 10, None),
-                Err(AnimEncodeError::Encode(EncodeError::OutOfMemory))
-            );
+                Err(AnimEncodeError::Encode(EncodingError::OutOfMemory))
+            ));
             failing.set(false);
         }
         encoder.add(&red, 20, None).unwrap();

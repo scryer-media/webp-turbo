@@ -307,4 +307,52 @@ mod tests {
             }
         }
     }
+
+    /// Values worked out by hand, so that this runs without libwebp.
+    #[test]
+    fn the_portable_kernels_give_known_values() {
+        let table = &portable::KERNELS;
+        // An alpha of 51 is a fifth.
+        let mut argb = [0x00FF_FFFF, 0x33FF_00FF, 0xFF12_3456];
+        (table.mult_argb_row)(&mut argb, false);
+        assert_eq!(argb, [0, 0x3333_0033, 0xFF12_3456]);
+        (table.mult_argb_row)(&mut argb, true);
+        assert_eq!(argb, [0, 0x33FF_00FF, 0xFF12_3456]);
+        let mut row = [255; 3];
+        (table.mult_row)(&mut row, &[0, 51, 255], false);
+        assert_eq!(row, [0, 51, 255]);
+        (table.mult_row)(&mut row, &[0, 51, 255], true);
+        assert_eq!(row, [0, 255, 255]);
+        let mut rgba = [255, 0, 255, 51];
+        (table.apply_alpha_multiply)(&mut rgba, false, 1, 1, 4);
+        assert_eq!(rgba, [51, 0, 51, 51]);
+        let mut argb = [51, 255, 0, 255];
+        (table.apply_alpha_multiply)(&mut argb, true, 1, 1, 4);
+        assert_eq!(argb, [51, 51, 0, 51]);
+        let mut rgba4444 = [0xAB, 0xCF, 0xAB, 0xC0];
+        (table.apply_alpha_multiply_4444)(&mut rgba4444, 2, 1, 4);
+        assert_eq!(rgba4444, [0xAB, 0xCF, 0, 0]);
+
+        // Three by two samples, four to a row. The last row ends with them.
+        let alpha = [1, 2, 3, 0, 4, 5, 6];
+        let mut pixels = [9; 24];
+        assert!((table.dispatch_alpha)(&alpha, 4, 3, 2, &mut pixels, 12));
+        assert_eq!(pixels[..8], [1, 9, 9, 9, 2, 9, 9, 9]);
+        let mut plane = [0; 7];
+        assert!(!(table.extract_alpha)(&pixels, 12, 3, 2, &mut plane, 4));
+        assert_eq!(plane, alpha);
+        let mut green = [0; 6];
+        (table.dispatch_alpha_to_green)(&alpha, 4, 3, 2, &mut green, 3);
+        assert_eq!(green, [0x100, 0x200, 0x300, 0x400, 0x500, 0x600]);
+        let mut back = [0; 6];
+        (table.extract_green)(&green, &mut back);
+        assert_eq!(back, [1, 2, 3, 4, 5, 6]);
+
+        assert!((table.has_alpha_8b)(&[255, 254]) && !(table.has_alpha_8b)(&[255; 5]));
+        let last = [255, 0, 0, 0, 254];
+        assert!((table.has_alpha_32b)(&last, 2) && !(table.has_alpha_32b)(&last, 1));
+        let mut argb = [0x0012_3456, 0x0112_3456];
+        (table.alpha_replace)(&mut argb, 7);
+        assert_eq!(argb, [7, 0x0112_3456]);
+    }
 }

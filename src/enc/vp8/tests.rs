@@ -1,42 +1,11 @@
 //! Compares whole files with libwebp's.
 
-use libwebp_oracle::{Source, ToYuv, Yuva, sys, to_yuva};
+use libwebp_oracle::{Source, ToYuv, Yuva, to_yuva};
 
 use super::{encode, encode_with};
 use crate::dsp::enc::tests::Rng;
+use crate::enc::test_util::to_libwebp;
 use crate::enc::{AlphaFiltering, Config, EncodeError, FilterType, Picture, Preset};
-
-/// The same settings as libwebp's own struct.
-pub(super) fn to_libwebp(config: &Config) -> sys::WebPConfig {
-    let mut c = libwebp_oracle::config();
-    c.quality = config.quality;
-    c.method = config.method.into();
-    c.target_size = config.target_size as i32;
-    c.target_PSNR = config.target_psnr;
-    c.segments = config.segments.into();
-    c.sns_strength = config.sns_strength.into();
-    c.filter_strength = config.filter_strength.into();
-    c.filter_sharpness = config.filter_sharpness.into();
-    c.filter_type = (config.filter_type == FilterType::Strong).into();
-    c.autofilter = config.autofilter.into();
-    c.pass = config.pass.into();
-    c.preprocessing = config.preprocessing.into();
-    c.partitions = config.partitions.into();
-    c.partition_limit = config.partition_limit.into();
-    c.emulate_jpeg_size = config.emulate_jpeg_size.into();
-    c.low_memory = config.low_memory.into();
-    c.exact = config.exact.into();
-    c.qmin = config.qmin.into();
-    c.qmax = config.qmax.into();
-    c.alpha_compression = config.alpha_compression.into();
-    c.alpha_filtering = match config.alpha_filtering {
-        AlphaFiltering::None => 0,
-        AlphaFiltering::Fast => 1,
-        AlphaFiltering::Best => 2,
-    };
-    c.alpha_quality = config.alpha_quality.into();
-    c
-}
 
 /// Hard edges, a gradient, flat areas and noise next to each other.
 const MIXED: u32 = 4;

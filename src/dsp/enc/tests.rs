@@ -343,3 +343,97 @@ fn inner_filters_match_libwebp() {
         }
     }
 }
+
+/// Values worked out by hand and sums that must agree, so that this runs
+/// without libwebp.
+#[test]
+fn the_portable_kernels_agree_with_each_other() {
+    let dsp = &PORTABLE;
+    let mut rng = Rng::new(7);
+    let (a, b) = pair(&mut rng, 0);
+
+    // Transforming two blocks is transforming each.
+    let (mut two, mut one) = ([0; 32], [0; 32]);
+    (dsp.ftransform2)(&a, &b, &mut two);
+    (dsp.ftransform)(&a, &b, &mut one[..16]);
+    (dsp.ftransform)(&a[4..], &b[4..], &mut one[16..]);
+    assert_eq!(two, one);
+    // The inverse transform nearly gives the source back.
+    let mut dst = [0; AREA];
+    (dsp.itransform)(&b, &two, &mut dst, true);
+    for y in 0..4 {
+        for x in y * BPS..y * BPS + 8 {
+            assert!(dst[x].abs_diff(a[x]) <= 2, "{x}: {} {}", dst[x], a[x]);
+        }
+    }
+    let mut dc = [0; 256];
+    dc.iter_mut().step_by(16).for_each(|value| *value = 8);
+    let mut wht = [1; 16];
+    (dsp.ftransform_wht)(&dc, &mut wht);
+    assert_eq!((wht[0], &wht[1..]), (64, &[0; 15][..]));
+    let mut back = [0; 256];
+    filter::transform_wht(&wht, &mut back);
+    assert_eq!(back, dc);
+
+    // A larger block's error is the sum of the smaller ones'.
+    let blocks = |size: usize, width: usize, height: usize| {
+        let rows = (0..height).step_by(size);
+        rows.flat_map(move |y| (0..width).step_by(size).map(move |x| y * BPS + x))
+    };
+    let sum = |metric: MetricFn, size, width, height| -> i32 {
+        let offsets = blocks(size, width, height);
+        offsets.map(|at| metric(&a[at..], &b[at..])).sum()
+    };
+    assert_eq!((dsp.sse8x8)(&a, &b), sum(dsp.sse4x4, 4, 8, 8));
+    assert_eq!((dsp.sse16x8)(&a, &b), sum(dsp.sse8x8, 8, 16, 8));
+    assert_eq!((dsp.sse16x16)(&a, &b), sum(dsp.sse8x8, 8, 16, 16));
+    assert_eq!((dsp.sse16x16)(&[3; AREA], &[0; AREA]), 256 * 9);
+    assert_eq!((dsp.accumulate_sse)(&[3; 21], &[0; 21]), 21 * 9);
+    let weights = [1; 16];
+    let spectral = blocks(4, 16, 16).map(|at| (dsp.tdisto4x4)(&a[at..], &b[at..], &weights));
+    assert_eq!((dsp.tdisto16x16)(&a, &b, &weights), spectral.sum::<i32>());
+    let mut means = [0; 4];
+    (dsp.mean16x4)(&[5; AREA], &mut means);
+    assert_eq!(means, [80; 4]);
+    assert_eq!((dsp.ssim_get)(&a, BPS, &a, BPS), 1.);
+    let histogram = (dsp.collect_histogram)(&a, &a, 0, 2);
+    assert_eq!((histogram.max_value, histogram.last_non_zero), (32, 0));
+
+    // Every prediction from flat edges is flat.
+    let edge = [100; 32];
+    let mut pred = [0; PRED_SIZE_ENC];
+    (dsp.pred_luma16)(&mut pred, Some(&edge), Some(&edge));
+    (dsp.pred_chroma8)(&mut pred, Some(&edge), Some(&edge));
+    (dsp.pred_luma4)(&mut pred, &edge[..16]);
+    let flat = |at: usize, width: usize, height: usize| {
+        let mut rows = pred[at..].chunks(BPS).take(height);
+        rows.all(|row| row[..width].iter().all(|&p| p == 100))
+    };
+    assert!(flat(I16DC16, 32, 32) && flat(C8DC8, 32, 16));
+    assert!(flat(I4DC4, 32, 4) && flat(I4HD4, 8, 4));
+
+    // 160 / 16 is 10 without a remainder.
+    let matrix = Vp8Matrix {
+        q: [16; 16],
+        iq: [(1 << QFIX >> 4) as u16; 16],
+        bias: [0; 16],
+        zthresh: [15; 16],
+        sharpen: [0; 16],
+    };
+    let mut input: [i16; 32] = std::array::from_fn(|i| if i < 16 { 0 } else { -160 });
+    let (before, mut levels) = (input, [1; 32]);
+    assert_eq!(
+        (dsp.quantize2_blocks)(&mut input, &mut levels, &matrix),
+        0b10
+    );
+    assert_eq!(input, before);
+    assert_eq!(
+        (levels[..16].as_ref(), levels[16..].as_ref()),
+        (&[0; 16][..], &[-10; 16][..])
+    );
+
+    let mut coeffs = [0; 16];
+    assert_eq!((dsp.last_non_zero)(&coeffs), -1);
+    coeffs[3] = 5;
+    assert_eq!((dsp.last_non_zero)(&coeffs), 3);
+}

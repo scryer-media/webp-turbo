@@ -18,6 +18,7 @@ use crate::dsp::enc::{
 };
 use crate::enc::{Config, Picture};
 
+#[allow(dead_code)]
 pub(super) const MAX_NUM_PARTITIONS: usize = 8;
 pub(super) const NUM_MB_SEGMENTS: usize = 4;
 /// The number of loop filter levels.

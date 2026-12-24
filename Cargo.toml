@@ -36,7 +36,3 @@ rand = "0.8.5"
 # never a dependency of the published crate, and has no version so that
 # `cargo publish` drops it.
 libwebp-oracle = { path = "tools/libwebp-oracle" }
-
-[features]
-# Nightly-only `#[bench]` functions; never enabled by default.
-_benchmarks = []

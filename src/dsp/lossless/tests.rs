@@ -237,3 +237,101 @@ fn color_indexing_matches_libwebp() {
         }
     }
 }
+
+/// The portable kernels take pointers. This runs them without libwebp, on
+/// buffers of the exact size, against values worked out by hand.
+#[test]
+fn the_portable_kernels_give_known_pixels() {
+    const PIXEL: u32 = 0x1020_3040;
+    let kernels = &Kernels::PORTABLE;
+    // Adds nothing to what is predicted from equal neighbours.
+    for mode in 0..16 {
+        let expected = if matches!(mode, 0 | 14 | 15) {
+            portable::ARGB_BLACK
+        } else {
+            PIXEL
+        };
+        let (n, upper) = (5, [PIXEL; 7]);
+        let mut out = [0; 6];
+        out[0] = PIXEL;
+        let at = out.as_mut_ptr();
+        // SAFETY: `upper` has a pixel on each side of the `n`, `out` has one
+        // before them, and `input` is the same range as `out`.
+        unsafe {
+            (kernels.predictors_add[mode])(at.add(1), upper.as_ptr().add(1), n, at.add(1));
+        }
+        assert_eq!(out[1..], [expected; 5], "mode {mode}");
+    }
+
+    let check = |transform: &Transform, packed: &[u32], expected: &[u32]| {
+        let width = transform.xsize;
+        let in_width = packed.len() / transform.ysize;
+        let mut top = vec![0; width];
+        for start in (0..transform.ysize).step_by(2) {
+            let end = (start + 2).min(transform.ysize);
+            let input = &packed[start * in_width..end * in_width];
+            let mut rows = [top.clone(), top];
+            for (in_place, buffer) in [false, true].into_iter().zip(&mut rows) {
+                buffer.resize((end - start + 1) * width, 0);
+                let source = if in_place {
+                    buffer[width..][..input.len()].copy_from_slice(input);
+                    Source::InPlace
+                } else {
+                    Source::Rows(input)
+                };
+                inverse_transform(kernels, transform, start, end, source, buffer, width);
+                assert_eq!(
+                    buffer[width..],
+                    expected[start * width..end * width],
+                    "{:?} rows {start}..{end} in place {in_place}",
+                    transform.kind
+                );
+            }
+            let [_, mut buffer] = rows;
+            buffer.truncate(width);
+            top = buffer;
+        }
+    };
+    let transform = |kind, bits, xsize, data| Transform {
+        kind,
+        bits,
+        xsize,
+        ysize: 3,
+        data,
+    };
+
+    let green = transform(TransformType::SubtractGreen, 0, 5, Vec::new());
+    check(&green, &[PIXEL; 15], &[0x1050_3070; 15]);
+    // 32 in 3.5-bit fixed point adds the whole of green to red.
+    let color = transform(TransformType::CrossColor, 2, 5, vec![32; 2]);
+    check(&color, &[PIXEL; 15], &[0x1050_3040; 15]);
+    // A first pixel, and nothing to add to the prediction of the others.
+    let mut residuals = [0; 15];
+    residuals[0] = 0x0001_0203;
+    for mode in 1..14 {
+        let predictor = transform(TransformType::Predictor, 2, 5, vec![mode << 8; 2]);
+        check(&predictor, &residuals, &[0xff01_0203; 15]);
+    }
+
+    // Ten one-bit indices in a row, the first in the lowest bit.
+    let colors = vec![0x0102_0304, 0x0506_0708];
+    let indexing = transform(TransformType::ColorIndexing, 3, 10, colors.clone());
+    let bytes = [0b1011_0001, 0b01, 0b0000_1111, 0b10, 0b1000_0000, 0b11];
+    let packed = bytes.map(|byte: u32| byte << 8);
+    let expected: Vec<u32> = bytes
+        .chunks(2)
+        .flat_map(|row| (0..10).map(|x| colors[(row[x / 8] >> (x % 8) & 1) as usize]))
+        .collect();
+    check(&indexing, &packed, &expected);
+    let mut alpha = [0; 30];
+    color_index_inverse_transform_alpha(&indexing, 3, &bytes.map(|byte| byte as u8), &mut alpha);
+    let expected: Vec<u8> = expected.iter().map(|color| (color >> 8) as u8).collect();
+    assert_eq!(alpha[..], expected);
+
+    let mut rgb = [0; 9];
+    convert_bgra_to_rgb(kernels, &[PIXEL; 3], &mut rgb);
+    assert_eq!(rgb[..], [0x20, 0x30, 0x40].repeat(3));
+    let mut rgba = [0; 12];
+    convert_bgra_to_rgba(kernels, &[PIXEL; 3], &mut rgba);
+    assert_eq!(rgba[..], [0x20, 0x30, 0x40, 0x10].repeat(3));
+}

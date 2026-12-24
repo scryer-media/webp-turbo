@@ -190,4 +190,33 @@ mod tests {
             }
         }
     }
+
+    /// Values worked out by hand, so that this runs without libwebp.
+    #[test]
+    fn the_portable_filters_can_be_undone() {
+        let table = &portable::KERNELS;
+        let (width, height, stride) = (5, 3, 6);
+        let data: Vec<u8> = (0..18).map(|i: u8| i.wrapping_mul(i * 13)).collect();
+        for filter in FilterType::ALL {
+            let mut out = vec![0; stride * height];
+            table.filter(filter, &data, width, height, stride, &mut out);
+            for y in 0..height {
+                let (above, below) = out.split_at_mut(y * stride);
+                let prev = (y > 0).then(|| &above[(y - 1) * stride..][..width]);
+                table.unfilter(filter, prev, &mut below[..width]);
+                assert_eq!(below[..width], data[y * stride..][..width], "{filter:?}");
+            }
+        }
+
+        let data = [10, 12, 15, 20, 25, 31];
+        for (filter, expected) in [
+            (FilterType::Horizontal, [10, 2, 3, 10, 5, 6]),
+            (FilterType::Vertical, [10, 2, 3, 10, 13, 16]),
+            (FilterType::Gradient, [10, 2, 3, 10, 3, 3]),
+        ] {
+            let mut out = [0; 6];
+            table.filter(filter, &data, 3, 2, 3, &mut out);
+            assert_eq!(out, expected, "{filter:?}");
+        }
+    }
 }

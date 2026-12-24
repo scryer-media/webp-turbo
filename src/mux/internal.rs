@@ -33,7 +33,8 @@ pub(super) const VP8X_CHUNK_SIZE: usize = 10;
 pub(super) const MAX_CANVAS_SIZE: u32 = 1 << 24;
 /// The canvas area must be below this.
 pub(super) const MAX_IMAGE_AREA: u64 = 1 << 32;
-/// The loop count must be below this.
+/// The loop count must be below this, which its type implies.
+#[allow(dead_code)]
 pub(super) const MAX_LOOP_COUNT: u32 = 1 << 16;
 /// A frame's duration must be below this.
 pub(super) const MAX_DURATION: u32 = 1 << 24;

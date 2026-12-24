@@ -6,12 +6,8 @@
 //! chooses what to encode for each picture of an animation and builds the
 //! file from the results. [`api`] is what of this is public.
 
-// `refine_rect` is used only by the tests.
-#[allow(dead_code)]
 mod anim;
 mod edit;
-// `MAX_LOOP_COUNT` is implied by the type of the loop count.
-#[allow(dead_code)]
 mod internal;
 mod read;
 
@@ -37,132 +33,11 @@ pub mod api {
     use std::fmt;
 
     use super::anim;
+    pub use super::anim::{AnimEncodeError, AnimEncoderOptions};
     pub use super::edit::Mux;
     pub use super::internal::{AnimParams, Blend, Dispose, Features, Frame, MuxError};
     use crate::enc::{self, Config, EncodeError, Picture};
     use crate::encoder::{ColorType, EncodingError, import};
-
-    /// How an animation is encoded: libwebp's `WebPAnimEncoderOptions`.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct AnimEncoderOptions {
-        /// Background colour and loop count. Default: white, forever.
-        pub params: AnimParams,
-        /// Try every way of storing each frame and keep the smallest. Slow,
-        /// and makes the first frame the only key frame. Default: false.
-        pub minimize_size: bool,
-        /// The fewest frames from one key frame to the next. It is adjusted
-        /// to lie below `kmax` and above half of it, and no more than 30
-        /// below it.
-        pub kmin: u32,
-        /// The most frames from one key frame to the next. 0 makes the first
-        /// frame the only key frame, and 1 makes every frame one. Playback
-        /// can start or seek only at a key frame. Default: no limit.
-        pub kmax: u32,
-        /// Choose between lossy and lossless for each frame, whichever is
-        /// smaller, instead of what its settings say. Default: false.
-        pub allow_mixed: bool,
-    }
-
-    impl Default for AnimEncoderOptions {
-        fn default() -> Self {
-            let options = anim::AnimEncoderOptions::default();
-            AnimEncoderOptions {
-                params: options.params,
-                minimize_size: options.minimize_size,
-                kmin: options.kmin,
-                kmax: options.kmax,
-                allow_mixed: options.allow_mixed,
-            }
-        }
-    }
-
-    impl From<AnimEncoderOptions> for anim::AnimEncoderOptions {
-        fn from(options: AnimEncoderOptions) -> Self {
-            anim::AnimEncoderOptions {
-                params: options.params,
-                minimize_size: options.minimize_size,
-                kmin: options.kmin,
-                kmax: options.kmax,
-                allow_mixed: options.allow_mixed,
-            }
-        }
-    }
-
-    /// Why an animation could not be encoded.
-    #[derive(Debug)]
-    #[non_exhaustive]
-    pub enum AnimEncodeError {
-        /// A picture could not be encoded.
-        Encode(EncodingError),
-        /// The container could not be written.
-        Mux(MuxError),
-        /// The canvas has a zero side, or an area of 2^32 pixels or more.
-        BadCanvas,
-        /// The pixels given are not as many as the canvas has.
-        BadPicture,
-        /// A timestamp is below the one before it, or 2^24 ms or more above
-        /// it.
-        BadTimestamp,
-        /// No picture was added.
-        NoFrames,
-        /// The one frame of the animation could not be decoded again, to
-        /// store it as a still image.
-        Decode,
-    }
-
-    impl fmt::Display for AnimEncodeError {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.write_str(match self {
-                AnimEncodeError::Encode(error) => return error.fmt(f),
-                AnimEncodeError::Mux(error) => return error.fmt(f),
-                AnimEncodeError::BadCanvas => "the canvas is empty or too large",
-                AnimEncodeError::BadPicture => "a picture is not the size of the canvas",
-                AnimEncodeError::BadTimestamp => "a timestamp is out of order or too late",
-                AnimEncodeError::NoFrames => "the animation has no pictures",
-                AnimEncodeError::Decode => "the only frame could not be decoded again",
-            })
-        }
-    }
-
-    impl std::error::Error for AnimEncodeError {
-        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-            match self {
-                AnimEncodeError::Encode(error) => Some(error),
-                AnimEncodeError::Mux(error) => Some(error),
-                AnimEncodeError::BadCanvas
-                | AnimEncodeError::BadPicture
-                | AnimEncodeError::BadTimestamp
-                | AnimEncodeError::NoFrames
-                | AnimEncodeError::Decode => None,
-            }
-        }
-    }
-
-    impl From<EncodingError> for AnimEncodeError {
-        fn from(error: EncodingError) -> Self {
-            AnimEncodeError::Encode(error)
-        }
-    }
-
-    impl From<MuxError> for AnimEncodeError {
-        fn from(error: MuxError) -> Self {
-            AnimEncodeError::Mux(error)
-        }
-    }
-
-    impl From<anim::AnimEncodeError> for AnimEncodeError {
-        fn from(error: anim::AnimEncodeError) -> Self {
-            match error {
-                anim::AnimEncodeError::Encode(error) => AnimEncodeError::Encode(error.into()),
-                anim::AnimEncodeError::Mux(error) => AnimEncodeError::Mux(error),
-                anim::AnimEncodeError::BadCanvas => AnimEncodeError::BadCanvas,
-                anim::AnimEncodeError::BadPicture => AnimEncodeError::BadPicture,
-                anim::AnimEncodeError::BadTimestamp => AnimEncodeError::BadTimestamp,
-                anim::AnimEncodeError::NoFrames => AnimEncodeError::NoFrames,
-                anim::AnimEncodeError::Decode => AnimEncodeError::Decode,
-            }
-        }
-    }
 
     type StillEncoder = fn(&Config, &Picture) -> Result<Vec<u8>, EncodeError>;
 
@@ -210,7 +85,7 @@ pub mod api {
             let encoder = anim::AnimEncoder::new(
                 side(width)?,
                 side(height)?,
-                options.into(),
+                options,
                 enc::encode as StillEncoder,
             )?;
             Ok(AnimEncoder {
@@ -240,13 +115,13 @@ pub mod api {
                 return Err(AnimEncodeError::BadPicture);
             }
             let picture = import(data, self.width, self.height, color, true)?;
-            Ok(self.encoder.add(&picture, timestamp, config)?)
+            self.encoder.add(&picture, timestamp, config)
         }
 
         /// Says when the last picture stops being shown. Without this it is
         /// shown for the average time of the others.
         pub fn end(&mut self, timestamp: u32) -> Result<(), AnimEncodeError> {
-            Ok(self.encoder.end(timestamp)?)
+            self.encoder.end(timestamp)
         }
 
         /// Sets a metadata chunk, such as `ICCP`, `EXIF` or `XMP `, replacing
@@ -268,7 +143,7 @@ pub mod api {
         /// Writes the file. An animation that comes to one frame may be
         /// written as a still image.
         pub fn assemble(self) -> Result<Vec<u8>, AnimEncodeError> {
-            Ok(self.encoder.assemble()?)
+            self.encoder.assemble()
         }
     }
 

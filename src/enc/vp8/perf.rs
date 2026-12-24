@@ -14,8 +14,9 @@ use std::time::{Duration, Instant};
 use libwebp_oracle::{Source, Yuva, decode_yuv};
 
 use super::encode;
-use super::tests::{picture, to_libwebp};
+use super::tests::picture;
 use crate::enc::Config;
+use crate::enc::test_util::to_libwebp;
 
 fn gallery() -> Vec<Yuva> {
     let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/images/gallery1");

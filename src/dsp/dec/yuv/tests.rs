@@ -154,3 +154,51 @@ fn every_colour_converts_as_in_libwebp() {
         }
     }
 }
+
+/// Values worked out by hand, so that this runs without libwebp.
+#[test]
+fn the_portable_kernels_give_known_colours() {
+    let dsp = YuvDsp::for_features(CpuFeatures::default());
+    let cases = [
+        (16, 128, 128, [0, 0, 0]),
+        (235, 128, 128, [255, 255, 255]),
+        (16, 128, 255, [203, 0, 0]),
+    ];
+    for (y, u, v, [r, g, b]) in cases {
+        for len in [1usize, 2, 5] {
+            // Every slice is as short as it may be.
+            let luma = vec![y; len];
+            let (us, vs) = (vec![u; len.div_ceil(2)], vec![v; len.div_ceil(2)]);
+            for (format, pixel) in [
+                (PixelFormat::Rgb, vec![r, g, b]),
+                (PixelFormat::Rgba, vec![r, g, b, 255]),
+                (PixelFormat::Bgra, vec![b, g, r, 255]),
+            ] {
+                let expected = pixel.repeat(len);
+                let mut rows = [vec![1; expected.len()], vec![1; expected.len()]];
+                let [top, bottom] = &mut rows;
+                let uv = ChromaRows {
+                    top_u: &us,
+                    top_v: &vs,
+                    cur_u: &us,
+                    cur_v: &vs,
+                };
+                dsp.upsample_line_pair(
+                    format,
+                    RowPair { y: &luma, dst: top },
+                    Some(RowPair {
+                        y: &luma,
+                        dst: bottom,
+                    }),
+                    uv,
+                    len,
+                );
+                assert_eq!(rows[0], expected, "{format:?}, {len} pixels, top");
+                assert_eq!(rows[1], expected, "{format:?}, {len} pixels, bottom");
+                let mut sampled = vec![1; expected.len()];
+                dsp.sample_row(format, &luma, &us, &vs, &mut sampled, len);
+                assert_eq!(sampled, expected, "{format:?}, {len} pixels, sampled");
+            }
+        }
+    }
+}

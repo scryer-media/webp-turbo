@@ -139,4 +139,31 @@ mod tests {
             }
         }
     }
+
+    /// Values worked out by hand, so that this runs without libwebp.
+    #[test]
+    fn the_portable_kernels_give_known_values() {
+        let table = &portable::KERNELS;
+        // Black, white and red.
+        let rgb = [0, 0, 0, 255, 255, 255, 255, 0, 0];
+        let mut y = [0; 3];
+        (table.rgb24_to_y)(&rgb, &mut y);
+        assert_eq!(y, [16, 235, 82]);
+        (table.bgr24_to_y)(&[0, 0, 0, 255, 255, 255, 0, 0, 255], &mut y);
+        assert_eq!(y, [16, 235, 82]);
+        (table.argb_to_y)(&[0xFF00_0000, 0xFFFF_FFFF, 0xFFFF_0000], &mut y);
+        assert_eq!(y, [16, 235, 82]);
+
+        // A grey has no colour.
+        let (mut u, mut v) = ([0; 2], [0; 2]);
+        let greys = [0xFF00_0000, 0xFF80_8080, 0xFFFF_FFFF];
+        (table.argb_to_uv)(&greys, &mut u, &mut v, true);
+        assert_eq!((u, v), ([128; 2], [128; 2]));
+        (u, v) = ([0; 2], [255; 2]);
+        (table.argb_to_uv)(&greys, &mut u, &mut v, false);
+        assert_eq!((u, v), ([64; 2], [192; 2]));
+        let sums = [0, 0, 0, 9, 400, 400, 400, 9];
+        (table.rgba32_to_uv)(&sums, &mut u, &mut v);
+        assert_eq!((u, v), ([128; 2], [128; 2]));
+    }
 }

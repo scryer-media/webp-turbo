@@ -6,7 +6,6 @@ use quick_error::quick_error;
 use crate::container::{Mux, MuxError};
 use crate::enc::picture::PixelLayout;
 use crate::enc::{self, Config, InvalidConfig, Picture};
-use crate::lossless::{EncoderParams, encode_frame_lossless};
 
 /// Color type of the image.
 ///
@@ -148,17 +147,35 @@ fn encode_with_config(
     Ok(enc::encode_owned(config, picture)?)
 }
 
-/// Whether [`enc::encode`] can encode losslessly. While it cannot,
-/// [`EncoderParams`] encode losslessly with the older encoder in
-/// `src/lossless/encoder/`, and store the alpha of a lossy image as it is.
-const HAS_LOSSLESS_ENCODER: bool = true;
+/// Allows fine-tuning some encoder parameters.
+///
+/// Pass to [`WebPEncoder::set_params()`](crate::WebPEncoder::set_params).
+#[non_exhaustive]
+#[derive(Clone, Debug)]
+pub struct EncoderParams {
+    /// Use a predictor transform. Enabled by default.
+    pub use_predictor_transform: bool,
+    /// Use the lossy encoding to encode the image using the VP8 compression format.
+    pub use_lossy: bool,
+    /// A quality value for the lossy encoding that must be between 0 and 100. Defaults to 95.
+    pub lossy_quality: u8,
+}
+
+impl Default for EncoderParams {
+    fn default() -> Self {
+        Self {
+            use_predictor_transform: true,
+            use_lossy: false,
+            lossy_quality: 95,
+        }
+    }
+}
 
 /// The configuration that does what `params` ask for.
 fn config_for(params: &EncoderParams) -> Config {
     if params.use_lossy {
         Config {
             quality: params.lossy_quality.into(),
-            alpha_compression: HAS_LOSSLESS_ENCODER,
             ..Config::default()
         }
     } else {
@@ -169,23 +186,6 @@ fn config_for(params: &EncoderParams) -> Config {
             ..Config::default()
         }
     }
-}
-
-/// Encodes an image as `params` say, to what [`Mux::set_image`] takes: a WebP
-/// file or the payload of a `VP8L` chunk.
-fn encode_with_params(
-    params: EncoderParams,
-    data: &[u8],
-    width: u32,
-    height: u32,
-    color: ColorType,
-) -> Result<Vec<u8>, EncodingError> {
-    if params.use_lossy || HAS_LOSSLESS_ENCODER {
-        return encode_with_config(&config_for(&params), data, width, height, color);
-    }
-    let mut frame = Vec::new();
-    encode_frame_lossless(&mut frame, data, width, height, color, params, false)?;
-    Ok(frame)
 }
 
 /// What [`WebPEncoder`] was last told to use.
@@ -268,16 +268,17 @@ impl<W: Write> WebPEncoder<W> {
             color
         );
 
-        let image = match self.settings {
-            Settings::Params(params) => encode_with_params(params, data, width, height, color)?,
-            Settings::Config(config) => encode_with_config(&config, data, width, height, color)?,
+        let config = match self.settings {
+            Settings::Params(params) => config_for(&params),
+            Settings::Config(config) => config,
         };
+        let image = encode_with_config(&config, data, width, height, color)?;
         let metadata = [
             (*b"ICCP", &self.icc_profile),
             (*b"EXIF", &self.exif_metadata),
             (*b"XMP ", &self.xmp_metadata),
         ];
-        let file = if image.starts_with(b"RIFF") && metadata.iter().all(|(_, m)| m.is_empty()) {
+        let file = if metadata.iter().all(|(_, m)| m.is_empty()) {
             image
         } else {
             let mut mux = Mux::new();
