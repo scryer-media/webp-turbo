@@ -289,10 +289,18 @@ fn far_copies_in_a_large_image() {
     config.lossless = 1;
     config.method = 0;
     config.quality = 100.;
+    let encode_rows = |rows: usize| {
+        let pixels = Pixels::Rgba(pixels[..rows * width].as_flattened());
+        libwebp::encode(&config, width as u32, rows as u32, pixels).unwrap()
+    };
+    let file = encode_rows(height);
+    // The repeated rows take next to no space, so they are far copies.
+    let noise_len = encode_rows(1040).len();
+    assert!(
+        file.len() < noise_len / 10 * 11,
+        "{} {noise_len}",
+        file.len()
+    );
     let (width, height) = (width as u32, height as u32);
-    let pixels = Pixels::Rgba(pixels.as_flattened());
-    let file = libwebp::encode(&config, width, height, pixels).unwrap();
-    // The second half would take as much space as the first.
-    assert!(file.len() < 1040 * 1000 * 10 / 8 * 5 / 4, "{}", file.len());
     assert!(check(&vp8l_payload(&file), width, height, "far copies"));
 }
