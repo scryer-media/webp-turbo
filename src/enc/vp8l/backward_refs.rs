@@ -1267,53 +1267,50 @@ fn backward_references_2d_locality(xsize: usize, refs: &mut BackwardRefs) {
     }
 }
 
-/// Evaluate optimal cache bits for the local color cache.
-/// `cache_bits_max` sets the maximum cache bits to use (passing 0 implies
-/// disabling the local color cache). The local color cache is also disabled for
-/// the lower (<= 25) quality.
-fn calculate_best_cache_size(
-    argb: &[u32],
-    quality: i32,
-    refs: &BackwardRefs,
-    cache_bits_max: u32,
-) -> Result<u32, EncodeError> {
-    debug_assert!(cache_bits_max <= MAX_COLOR_CACHE_BITS);
-    if quality <= 25 || cache_bits_max == 0 {
-        // Local color cache is disabled.
-        return Ok(0);
-    }
+/// What the symbols of an image are with each size of the colour cache.
+struct CacheCounts {
+    /// The literals, by the size of the smallest cache that has them, which is
+    /// one more than that of the largest cache if none does.
+    literals: Vec<[[u32; 256]; 4]>,
+    /// How often each slot of the largest cache was hit, for each such size.
+    hits: Vec<u32>,
+    lengths: [u32; NUM_LENGTH_CODES],
+}
 
+/// Counts the symbols of an image with caches of all sizes up to `1 << max`.
+///
+/// Inlined, so that there is a loop for the usual `max`.
+#[inline(always)]
+fn count_with_caches(
+    argb: &[u32],
+    refs: &BackwardRefs,
+    max: u32,
+) -> Result<CacheCounts, EncodeError> {
     // The caches of `1 << i` colours start at index `1 << i`.
-    let max = cache_bits_max;
     let mut caches = try_vec(2 << max, 0u32)?;
     // A slot of a cache holds the last colour that belongs in it. The colours
     // of a slot of a larger cache are some of those of one slot of a smaller
     // cache, so a colour that a cache holds is in all the larger ones too. A
     // literal is thus counted once, at the size of the smallest cache that has
-    // it, which is `max + 1` if none does.
+    // it.
     let mut literals = try_vec(max as usize + 2, [[0u32; 256]; 4])?;
-    // How often each slot of the largest cache was hit, for each such size.
     let mut hits = try_vec(max as usize * (1 << max), 0u32)?;
     let mut lengths = [0u32; NUM_LENGTH_CODES];
-    // Puts a colour in the caches that do not have it.
+    // Puts a colour in all caches and returns the size of the smallest that had
+    // it. Leaving out those that have it is not worth a branch.
+    let caches = &mut caches[..2 << max];
     let mut insert = |pix: u32, key: usize| {
         // The slot of the smallest cache has the highest bit of the key.
-        let key = 1 << max | key;
-        let mut size = 1;
-        while size <= max {
+        let key = 1 << max | key & ((1 << max) - 1);
+        let mut smallest = max + 1;
+        for size in 1..=max {
             let slot = &mut caches[key >> (max - size)];
-            if *slot == pix {
-                break;
-            }
+            smallest -= u32::from(*slot == pix);
             *slot = pix;
-            size += 1;
         }
-        size
+        smallest
     };
 
-    // Find the cache_bits giving the lowest entropy. The search is done in a
-    // brute-force way as the function (entropy w.r.t cache_bits) can be
-    // anything in practice.
     let mut pos = 0;
     for v in refs.iter() {
         match *v {
@@ -1355,7 +1352,43 @@ fn calculate_best_cache_size(
             }
         }
     }
+    Ok(CacheCounts {
+        literals,
+        hits,
+        lengths,
+    })
+}
 
+/// Evaluate optimal cache bits for the local color cache.
+/// `cache_bits_max` sets the maximum cache bits to use (passing 0 implies
+/// disabling the local color cache). The local color cache is also disabled for
+/// the lower (<= 25) quality.
+fn calculate_best_cache_size(
+    argb: &[u32],
+    quality: i32,
+    refs: &BackwardRefs,
+    cache_bits_max: u32,
+) -> Result<u32, EncodeError> {
+    debug_assert!(cache_bits_max <= MAX_COLOR_CACHE_BITS);
+    if quality <= 25 || cache_bits_max == 0 {
+        // Local color cache is disabled.
+        return Ok(0);
+    }
+
+    let max = cache_bits_max;
+    let CacheCounts {
+        literals,
+        mut hits,
+        lengths,
+    } = if max == MAX_COLOR_CACHE_BITS {
+        count_with_caches(argb, refs, MAX_COLOR_CACHE_BITS)?
+    } else {
+        count_with_caches(argb, refs, max)?
+    };
+
+    // Find the cache_bits giving the lowest entropy. The search is done in a
+    // brute-force way as the function (entropy w.r.t cache_bits) can be
+    // anything in practice.
     let mut best_cache_bits = 0;
     let mut entropy_min = u64::MAX;
     let (hits, larger_hits) = hits.split_at_mut(1 << max);
