@@ -6,16 +6,19 @@
 // the root of this crate.
 //
 // Changes from the original: translated to Rust; the still encoder is a
-// parameter; a frame's rectangle is copied out for the encoder, where the
-// original encodes a view of the canvas, and the change the encoder makes to
-// the canvas through that view is made here; errors are values where the
-// original formats a string, and there are no warnings to print; assembling
-// consumes the encoder; cached frames are in a queue.
+// parameter; a frame's rectangle is moved together or copied out for the
+// encoder, where the original encodes a view of the canvas, and the change the
+// encoder makes to the canvas through that view is made here; the previous
+// canvas with its frame disposed of is not a third canvas, as the two take
+// turns in one; what changed is looked for by row, several pixels at a time;
+// errors are values where the original formats a string, and there are no
+// warnings to print; assembling consumes the encoder; cached frames are in a
+// queue.
 
 //! Encoding an animation from full-canvas pictures.
 
 use std::borrow::Cow;
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::fmt;
 use std::io::Cursor;
 
@@ -174,6 +177,16 @@ struct Rect {
 }
 
 impl Rect {
+    /// All of a picture.
+    fn of(picture: &Picture) -> Rect {
+        Rect {
+            x: 0,
+            y: 0,
+            width: picture.width,
+            height: picture.height,
+        }
+    }
+
     fn is_empty(&self) -> bool {
         self.width == 0 || self.height == 0
     }
@@ -247,9 +260,10 @@ pub(crate) struct AnimEncoder<E> {
     curr_canvas_copy: Picture,
     /// Whether the copy has changes that the next candidate must not see.
     curr_canvas_copy_modified: bool,
+    /// The previous canvas. While a frame is tried on top of the canvas after
+    /// the previous frame is disposed of, it is that one. Before the first
+    /// frame it is a single transparent row, with a stride of 0.
     prev_canvas: Picture,
-    /// The previous canvas after its frame is cleared to the background.
-    prev_canvas_disposed: Picture,
 
     /// Frames not yet written, because which form they take is undecided.
     encoded_frames: VecDeque<EncodedFrame>,
@@ -294,12 +308,12 @@ where
             _ => return Err(AnimEncodeError::BadCanvas),
         };
         let options = options.sanitized();
-        let canvas = || Picture {
+        let canvas = |len, argb_stride| Picture {
             use_argb: true,
             width,
             height,
             argb: vec![TRANSPARENT_COLOR; len],
-            argb_stride: width,
+            argb_stride,
             ..Picture::default()
         };
         Ok(AnimEncoder {
@@ -308,10 +322,9 @@ where
             prev_rect: Rect::default(),
             last_config: Config::default(),
             last_config_reversed: Config::default(),
-            curr_canvas_copy: canvas(),
+            curr_canvas_copy: canvas(len, width),
             curr_canvas_copy_modified: true,
-            prev_canvas: canvas(),
-            prev_canvas_disposed: canvas(),
+            prev_canvas: canvas(width, 0),
             encoded_frames: VecDeque::new(),
             // One more than the frames between key frames, for the previous
             // frame, and room for at least two.
@@ -429,6 +442,11 @@ where
         let side = |side| u32::try_from(side).map_err(|_| AnimEncodeError::BadCanvas);
         self.mux.set_canvas_size(side(width)?, side(height)?)?;
         self.mux.set_animation_params(self.options.params);
+        // Writing the file takes as much memory again as the frames do.
+        self.prev_canvas = Picture::default();
+        if self.out_frame_count != 1 {
+            self.curr_canvas_copy = Picture::default();
+        }
         let file = self.mux.assemble()?;
         if self.out_frame_count == 1 {
             return self.optimize_single_frame(file);
@@ -471,23 +489,44 @@ where
         config: &Config,
         use_blending: bool,
     ) -> Result<Candidate, EncodeError> {
-        let picture = copy_rect(&self.curr_canvas_copy, &rect);
-        let bitstream = if !config.lossless && use_blending {
+        let blended_lossy;
+        let config = if !config.lossless && use_blending {
             // Filtering would show as blocks once the frame is blended.
-            let config = Config {
+            blended_lossy = Config {
                 autofilter: false,
                 filter_strength: 0,
                 ..config.clone()
             };
-            (self.encode)(&config, &picture)?
+            &blended_lossy
         } else {
-            (self.encode)(config, &picture)?
+            config
         };
-        if config.lossless && !config.exact {
-            // The lossless encoder does this to its input.
-            let pixels = rows_mut(&mut self.curr_canvas_copy, &rect);
-            replace_transparent_pixels(pixels, TRANSPARENT_COLOR);
-        }
+
+        // The original marks the copy as modified by every lossy encoding.
+        self.curr_canvas_copy_modified |= !config.lossless;
+        let bitstream = if self.curr_canvas_copy_modified {
+            // The next candidate gets a new copy, so this one can be broken up.
+            let pixels = std::mem::take(&mut self.curr_canvas_copy.argb);
+            let len = pixels.len();
+            let mut picture = take_rect(pixels, self.curr_canvas_copy.argb_stride, &rect);
+            let result = (self.encode)(config, &picture);
+            picture.argb.resize(len, TRANSPARENT_COLOR);
+            self.curr_canvas_copy.argb = picture.argb;
+            result?
+        } else {
+            let copy = &self.curr_canvas_copy;
+            let bitstream = if rect == Rect::of(copy) {
+                (self.encode)(config, copy)?
+            } else {
+                (self.encode)(config, &copy_rect(copy, &rect))?
+            };
+            if !config.exact {
+                // The lossless encoder does this to its input.
+                let pixels = rows_mut(&mut self.curr_canvas_copy, &rect);
+                replace_transparent_pixels(pixels, TRANSPARENT_COLOR);
+            }
+            bitstream
+        };
         Ok(Candidate {
             bitstream,
             rect,
@@ -499,7 +538,8 @@ where
         })
     }
 
-    /// `GenerateCandidates`, for one way of disposing of the previous frame.
+    /// `GenerateCandidates`, for one way of disposing of the previous frame,
+    /// which `prev_canvas` shows the result of.
     #[allow(clippy::too_many_arguments)]
     fn generate_candidates(
         &mut self,
@@ -518,23 +558,10 @@ where
         const MAX_COLORS_LOSSLESS: usize = 194;
 
         self.copy_current_canvas(picture);
-        let (index, prev_canvas) = match dispose {
-            Dispose::None => (0, &self.prev_canvas),
-            Dispose::Background => (1, &self.prev_canvas_disposed),
+        let index = match dispose {
+            Dispose::None => 0,
+            Dispose::Background => 1,
         };
-        let max_diff = quality_to_max_diff(config_lossy.quality);
-        let use_blending_ll = !is_key_frame
-            && is_blending_possible(
-                prev_canvas,
-                &self.curr_canvas_copy,
-                &rects.lossless,
-                |a, b| a == b,
-            );
-        let use_blending_lossy = !is_key_frame
-            && is_blending_possible(prev_canvas, &self.curr_canvas_copy, &rects.lossy, |a, b| {
-                pixels_are_similar(a, b, max_diff)
-            });
-
         let (evaluate_ll, evaluate_lossy) = if !self.options.allow_mixed {
             (is_lossless, !is_lossless)
         } else if self.options.minimize_size {
@@ -547,15 +574,26 @@ where
             )
         };
 
+        let max_diff = quality_to_max_diff(config_lossy.quality);
+        // Both before the lossless encoder changes the copy.
+        let (prev, curr) = (&self.prev_canvas, &self.curr_canvas_copy);
+        let use_blending_ll = evaluate_ll
+            && !is_key_frame
+            && is_blending_possible(prev, curr, &rects.lossless, |a, b| a == b);
+        let use_blending_lossy = evaluate_lossy
+            && !is_key_frame
+            && is_blending_possible(prev, curr, &rects.lossy, |a, b| {
+                pixels_are_similar(a, b, max_diff)
+            });
+
         if evaluate_ll {
             self.copy_current_canvas(picture);
             if use_blending_ll {
-                let prev_canvas = match dispose {
-                    Dispose::None => &self.prev_canvas,
-                    Dispose::Background => &self.prev_canvas_disposed,
-                };
-                self.curr_canvas_copy_modified =
-                    increase_transparency(prev_canvas, &rects.lossless, &mut self.curr_canvas_copy);
+                self.curr_canvas_copy_modified = increase_transparency(
+                    &self.prev_canvas,
+                    &rects.lossless,
+                    &mut self.curr_canvas_copy,
+                );
             }
             candidates[index] =
                 Some(self.encode_candidate(rects.lossless, config_ll, use_blending_ll)?);
@@ -563,12 +601,8 @@ where
         if evaluate_lossy {
             self.copy_current_canvas(picture);
             if use_blending_lossy {
-                let prev_canvas = match dispose {
-                    Dispose::None => &self.prev_canvas,
-                    Dispose::Background => &self.prev_canvas_disposed,
-                };
                 self.curr_canvas_copy_modified = flatten_similar_blocks(
-                    prev_canvas,
+                    &self.prev_canvas,
                     &rects.lossy,
                     &mut self.curr_canvas_copy,
                     max_diff,
@@ -576,7 +610,6 @@ where
             }
             candidates[2 + index] =
                 Some(self.encode_candidate(rects.lossy, config_lossy, use_blending_lossy)?);
-            self.curr_canvas_copy_modified = true;
         }
         Ok(())
     }
@@ -730,21 +763,23 @@ where
 
         let mut try_none = true;
         let mut try_bg = None;
+        // What the previous frame's rectangle has on the canvas that
+        // `prev_canvas` is not at the moment.
+        let mut other_pixels = Vec::new();
         if dispose_bg_possible {
-            self.prev_canvas_disposed
-                .argb
-                .copy_from_slice(&self.prev_canvas.argb);
-            clear_rectangle(&mut self.prev_canvas_disposed, &self.prev_rect);
+            other_pixels.resize(self.prev_rect.width * self.prev_rect.height, 0);
+            swap_pixels(&mut self.prev_canvas, &self.prev_rect, &mut other_pixels);
             // Matching the disposed canvas is not matching the previous one,
             // so an empty rectangle does not mean the frame can be skipped.
             let bg_rects = get_sub_rects(
-                &self.prev_canvas_disposed,
+                &self.prev_canvas,
                 &self.curr_canvas_copy,
                 is_key_frame,
                 is_first_frame,
                 false,
                 quality,
             );
+            swap_pixels(&mut self.prev_canvas, &self.prev_rect, &mut other_pixels);
             if self.options.minimize_size {
                 try_bg = Some(bg_rects);
             } else if (is_lossless && bg_rects.lossless.area() < none_rects.lossless.area())
@@ -754,24 +789,31 @@ where
                 try_none = false;
             }
         }
+        if try_bg.is_none() {
+            other_pixels = Vec::new();
+        }
 
         let mut candidates = Candidates::default();
-        for (dispose, rects) in [
-            (Dispose::None, try_none.then_some(none_rects)),
-            (Dispose::Background, try_bg),
-        ] {
-            if let Some(rects) = rects {
-                self.generate_candidates(
-                    picture,
-                    &mut candidates,
-                    dispose,
-                    is_lossless,
-                    is_key_frame,
-                    rects,
-                    &config_ll,
-                    &config_lossy,
-                )?;
-            }
+        let mut generate = |encoder: &mut Self, dispose, rects| {
+            encoder.generate_candidates(
+                picture,
+                &mut candidates,
+                dispose,
+                is_lossless,
+                is_key_frame,
+                rects,
+                &config_ll,
+                &config_lossy,
+            )
+        };
+        if try_none {
+            generate(self, Dispose::None, none_rects)?;
+        }
+        if let Some(rects) = try_bg {
+            swap_pixels(&mut self.prev_canvas, &self.prev_rect, &mut other_pixels);
+            let result = generate(self, Dispose::Background, rects);
+            swap_pixels(&mut self.prev_canvas, &self.prev_rect, &mut other_pixels);
+            result?;
         }
         Ok(self.pick_best_candidate(candidates, is_key_frame))
     }
@@ -841,7 +883,11 @@ where
         }
 
         self.encoded_frames.push_back(encoded_frame);
-        copy_pixels(picture, &mut self.prev_canvas);
+        if self.is_first_frame {
+            self.prev_canvas = copy_rect(picture, &Rect::of(picture));
+        } else {
+            copy_pixels(picture, &mut self.prev_canvas);
+        }
         self.is_first_frame = false;
         self.in_frame_count += 1;
         Ok(())
@@ -926,12 +972,7 @@ fn rows_mut<'a>(picture: &'a mut Picture, rect: &Rect) -> impl Iterator<Item = &
 
 /// `WebPCopyPixels`, between pictures of the same size.
 fn copy_pixels(src: &Picture, dst: &mut Picture) {
-    let all = Rect {
-        x: 0,
-        y: 0,
-        width: src.width,
-        height: src.height,
-    };
+    let all = Rect::of(src);
     for (src, dst) in rows(src, &all).zip(rows_mut(dst, &all)) {
         dst.copy_from_slice(src);
     }
@@ -943,6 +984,25 @@ fn copy_rect(picture: &Picture, rect: &Rect) -> Picture {
     for row in rows(picture, rect) {
         argb.extend_from_slice(row);
     }
+    rect_picture(argb, rect)
+}
+
+/// The same, made out of the picture's own pixels, in rows of `stride`.
+fn take_rect(mut argb: Vec<u32>, stride: usize, rect: &Rect) -> Picture {
+    for row in 0..rect.height {
+        // Never to further on than where it comes from.
+        let start = (rect.y + row) * stride + rect.x;
+        let to = row * rect.width;
+        if start != to {
+            argb.copy_within(start..start + rect.width, to);
+        }
+    }
+    argb.truncate(rect.width * rect.height);
+    rect_picture(argb, rect)
+}
+
+/// A picture of the size of `rect`.
+fn rect_picture(argb: Vec<u32>, rect: &Rect) -> Picture {
     Picture {
         use_argb: true,
         width: rect.width,
@@ -953,10 +1013,12 @@ fn copy_rect(picture: &Picture, rect: &Rect) -> Picture {
     }
 }
 
-/// `ClearRectangle`.
-fn clear_rectangle(picture: &mut Picture, rect: &Rect) {
-    for row in rows_mut(picture, rect) {
-        row.fill(TRANSPARENT_COLOR);
+/// Exchanges the pixels of `rect` with others. Those are transparent to start
+/// with, which makes this `ClearRectangle` and then its undoing.
+fn swap_pixels(picture: &mut Picture, rect: &Rect, pixels: &mut [u32]) {
+    let pixels = pixels.chunks_exact_mut(rect.width.max(1));
+    for (row, pixels) in rows_mut(picture, rect).zip(pixels) {
+        row.swap_with_slice(pixels);
     }
 }
 
@@ -965,27 +1027,94 @@ fn clear_rectangle(picture: &mut Picture, rect: &Rect) {
 // LANE-SEAM: duplicates src/enc/vp8l (GetColorPalette)
 fn count_colors(picture: &Picture, rect: &Rect) -> usize {
     const MAX_PALETTE_SIZE: usize = 256;
-    let mut colors = HashSet::new();
+    const HASH_BITS: u32 = 10;
+    const HASH_SIZE: usize = 1 << HASH_BITS;
+    let mut table = [None; HASH_SIZE];
+    let mut num_colors = 0;
     let mut last = None;
     for &pixel in rows(picture, rect).flatten() {
-        if last != Some(pixel) {
-            last = Some(pixel);
-            colors.insert(pixel);
-            if colors.len() > MAX_PALETTE_SIZE {
+        if last == Some(pixel) {
+            continue;
+        }
+        last = Some(pixel);
+        let mut key = (pixel.wrapping_mul(0x1e35_a7bd) >> (32 - HASH_BITS)) as usize;
+        // There are always free entries.
+        while let Some(color) = table[key]
+            && color != pixel
+        {
+            key = (key + 1) % HASH_SIZE;
+        }
+        if table[key].is_none() {
+            table[key] = Some(pixel);
+            num_colors += 1;
+            if num_colors > MAX_PALETTE_SIZE {
                 break;
             }
         }
     }
-    colors.len()
+    num_colors
 }
 
 /// `PixelsAreSimilar`: the same alpha, and no channel further apart than
 /// `max_allowed_diff` once weighted by it.
+// Without branches, so that it can be done for several pixels at once.
+#[inline(always)]
 fn pixels_are_similar(src: u32, dst: u32, max_allowed_diff: u32) -> bool {
-    let [src_b, src_g, src_r, src_a] = src.to_le_bytes();
-    let [dst_b, dst_g, dst_r, dst_a] = dst.to_le_bytes();
-    let near = |a: u8, b: u8| u32::from(a.abs_diff(b)) * u32::from(dst_a) <= max_allowed_diff * 255;
-    src_a == dst_a && near(src_r, dst_r) && near(src_g, dst_g) && near(src_b, dst_b)
+    let dst_a = dst >> 24;
+    let near = |shift: u32| {
+        let (src, dst) = ((src >> shift) & 0xff, (dst >> shift) & 0xff);
+        src.abs_diff(dst) * dst_a <= max_allowed_diff * 255
+    };
+    (src >> 24 == dst_a) & near(16) & near(8) & near(0)
+}
+
+/// How many pixels are compared at once.
+const RUN: usize = 16;
+
+/// Whether `same` holds for each pair of pixels. It should have no branches.
+#[inline(always)]
+fn all_same<const N: usize>(
+    src: &[u32; N],
+    dst: &[u32; N],
+    same: impl Fn(u32, u32) -> bool,
+) -> bool {
+    let pairs = src.iter().zip(dst);
+    pairs.fold(true, |all, (&src, &dst)| all & same(src, dst))
+}
+
+/// Whether `same` holds for each pair of pixels of two rows.
+#[inline(always)]
+fn row_is_same(src: &[u32], dst: &[u32], same: impl Fn(u32, u32) -> bool) -> bool {
+    let (src_runs, src_rest) = src.as_chunks::<RUN>();
+    let (dst_runs, dst_rest) = dst.as_chunks::<RUN>();
+    let mut runs = src_runs.iter().zip(dst_runs);
+    runs.all(|(src, dst)| all_same(src, dst, &same))
+        && src_rest.iter().zip(dst_rest).all(|(&a, &b)| same(a, b))
+}
+
+/// The first pair for which `same` does not hold.
+#[inline(always)]
+fn first_change(src: &[u32], dst: &[u32], same: impl Fn(u32, u32) -> bool) -> Option<usize> {
+    let runs = src.as_chunks::<RUN>().0.iter().zip(dst.as_chunks().0);
+    let start = RUN
+        * runs
+            .take_while(|(src, dst)| all_same(src, dst, &same))
+            .count();
+    let mut rest = src[start..].iter().zip(&dst[start..]);
+    Some(start + rest.position(|(&a, &b)| !same(a, b))?)
+}
+
+/// The last pair for which `same` does not hold.
+#[inline(always)]
+fn last_change(src: &[u32], dst: &[u32], same: impl Fn(u32, u32) -> bool) -> Option<usize> {
+    let runs = src.as_rchunks::<RUN>().1.iter().zip(dst.as_rchunks().1);
+    let end = src.len()
+        - RUN
+            * (runs.rev())
+                .take_while(|(src, dst)| all_same(src, dst, &same))
+                .count();
+    let mut rest = src[..end].iter().zip(&dst[..end]);
+    rest.rposition(|(&a, &b)| !same(a, b))
 }
 
 /// `QualityToMaxDiff`: 31 at quality 0, 1 at quality 100.
@@ -1019,37 +1148,38 @@ fn minimize_change_rectangle_with(
     rect: &mut Rect,
     same: impl Fn(u32, u32) -> bool,
 ) {
-    let same_column = |rect: &Rect, x: usize| {
-        (rect.y..rect.y + rect.height).all(|y| {
-            same(
-                src.argb[y * src.argb_stride + x],
-                dst.argb[y * dst.argb_stride + x],
-            )
-        })
-    };
-    let same_row = |rect: &Rect, y: usize| {
+    let row = |rect: &Rect, y: usize| {
         let src = &src.argb[y * src.argb_stride + rect.x..][..rect.width];
         let dst = &dst.argb[y * dst.argb_stride + rect.x..][..rect.width];
-        src.iter().zip(dst).all(|(&a, &b)| same(a, b))
+        (src, dst)
+    };
+    let row_is_same = |rect: &Rect, y: usize| {
+        let (src, dst) = row(rect, y);
+        row_is_same(src, dst, &same)
     };
 
-    while rect.width > 0 && same_column(rect, rect.x) {
-        rect.x += 1;
-        rect.width -= 1;
+    while rect.height > 0 && row_is_same(rect, rect.y) {
+        rect.y += 1;
+        rect.height -= 1;
     }
-    while rect.width > 0 && same_column(rect, rect.x + rect.width - 1) {
-        rect.width -= 1;
+    while rect.height > 0 && row_is_same(rect, rect.y + rect.height - 1) {
+        rect.height -= 1;
     }
-    if rect.width > 0 {
-        while rect.height > 0 && same_row(rect, rect.y) {
-            rect.y += 1;
-            rect.height -= 1;
+    // Each row can only widen what the ones before it have left.
+    let (mut left, mut right) = (rect.width, 0);
+    for y in rect.y..rect.y + rect.height {
+        let (src, dst) = row(rect, y);
+        if let Some(first) = first_change(&src[..left], &dst[..left], &same) {
+            left = first;
         }
-        while rect.height > 0 && same_row(rect, rect.y + rect.height - 1) {
-            rect.height -= 1;
+        if let Some(last) = last_change(&src[right..], &dst[right..], &same) {
+            right += last + 1;
         }
     }
-    if rect.is_empty() {
+    if left < right {
+        rect.x += left;
+        rect.width = right - left;
+    } else {
         *rect = Rect::default();
     }
 }
@@ -1159,26 +1289,24 @@ fn is_blending_possible(
     rect: &Rect,
     same: impl Fn(u32, u32) -> bool,
 ) -> bool {
-    rows(src, rect).zip(rows(dst, rect)).all(|(src, dst)| {
-        src.iter()
-            .zip(dst)
-            .all(|(&src, &dst)| dst >> 24 == 0xff || same(src, dst))
-    })
+    // Without a branch between the two.
+    let is_reached = |src: u32, dst: u32| (dst >> 24 == 0xff) | same(src, dst);
+    let mut rows = rows(src, rect).zip(rows(dst, rect));
+    rows.all(|(src, dst)| row_is_same(src, dst, is_reached))
 }
 
 /// `IncreaseTransparency`: makes the pixels of `dst` that are already in
 /// `src` transparent. True when any changed.
 fn increase_transparency(src: &Picture, rect: &Rect, dst: &mut Picture) -> bool {
-    let mut modified = false;
+    let mut changed = 0;
     for (src, dst) in rows(src, rect).zip(rows_mut(dst, rect)) {
         for (&src, dst) in src.iter().zip(dst) {
-            if src == *dst && *dst != TRANSPARENT_COLOR {
-                *dst = TRANSPARENT_COLOR;
-                modified = true;
-            }
+            let new = if src == *dst { TRANSPARENT_COLOR } else { *dst };
+            changed |= new ^ *dst;
+            *dst = new;
         }
     }
-    modified
+    changed != 0
 }
 
 /// `FlattenSimilarBlocks`: gives each 8x8 block of `dst` that is close to
@@ -1205,12 +1333,16 @@ fn flatten_similar_blocks(
             };
             let mut sum = [0u32; 3];
             let similar = rows(src, &block).zip(rows(dst, &block)).all(|(src, dst)| {
-                src.iter().zip(dst).all(|(&src, &dst)| {
-                    let [b, g, r, a] = src.to_le_bytes();
-                    for (sum, channel) in sum.iter_mut().zip([b, g, r]) {
-                        *sum += u32::from(channel);
+                let (Some(src), Some(dst)) = (src.first_chunk(), dst.first_chunk()) else {
+                    return false;
+                };
+                for &pixel in src {
+                    for (sum, shift) in sum.iter_mut().zip([0, 8, 16]) {
+                        *sum += (pixel >> shift) & 0xff;
                     }
-                    a == 0xff && pixels_are_similar(src, dst, max_allowed_diff)
+                }
+                all_same::<BLOCK_SIZE>(src, dst, |src, dst| {
+                    (src >> 24 == 0xff) & pixels_are_similar(src, dst, max_allowed_diff)
                 })
             });
             if similar {
@@ -1253,4 +1385,91 @@ fn decode_frame_onto_canvas(frame: &Frame<'_>, canvas: &mut Picture) -> Option<(
         }
     }
     Some(())
+}
+
+#[cfg(test)]
+mod rect_tests {
+    use super::*;
+
+    fn picture(width: usize, height: usize, argb: Vec<u32>) -> Picture {
+        let all = Rect {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        };
+        rect_picture(argb, &all)
+    }
+
+    /// The smallest rectangle around the changes is found wherever they are,
+    /// as looking at every pixel finds it.
+    #[test]
+    fn changes_are_bounded() {
+        for (width, height) in [(1, 1), (15, 3), (16, 2), (17, 4), (53, 5)] {
+            let len = width * height;
+            let before = picture(width, height, vec![0xff10_2030; len]);
+            for first in 0..len {
+                for second in [first, len - 1 - first, (first * 7 + 3) % len] {
+                    let mut after = before.clone();
+                    after.argb[first] = 0xff90_2030;
+                    after.argb[second] = 0xff10_2090;
+                    let (columns, lines) = ([first % width, second % width], {
+                        [first / width, second / width]
+                    });
+                    let x = columns[0].min(columns[1]);
+                    let y = lines[0].min(lines[1]);
+                    let expected = Rect {
+                        x,
+                        y,
+                        width: columns[0].max(columns[1]) + 1 - x,
+                        height: lines[0].max(lines[1]) + 1 - y,
+                    };
+                    for is_lossless in [true, false] {
+                        let mut rect = Rect::of(&before);
+                        minimize_change_rectangle(&before, &after, &mut rect, is_lossless, 75.0);
+                        assert!(rect == expected, "{width}x{height}: {first}, {second}");
+                    }
+                }
+            }
+            let mut rect = Rect::of(&before);
+            minimize_change_rectangle(&before, &before, &mut rect, true, 75.0);
+            assert!(rect.is_empty());
+        }
+    }
+
+    /// Moving a rectangle together gives what copying it out does.
+    #[test]
+    fn a_rectangle_is_taken_as_it_is_copied() {
+        let (width, height) = (9, 7);
+        let canvas = picture(width, height, (0..63).collect());
+        for x in 0..width {
+            for y in 0..height {
+                for (w, h) in [
+                    (1, 1),
+                    (width - x, 1),
+                    (1, height - y),
+                    (width - x, height - y),
+                ] {
+                    let rect = Rect {
+                        x,
+                        y,
+                        width: w,
+                        height: h,
+                    };
+                    let taken = take_rect(canvas.argb.clone(), width, &rect);
+                    assert_eq!(taken.argb, copy_rect(&canvas, &rect).argb);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn colors_are_counted_up_to_a_palette() {
+        for count in [1, 2, 255, 256, 257, 300] {
+            let colors = (0..600u32).map(|i| (i % count).wrapping_mul(0x0101_4001));
+            let canvas = picture(30, 20, colors.collect());
+            let expected = count.min(257) as usize;
+            assert_eq!(count_colors(&canvas, &Rect::of(&canvas)), expected);
+        }
+    }
 }
