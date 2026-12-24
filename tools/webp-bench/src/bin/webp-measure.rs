@@ -12,6 +12,9 @@
 //! library's. `compare` starts this program again for each library, and once
 //! more for each file and library to get the peak memory of every file.
 //!
+//! With `--mt`, both libraries encode with `thread_level` on; the CPU time is
+//! that of all threads.
+//!
 //! Decoding is in memory and on one thread, to RGB, or to RGBA when the file
 //! has alpha. The compressed file and the pixels are in memory as well, and
 //! count towards the peak.
@@ -60,7 +63,8 @@ webp-measure encode compare [--runs N] [settings] <files or directories>
   --quality Q  encoding quality, 0 to 100 (default 75)
   --method M   encoding method, 0 to 6 (default 4)
   --lossless   encode losslessly
-  --sharp-yuv  convert to YUV the slower, sharper way";
+  --sharp-yuv  convert to YUV the slower, sharper way
+  --mt         let the encoder use a second thread";
 
 /// The time each file gets when the number of runs is not given.
 const TIME_PER_FILE: Duration = Duration::from_millis(200);
@@ -290,6 +294,7 @@ struct Settings {
     method: u8,
     lossless: bool,
     sharp_yuv: bool,
+    threads: bool,
 }
 
 impl Settings {
@@ -303,6 +308,7 @@ impl Settings {
         ];
         args.extend(self.lossless.then(|| "--lossless".into()));
         args.extend(self.sharp_yuv.then(|| "--sharp-yuv".into()));
+        args.extend(self.threads.then(|| "--mt".into()));
         args
     }
 }
@@ -324,6 +330,7 @@ fn encode(
                 quality: settings.quality.into(),
                 method: settings.method,
                 use_sharp_yuv: settings.sharp_yuv,
+                thread_level: settings.threads,
                 ..EncoderConfig::default()
             });
             let color = if header.has_alpha {
@@ -342,6 +349,7 @@ fn encode(
             config.quality = settings.quality.into();
             config.method = settings.method.into();
             config.use_sharp_yuv = settings.sharp_yuv.into();
+            config.thread_level = settings.threads.into();
             let source = if header.has_alpha {
                 Source::Rgba(pixels)
             } else {
@@ -498,6 +506,7 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Options, Stri
             method: 4,
             lossless: false,
             sharp_yuv: false,
+            threads: false,
         },
         compare: false,
         library: None,
@@ -531,6 +540,7 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Options, Stri
             }
             "--lossless" if encode => options.settings.lossless = true,
             "--sharp-yuv" if encode => options.settings.sharp_yuv = true,
+            "--mt" if encode => options.settings.threads = true,
             "--one" => options.one = true,
             "--raw" => options.raw = true,
             _ if arg.starts_with('-') => return Err(format!("unknown option {arg}")),
