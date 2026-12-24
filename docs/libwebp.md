@@ -23,26 +23,66 @@ ported file whose libwebp source changed between the two versions.
 ## What "matches libwebp" means
 
 - **Decoding** produces the pixels libwebp produces, for every file libwebp
-  accepts.
+  accepts, but for the differences listed below.
+- **Animation frames** are composed as `WebPAnimDecoder` composes them: the
+  canvas after each frame has the same bytes. That includes the rounding of
+  its blending, and the colour of transparent pixels, which are kept as stored
+  where a frame starts from an empty canvas.
 - **Encoding** with the same settings and the same input produces the bytes
   libwebp produces, when both run on one thread. Where a platform's floating
   point makes that impossible, the difference is named in the test that
   allows it.
 - **A vector kernel** produces exactly what the portable kernel produces.
 
+## Intentional differences
+
+Decoding:
+
+- An image without alpha is returned as RGB, also when it is animated;
+  `WebPAnimDecoder` always gives four bytes a pixel.
+- A lossy frame whose colour space bit is set is refused with
+  `DecodingError::ColorSpaceInvalid`. libwebp ignores the bit.
+- A file that is shorter than its RIFF header says is decoded if the bytes
+  that are missing are ones nothing depends on. libwebp refuses it.
+- `WebPDecoder::set_background_color` puts a colour under an animation. Without
+  it the canvas starts out transparent, as in libwebp.
+
+Encoding:
+
+- `EncoderConfig` refuses a `quality` that is not a number. libwebp's check lets
+  it through.
+- `thread_level`, `show_compressed` and `image_hint` are accepted and have no
+  effect. Everything runs on the calling thread.
+- A file too large for the container's 32-bit sizes is an error, where libwebp
+  has an assertion.
+
 ## Kernels libwebp does not have
 
-libwebp 1.6.0 has SSE2, SSE4.1 and NEON kernels throughout, and AVX2 kernels
-for lossless only. It has no AVX-512 and no SVE2 code. An AVX2, AVX-512 or
-SVE2 kernel with no libwebp counterpart is written here, not ported: its file carries this
-crate's licence and no libwebp header, it is added only where a measurement
-on a named corpus shows it pays, and it is held to the same rule as every
-other vector kernel.
+libwebp 1.6.0 has SSE2, SSE4.1 and NEON kernels for most of its pixel work, and
+AVX2 kernels for lossless only. It has no AVX-512, dot product or SVE2 code. The
+kernels written here fill in:
 
-SVE2 kernels are written in inline assembly (`core::arch::asm!`) inside a
-function marked `#[target_feature(enable = "sve2")]`: Rust 1.97.1 has the SVE
-intrinsics only behind an unstable feature. They must be correct for every
-vector length, not only 128 bits.
+- **AVX2** for lossy decoding and encoding, YUV conversion in both directions,
+  animation and the alpha, filter, rescaling and sharp YUV kernels, and more of
+  lossless encoding;
+- **AVX-512** for YUV conversion in both directions, animation, lossless
+  decoding and encoding, and the alpha, filter, rescaling and sharp YUV
+  kernels;
+- **the AArch64 dot product and SVE2** for the squared errors and means of the
+  lossy encoder, and SVE2 for its coefficient histogram;
+- **SSE2, SSE4.1 and NEON** where libwebp has only C for them, such as the
+  blending of animation frames and the entropy estimates of lossless encoding.
+
+A kernel with no libwebp counterpart is written here, not ported: its file
+carries this crate's licence and no libwebp header, it is added only where a
+measurement on a named corpus shows it pays, and it is held to the same rule
+as every other vector kernel. [unsafe-validation.md](unsafe-validation.md) lists
+the kernels.
+
+The dot product and SVE2 kernels are written in inline assembly
+(`core::arch::asm!`) inside functions marked with `#[target_feature]`: Rust
+1.97.1 has the intrinsics only behind unstable features. The SVE2 ones must be
+correct for every vector length, not only 128 bits.
 
 ## Header for a ported file
 

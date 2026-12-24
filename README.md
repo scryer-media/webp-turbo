@@ -12,16 +12,101 @@ animation, and no C in the build.
 webp-turbo = "0.3"
 ```
 
-It needs Rust 1.97.1 or newer.
-
-## Status
+It needs Rust 1.97.1 or newer, and has no feature flags.
 
 - **Decoder:** every WebP feature: lossy and lossless, alpha, animation, the
-  simple and extended formats, and the ICC, EXIF and XMP chunks.
-- **Encoder:** lossless and lossy. Today it is image-webp's encoder, which is
-  fast and basic: its files are larger than libwebp's at the same quality.
-  Porting libwebp's encoder is the work this fork exists for; the
-  [changelog](CHANGELOG.md) records what has landed.
+  simple and extended formats, and the ICC, EXIF and XMP chunks. The pixels are
+  those libwebp gives, animation frames included.
+- **Encoder:** a port of libwebp's, lossy and lossless, with alpha and all of
+  libwebp's settings and presets. The same pixels and settings give the same
+  file, byte for byte, as libwebp on one thread.
+- **Animation and containers:** the `mux` module encodes animations, and takes
+  WebP files apart and puts them together: frames, metadata and other chunks.
+
+What "the same as libwebp" means exactly, and where this crate differs on
+purpose, is in [docs/libwebp.md](docs/libwebp.md).
+
+## Usage
+
+### Decoding
+
+```rust
+use std::io::Cursor;
+use webp_turbo::{DecodingError, WebPDecoder};
+
+fn decode(file: &[u8]) -> Result<(u32, u32, Vec<u8>), DecodingError> {
+    let mut decoder = WebPDecoder::new(Cursor::new(file))?;
+    let (width, height) = decoder.dimensions();
+    let size = decoder.output_buffer_size().ok_or(DecodingError::ImageTooLarge)?;
+    // RGBA if `decoder.has_alpha()`, RGB if not.
+    let mut pixels = vec![0; size];
+    decoder.read_image(&mut pixels)?;
+    Ok((width, height, pixels))
+}
+```
+
+The reader is anything that is `BufRead` and `Seek`. If
+`decoder.is_animated()`, each call of `read_frame` gives the next canvas and
+how long to show it, in milliseconds.
+
+### Encoding
+
+An `EncoderConfig` holds libwebp's settings, under libwebp's names. The default
+is lossy at quality 75.
+
+```rust
+use webp_turbo::{ColorType, EncoderConfig, EncodingError, WebPEncoder};
+
+fn encode_lossy(rgb: &[u8], width: u32, height: u32) -> Result<Vec<u8>, EncodingError> {
+    let config = EncoderConfig {
+        quality: 80.0,
+        method: 6,
+        ..EncoderConfig::default()
+    };
+    let mut file = Vec::new();
+    let mut encoder = WebPEncoder::new(&mut file);
+    encoder.set_config(config);
+    encoder.encode(rgb, width, height, ColorType::Rgb8)?;
+    Ok(file)
+}
+
+fn encode_lossless(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, EncodingError> {
+    let mut config = EncoderConfig::default();
+    // From 0, the fastest, to 9, the smallest files.
+    config.lossless_preset(6)?;
+    let mut file = Vec::new();
+    let mut encoder = WebPEncoder::new(&mut file);
+    encoder.set_config(config);
+    encoder.encode(rgba, width, height, ColorType::Rgba8)?;
+    Ok(file)
+}
+```
+
+`EncoderConfig::preset` starts from one of libwebp's presets for a kind of
+picture, such as `Preset::Photo`. Lossless encoding leaves out the colour of
+fully transparent pixels unless `exact` is set. A `WebPEncoder` without a
+config is lossless.
+
+## Speed
+
+The kernels are chosen for the running CPU, when it is first needed: SSE2,
+SSE4.1, AVX2 and AVX-512 on x86, and NEON, the dot product extension and SVE2 on
+AArch64. Nothing has to be enabled at compile time. Every kernel has a portable
+version, used on all other targets, and gives the same result on every CPU.
+[docs/unsafe-validation.md](docs/unsafe-validation.md) lists the kernels and what
+checks them.
+
+For tests and comparisons, the environment variable `WEBP_TURBO_CPU` limits
+what is used: `portable` for no vector kernels, or the newest set to allow,
+one of `sse2`, `sse41`, `avx2`, `avx512`, `neon` and `dotprod`. It is read once
+for each process.
+
+`tools/webp-bench` measures this crate against libwebp on a directory of WebP
+files of your own:
+
+```sh
+cargo run --release --locked -p webp-bench -- <directory>
+```
 
 ## Why a fork?
 
@@ -41,8 +126,9 @@ path is checked against libwebp and against the portable Rust path.
 ### Moving from image-webp
 
 The API started as image-webp's, so most code moves over by renaming
-`image_webp::` to `webp_turbo::`. Every difference is listed in
-[CHANGELOG.md](CHANGELOG.md) under "Fork".
+`image_webp::` to `webp_turbo::`. `EncoderParams` still works; `EncoderConfig`
+gives all of the encoder's settings. Every difference is listed in
+[CHANGELOG.md](CHANGELOG.md) under "Fork" and "0.3.0".
 
 ## Licence
 

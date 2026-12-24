@@ -94,8 +94,8 @@ jobs:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
       - run: cargo doc --locked --no-deps
 
-  # The tests compare against libwebp, which the `webp` dev-dependency builds
-  # from C on every runner.
+  # The tests compare against libwebp, which the `libwebp-oracle`
+  # dev-dependency builds from C on every runner.
   test:
     name: test (${{ matrix.os }})
     strategy:
@@ -118,8 +118,8 @@ jobs:
       - run: cargo test --doc --locked --workspace --no-fail-fast
 
   # The suite again with the newest instruction sets hidden, so that the kernels
-  # a modern runner would never choose are exercised. See
-  # docs/unsafe-validation.md.
+  # a modern runner would never choose are exercised. `avx512` and `dotprod`
+  # run on Linux only. See docs/unsafe-validation.md.
   cpu-cap:
     name: cpu-cap (${{ matrix.cap }}, ${{ matrix.os }})
     strategy:
@@ -132,14 +132,30 @@ jobs:
             cap: sse2
           - os: ubuntu-24.04
             cap: sse41
+          - os: ubuntu-24.04
+            cap: avx2
+          - os: ubuntu-24.04
+            cap: avx512
+          - os: ubuntu-24.04-arm
+            cap: neon
+          - os: ubuntu-24.04-arm
+            cap: dotprod
+          - os: macos-15
+            cap: neon
           - os: macos-15-intel
             cap: sse2
           - os: macos-15-intel
             cap: sse41
+          - os: macos-15-intel
+            cap: avx2
           - os: windows-2025
             cap: sse2
           - os: windows-2025
             cap: sse41
+          - os: windows-2025
+            cap: avx2
+          - os: windows-11-arm
+            cap: neon
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     env:
@@ -189,7 +205,7 @@ jobs:
       - run: cargo "+$NIGHTLY_TOOLCHAIN" nextest run -Zbuild-std --target "$SANITIZER_TARGET" --locked -p webp-turbo --lib -E 'test(/^dsp::/)' --no-fail-fast
 
   # Miri cannot call into C, so it takes only the tests named for the portable
-  # kernels.
+  # kernels. The end of the pattern keeps a module's name from counting.
   unsafe-miri:
     name: unsafe-miri
     runs-on: ubuntu-24.04
@@ -208,7 +224,7 @@ jobs:
       - uses: taiki-e/install-action@b6b84cf49ebfe0176417bdce007c624f0db37f20 # v2.86.2
         with:
           tool: cargo-nextest@0.9.143
-      - run: cargo "+$NIGHTLY_TOOLCHAIN" miri nextest run --locked -p webp-turbo --lib -E 'test(/^dsp::/) & test(/portable/)' --no-fail-fast
+      - run: cargo "+$NIGHTLY_TOOLCHAIN" miri nextest run --locked -p webp-turbo --lib -E 'test(/^dsp::/) & test(/portable\w*$/)' --no-fail-fast
 
   unsafe-complete:
     name: unsafe-complete

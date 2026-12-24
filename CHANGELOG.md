@@ -12,13 +12,70 @@ at the commit it was taken from, `9a82a7f` (just after v0.2.5).
 - The minimum Rust version is 1.97.1, up from 1.80.1, and the edition is 2024.
 - `unsafe` is no longer forbidden across the crate. It is denied everywhere
   except the `dsp` module, which holds the pixel kernels.
+- The encoder is a port of libwebp's, lossy and lossless, in place of
+  image-webp's own.
+- Animation frames are composed as libwebp composes them.
+- The `mux` module encodes animations and edits containers.
+- The `_benchmarks` feature is gone. The crate has no features.
 - The tests compare against libwebp 1.6.0 through `libwebp-sys`, in place of
   the `webp` crate and its libwebp 1.3.1.
 
 ## 0.3.0 (unreleased)
 
-The first version of the fork. It decodes and encodes exactly as image-webp
-does at `9a82a7f`.
+The first version of the fork. The reference is libwebp 1.6.0; `docs/libwebp.md`
+in the repository says what matching it means and where the two differ.
+
+Lossy encoder:
+ - New, ported from libwebp: all methods, segmentation, filtering, target size
+   and PSNR, partitions, and sharp YUV conversion. Its files are those libwebp
+   writes on one thread, byte for byte.
+
+Lossless encoder:
+ - Replaced by a port of libwebp's, with near-lossless encoding. Its files, too,
+   are libwebp's byte for byte.
+
+Settings:
+ - Added `EncoderConfig` with libwebp's settings, set with
+   `WebPEncoder::set_config`. `EncoderConfig::preset` and
+   `EncoderConfig::lossless_preset` give libwebp's presets, and `validate` checks
+   the values.
+ - Added `Preset`, `FilterType`, `AlphaFiltering`, `ImageHint`, `ConfigField` and
+   `InvalidConfig`.
+ - `EncoderParams` still works and is encoded by the new encoder, so its files
+   differ from before. `use_predictor_transform` no longer has an effect. Without
+   any settings an image is still encoded losslessly, with the colour of
+   transparent pixels kept.
+ - Added variants to `EncodingError`: `InvalidConfig`, `Unsupported`,
+   `OutOfMemory`, `Partition0Overflow`, `PartitionOverflow`, `FileTooBig` and
+   `Container`.
+
+Alpha:
+ - Lossy images with transparency are written with an alpha plane, compressed
+   and filtered as `EncoderConfig` says.
+
+Animation:
+ - Added `mux::AnimEncoder`, a port of libwebp's `WebPAnimEncoder`, which chooses
+   the rectangle, blending and disposal of each frame, key frames, and lossy or
+   lossless encoding if `allow_mixed` is set.
+ - Animation frames are composed exactly as `WebPAnimDecoder` does. Translucent
+   frames differ slightly from image-webp, because the blending rounds as
+   libwebp's does. On an empty canvas, fully transparent pixels keep the colour
+   stored in the file.
+ - If a frame is damaged, the buffer given to `read_frame` holds the canvas as it
+   was before that frame.
+
+Containers:
+ - Added `mux::Mux`, which reads a WebP file, changes its image, frames,
+   animation settings and chunks, and writes it again.
+
+Speed:
+ - Added kernels for SSE2, SSE4.1, AVX2, AVX-512, NEON, the AArch64 dot product
+   extension and SVE2, chosen for the running CPU, for decoding and encoding.
+ - Added the environment variable `WEBP_TURBO_CPU`, which limits the kernels to
+   an instruction set, or to `portable` for none.
+
+Removed:
+ - The `_benchmarks` feature.
 
 ## image-webp releases
 
