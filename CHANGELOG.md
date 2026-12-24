@@ -91,6 +91,9 @@ Encoding, which still writes the files libwebp writes:
    and predictions that are the same are tried once.
  - The lossless encoder rejects candidates for a match earlier, and chooses how
    to look for them by the content of the image.
+ - The portable lossy encoder and RGB to YUV kernels, which run where a CPU
+   has no kernels of its own, work on many blocks at once and without
+   branches.
  - The lossless encoder compares palette indices and alpha values eight at a
    time when it looks for matches, and measures a pair of histograms from
    its small groups of symbols first.
