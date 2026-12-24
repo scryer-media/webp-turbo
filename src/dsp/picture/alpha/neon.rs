@@ -5,7 +5,8 @@
 // The licence is in LICENSE-BSD-3-Clause and the patent grant in PATENTS, at
 // the root of this crate.
 //
-// Changes from the original: translated to Rust, on slices.
+// Changes from the original: translated to Rust, on slices; `dispatch_alpha`
+// goes 16 pixels at a time.
 
 use std::arch::aarch64::*;
 
@@ -96,6 +97,18 @@ fn all_ones(mask: uint8x8_t) -> bool {
     vget_lane_u64::<0>(vreinterpret_u64_u8(mask)) == u64::MAX
 }
 
+/// Which of 16 alpha values goes to each byte of 16 pixels. The others are past
+/// the end, which leaves the byte as it is.
+static ALPHA_PLACES: [u8; 64] = {
+    let mut places = [0xFF; 64];
+    let mut i = 0;
+    while i < 16 {
+        places[4 * i] = i as u8;
+        i += 1;
+    }
+    places
+};
+
 #[target_feature(enable = "neon")]
 fn dispatch_alpha(
     alpha: &[u8],
@@ -107,12 +120,24 @@ fn dispatch_alpha(
 ) -> bool {
     let mut mask = 0xFF;
     let mut mask8 = vdup_n_u8(0xFF);
+    let mut mask16 = vdupq_n_u8(0xFF);
+    let places = [0, 16, 32, 48].map(|at| load_u8x16(&ALPHA_PLACES, at));
     let rows = alpha.chunks(alpha_stride).zip(dst.chunks_mut(dst_stride));
     for (alpha, dst) in rows.take(height) {
         let alpha = &alpha[..width];
         let mut i = 0;
         // The three bytes after the last alpha value may be past the end of
         // `dst`, hence `<` rather than `<=`.
+        while i + 16 < width {
+            let alphas = load_u8x16(alpha, i);
+            let pixels = &mut dst[4 * i..][..64];
+            for (j, &places) in places.iter().enumerate() {
+                let p = load_u8x16(pixels, 16 * j);
+                store_u8x16(pixels, 16 * j, vqtbx1q_u8(p, alphas, places));
+            }
+            mask16 = vandq_u8(mask16, alphas);
+            i += 16;
+        }
         while i + 8 < width {
             let mut p = load_u8x8x4(dst, 4 * i);
             p.0 = load_u8x8(alpha, i);
@@ -124,7 +149,7 @@ fn dispatch_alpha(
             mask &= portable::dispatch_alpha_row(&alpha[i..], &mut dst[4 * i..]);
         }
     }
-    mask != 0xFF || !all_ones(mask8)
+    mask != 0xFF || !all_ones(mask8) || vminvq_u8(mask16) != 0xFF
 }
 
 #[target_feature(enable = "neon")]

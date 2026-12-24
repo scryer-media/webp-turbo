@@ -314,7 +314,7 @@ fn color_indexing_matches_libwebp() {
 
             let bytes: Vec<u8> = packed.iter().map(|p| (p >> 8) as u8).collect();
             let mut alpha = vec![0; width * ysize];
-            color_index_inverse_transform_alpha(&transform, ysize, &bytes, &mut alpha);
+            AlphaUnpacker::new(&transform).unpack(ysize, &bytes, &mut alpha);
             let expected = oracle::color_index_inverse_transform_alpha(
                 bits,
                 width,
@@ -413,7 +413,7 @@ fn the_portable_kernels_give_known_pixels() {
         .collect();
     check(&indexing, &packed, &expected);
     let mut alpha = [0; 30];
-    color_index_inverse_transform_alpha(&indexing, 3, &bytes.map(|byte| byte as u8), &mut alpha);
+    AlphaUnpacker::new(&indexing).unpack(3, &bytes.map(|byte| byte as u8), &mut alpha);
     let expected: Vec<u8> = expected.iter().map(|color| (color >> 8) as u8).collect();
     assert_eq!(alpha[..], expected);
 

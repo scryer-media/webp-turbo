@@ -12,7 +12,8 @@
 // neighbouring tiles with the same predictor are one call; predictors that wait
 // for the pixel to the left are done in several rows at once;
 // unpacking colour indices is a function for each number of pixels per byte, and
-// reads indices that are not packed two at a time.
+// reads indices that are not packed two at a time; those of alpha are looked up
+// a byte at a time.
 
 //! Decoder kernels for lossless images: the inverse predictor, colour and
 //! colour-indexing transforms, and the conversions out of packed pixels.
@@ -680,41 +681,64 @@ pub(crate) fn inverse_transform(
 /// Undoes a colour-indexing transform on pixels held as one byte each,
 /// keeping the green byte of the colours:
 /// `VP8LColorIndexInverseTransformAlpha`.
-///
-/// `src` starts at the first of the rows wanted, and so does `dst`.
-///
-/// # Panics
-///
-/// If the transform is not colour indexing or a buffer is too short.
-pub(crate) fn color_index_inverse_transform_alpha(
-    transform: &Transform,
-    rows: usize,
-    src: &[u8],
-    dst: &mut [u8],
-) {
-    assert!(transform.kind == TransformType::ColorIndexing && transform.xsize > 0);
-    let width = transform.xsize;
-    let src_width = sub_sample_size(width, transform.bits);
-    let bits_per_pixel = 8 >> transform.bits;
-    let bit_mask = (1usize << bits_per_pixel) - 1;
-    let mut color_map = [0u8; 256];
-    for (alpha, &argb) in color_map.iter_mut().zip(&transform.data) {
-        *alpha = (argb >> 8) as u8;
+pub(crate) struct AlphaUnpacker {
+    width: usize,
+    bits: u32,
+    /// The alpha values that each byte stands for, from the low byte on.
+    unpacked: [u64; 256],
+}
+
+impl AlphaUnpacker {
+    /// # Panics
+    ///
+    /// If the transform is not colour indexing.
+    pub(crate) fn new(transform: &Transform) -> Self {
+        assert!(transform.kind == TransformType::ColorIndexing);
+        assert!(transform.bits <= 3 && transform.xsize > 0);
+        let bits_per_pixel = 8 >> transform.bits;
+        let bit_mask = (1usize << bits_per_pixel) - 1;
+        let unpacked = std::array::from_fn(|packed| {
+            (0..8 / bits_per_pixel).fold(0, |alphas, x| {
+                let index = (packed >> (x * bits_per_pixel)) & bit_mask;
+                let argb = transform.data.get(index).copied().unwrap_or_default();
+                alphas | (u64::from((argb >> 8) as u8) << (8 * x))
+            })
+        });
+        Self {
+            width: transform.xsize,
+            bits: transform.bits,
+            unpacked,
+        }
     }
-    let src = src[..rows * src_width].chunks_exact(src_width);
-    let dst = dst[..rows * width].chunks_exact_mut(width);
-    for (src, dst) in src.zip(dst) {
-        if transform.bits == 0 {
-            for (alpha, &index) in dst.iter_mut().zip(src) {
-                *alpha = color_map[usize::from(index)];
+
+    /// Unpacks `rows` rows, which `src` and `dst` start with.
+    ///
+    /// # Panics
+    ///
+    /// If a buffer is too short.
+    pub(crate) fn unpack(&self, rows: usize, src: &[u8], dst: &mut [u8]) {
+        let src = &src[..rows * sub_sample_size(self.width, self.bits)];
+        let dst = &mut dst[..rows * self.width];
+        match self.bits {
+            0 => self.unpack_rows::<1>(src, dst),
+            1 => self.unpack_rows::<2>(src, dst),
+            2 => self.unpack_rows::<4>(src, dst),
+            _ => self.unpack_rows::<8>(src, dst),
+        }
+    }
+
+    /// With `N` pixels to a byte.
+    #[inline]
+    fn unpack_rows<const N: usize>(&self, src: &[u8], dst: &mut [u8]) {
+        let alphas_of = |packed: u8| self.unpacked[usize::from(packed)].to_le_bytes();
+        let rows = src.chunks_exact(self.width.div_ceil(N));
+        for (src, dst) in rows.zip(dst.chunks_exact_mut(self.width)) {
+            let (whole, rest) = dst.as_chunks_mut::<N>();
+            for (alphas, &packed) in whole.iter_mut().zip(src) {
+                alphas.copy_from_slice(&alphas_of(packed)[..N]);
             }
-        } else {
-            for (pixels, &packed) in dst.chunks_mut(1 << transform.bits).zip(src) {
-                let mut packed = usize::from(packed);
-                for alpha in pixels {
-                    *alpha = color_map[packed & bit_mask & 0xff];
-                    packed >>= bits_per_pixel;
-                }
+            if let Some(&last) = src.last() {
+                rest.copy_from_slice(&alphas_of(last)[..rest.len()]);
             }
         }
     }

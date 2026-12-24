@@ -174,6 +174,7 @@ impl<'a> LosslessDecoder<'a> {
             && transform.kind == TransformType::ColorIndexing
             && dec.hdr.is_8b_optimizable()
         {
+            let unpacker = dsp::AlphaUnpacker::new(transform);
             let num_pixels = dec.width * height;
             let mut pixels = dec.memory.zeros::<u8>(window_len(num_pixels))?;
             decode_image_data(
@@ -185,7 +186,7 @@ impl<'a> LosslessDecoder<'a> {
                 &mut |first_row, packed| {
                     let rows = packed.len() / dec.width;
                     let alpha = &mut alpha[..rows * width];
-                    dsp::color_index_inverse_transform_alpha(transform, rows, packed, alpha);
+                    unpacker.unpack(rows, packed, alpha);
                     emit(first_row, alpha);
                 },
             )
