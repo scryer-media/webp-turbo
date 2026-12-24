@@ -443,28 +443,18 @@ fn predict<const MODE: usize>(
             vbslq_u8(vreinterpretq_u8_u32(vcleq_u32(pb, pa)), top, left)
         }
         12 => {
-            let low = vaddl_u8(vget_low_u8(left), vget_low_u8(top));
-            let low = vsubw_u8(low, vget_low_u8(top_left));
-            let high = vsubw_high_u8(vaddl_high_u8(left, top), top_left);
-            let low = vqmovun_s16(vreinterpretq_s16_u16(low));
-            vqmovun_high_s16(low, vreinterpretq_s16_u16(high))
+            // One of the two differences is zero.
+            let up = vqaddq_u8(left, vqsubq_u8(top, top_left));
+            vqsubq_u8(up, vqsubq_u8(top_left, top))
         }
         13 => {
             let average = vhaddq_u8(left, top);
-            // Half the difference, rounded towards zero.
-            let half = |difference: uint16x8_t| {
-                // SAFETY: the caller has NEON, as the target feature says.
-                unsafe {
-                    let sign = vshrq_n_u16::<15>(difference);
-                    vshrq_n_s16::<1>(vreinterpretq_s16_u16(vaddq_u16(difference, sign)))
-                }
-            };
-            let low = half(vsubl_u8(vget_low_u8(average), vget_low_u8(top_left)));
-            let high = half(vsubl_high_u8(average, top_left));
-            let low = vaddw_u8(vreinterpretq_u16_s16(low), vget_low_u8(average));
-            let high = vaddw_high_u8(vreinterpretq_u16_s16(high), average);
-            let low = vqmovun_s16(vreinterpretq_s16_u16(low));
-            vqmovun_high_s16(low, vreinterpretq_s16_u16(high))
+            // Half the difference, rounded down, and rounded up for where it
+            // is below zero, and `top_left` is not zero.
+            let down = vhsubq_u8(average, top_left);
+            let up = vhsubq_u8(average, vsubq_u8(top_left, vdupq_n_u8(1)));
+            let half = vbslq_u8(vcgtq_u8(top_left, average), up, down);
+            vsqaddq_u8(average, vreinterpretq_s8_u8(half))
         }
         _ => unreachable!(),
     }

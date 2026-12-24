@@ -5,9 +5,9 @@
 // The licence is in LICENSE-BSD-3-Clause and the patent grant in PATENTS, at
 // the root of this crate.
 //
-// Changes from the original: translated to Rust; the predictors share one
-// loop; the loops over histograms go one vector at a time; a mismatch is
-// located from its mask; the pixels of large tiles are counted in several
+// Changes from the original: translated to Rust; predictors 12 and 13 work on
+// bytes; the predictors share one loop; the loops over histograms go one
+// vector at a time; a mismatch is located from its mask; the pixels of large tiles are counted in several
 // histograms.
 
 //! The kernels for x86 AVX2.
@@ -585,49 +585,21 @@ fn select(l: __m256i, tl: __m256i, t: __m256i) -> __m256i {
 #[inline]
 #[target_feature(enable = "avx2")]
 fn clamped_add_subtract_full(l: __m256i, tl: __m256i, t: __m256i) -> __m256i {
-    let zero = _mm256_setzero_si256();
-    let diff_lo = _mm256_sub_epi16(
-        _mm256_unpacklo_epi8(t, zero),
-        _mm256_unpacklo_epi8(tl, zero),
-    );
-    let diff_hi = _mm256_sub_epi16(
-        _mm256_unpackhi_epi8(t, zero),
-        _mm256_unpackhi_epi8(tl, zero),
-    );
-    let pred_lo = _mm256_add_epi16(_mm256_unpacklo_epi8(l, zero), diff_lo);
-    let pred_hi = _mm256_add_epi16(_mm256_unpackhi_epi8(l, zero), diff_hi);
-    _mm256_packus_epi16(pred_lo, pred_hi)
-}
-
-/// Half of the components for predictor 13, widened to 16 bits.
-#[inline]
-#[target_feature(enable = "avx2")]
-fn add_subtract_half(l: __m256i, tl: __m256i, t: __m256i) -> __m256i {
-    let avg = _mm256_srli_epi16::<1>(_mm256_add_epi16(t, l));
-    let a1 = _mm256_sub_epi16(avg, tl);
-    // Makes the shift below round towards zero.
-    let bit_fix = _mm256_cmpgt_epi16(tl, avg);
-    let a2 = _mm256_sub_epi16(a1, bit_fix);
-    let a3 = _mm256_srai_epi16::<1>(a2);
-    _mm256_add_epi16(avg, a3)
+    // One of the two differences is zero.
+    let up = _mm256_adds_epu8(l, _mm256_subs_epu8(t, tl));
+    _mm256_subs_epu8(up, _mm256_subs_epu8(tl, t))
 }
 
 /// Predictor13: ClampedAddSubtractHalf.
 #[inline]
 #[target_feature(enable = "avx2")]
 fn clamped_add_subtract_half(l: __m256i, tl: __m256i, t: __m256i) -> __m256i {
-    let zero = _mm256_setzero_si256();
-    let lo = add_subtract_half(
-        _mm256_unpacklo_epi8(l, zero),
-        _mm256_unpacklo_epi8(tl, zero),
-        _mm256_unpacklo_epi8(t, zero),
-    );
-    let hi = add_subtract_half(
-        _mm256_unpackhi_epi8(l, zero),
-        _mm256_unpackhi_epi8(tl, zero),
-        _mm256_unpackhi_epi8(t, zero),
-    );
-    _mm256_packus_epi16(lo, hi)
+    let avg = average2(l, t);
+    // Half of an unsigned difference, which rounds towards zero either way.
+    let half = |diff| _mm256_and_si256(_mm256_srli_epi16::<1>(diff), _mm256_set1_epi8(0x7f));
+    // One of the two differences is zero.
+    let up = _mm256_adds_epu8(avg, half(_mm256_subs_epu8(avg, tl)));
+    _mm256_subs_epu8(up, half(_mm256_subs_epu8(tl, avg)))
 }
 
 /// The prediction `MODE` from the pixels to the left, above to the left,

@@ -5,9 +5,9 @@
 // The licence is in LICENSE-BSD-3-Clause and the patent grant in PATENTS, at
 // the root of this crate.
 //
-// Changes from the original: translated to Rust; the predictors share one
-// loop; the loops over histograms go one vector at a time; a mismatch is
-// located from its mask.
+// Changes from the original: translated to Rust; predictors 12 and 13 work on
+// bytes; the predictors share one loop; the loops over histograms go one
+// vector at a time; a mismatch is located from its mask.
 
 //! The kernels for x86 SSE2.
 
@@ -537,43 +537,21 @@ fn select(l: __m128i, tl: __m128i, t: __m128i) -> __m128i {
 #[inline]
 #[target_feature(enable = "sse2")]
 fn clamped_add_subtract_full(l: __m128i, tl: __m128i, t: __m128i) -> __m128i {
-    let zero = _mm_setzero_si128();
-    let diff_lo = _mm_sub_epi16(_mm_unpacklo_epi8(t, zero), _mm_unpacklo_epi8(tl, zero));
-    let diff_hi = _mm_sub_epi16(_mm_unpackhi_epi8(t, zero), _mm_unpackhi_epi8(tl, zero));
-    let pred_lo = _mm_add_epi16(_mm_unpacklo_epi8(l, zero), diff_lo);
-    let pred_hi = _mm_add_epi16(_mm_unpackhi_epi8(l, zero), diff_hi);
-    _mm_packus_epi16(pred_lo, pred_hi)
-}
-
-/// Half of the components for predictor 13, widened to 16 bits.
-#[inline]
-#[target_feature(enable = "sse2")]
-fn add_subtract_half(l: __m128i, tl: __m128i, t: __m128i) -> __m128i {
-    let avg = _mm_srli_epi16::<1>(_mm_add_epi16(t, l));
-    let a1 = _mm_sub_epi16(avg, tl);
-    // Makes the shift below round towards zero.
-    let bit_fix = _mm_cmpgt_epi16(tl, avg);
-    let a2 = _mm_sub_epi16(a1, bit_fix);
-    let a3 = _mm_srai_epi16::<1>(a2);
-    _mm_add_epi16(avg, a3)
+    // One of the two differences is zero.
+    let up = _mm_adds_epu8(l, _mm_subs_epu8(t, tl));
+    _mm_subs_epu8(up, _mm_subs_epu8(tl, t))
 }
 
 /// Predictor13: ClampedAddSubtractHalf.
 #[inline]
 #[target_feature(enable = "sse2")]
 fn clamped_add_subtract_half(l: __m128i, tl: __m128i, t: __m128i) -> __m128i {
-    let zero = _mm_setzero_si128();
-    let lo = add_subtract_half(
-        _mm_unpacklo_epi8(l, zero),
-        _mm_unpacklo_epi8(tl, zero),
-        _mm_unpacklo_epi8(t, zero),
-    );
-    let hi = add_subtract_half(
-        _mm_unpackhi_epi8(l, zero),
-        _mm_unpackhi_epi8(tl, zero),
-        _mm_unpackhi_epi8(t, zero),
-    );
-    _mm_packus_epi16(lo, hi)
+    let avg = average2(l, t);
+    // Half of an unsigned difference, which rounds towards zero either way.
+    let half = |diff| _mm_and_si128(_mm_srli_epi16::<1>(diff), _mm_set1_epi8(0x7f));
+    // One of the two differences is zero.
+    let up = _mm_adds_epu8(avg, half(_mm_subs_epu8(avg, tl)));
+    _mm_subs_epu8(up, half(_mm_subs_epu8(tl, avg)))
 }
 
 /// The prediction `MODE` from the pixels to the left, above to the left,

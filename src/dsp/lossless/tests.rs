@@ -106,6 +106,38 @@ fn predictors_match_libwebp() {
     }
 }
 
+/// What the vector versions of predictors 12 and 13 calculate for a byte, here
+/// and in the encoder, is what the format defines.
+#[test]
+fn predictors_12_and_13_work_on_bytes() {
+    let half = |a: u8, b: u8| ((i16::from(a) - i16::from(b)) >> 1) as i8;
+    for l in 0..=255u8 {
+        // For 13 this is the average of the left and the top.
+        for tl in 0..=255u8 {
+            let expected = i32::from(l) + (i32::from(l) - i32::from(tl)) / 2;
+            let expected = expected.clamp(0, 255) as u8;
+            let up = l.saturating_add(l.saturating_sub(tl) >> 1);
+            assert_eq!(up.saturating_sub(tl.saturating_sub(l) >> 1), expected);
+            let less = if tl > l {
+                half(l, tl.wrapping_sub(1))
+            } else {
+                half(l, tl)
+            };
+            assert_eq!(l.saturating_add_signed(less), expected);
+
+            for t in 0..=255u8 {
+                let expected = i32::from(l) + i32::from(t) - i32::from(tl);
+                let expected = expected.clamp(0, 255) as u8;
+                let (above, below) = (t.saturating_sub(tl), tl.saturating_sub(t));
+                let saturated = l.saturating_add(above).saturating_sub(below);
+                let held = l.min(!above).max(below);
+                let clamped = held.wrapping_add(t.wrapping_sub(tl));
+                assert!(saturated == expected && clamped == expected);
+            }
+        }
+    }
+}
+
 #[test]
 fn pixel_kernels_match_libwebp() {
     let mut rng = Rng(2);
