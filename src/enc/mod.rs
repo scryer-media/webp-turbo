@@ -15,9 +15,8 @@ pub(crate) mod test_util;
 pub(crate) mod vp8;
 pub(crate) mod vp8l;
 
-pub use config::{
-    AlphaFiltering, Config, ConfigField, FilterType, ImageHint, InvalidConfig, Preset,
-};
+pub use config::{AlphaFilter, Preset};
+pub(crate) use config::{Config, ConfigField, FilterType, InvalidConfig};
 pub(crate) use encode::{encode, encode_owned};
 pub(crate) use error::EncodeError;
 pub(crate) use pic::Picture;

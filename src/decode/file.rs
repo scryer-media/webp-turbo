@@ -3,14 +3,11 @@
 //! What a file is accepted with is what libwebp's demuxer accepts. A chunk that
 //! goes on after the end of the file is cut there, and decoded as far as it goes.
 
-use std::num::NonZeroU16;
-
-use crate::decoder::LoopCount;
 use crate::error::{DecodeError, FourCc, LosslessError, Malformed, Vp8Error};
 use crate::lossy;
 use crate::pixel::Rgba;
 
-use super::Compression;
+use super::{Compression, LoopCount};
 
 pub(super) const VP8: FourCc = FourCc(*b"VP8 ");
 pub(super) const VP8L: FourCc = FourCc(*b"VP8L");
@@ -432,9 +429,7 @@ fn parse_animation<'a>(
         return Err(DecodeError::Truncated { within: Some(ANIM) });
     };
     frames.background = Rgba::from_file([b, g, r, a]);
-    if let Some(times) = NonZeroU16::new(u16::from_le_bytes([low, high])) {
-        frames.loop_count = LoopCount::Times(times);
-    }
+    frames.loop_count = LoopCount::from_file(u16::from_le_bytes([low, high]));
     frames.extras = extras;
     Ok(File {
         width: canvas.width,

@@ -6,6 +6,7 @@ use libwebp_oracle::Source;
 use libwebp_oracle::mux as oracle;
 use libwebp_oracle::sys::WebPMuxError;
 
+use super::internal::Features;
 use super::{AnimParams, Blend, Dispose, Frame, Mux, MuxError};
 use crate::Rgba;
 
@@ -69,6 +70,7 @@ fn error_code(error: MuxError) -> WebPMuxError {
         MuxError::InvalidArgument => WebPMuxError::WEBP_MUX_INVALID_ARGUMENT,
         MuxError::BadData => WebPMuxError::WEBP_MUX_BAD_DATA,
         MuxError::NotEnoughData => WebPMuxError::WEBP_MUX_NOT_ENOUGH_DATA,
+        MuxError::OutOfMemory => WebPMuxError::WEBP_MUX_MEMORY_ERROR,
     }
 }
 
@@ -350,9 +352,8 @@ fn metadata_reads_back() {
     assert_eq!(mux.chunk(*b"ABCD"), Ok(&[4; 3][..]));
     assert_eq!(mux.chunk(*b"NONE"), Err(MuxError::NotFound));
     assert_eq!(mux.chunk(*b"VP8 "), Err(MuxError::InvalidArgument));
-    let features = mux.features().unwrap();
-    assert!(features.iccp() && features.exif() && features.xmp() && features.alpha());
-    assert!(!features.animation());
+    let all = Features::ICCP | Features::EXIF | Features::XMP | Features::ALPHA;
+    assert_eq!(mux.features().unwrap().0, all);
 }
 
 #[test]

@@ -16,9 +16,8 @@
 //! transparency. The file is the one libwebp writes with the same settings.
 //!
 //! With `thread_level`, a second thread takes part of the analysis, and then
-//! encodes the alpha plane while this one codes the colours. `show_compressed`
-//! is accepted and ignored, as the reconstructed picture is not handed back.
-//! Neither changes the file. The settings of the conversion from RGB apply in
+//! encodes the alpha plane while this one codes the colours. That does not
+//! change the file. The settings of the conversion from RGB apply in
 //! [`encode`](super::encode), before this.
 
 mod analysis;

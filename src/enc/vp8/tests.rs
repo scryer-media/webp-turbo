@@ -7,7 +7,7 @@ use libwebp_oracle::{Source, ToYuv, Yuva, to_yuva};
 use super::{encode, encode_with};
 use crate::dsp::enc::tests::Rng;
 use crate::enc::test_util::to_libwebp;
-use crate::enc::{AlphaFiltering, Config, EncodeError, FilterType, Picture, Preset};
+use crate::enc::{AlphaFilter, Config, EncodeError, FilterType, Picture, Preset};
 
 /// Hard edges, a gradient, flat areas and noise next to each other.
 const MIXED: u32 = 4;
@@ -139,7 +139,6 @@ fn larger_picture() {
 fn presets() {
     let yuva = yuv(MIXED, 100, 70);
     for preset in [
-        Preset::Default,
         Preset::Picture,
         Preset::Photo,
         Preset::Drawing,
@@ -147,7 +146,7 @@ fn presets() {
         Preset::Text,
     ] {
         for quality in [30., 85.] {
-            check(&Config::preset(preset, quality).unwrap(), &yuva);
+            check(&Config::preset(preset, quality), &yuva);
         }
     }
 }
@@ -364,11 +363,7 @@ fn transparent_pictures_with_own_alpha() {
                 })
                 .collect(),
         );
-        for alpha_filtering in [
-            AlphaFiltering::None,
-            AlphaFiltering::Fast,
-            AlphaFiltering::Best,
-        ] {
+        for alpha_filtering in [AlphaFilter::None, AlphaFilter::Fast, AlphaFilter::Best] {
             for (alpha_quality, alpha_compression) in
                 [(100, false), (60, false), (100, true), (60, true)]
             {

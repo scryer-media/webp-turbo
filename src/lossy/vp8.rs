@@ -16,8 +16,8 @@
 
 use std::ops::Range;
 
-use crate::decoder::format::Window;
-use crate::decoder::memory::{copied, filled};
+use crate::decode::format::Window;
+use crate::decode::memory::{copied, filled};
 use crate::dsp::dec::DecDsp;
 use crate::dsp::dec::scalar::ScalarWork;
 use crate::error::{DecodeError, Malformed, Unsupported, Vp8Error};
@@ -86,7 +86,6 @@ impl FilterHeader {
 
 /// What the headers say of the macroblocks.
 pub(super) struct Params {
-    pub(super) clamp_type: bool,
     pub(super) width: u16,
     pub(super) height: u16,
     segment_hdr: SegmentHeader,
@@ -255,7 +254,8 @@ pub(super) fn get_headers(data: &[u8], len: usize) -> Result<Headers<'_>, Decode
     let mut br = BitReader::new(data.get(first).ok_or_else(too_short)?);
 
     let colorspace = br.get();
-    let clamp_type = br.get();
+    // The clamping type: values are always clamped.
+    let _ = br.get();
     if colorspace {
         return Err(Vp8Error::ColorSpace.into());
     }
@@ -282,7 +282,6 @@ pub(super) fn get_headers(data: &[u8], len: usize) -> Result<Headers<'_>, Decode
 
     Ok(Headers {
         params: Params {
-            clamp_type,
             width,
             height,
             segment_hdr,

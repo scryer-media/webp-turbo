@@ -2,7 +2,7 @@
 
 use libwebp_oracle::sys;
 
-use super::{AlphaFiltering, Config, FilterType, ImageHint};
+use super::{AlphaFilter, Config, FilterType};
 use crate::dsp::enc::tests::Rng;
 
 /// One pixel, sides that are odd, whole macroblocks, and several of each.
@@ -14,12 +14,6 @@ pub(crate) fn to_libwebp(config: &Config) -> sys::WebPConfig {
     c.lossless = config.lossless.into();
     c.quality = config.quality;
     c.method = config.method.into();
-    c.image_hint = match config.image_hint {
-        ImageHint::Default => sys::WebPImageHint::WEBP_HINT_DEFAULT,
-        ImageHint::Picture => sys::WebPImageHint::WEBP_HINT_PICTURE,
-        ImageHint::Photo => sys::WebPImageHint::WEBP_HINT_PHOTO,
-        ImageHint::Graph => sys::WebPImageHint::WEBP_HINT_GRAPH,
-    };
     c.target_size = config.target_size as i32;
     c.target_PSNR = config.target_psnr;
     c.segments = config.segments.into();
@@ -33,13 +27,12 @@ pub(crate) fn to_libwebp(config: &Config) -> sys::WebPConfig {
     c.autofilter = config.autofilter.into();
     c.alpha_compression = config.alpha_compression.into();
     c.alpha_filtering = match config.alpha_filtering {
-        AlphaFiltering::None => 0,
-        AlphaFiltering::Fast => 1,
-        AlphaFiltering::Best => 2,
+        AlphaFilter::None => 0,
+        AlphaFilter::Fast => 1,
+        AlphaFilter::Best => 2,
     };
     c.alpha_quality = config.alpha_quality.into();
     c.pass = config.pass.into();
-    c.show_compressed = config.show_compressed.into();
     c.preprocessing = config.preprocessing.into();
     c.partitions = config.partitions.into();
     c.partition_limit = config.partition_limit.into();

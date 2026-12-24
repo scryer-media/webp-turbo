@@ -11,7 +11,7 @@
 
 //! The cache of recently used colours.
 
-use crate::decoder::memory::Budget;
+use crate::decode::memory::Budget;
 use crate::error::DecodeError;
 
 /// Largest log2 of the cache's size.

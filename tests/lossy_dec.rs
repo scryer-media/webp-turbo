@@ -1,13 +1,13 @@
 //! Compares the lossy decoder with libwebp: on the same file, both give the same
 //! pixels.
 
-use std::io::Cursor;
 use std::path::Path;
 
 use libwebp_oracle::lossy_dec::{decode_rgba_point_sampled, use_c_transforms};
 use libwebp_oracle::{Rgba, Source};
-use webp_turbo::vp8::Vp8Decoder;
-use webp_turbo::{DecodingError, UpsamplingMethod, WebPDecoder};
+use webp_turbo::{
+    DecodeError, DecodeLimits, DecodeOptions, Malformed, PixelFormat, Upsampling, Vp8Error, read,
+};
 
 /// Numbers with a fixed seed.
 struct Rng(u32);
@@ -53,22 +53,13 @@ fn drop_alpha(rgba: &[u8]) -> Vec<u8> {
 }
 
 /// This crate's pixels, as RGBA whatever the file holds.
-fn decode(file: &[u8], method: UpsamplingMethod) -> Result<Rgba, DecodingError> {
-    let mut decoder = WebPDecoder::new(Cursor::new(file))?;
-    decoder.set_lossy_upsampling(method);
-    let (width, height) = decoder.dimensions();
-    let mut data = vec![0; decoder.output_buffer_size().unwrap()];
-    decoder.read_image(&mut data)?;
-    if !decoder.has_alpha() {
-        data = data
-            .chunks_exact(3)
-            .flat_map(|p| [p[0], p[1], p[2], 255])
-            .collect();
-    }
+fn decode(file: &[u8], upsampling: Upsampling) -> Result<Rgba, DecodeError> {
+    let image = read(file, DecodeLimits::default())?;
+    let options = DecodeOptions::new(PixelFormat::Rgba8).with_upsampling(upsampling);
     Ok(Rgba {
-        width,
-        height,
-        data,
+        width: image.width(),
+        height: image.height(),
+        data: image.to_pixels(&options)?,
     })
 }
 
@@ -86,10 +77,10 @@ fn assert_same(ours: &Rgba, theirs: &Rgba, what: &str) {
 #[track_caller]
 fn check_file(file: &[u8], what: &str) {
     let theirs = libwebp_oracle::decode_rgba(file).expect(what);
-    let ours = decode(file, UpsamplingMethod::Bilinear).expect(what);
+    let ours = decode(file, Upsampling::Fancy).expect(what);
     assert_same(&ours, &theirs, what);
     let theirs = decode_rgba_point_sampled(file).expect(what);
-    let ours = decode(file, UpsamplingMethod::Simple).expect(what);
+    let ours = decode(file, Upsampling::Nearest).expect(what);
     assert_same(&ours, &theirs, &format!("{what}, point sampled"));
 }
 
@@ -241,35 +232,6 @@ fn vp8_payload(file: &[u8]) -> &[u8] {
 }
 
 #[test]
-fn planes_match_libwebp() {
-    for (n, (width, height)) in SIZES.into_iter().enumerate() {
-        let (file, what) = encoded(3 * n + 1, width, height, false);
-        let theirs = libwebp_oracle::decode_yuv(&file).unwrap();
-        let ours = Vp8Decoder::decode_frame(vp8_payload(&file)).unwrap();
-        let stride = width.next_multiple_of(16) as usize;
-        let rows = height.next_multiple_of(16) as usize;
-        assert_eq!(ours.ybuf.len(), stride * rows, "{what}");
-        assert_eq!(ours.ubuf.len(), stride * rows / 4, "{what}");
-        assert_eq!(ours.vbuf.len(), stride * rows / 4, "{what}");
-        let crop = |plane: &[u8], stride: usize, width: u32, height: u32| -> Vec<u8> {
-            let rows = plane.chunks(stride).take(height as usize);
-            rows.flat_map(|row| &row[..width as usize])
-                .copied()
-                .collect()
-        };
-        let (uv_width, uv_height) = (width.div_ceil(2), height.div_ceil(2));
-        assert!(
-            crop(&ours.ybuf, stride, width, height) == theirs.y,
-            "{what}"
-        );
-        let u = crop(&ours.ubuf, stride / 2, uv_width, uv_height);
-        assert!(u == theirs.u, "{what}");
-        let v = crop(&ours.vbuf, stride / 2, uv_width, uv_height);
-        assert!(v == theirs.v, "{what}");
-    }
-}
-
-#[test]
 fn shortened_files_are_refused_or_whole() {
     for (n, alpha) in [(5, false), (10, true), (27, false)] {
         let (file, what) = encoded(n, 40, 50, alpha);
@@ -277,7 +239,7 @@ fn shortened_files_are_refused_or_whole() {
         // that lacks only bytes nothing depends on is decoded.
         let whole = libwebp_oracle::decode_rgba(&file).unwrap();
         for len in 0..file.len() {
-            if let Ok(ours) = decode(&file[..len], UpsamplingMethod::Bilinear) {
+            if let Ok(ours) = decode(&file[..len], Upsampling::Fancy) {
                 assert!(
                     len + 8 > file.len(),
                     "{what}, {len} of {} bytes",
@@ -291,7 +253,7 @@ fn shortened_files_are_refused_or_whole() {
         let payload = vp8_payload(&file);
         for len in 0..payload.len() {
             let short = riff(&chunk(b"VP8 ", &payload[..len]));
-            let ours = decode(&short, UpsamplingMethod::Bilinear);
+            let ours = decode(&short, Upsampling::Fancy);
             match libwebp_oracle::decode_rgba(&payload[..len]) {
                 Some(theirs) => assert_same(&ours.expect(&what), &theirs, &what),
                 None => assert!(ours.is_err(), "{what}, {len} bytes of VP8"),
@@ -322,8 +284,8 @@ fn damaged_files_give_what_libwebp_gives() {
             }
             let damaged = riff(&chunk(b"VP8 ", &data));
             let what = format!("{what}, round {round}");
-            let ours = decode(&damaged, UpsamplingMethod::Bilinear);
-            if let Err(DecodingError::ColorSpaceInvalid(_)) = ours {
+            let ours = decode(&damaged, Upsampling::Fancy);
+            if ours.as_ref().err() == Some(&Vp8Error::ColorSpace.into()) {
                 continue; // libwebp ignores this field
             }
             match libwebp_oracle::decode_rgba(&data) {
@@ -348,7 +310,7 @@ fn damage_anywhere_does_no_harm() {
             let mut data = file.clone();
             let at = 30 + rng.below(data.len() - 30);
             data[at] ^= 1 << rng.below(8);
-            let _ = decode(&data, UpsamplingMethod::Bilinear);
+            let _ = decode(&data, Upsampling::Fancy);
         }
     }
 }
@@ -358,11 +320,22 @@ fn a_size_without_the_data_for_it_is_refused() {
     let (file, _) = encoded(4, 33, 65, false);
     let mut data = vp8_payload(&file).to_vec();
     data[6..10].copy_from_slice(&[0xff, 0x3f, 0xff, 0x3f]);
-    assert!(Vp8Decoder::decode_frame(&data[..]).is_err());
+    let read_size = |data: &[u8]| {
+        let file = riff(&chunk(b"VP8 ", data));
+        decode(&file, Upsampling::Fancy).map(|_| ())
+    };
+    let error = read_size(&data).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            DecodeError::Malformed(Malformed::Vp8(_)) | DecodeError::Truncated { .. }
+        ),
+        "{error:?}"
+    );
     for zero in [6, 8] {
         let mut data = vp8_payload(&file).to_vec();
         data[zero..zero + 2].fill(0);
-        assert!(Vp8Decoder::decode_frame(&data[..]).is_err());
+        assert_eq!(read_size(&data), Err(Malformed::ZeroSize.into()));
     }
 }
 
@@ -371,8 +344,8 @@ fn a_size_other_than_the_canvas_is_refused() {
     let (file, _) = encoded(13, 20, 20, true);
     let mut wrong = file.clone();
     wrong[24] += 1; // the canvas width in the VP8X chunk
-    assert!(matches!(
-        decode(&wrong, UpsamplingMethod::Bilinear),
-        Err(DecodingError::InconsistentImageSizes)
-    ));
+    assert_eq!(
+        decode(&wrong, Upsampling::Fancy).err(),
+        Some(Malformed::ImageSize.into())
+    );
 }

@@ -116,6 +116,7 @@ pub(crate) struct PixelLayout {
 }
 
 impl PixelLayout {
+    #[cfg(test)]
     pub(crate) const RGB: Self = Self::straight(PixelFormat::Rgb);
     pub(crate) const RGBA: Self = Self::straight(PixelFormat::Rgba);
 

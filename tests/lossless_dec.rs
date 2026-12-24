@@ -1,10 +1,8 @@
 //! Lossless images and lossless alpha through the public decoder, compared
 //! with libwebp's output byte for byte.
 
-use std::io::Cursor;
-
 use libwebp_oracle::{self as libwebp, Rgba, Source};
-use webp_turbo::{DecodingError, WebPDecoder};
+use webp_turbo::{DecodeError, DecodeLimits, DecodeOptions, read};
 
 struct Decoded {
     width: u32,
@@ -13,19 +11,13 @@ struct Decoded {
     data: Vec<u8>,
 }
 
-fn decode(file: &[u8]) -> Result<Decoded, DecodingError> {
-    let mut decoder = WebPDecoder::new(Cursor::new(file))?;
-    let (width, height) = decoder.dimensions();
-    let size = decoder
-        .output_buffer_size()
-        .ok_or(DecodingError::ImageTooLarge)?;
-    let mut data = vec![0; size];
-    decoder.read_image(&mut data)?;
+fn decode(file: &[u8]) -> Result<Decoded, DecodeError> {
+    let image = read(file, DecodeLimits::default())?;
     Ok(Decoded {
-        width,
-        height,
-        has_alpha: decoder.has_alpha(),
-        data,
+        width: image.width(),
+        height: image.height(),
+        has_alpha: image.has_alpha(),
+        data: image.to_pixels(&DecodeOptions::new(image.native_format()))?,
     })
 }
 

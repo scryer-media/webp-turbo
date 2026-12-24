@@ -14,14 +14,14 @@
 //! `WEBP_TURBO_CPU` limits the kernels of this crate and not those of
 //! libwebp.
 
-use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 use std::{env, fs, io};
 
 use libwebp_oracle::Source;
-use webp_turbo::{ColorType, EncoderConfig, WebPDecoder, WebPEncoder};
+use webp_bench::{Config, describe, pixels};
+use webp_turbo::Upsampling;
 
 const USAGE: &str = "\
 webp-bench [options] <directory>
@@ -115,18 +115,15 @@ struct Image {
 
 /// `None` for an animation.
 fn decode(file: &[u8]) -> Result<Option<Image>, String> {
-    let mut decoder = WebPDecoder::new(Cursor::new(file)).map_err(|e| e.to_string())?;
-    if decoder.is_animated() {
+    let image = webp_bench::read(file)?;
+    if image.is_animated() {
         return Ok(None);
     }
-    let (width, height) = decoder.dimensions();
-    let mut data = vec![0; decoder.output_buffer_size().ok_or("too large")?];
-    decoder.read_image(&mut data).map_err(|e| e.to_string())?;
     Ok(Some(Image {
-        width,
-        height,
-        has_alpha: decoder.has_alpha(),
-        data,
+        width: image.width(),
+        height: image.height(),
+        has_alpha: image.has_alpha(),
+        data: webp_bench::decode(&image, Upsampling::Fancy)?,
     }))
 }
 
@@ -139,34 +136,24 @@ fn libwebp_decode(file: &[u8], image: &Image) -> Result<Vec<u8>, String> {
     Ok(data)
 }
 
-fn encode(image: &Image, options: &Options) -> Result<Vec<u8>, String> {
-    let config = EncoderConfig {
+fn config(options: &Options) -> Config {
+    Config {
         lossless: options.lossless,
         quality: options.quality.into(),
         method: options.method,
         use_sharp_yuv: options.sharp_yuv,
-        ..EncoderConfig::default()
-    };
-    let color = if image.has_alpha {
-        ColorType::Rgba8
-    } else {
-        ColorType::Rgb8
-    };
-    let mut file = Vec::new();
-    let mut encoder = WebPEncoder::new(&mut file);
-    encoder.set_config(config);
-    encoder
-        .encode(&image.data, image.width, image.height, color)
-        .map_err(|e| e.to_string())?;
-    Ok(file)
+        ..Config::default()
+    }
+}
+
+fn encode(image: &Image, options: &Options) -> Result<Vec<u8>, String> {
+    let channels = if image.has_alpha { 4 } else { 3 };
+    let pixels = pixels(&image.data, image.width, image.height, channels);
+    webp_turbo::encode(pixels, &config(options).options()).map_err(|e| describe(&e))
 }
 
 fn libwebp_encode(image: &Image, options: &Options) -> Result<Vec<u8>, String> {
-    let mut config = libwebp_oracle::config();
-    config.lossless = options.lossless.into();
-    config.quality = options.quality.into();
-    config.method = options.method.into();
-    config.use_sharp_yuv = options.sharp_yuv.into();
+    let config = config(options).to_libwebp();
     let error = |e| format!("libwebp cannot encode it: {e:?}");
     if options.sharp_yuv {
         // The conversion is part of encoding only when it starts from ARGB,

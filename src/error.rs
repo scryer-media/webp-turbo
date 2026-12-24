@@ -25,6 +25,10 @@ impl fmt::Debug for FourCc {
 /// `TooLarge` and `TooMuchMemory` are the caller's [limits](DecodeLimits).
 /// `NotWebP`, `Truncated`, `Malformed` and `Unsupported` are about the file, and
 /// the rest about the call.
+///
+/// The rule that a malformed file breaks is the
+/// [`source`](std::error::Error::source) of the error, and not in its message, as is
+/// what is unsupported.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum DecodeError {
@@ -84,8 +88,6 @@ pub enum DecodeError {
     /// An incremental decoder was given data by both of its methods, or less of the
     /// file than before.
     InputMode,
-    /// An incremental decoder that has failed was used again.
-    Failed,
 }
 
 /// The rule that a malformed file breaks.
@@ -207,8 +209,8 @@ impl fmt::Display for DecodeError {
             Self::Truncated { within: Some(kind) } => {
                 write!(f, "WebP chunk '{kind}' is cut short")
             }
-            Self::Malformed(error) => write!(f, "malformed WebP: {error}"),
-            Self::Unsupported(error) => write!(f, "unsupported WebP: {error}"),
+            Self::Malformed(_) => f.write_str("malformed WebP file"),
+            Self::Unsupported(_) => f.write_str("not supported for this WebP file"),
             Self::TooLarge {
                 width,
                 height,
@@ -257,16 +259,30 @@ impl fmt::Display for DecodeError {
             Self::InputMode => f.write_str(
                 "an incremental decoder takes its data by push alone, or as a file that grows",
             ),
-            Self::Failed => f.write_str("the incremental decoder has failed before"),
         }
     }
 }
 
-/// The message holds that of the [`Malformed`] or [`Unsupported`] inside, so
-/// `source` gives nothing.
-impl std::error::Error for DecodeError {}
+impl std::error::Error for DecodeError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Malformed(error) => Some(error),
+            Self::Unsupported(error) => Some(error),
+            _ => None,
+        }
+    }
+}
 
-impl std::error::Error for Malformed {}
+impl std::error::Error for Malformed {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Vp8(error) => Some(error),
+            Self::Lossless(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
 impl std::error::Error for Vp8Error {}
 impl std::error::Error for LosslessError {}
 impl std::error::Error for Unsupported {}
@@ -284,8 +300,8 @@ impl fmt::Display for Malformed {
             Self::ImageSize => f.write_str("an image is not of the size declared"),
             Self::ZeroSize => f.write_str("the width or height is zero"),
             Self::Alpha => f.write_str("the alpha channel is not valid"),
-            Self::Vp8(error) => write!(f, "lossy data: {error}"),
-            Self::Lossless(error) => write!(f, "lossless data: {error}"),
+            Self::Vp8(_) => f.write_str("the lossy data is not valid"),
+            Self::Lossless(_) => f.write_str("the lossless data is not valid"),
         }
     }
 }
@@ -332,7 +348,19 @@ impl fmt::Display for Unsupported {
 
 #[cfg(test)]
 mod tests {
+    use std::error::Error;
+
     use super::*;
+
+    /// The messages of an error and of what is behind it.
+    fn chain(error: &DecodeError) -> String {
+        let first: &(dyn Error + 'static) = error;
+        let errors = std::iter::successors(Some(first), |&error| error.source());
+        errors
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(": ")
+    }
 
     #[test]
     fn messages_have_the_numbers() {
@@ -346,11 +374,11 @@ mod tests {
             ),
             (
                 LosslessError::Version.into(),
-                "malformed WebP: lossless data: unknown version",
+                "malformed WebP file: the lossless data is not valid: unknown version",
             ),
             (
                 Malformed::MissingChunk(FourCc(*b"\0ab\n")).into(),
-                "malformed WebP: no '\\x00ab\\n' chunk",
+                "malformed WebP file: no '\\x00ab\\n' chunk",
             ),
             (
                 DecodeError::TooLarge {
@@ -359,6 +387,10 @@ mod tests {
                     limits,
                 },
                 "WebP picture of 30x40 exceeds the limit of 100 pixels, width 20",
+            ),
+            (
+                Unsupported::NotAnimated.into(),
+                "not supported for this WebP file: the frames of a still image",
             ),
             (
                 DecodeError::Crop {
@@ -370,7 +402,7 @@ mod tests {
             ),
         ];
         for (error, message) in cases {
-            assert_eq!(error.to_string(), message);
+            assert_eq!(chain(&error), message);
         }
     }
 }

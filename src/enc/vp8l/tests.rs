@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use libwebp_oracle::{Source, sys};
 
 use super::{encode, encode_stream};
-use crate::enc::{Config, EncodeError, ImageHint, Picture};
+use crate::enc::{Config, EncodeError, Picture};
 
 /// SplitMix64.
 struct Rng(u64);
@@ -186,12 +186,6 @@ pub(super) fn to_libwebp(config: &Config) -> sys::WebPConfig {
     c.lossless = config.lossless.into();
     c.quality = config.quality;
     c.method = config.method.into();
-    c.image_hint = match config.image_hint {
-        ImageHint::Default => sys::WebPImageHint::WEBP_HINT_DEFAULT,
-        ImageHint::Picture => sys::WebPImageHint::WEBP_HINT_PICTURE,
-        ImageHint::Photo => sys::WebPImageHint::WEBP_HINT_PHOTO,
-        ImageHint::Graph => sys::WebPImageHint::WEBP_HINT_GRAPH,
-    };
     c.thread_level = config.thread_level.into();
     c.low_memory = config.low_memory.into();
     c.near_lossless = config.near_lossless.into();
@@ -228,7 +222,8 @@ fn every_preset_matches_libwebp_on_a_wide_image() {
         let image = Image::new(content, 300, 70);
         for level in 0..=9 {
             let mut config = Config::default();
-            config.lossless_preset(level).unwrap();
+            (config.method, config.quality) = Config::lossless_level(level).unwrap();
+            config.lossless = true;
             image.check(&config);
         }
     }
@@ -374,21 +369,10 @@ fn transparent_rows_of_a_narrow_image_match_libwebp() {
 }
 
 #[test]
-fn hints_and_memory_do_not_change_the_match() {
+fn low_memory_does_not_change_the_match() {
     for content in CONTENTS {
         let image = Image::new(content, 45, 33);
         for (method, quality) in [(4, 75.0), (5, 90.0), (6, 100.0)] {
-            for image_hint in [
-                ImageHint::Default,
-                ImageHint::Picture,
-                ImageHint::Photo,
-                ImageHint::Graph,
-            ] {
-                image.check(&Config {
-                    image_hint,
-                    ..lossless(method, quality)
-                });
-            }
             image.check(&Config {
                 low_memory: true,
                 ..lossless(method, quality)

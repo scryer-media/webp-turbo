@@ -176,7 +176,7 @@ impl<'a> Mux<'a> {
     /// `file`. Bytes after the end its header gives are ignored.
     ///
     /// The images are checked only as far as their headers.
-    pub fn read(file: &'a [u8]) -> Result<Self, MuxError> {
+    pub(crate) fn read(file: &'a [u8]) -> Result<Self, MuxError> {
         if file.len() < RIFF_HEADER_SIZE + CHUNK_HEADER_SIZE {
             return Err(MuxError::NotEnoughData);
         }
@@ -279,18 +279,19 @@ impl<'a> Mux<'a> {
     }
 
     /// Canvas width and height: `WebPMuxGetCanvasSize`.
-    pub fn canvas_size(&self) -> Result<(u32, u32), MuxError> {
+    #[cfg(test)]
+    pub(crate) fn canvas_size(&self) -> Result<(u32, u32), MuxError> {
         self.canvas_info().map(|(width, height, _)| (width, height))
     }
 
     /// What the file declares it contains: `WebPMuxGetFeatures`.
-    pub fn features(&self) -> Result<Features, MuxError> {
+    pub(crate) fn features(&self) -> Result<Features, MuxError> {
         self.canvas_info().map(|(_, _, features)| features)
     }
 
     /// The payload of the first chunk with this tag: `WebPMuxGetChunk`. Image
     /// chunks are read with [`frame`](Self::frame) and are refused here.
-    pub fn chunk(&self, fourcc: [u8; 4]) -> Result<&[u8], MuxError> {
+    pub(crate) fn chunk(&self, fourcc: [u8; 4]) -> Result<&[u8], MuxError> {
         let id = ChunkId::from_tag(fourcc);
         if id.is_image_part() {
             return Err(MuxError::InvalidArgument);
@@ -302,14 +303,14 @@ impl<'a> Mux<'a> {
 
     /// The number of images: 1 for a still file, the number of frames for an
     /// animation.
-    pub fn num_images(&self) -> usize {
+    pub(crate) fn num_images(&self) -> usize {
         self.images.len()
     }
 
     /// An image or frame, counting from 0, as a still WebP file with its
     /// place in the animation: `WebPMuxGetFrame`. A still image has zero
     /// offsets and a duration of 1.
-    pub fn frame(&self, index: usize) -> Result<Frame<'static>, MuxError> {
+    pub(crate) fn frame(&self, index: usize) -> Result<Frame<'static>, MuxError> {
         let image = self.images.get(index).ok_or(MuxError::NotFound)?;
         let bitstream = Cow::Owned(image.synthesize_bitstream()?);
         let Some(header) = &image.header else {
@@ -349,7 +350,7 @@ impl<'a> Mux<'a> {
     }
 
     /// The background colour and the loop count: `WebPMuxGetAnimationParams`.
-    pub fn animation_params(&self) -> Result<AnimParams, MuxError> {
+    pub(crate) fn animation_params(&self) -> Result<AnimParams, MuxError> {
         let data = self.chunk(ANIM)?;
         match data.first_chunk::<ANIM_CHUNK_SIZE>() {
             Some(&[b, g, r, a, lo, hi]) => Ok(AnimParams {

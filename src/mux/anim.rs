@@ -23,21 +23,17 @@
 
 use std::borrow::Cow;
 use std::collections::VecDeque;
-use std::fmt;
-use std::io::Cursor;
 
 use super::internal::{MAX_DURATION, MAX_IMAGE_AREA};
 use super::{AnimParams, Blend, Dispose, Frame, Mux, MuxError};
-use crate::Rgba;
 use crate::contraction::mul_add_f64;
-use crate::decoder::WebPDecoder;
+use crate::decode::{DecodeOptions, read};
 use crate::enc::picture::replace_transparent_pixels;
 use crate::enc::{self, Config, EncodeError, Picture, vp8l};
-use crate::encoder::EncodingError;
 
 /// How an animation is encoded: libwebp's `WebPAnimEncoderOptions`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct AnimEncoderOptions {
+pub(crate) struct AnimEncoderOptions {
     /// Background colour and loop count. Default: white, forever.
     pub params: AnimParams,
     /// Try every way of storing each frame and keep the smallest. Slow, and
@@ -62,10 +58,7 @@ impl Default for AnimEncoderOptions {
     /// `DefaultEncoderOptions`: loops forever over white, with one key frame.
     fn default() -> Self {
         AnimEncoderOptions {
-            params: AnimParams {
-                background: Rgba::new(255, 255, 255, 255),
-                loop_count: 0,
-            },
+            params: AnimParams::default(),
             minimize_size: false,
             kmin: KMAX_NONE - 1,
             kmax: KMAX_NONE,
@@ -108,10 +101,9 @@ impl AnimEncoderOptions {
 
 /// Why an animation could not be encoded.
 #[derive(Debug)]
-#[non_exhaustive]
-pub enum AnimEncodeError {
+pub(crate) enum AnimEncodeError {
     /// A picture could not be encoded.
-    Encode(EncodingError),
+    Encode(EncodeError),
     /// The container could not be written.
     Mux(MuxError),
     /// The canvas has a zero side, or an area of 2^32 pixels or more.
@@ -127,43 +119,9 @@ pub enum AnimEncodeError {
     Decode,
 }
 
-impl fmt::Display for AnimEncodeError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            AnimEncodeError::Encode(error) => return error.fmt(f),
-            AnimEncodeError::Mux(error) => return error.fmt(f),
-            AnimEncodeError::BadCanvas => "the canvas is empty or too large",
-            AnimEncodeError::BadPicture => "a picture is not the size of the canvas",
-            AnimEncodeError::BadTimestamp => "a timestamp is out of order or too late",
-            AnimEncodeError::NoFrames => "the animation has no pictures",
-            AnimEncodeError::Decode => "the only frame could not be decoded again",
-        })
-    }
-}
-
-impl std::error::Error for AnimEncodeError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            AnimEncodeError::Encode(error) => Some(error),
-            AnimEncodeError::Mux(error) => Some(error),
-            AnimEncodeError::BadCanvas
-            | AnimEncodeError::BadPicture
-            | AnimEncodeError::BadTimestamp
-            | AnimEncodeError::NoFrames
-            | AnimEncodeError::Decode => None,
-        }
-    }
-}
-
-impl From<EncodingError> for AnimEncodeError {
-    fn from(error: EncodingError) -> Self {
-        AnimEncodeError::Encode(error)
-    }
-}
-
 impl From<EncodeError> for AnimEncodeError {
     fn from(error: EncodeError) -> Self {
-        AnimEncodeError::Encode(error.into())
+        AnimEncodeError::Encode(error)
     }
 }
 
@@ -384,7 +342,7 @@ where
 
         let config = match config {
             Some(config) => {
-                config.validate().map_err(EncodingError::from)?;
+                config.validate().map_err(EncodeError::from)?;
                 config.clone()
             }
             None => Config {
@@ -414,16 +372,6 @@ where
     /// Sets a metadata chunk: `WebPAnimEncoderSetChunk`.
     pub(crate) fn set_chunk(&mut self, fourcc: [u8; 4], data: Vec<u8>) -> Result<(), MuxError> {
         self.mux.set_chunk(fourcc, data)
-    }
-
-    /// Reads a metadata chunk back: `WebPAnimEncoderGetChunk`.
-    pub(crate) fn chunk(&self, fourcc: [u8; 4]) -> Result<&[u8], MuxError> {
-        self.mux.chunk(fourcc)
-    }
-
-    /// Removes a metadata chunk: `WebPAnimEncoderDeleteChunk`.
-    pub(crate) fn delete_chunk(&mut self, fourcc: [u8; 4]) -> Result<(), MuxError> {
-        self.mux.delete_chunk(fourcc)
     }
 
     /// Writes the file: `WebPAnimEncoderAssemble`. An animation that comes to
@@ -1338,21 +1286,14 @@ fn flatten_similar_blocks(src: &Picture, rect: &Rect, dst: &mut Picture, max_all
 /// `DecodeFrameOntoCanvas`: a frame's pixels in place on a transparent
 /// canvas.
 fn decode_frame_onto_canvas(frame: &Frame<'_>, width: usize, height: usize) -> Option<Picture> {
-    let mut canvas = Picture {
-        use_argb: true,
-        width,
-        height,
-        argb: vec![TRANSPARENT_COLOR; width * height],
-        argb_stride: width,
-        ..Picture::default()
-    };
-    let mut decoder = WebPDecoder::new(Cursor::new(&*frame.bitstream)).ok()?;
-    let (width, height) = decoder.dimensions();
+    let mut canvas = Picture::alloc_argb(width, height).ok()?;
+    // Its size was checked when it was encoded.
+    let image = read(&frame.bitstream, u64::MAX).ok()?;
     let rect = Rect {
         x: frame.x_offset as usize,
         y: frame.y_offset as usize,
-        width: width as usize,
-        height: height as usize,
+        width: image.width() as usize,
+        height: image.height() as usize,
     };
     if rect.is_empty()
         || rect.x.checked_add(rect.width)? > canvas.width
@@ -1360,9 +1301,9 @@ fn decode_frame_onto_canvas(frame: &Frame<'_>, width: usize, height: usize) -> O
     {
         return None;
     }
-    let mut pixels = vec![0; decoder.output_buffer_size()?];
-    decoder.read_image(&mut pixels).ok()?;
-    let channels = if decoder.has_alpha() { 4 } else { 3 };
+    let format = image.native_format();
+    let pixels = image.to_pixels(&DecodeOptions::new(format)).ok()?;
+    let channels = format.bytes_per_pixel();
     for (dst, src) in rows_mut(&mut canvas, &rect).zip(pixels.chunks_exact(rect.width * channels)) {
         for (dst, src) in dst.iter_mut().zip(src.chunks_exact(channels)) {
             let alpha = src.get(3).copied().unwrap_or(0xff);

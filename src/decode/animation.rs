@@ -2,9 +2,8 @@
 
 use std::fmt;
 
-use crate::decoder::LoopCount;
-use crate::decoder::format::{Output, Window};
-use crate::decoder::memory::{self, copied, set_len, zeros};
+use crate::decode::format::{Output, Window};
+use crate::decode::memory::{self, copied, set_len, zeros};
 use crate::dsp::dec::yuv::{PixelFormat, PixelLayout};
 use crate::dsp::picture::alpha;
 use crate::error::{DecodeError, Malformed};
@@ -14,7 +13,7 @@ use crate::lossy::{decode_pixels, decode_pixels_into};
 use crate::pixel::Rgba;
 
 use super::file::{Frame, Frames, VP8, VP8L};
-use super::{DecodeLimits, OutputSize, Upsampling};
+use super::{DecodeLimits, LoopCount, OutputSize, Upsampling};
 
 /// The longest side of an image: `MAX_IMAGE_SIZE` of the lossless format.
 const MAX_IMAGE_SIZE: u32 = 1 << 14;
@@ -416,7 +415,7 @@ impl<'a> Animation<'a> {
             )
         };
 
-        let method = self.upsampling.into();
+        let upsampling = self.upsampling;
         // Whether the frame is as opaque as it has to be.
         let decoded = if is_lossless {
             let mut decoder = LosslessDecoder::new(image.data, color_memory);
@@ -440,10 +439,12 @@ impl<'a> Animation<'a> {
             result.map_err(|e| image.error(e))
         } else {
             let colors = match &mut separate {
-                Some(pixels) => decode_pixels(image.data, width, height, &output, method, pixels),
+                Some(pixels) => {
+                    decode_pixels(image.data, width, height, &output, upsampling, pixels)
+                }
                 None => {
                     let pixels = &mut out[..frame_len];
-                    decode_pixels_into(image.data, width, height, &output, method, pixels)
+                    decode_pixels_into(image.data, width, height, &output, upsampling, pixels)
                 }
             };
             match (colors, frame.alpha) {

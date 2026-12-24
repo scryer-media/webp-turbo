@@ -11,13 +11,16 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write;
-use std::io::{BufReader, Cursor};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use libwebp_oracle::alloc::{Counting, peak};
 use libwebp_oracle::mux as oracle;
-use webp_turbo::mux::{AnimEncoder, AnimEncoderOptions, Blend, Dispose, Mux};
-use webp_turbo::{ColorType, DecodingError, EncoderConfig, Rgba, WebPDecoder, WebPEncoder};
+use webp_turbo::mux::{Blend, Dispose, Mux};
+use webp_turbo::{
+    AlphaFilter, AnimationEncoder, AnimationOptions, Coding, DecodeError, DecodeLimits,
+    DecodeOptions, EncodeOptions, IncrementalDecoder, LoopCount, LoopFilter, Lossless, Lossy,
+    PixelFormat, Pixels, encode_rgba8, read,
+};
 
 #[global_allocator]
 static ALLOCATOR: Counting = Counting;
@@ -196,44 +199,44 @@ fn frame_limit((width, height): (u32, u32)) -> usize {
     (MAX_ANIMATION_PIXELS / (u64::from(width) * u64::from(height))).max(1) as usize
 }
 
-fn text(error: DecodingError) -> String {
+fn text(error: DecodeError) -> String {
     format!("{error:?}")
+}
+
+/// Decodes a still file that arrives in pieces.
+fn in_pieces(file: &[u8], options: &DecodeOptions) -> Result<Vec<u8>, DecodeError> {
+    let mut decoder = IncrementalDecoder::new(MAX_PIXELS, options);
+    for piece in file.chunks(16 + file.len() / 20) {
+        let _ = decoder.push(piece)?;
+    }
+    decoder.finish()?;
+    Ok(decoder.into_pixels())
 }
 
 /// Decodes a file with this crate through every way in, and checks that they
 /// agree and what they allocate.
 fn ours(file: &[u8]) -> Result<Decoded, String> {
-    let (decoder, memory) = peak(|| WebPDecoder::new(Cursor::new(file)));
-    // Nothing that is read here has to be kept.
-    assert!(memory <= 4096, "{memory} bytes to read the headers");
-    let mut decoder = decoder.map_err(text)?;
-    let (metadata, memory) = peak(|| {
-        [
-            decoder.icc_profile().ok().flatten(),
-            decoder.exif_metadata().ok().flatten(),
-            decoder.xmp_metadata().ok().flatten(),
-        ]
-    });
-    assert!(
-        memory <= 6 * file.len() + 4096,
-        "{memory} bytes of metadata"
-    );
-    drop(metadata);
+    let (image, memory) = peak(|| read(file, u64::MAX));
+    assert_eq!(memory, 0, "bytes to read the headers");
+    let image = image.map_err(text)?;
+    for metadata in [image.icc_profile(), image.exif(), image.xmp()] {
+        assert!(metadata.is_none_or(|data| !data.is_empty() && data.len() < file.len()));
+    }
 
-    let size = decoder.dimensions();
-    let has_alpha = decoder.has_alpha();
+    let size = (image.width(), image.height());
+    let has_alpha = image.has_alpha();
+    let options = DecodeOptions::new(image.native_format());
     let channels = if has_alpha { 4 } else { 3 };
     let (width, height) = (size.0 as usize, size.1 as usize);
-    assert!(width > 0 && height > 0);
-    assert_eq!(
-        decoder.output_buffer_size(),
-        Some(width * height * channels)
-    );
-    for len in [0, width * height * channels + 1] {
-        // A buffer of a wrong size, unless it would itself be a large one.
-        if len <= MAX_PIXELS as usize * 4 {
-            let error = decoder.read_image(&mut vec![0; len]).unwrap_err();
-            assert!(matches!(error, DecodingError::ImageTooLarge));
+    let len = width * height * channels;
+    assert!(len > 0);
+    assert_eq!(image.output_size(&options).unwrap().len, len);
+    for short in [0, len - 1] {
+        // Unless it would itself be a large one.
+        if short <= MAX_PIXELS as usize * 4 {
+            let error = image.write_pixels(&mut vec![0; short], &options);
+            let (expected, actual) = (len, short);
+            assert_eq!(error, Err(DecodeError::BufferLength { expected, actual }));
         }
     }
     if is_large(size) {
@@ -242,57 +245,55 @@ fn ours(file: &[u8]) -> Result<Decoded, String> {
 
     // Lossless pixels take four bytes, and tables and rows come on top.
     let allowed = 12 * width * height + 4 * file.len() + (1 << 20);
-    let mut image = vec![0; width * height * channels];
-    let (result, memory) = peak(|| decoder.read_image(&mut image));
+    let mut pixels = vec![0; len];
+    let (result, memory) = peak(|| image.write_pixels(&mut pixels, &options));
     assert!(memory <= allowed, "{memory} bytes for {width}x{height}");
 
-    // A reader that never has a whole chunk in its buffer.
-    let mut other = WebPDecoder::new(BufReader::with_capacity(16, Cursor::new(file))).unwrap();
-    let mut other_image = vec![0; image.len()];
-    let other_result = other.read_image(&mut other_image);
-    assert_eq!(result.is_ok(), other_result.is_ok());
-    assert!(result.is_err() || image == other_image, "another reader");
+    if !image.is_animated() {
+        let other = in_pieces(file, &options);
+        assert_eq!(result.is_ok(), other.is_ok(), "{result:?}, in pieces");
+        assert!(other.is_err() || other.as_ref() == Ok(&pixels), "in pieces");
+    }
 
     // A limit holds for whatever the file has, and changes nothing else. This
     // one is enough for some of the files.
     const LIMIT: usize = 1 << 20;
-    other.set_memory_limit(LIMIT);
-    other_image.fill(1);
-    let (limited, memory) = peak(|| other.read_image(&mut other_image));
+    let limits = DecodeLimits::default().with_max_memory(LIMIT as u64);
+    let limited_image = read(file, limits).unwrap();
+    let mut other = vec![1; len];
+    let (limited, memory) = peak(|| limited_image.write_pixels(&mut other, &options));
     assert!(memory <= LIMIT, "{memory} bytes under a limit");
-    if let Err(DecodingError::MemoryLimitExceeded) = limited {
+    if let Err(DecodeError::TooMuchMemory { .. }) = limited {
         // Alpha comes after the colors, and a frame is decoded in place.
-        let is_unchanged = other_image.iter().all(|&v| v == 1);
-        assert!(
-            is_unchanged || decoder.is_animated() || has_alpha,
-            "refused"
-        );
+        let is_unchanged = other.iter().all(|&v| v == 1);
+        assert!(is_unchanged || image.is_animated() || has_alpha, "refused");
     } else {
         assert_eq!(result.is_ok(), limited.is_ok());
-        assert!(result.is_err() || image == other_image, "with a limit");
+        assert!(result.is_err() || pixels == other, "with a limit");
     }
 
-    if !decoder.is_animated() {
+    if !image.is_animated() {
         result.map_err(text)?;
         return Ok(Decoded::Still {
             size,
             has_alpha,
-            pixels: image,
+            pixels,
         });
     }
 
-    let count = decoder.num_frames() as usize;
+    let mut animation = image.animation(&options).map_err(text)?;
+    let count = animation.num_frames() as usize;
     assert!(count > 0 && count <= file.len() / 16, "{count} frames");
     let limit = frame_limit(size);
     let mut frames = Vec::new();
     let mut error = None;
-    let mut canvas = vec![0; image.len()];
+    let mut canvas = vec![0; len];
     while frames.len() < limit {
-        let (frame, memory) = peak(|| decoder.read_frame(&mut canvas));
+        let (frame, memory) = peak(|| animation.next_frame(&mut canvas));
         assert!(memory <= allowed, "{memory} bytes for a frame");
         match frame {
-            Ok(duration) => frames.push((duration, canvas.clone())),
-            Err(DecodingError::NoMoreFrames) => {
+            Ok(Some(frame)) => frames.push((frame.duration_ms, canvas.clone())),
+            Ok(None) => {
                 assert_eq!(frames.len(), count);
                 break;
             }
@@ -303,7 +304,7 @@ fn ours(file: &[u8]) -> Result<Decoded, String> {
                         Some((_, last)) => assert!(&canvas == last, "canvas after an error"),
                         None => assert!(canvas.iter().all(|&v| v == 0), "canvas after an error"),
                     }
-                    assert!(decoder.read_frame(&mut canvas).is_err());
+                    assert_eq!(animation.next_frame(&mut canvas), Err(e));
                 }
                 error = Some(text(e));
                 break;
@@ -311,7 +312,7 @@ fn ours(file: &[u8]) -> Result<Decoded, String> {
         }
     }
     match (result, frames.first()) {
-        (Ok(()), Some((_, first))) => assert!(first == &image, "the image is the first frame"),
+        (Ok(()), Some((_, first))) => assert!(first == &pixels, "the image is the first frame"),
         (Err(_), None) => {}
         _ => panic!("the image and the first frame disagree"),
     }
@@ -602,7 +603,7 @@ fn compare(file: &[u8]) -> Result<Vec<Repair>, String> {
         return Ok(Vec::new());
     };
     if what == "only libwebp accepts" {
-        let color_space = |error: &String| error.starts_with("ColorSpaceInvalid");
+        let color_space = |error: &String| error.contains("Vp8(ColorSpace)");
         let error = match &a {
             Err(error) => Some(error),
             Ok(Decoded::Animation { error, .. }) => error.as_ref(),
@@ -642,62 +643,64 @@ fn compare(file: &[u8]) -> Result<Vec<Repair>, String> {
     ))
 }
 
-/// Compares what the container's reader finds in a file.
+/// Compares what the container's reader finds in a file, and what is written from
+/// that.
 fn compare_mux(file: &[u8]) -> Result<(), String> {
-    let read = || {
+    type Contents = (oracle::Contents, Option<Vec<u8>>);
+    let read = || -> Option<Contents> {
         let (mux, memory) = peak(|| Mux::read(file));
         assert!(memory <= 8 * file.len() + 4096, "{memory} bytes to read");
         let mux = mux.ok()?;
-        let (width, height) = mux.canvas_size().ok()?;
-        let features = mux.features().ok()?;
-        let frames = (0..mux.num_images())
+        let (width, height) = mux.canvas_size()?;
+        let frames = (0..mux.num_frames())
             .map(|index| {
                 let frame = mux.frame(index).ok()?;
                 Some(oracle::Frame {
-                    bitstream: frame.bitstream.into_owned(),
-                    x_offset: frame.x_offset as i32,
-                    y_offset: frame.y_offset as i32,
-                    duration: frame.duration as i32,
-                    dispose_background: frame.dispose == Dispose::Background,
-                    no_blend: frame.blend == Blend::Replace,
+                    bitstream: frame.image().to_vec(),
+                    x_offset: frame.x() as i32,
+                    y_offset: frame.y() as i32,
+                    duration: frame.duration_ms() as i32,
+                    dispose_background: frame.dispose() == Dispose::Background,
+                    no_blend: frame.blend() == Blend::Replace,
                     in_animation: false,
                 })
             })
             .collect::<Option<Vec<_>>>()?;
-        for tag in [b"ICCP", b"EXIF", b"XMP ", b"JUNK", b"VP8 "] {
-            let _ = mux.chunk(*tag);
-        }
-        let flags = [
-            (features.animation(), 0x02),
-            (features.xmp(), 0x04),
-            (features.exif(), 0x08),
-            (features.alpha(), 0x10),
-            (features.iccp(), 0x20),
-        ];
-        let params = mux.animation_params().ok();
-        Some(oracle::Contents {
+        let color = mux.background();
+        let loop_count = match mux.loop_count() {
+            LoopCount::Times(times) => times.get().into(),
+            _ => 0,
+        };
+        let contents = oracle::Contents {
             canvas: (width as i32, height as i32),
-            flags: flags.iter().filter(|f| f.0).map(|f| f.1).sum(),
+            flags: 0,
             frames,
-            anim_params: params.map(|p| {
-                let Rgba { r, g, b, a } = p.background;
-                (u32::from_be_bytes([a, r, g, b]), i32::from(p.loop_count))
-            }),
-        })
+            anim_params: Some((
+                u32::from_be_bytes([color.a, color.r, color.g, color.b]),
+                loop_count,
+            )),
+        };
+        Some((contents, mux.to_bytes().ok()))
     };
-    let ours = catch_unwind(AssertUnwindSafe(read)).map_err(|_| "Mux::read: panic".to_owned())?;
-    let mut theirs = oracle::read(file);
-    if let Some(theirs) = &mut theirs {
-        theirs.flags &= 0x3e;
+    let ours = catch_unwind(AssertUnwindSafe(read)).map_err(|_| "Mux: panic".to_owned())?;
+    let theirs = oracle::read(file).map(|mut theirs| {
+        // The flags of the file are not in the API. Those written are in the bytes.
+        theirs.flags = 0;
         for frame in &mut theirs.frames {
             frame.in_animation = false;
         }
-    }
+        // White and forever are what this crate says without them.
+        theirs.anim_params.get_or_insert((u32::MAX, 0));
+        (theirs, oracle::remux(file).and_then(Result::ok))
+    });
     match (&ours, &theirs) {
         _ if ours == theirs => Ok(()),
         (Some(_), None) => Err("Mux::read: only this crate accepts".into()),
         (None, Some(_)) => Err("Mux::read: only libwebp accepts".into()),
-        _ => Err("Mux::read: other contents".into()),
+        (Some((a, _)), Some((b, _))) if a != b => Err("Mux::read: other contents".into()),
+        (Some((_, Some(_))), Some((_, None))) => Err("Mux::to_bytes: only this crate".into()),
+        (Some((_, None)), Some((_, Some(_)))) => Err("Mux::to_bytes: only libwebp".into()),
+        _ => Err("Mux::to_bytes: other bytes".into()),
     }
 }
 
@@ -757,39 +760,35 @@ fn encode(
     (width, height): (usize, usize),
     kind: &str,
     metadata: usize,
-    set_up: impl FnOnce(&mut EncoderConfig),
+    coding: impl Into<Coding>,
 ) -> Vec<u8> {
-    let mut config = EncoderConfig::default();
-    set_up(&mut config);
-    let mut file = Vec::new();
-    let mut encoder = WebPEncoder::new(&mut file);
-    encoder.set_config(config);
+    let chunks = [
+        vec![1; metadata],
+        vec![2; metadata + 1],
+        vec![3; metadata + 4],
+    ];
+    let mut options = EncodeOptions::new(coding);
     if metadata > 0 {
-        encoder.set_icc_profile(vec![1; metadata]);
-        encoder.set_exif_metadata(vec![2; metadata + 1]);
-        encoder.set_xmp_metadata(vec![3; metadata + 4]);
+        options = options
+            .with_icc_profile(&chunks[0])
+            .with_exif(&chunks[1])
+            .with_xmp(&chunks[2]);
     }
     let data = pixels(kind, width, height);
-    encoder
-        .encode(&data, width as u32, height as u32, ColorType::Rgba8)
-        .unwrap();
-    file
+    encode_rgba8(&data, width as u32, height as u32, &options).unwrap()
 }
 
 /// A shape that moves over a background, so that frames cover a part of it.
 fn animation(lossless: bool, mixed: bool, alpha: bool, count: usize) -> Vec<u8> {
     let (width, height) = (40, 28);
-    let options = AnimEncoderOptions {
-        allow_mixed: mixed,
-        kmin: 2,
-        kmax: 4,
-        ..AnimEncoderOptions::default()
-    };
-    let mut encoder = AnimEncoder::new(width as u32, height as u32, options).unwrap();
-    let config = EncoderConfig {
-        lossless,
-        quality: 60.0,
-        ..EncoderConfig::default()
+    let options = AnimationOptions::new()
+        .with_mixed_coding(mixed)
+        .with_key_frame_interval(2, 4);
+    let mut encoder = AnimationEncoder::new(width as u32, height as u32, &options).unwrap();
+    let coding: Coding = if lossless {
+        Lossless::new().with_effort(60.0).into()
+    } else {
+        Lossy::new(60.0).into()
     };
     let background = pixels(if alpha { "holes" } else { "photo" }, width, height);
     for n in 0..count {
@@ -801,12 +800,10 @@ fn animation(lossless: bool, mixed: bool, alpha: bool, count: usize) -> Vec<u8> 
                 frame[at..at + 4].copy_from_slice(&[(x * 20) as u8, (n * 30) as u8, 90, alpha]);
             }
         }
-        encoder
-            .add(&frame, ColorType::Rgba8, n as u32 * 70, Some(&config))
-            .unwrap();
+        let frame = Pixels::new(frame, width as u32, height as u32, PixelFormat::Rgba8);
+        encoder.add_frame(frame, n as u32 * 70, coding).unwrap();
     }
-    encoder.end(count as u32 * 70).unwrap();
-    encoder.assemble().unwrap()
+    encoder.finish(Some(count as u32 * 70)).unwrap()
 }
 
 fn lossy_seeds() -> Vec<Seed> {
@@ -815,41 +812,32 @@ fn lossy_seeds() -> Vec<Seed> {
         let name = format!("lossy {name}");
         seeds.push(Seed { name, file });
     };
-    add("tiny", encode((1, 1), "one colour", 0, |_| {}));
-    add(
-        "photo",
-        encode((37, 29), "photo", 0, |config| config.quality = 40.0),
-    );
+    let default = Lossy::new(75.0);
+    add("tiny", encode((1, 1), "one colour", 0, default));
+    add("photo", encode((37, 29), "photo", 0, Lossy::new(40.0)));
     add(
         "partitions",
-        encode((50, 90), "photo", 0, |config| {
-            config.partitions = 3;
-            config.quality = 80.0;
-        }),
+        encode((50, 90), "photo", 0, Lossy::new(80.0).with_partitions(8)),
     );
-    add(
-        "simple filter",
-        encode((33, 17), "smooth", 0, |config| {
-            config.filter_type = webp_turbo::FilterType::Simple;
-            config.segments = 1;
-            config.quality = 10.0;
-        }),
-    );
-    add("alpha", encode((40, 30), "alpha", 0, |_| {}));
+    let simple = Lossy::new(10.0)
+        .with_loop_filter(LoopFilter::new(60).with_luma_only(true))
+        .with_segments(1);
+    add("simple filter", encode((33, 17), "smooth", 0, simple));
+    add("alpha", encode((40, 30), "alpha", 0, default));
     add(
         "holes",
-        encode((31, 23), "holes", 0, |config| {
-            config.alpha_filtering = webp_turbo::AlphaFiltering::Best;
-        }),
+        encode(
+            (31, 23),
+            "holes",
+            0,
+            default.with_alpha_filter(AlphaFilter::Best),
+        ),
     );
-    add(
-        "raw alpha",
-        encode((21, 13), "alpha", 0, |config| {
-            config.alpha_compression = false;
-            config.alpha_filtering = webp_turbo::AlphaFiltering::None;
-        }),
-    );
-    add("metadata", encode((20, 20), "alpha", 7, |_| {}));
+    let raw = default
+        .with_raw_alpha(true)
+        .with_alpha_filter(AlphaFilter::None);
+    add("raw alpha", encode((21, 13), "alpha", 0, raw));
+    add("metadata", encode((20, 20), "alpha", 7, default));
     seeds
 }
 
@@ -872,15 +860,12 @@ fn lossless_seeds() -> Vec<Seed> {
         ("photo", (200, 2), 4),
         ("photo", (2, 200), 4),
     ] {
-        let file = encode(size, kind, 0, |config| {
-            config.lossless = true;
-            config.method = method;
-            config.quality = 90.0;
-        });
+        let coding = Lossless::new().with_method(method).with_effort(90.0);
+        let file = encode(size, kind, 0, coding);
         let name = format!("lossless {kind} {size:?} method {method}");
         seeds.push(Seed { name, file });
     }
-    let file = encode((16, 16), "alpha", 5, |config| config.lossless = true);
+    let file = encode((16, 16), "alpha", 5, Lossless::new());
     let name = "lossless metadata".into();
     seeds.push(Seed { name, file });
     seeds
@@ -1041,7 +1026,7 @@ fn reordered(file: &[u8], each: &mut impl FnMut(&str, Vec<u8>)) {
         .collect();
     let junk = chunk(b"JUNK", &[1, 2, 3, 4, 5]);
     let unpadded = &junk[..junk.len() - 1];
-    let image = encode((9, 7), "photo", 0, |_| {});
+    let image = encode((9, 7), "photo", 0, Lossy::new(75.0));
     let alpha = chunk(b"ALPH", &[0; 64]);
     for n in 0..=parts.len() {
         for (what, extra) in [

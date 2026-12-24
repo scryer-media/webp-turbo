@@ -20,7 +20,7 @@ use self::{
     bit_writer::BitWriter,
     palette::{MAX_PALETTE_SIZE, get_color_palette},
 };
-use super::{Config, EncodeError, ImageHint, Picture};
+use super::{Config, EncodeError, Picture};
 
 mod backward_refs;
 mod backward_refs_cost;
@@ -153,13 +153,9 @@ pub(crate) fn encode(config: &Config, picture: Cow<'_, Picture>) -> Result<Vec<u
         .any(|row| row.iter().fold(!0, |all, pixel| all & pixel) >> 24 != 0xFF);
     let clear_transparent = has_alpha && !config.exact;
 
-    // The size expected of photographs is 16 bits per pixel, and 8 of graphics.
-    // Memory that is not written to takes no space.
-    let pixels = picture.width * picture.height;
-    let expected = match config.image_hint {
-        ImageHint::Graph => pixels,
-        _ => 2 * pixels,
-    };
+    // The size expected is 16 bits per pixel. Memory that is not written to takes
+    // no space.
+    let expected = 2 * picture.width * picture.height;
     let mut file = Vec::new();
     file.try_reserve_exact(CHUNK_START + expected)
         .map_err(|_| EncodeError::OutOfMemory)?;

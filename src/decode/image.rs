@@ -2,8 +2,8 @@
 
 use std::fmt;
 
-use crate::decoder::format::{Output, Window};
-use crate::decoder::memory;
+use crate::decode::format::{Output, Window};
+use crate::decode::memory;
 use crate::dsp::dec::yuv::PixelLayout;
 use crate::error::{DecodeError, Unsupported};
 use crate::extended::decode_alpha_chunk;
@@ -450,7 +450,7 @@ fn decode_still(
         }
         None => None,
     };
-    lossy::decode_pixels_into(image.data, width, height, output, upsampling.into(), out)
+    lossy::decode_pixels_into(image.data, width, height, output, upsampling, out)
         .map_err(|e| image.error(e))?;
     if let Some((alpha, memory)) = alpha {
         decode_alpha_chunk(alpha.data, width, height, *output, out, memory)

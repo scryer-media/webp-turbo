@@ -4,12 +4,10 @@
 //! The crate root declares this module under `cfg(fuzzing)`, which cargo-fuzz
 //! sets, so it is in no other build.
 
-use std::io::Cursor;
-
-use crate::Rgba;
 use crate::container::{AnimEncoder, AnimEncoderOptions, AnimParams, Mux, encode_still};
-use crate::decoder::WebPDecoder;
-use crate::enc::{self, AlphaFiltering, Config, FilterType, ImageHint, Picture};
+use crate::decode::{DecodeOptions, decode, read};
+use crate::enc::{self, AlphaFilter, Config, FilterType, Picture};
+use crate::pixel::{PixelFormat, Rgba};
 
 /// Takes settings and pixels from the input, and zeros once it runs out.
 struct Bytes<'a>(&'a [u8]);
@@ -72,12 +70,6 @@ impl Bytes<'_> {
             lossless,
             quality: f32::from(self.up_to(100)),
             method: self.up_to(6),
-            image_hint: match self.up_to(3) {
-                0 => ImageHint::Default,
-                1 => ImageHint::Picture,
-                2 => ImageHint::Photo,
-                _ => ImageHint::Graph,
-            },
             target_size: if self.flag() { self.next().into() } else { 0 },
             target_psnr: if self.flag() {
                 self.up_to(60).into()
@@ -96,13 +88,12 @@ impl Bytes<'_> {
             autofilter: self.flag(),
             alpha_compression: self.flag(),
             alpha_filtering: match self.up_to(2) {
-                0 => AlphaFiltering::None,
-                1 => AlphaFiltering::Fast,
-                _ => AlphaFiltering::Best,
+                0 => AlphaFilter::None,
+                1 => AlphaFilter::Fast,
+                _ => AlphaFilter::Best,
             },
             alpha_quality: self.up_to(100),
             pass: self.side(10) as u8,
-            show_compressed: self.flag(),
             preprocessing: self.up_to(7),
             partitions: self.up_to(3),
             partition_limit: self.up_to(100),
@@ -122,15 +113,11 @@ impl Bytes<'_> {
 
 /// Decodes a still file, which must be `width` by `height`, to ARGB.
 fn decode_still(file: &[u8], width: usize, height: usize) -> Vec<u32> {
-    let mut decoder = WebPDecoder::new(Cursor::new(file)).expect("an encoded file has a header");
-    assert_eq!(decoder.dimensions(), (width as u32, height as u32));
-    let mut pixels = vec![0; decoder.output_buffer_size().expect("a small image")];
-    decoder
-        .read_image(&mut pixels)
-        .expect("an encoded file decodes");
+    let image = decode(file, u64::MAX).expect("an encoded file decodes");
+    assert_eq!((image.width, image.height), (width as u32, height as u32));
+    let pixels = image.pixels.chunks_exact(4);
     pixels
-        .chunks_exact(if decoder.has_alpha() { 4 } else { 3 })
-        .map(|p| u32::from_be_bytes([p.get(3).copied().unwrap_or(0xff), p[0], p[1], p[2]]))
+        .map(|p| u32::from_be_bytes([p[3], p[0], p[1], p[2]]))
         .collect()
 }
 
@@ -191,7 +178,6 @@ pub fn mux_read(input: &[u8]) {
         return;
     };
     let mut copy = Mux::new();
-    let _ = mux.canvas_size();
     let _ = mux.features();
     if let Ok(params) = mux.animation_params() {
         copy.set_animation_params(params);
@@ -253,18 +239,18 @@ pub fn anim_encode(input: &[u8]) {
     }
     let file = encoder.assemble().expect("an animation in range");
 
-    let mut decoder = WebPDecoder::new(Cursor::new(&file)).expect("an encoded file has a header");
-    assert_eq!(decoder.dimensions(), (width as u32, height as u32));
-    let mut pixels = vec![0; decoder.output_buffer_size().expect("a small image")];
-    if decoder.is_animated() {
-        for _ in 0..decoder.num_frames() {
-            decoder
-                .read_frame(&mut pixels)
-                .expect("an encoded frame decodes");
-        }
+    let image = read(&file, u64::MAX).expect("an encoded file has a header");
+    assert_eq!(
+        (image.width(), image.height()),
+        (width as u32, height as u32)
+    );
+    let options = DecodeOptions::new(PixelFormat::Rgba8);
+    if image.is_animated() {
+        let mut frames = image.animation(&options).expect("a small image");
+        let mut pixels = vec![0; frames.output_size().len];
+        let mut next = || frames.next_frame(&mut pixels);
+        while next().expect("an encoded frame decodes").is_some() {}
     } else {
-        decoder
-            .read_image(&mut pixels)
-            .expect("an encoded file decodes");
+        image.to_pixels(&options).expect("an encoded file decodes");
     }
 }

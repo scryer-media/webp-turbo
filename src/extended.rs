@@ -1,11 +1,7 @@
 use super::lossless::AlphaImage;
-use crate::Rgba;
-use crate::decoder::DecodingError;
-use crate::decoder::format::Output;
-use crate::decoder::memory::Budget;
+use crate::decode::format::Output;
+use crate::decode::memory::Budget;
 use crate::error::{DecodeError, Malformed};
-use byteorder_lite::ReadBytesExt;
-use std::io::Read;
 
 use crate::{
     dsp::anim,
@@ -14,19 +10,6 @@ use crate::{
         filters::{self, FilterType},
     },
 };
-
-#[derive(Debug, Clone)]
-pub(crate) struct WebPExtendedInfo {
-    pub(crate) alpha: bool,
-
-    pub(crate) canvas_width: u32,
-    pub(crate) canvas_height: u32,
-
-    pub(crate) animation: bool,
-
-    pub(crate) background_color: Option<Rgba>,
-    pub(crate) background_color_hint: Rgba,
-}
 
 /// Composites a frame onto a canvas.
 ///
@@ -164,45 +147,6 @@ pub(crate) fn copy_canvas(canvas: &[u8], buf: &mut [u8]) {
     } else {
         (anim::kernels().rgba_to_rgb)(canvas, buf);
     }
-}
-
-pub(crate) fn read_extended_header<R: Read>(
-    reader: &mut R,
-) -> Result<WebPExtendedInfo, DecodingError> {
-    let chunk_flags = reader.read_u8()?;
-
-    let alpha = chunk_flags & 0b00010000 != 0;
-    let animation = chunk_flags & 0b00000010 != 0;
-
-    // reserved bytes are ignored
-    let _reserved_bytes = read_3_bytes(reader)?;
-
-    let canvas_width = read_3_bytes(reader)? + 1;
-    let canvas_height = read_3_bytes(reader)? + 1;
-
-    //product of canvas dimensions cannot be larger than u32 max
-    if u32::checked_mul(canvas_width, canvas_height).is_none() {
-        return Err(DecodingError::ImageTooLarge);
-    }
-
-    let info = WebPExtendedInfo {
-        alpha,
-        animation,
-        canvas_width,
-        canvas_height,
-        background_color_hint: Rgba::TRANSPARENT,
-        background_color: None,
-    };
-
-    Ok(info)
-}
-
-pub(crate) fn read_3_bytes<R: Read>(reader: &mut R) -> Result<u32, DecodingError> {
-    let mut buffer: [u8; 3] = [0; 3];
-    reader.read_exact(&mut buffer)?;
-    let value: u32 =
-        (u32::from(buffer[2]) << 16) | (u32::from(buffer[1]) << 8) | u32::from(buffer[0]);
-    Ok(value)
 }
 
 /// How many rows of alpha that is not compressed are decoded at a time.
@@ -420,7 +364,7 @@ pub(crate) fn decode_alpha_chunk(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::decoder::format::Window;
+    use crate::decode::format::Window;
     use crate::dsp::dec::yuv::PixelLayout;
 
     fn decode_alpha(

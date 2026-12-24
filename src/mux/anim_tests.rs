@@ -9,11 +9,10 @@ use libwebp_oracle::mux::AnimPicture;
 
 use super::anim::refine_rect;
 use super::tests::Rng;
-use super::{AnimEncodeError, AnimEncoder, AnimEncoderOptions, AnimParams, Mux};
+use super::{AnimEncodeError, AnimEncoder, AnimEncoderOptions, AnimParams};
 use crate::Rgba;
 use crate::enc::test_util::to_libwebp;
-use crate::enc::{Config, ConfigField, EncodeError, Picture};
-use crate::encoder::EncodingError;
+use crate::enc::{Config, EncodeError, Picture};
 
 fn encode(config: &Config, picture: Cow<'_, Picture>) -> Result<Vec<u8>, EncodeError> {
     assert_eq!(picture.argb_stride, picture.width);
@@ -97,7 +96,6 @@ fn compare(name: &str, animation: &Animation, options: AnimEncoderOptions) -> Ve
         encoder.end(end).unwrap();
     }
     encoder.set_chunk(*b"EXIF", b"metadata".to_vec()).unwrap();
-    assert_eq!(encoder.chunk(*b"EXIF"), Ok(&b"metadata"[..]));
     let ours = encoder.assemble().unwrap();
 
     let first = ours.iter().zip(&theirs).position(|(a, b)| a != b);
@@ -335,7 +333,7 @@ fn single_frames_match_libwebp() {
                     let name =
                         format!("{scene:?} lossless {lossless} mixed {allow_mixed} count {count}");
                     let file = compare(&name, &animation, options);
-                    stills += u32::from(!Mux::read(&file).unwrap().features().unwrap().animation());
+                    stills += u32::from(!crate::read(&file, u64::MAX).unwrap().is_animated());
                 }
             }
         }
@@ -540,8 +538,7 @@ fn misuse_is_an_error() {
     };
     assert!(matches!(
         encoder.add(picture.clone(), 100, Some(&config)),
-        Err(AnimEncodeError::Encode(EncodingError::InvalidConfig(error)))
-            if error.field() == ConfigField::Quality
+        Err(AnimEncodeError::Encode(EncodeError::InvalidConfiguration))
     ));
     encoder.assemble().unwrap();
 }
@@ -566,7 +563,7 @@ fn a_picture_the_still_encoder_refuses_leaves_the_rest() {
             failing.set(true);
             assert!(matches!(
                 encoder.add(red.clone(), 10, None),
-                Err(AnimEncodeError::Encode(EncodingError::OutOfMemory))
+                Err(AnimEncodeError::Encode(EncodeError::OutOfMemory))
             ));
             failing.set(false);
         }

@@ -36,8 +36,8 @@ pub(crate) use bit_reader::ChunkData;
 pub(crate) use incremental::LosslessImage;
 
 use super::{CODE_LENGTH_CODE_ORDER, CODE_LENGTH_CODES};
-use crate::decoder::format::{Output, Window};
-use crate::decoder::memory::{Budget, filled};
+use crate::decode::format::{Output, Window};
+use crate::decode::memory::{Budget, filled};
 use crate::dsp::dec::yuv::PixelLayout;
 use crate::dsp::lossless::{self as dsp, Source, Transform, TransformType};
 use crate::dsp::picture::alpha;

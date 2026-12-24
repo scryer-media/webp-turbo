@@ -21,6 +21,7 @@ pub(crate) struct Budget {
 
 impl Budget {
     /// More than there is.
+    #[cfg(test)]
     pub(crate) const UNLIMITED: Self = Self {
         left: usize::MAX,
         limits: DecodeLimits::new(u64::MAX),
@@ -147,13 +148,6 @@ pub(crate) fn set_len(buf: &mut Vec<u8>, len: usize) -> Result<(), DecodeError> 
         buf.resize(len, 0);
     }
     Ok(())
-}
-
-/// The most memory for a chunk of which `len` bytes have to be copied out of the
-/// reader.
-pub(crate) fn copied_chunk(len: u64) -> u64 {
-    // The buffer grows with what is read, by doubling and by 32 bytes at least.
-    2 * len + 64
 }
 
 /// The most memory to decode a VP8 chunk, of `width` pixels in a row, to

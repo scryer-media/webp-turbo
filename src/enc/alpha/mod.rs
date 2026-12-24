@@ -22,7 +22,7 @@ use self::{
     filter::estimate_best_filter,
     quant_levels::{histogram, quantize_levels},
 };
-use super::{AlphaFiltering, Config, EncodeError, Picture, picture::zeroed, vp8l};
+use super::{AlphaFilter, Config, EncodeError, Picture, picture::zeroed, vp8l};
 use crate::dsp::picture::{
     alpha,
     filters::{self, FilterType},
@@ -101,15 +101,15 @@ fn filter_map(
     alpha: &[u8],
     width: usize,
     height: usize,
-    filtering: AlphaFiltering,
+    filtering: AlphaFilter,
     effort_level: u8,
 ) -> [bool; 4] {
     const MIN_COLORS_FOR_FILTER_NONE: usize = 16;
     const MAX_COLORS_FOR_FILTER_NONE: usize = 192;
     match filtering {
-        AlphaFiltering::None => [true, false, false, false],
-        AlphaFiltering::Best => [true; 4],
-        AlphaFiltering::Fast => {
+        AlphaFilter::None => [true, false, false, false],
+        AlphaFilter::Best => [true; 4],
+        AlphaFilter::Fast => {
             let num_colors = num_colors(alpha);
             // With few colours, no filter compresses better.
             let filter = if num_colors <= MIN_COLORS_FOR_FILTER_NONE {
@@ -346,7 +346,7 @@ mod tests {
         let mut checked = 0;
         for (width, height) in SIZES {
             for alpha in planes(width, height) {
-                for filtering in [AlphaFiltering::None, AlphaFiltering::Fast] {
+                for filtering in [AlphaFilter::None, AlphaFilter::Fast] {
                     let config = Config {
                         method: 2,
                         alpha_filtering: filtering,
@@ -368,11 +368,7 @@ mod tests {
     fn compressed_alpha_matches_libwebp() {
         for (width, height) in SIZES {
             for alpha in planes(width, height) {
-                for alpha_filtering in [
-                    AlphaFiltering::None,
-                    AlphaFiltering::Fast,
-                    AlphaFiltering::Best,
-                ] {
+                for alpha_filtering in [AlphaFilter::None, AlphaFilter::Fast, AlphaFilter::Best] {
                     for (method, alpha_quality) in [(0, 100), (3, 60), (4, 100), (6, 100)] {
                         let config = Config {
                             method,

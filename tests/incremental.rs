@@ -134,7 +134,7 @@ fn every_layout_and_part_is_the_same() {
     let mut rng = Rng(77);
     for (name, file) in encoded() {
         let (width, height) = (open(&file).width(), open(&file).height());
-        for (format, _) in FORMATS {
+        for (options, mode) in FORMATS {
             let (left, top) = (rng.next() % width, rng.next() % height);
             let crop = Crop::new(
                 left,
@@ -142,18 +142,18 @@ fn every_layout_and_part_is_the_same() {
                 1 + rng.next() % (width - left),
                 1 + rng.next() % (height - top),
             );
-            let mut options = stills::options(format).with_crop(crop);
+            let mut options = options.with_crop(crop);
             if rng.next().is_multiple_of(2) {
                 options = options.with_upsampling(Upsampling::Nearest);
             }
             let expected = decode(&file, &options).unwrap();
-            let name = format!("{name}, {format:?}, {crop:?}");
+            let name = format!("{name}, {mode:?}, {crop:?}");
             check_pieces(&name, &file, &options, &expected, || {
                 1 + rng.next() as usize % 200
             });
 
             // Rows with something between them.
-            let row_len = crop.width as usize * format.bytes_per_pixel();
+            let row_len = crop.width as usize * mode.bytes();
             let stride = row_len + 1 + rng.next() as usize % 9;
             let options = options.with_stride(stride);
             let mut padded = expected
@@ -301,10 +301,11 @@ fn animations_are_refused() {
     let file = std::fs::read("tests/images/animated/random_lossy.webp").unwrap();
     let mut decoder = rgba();
     let result = decoder.push(&file[..100]);
-    assert_eq!(result, Err(Unsupported::IncrementalAnimation.into()));
+    let error = Unsupported::IncrementalAnimation.into();
+    assert_eq!(result, Err(error));
     // And so is everything after it.
-    assert_eq!(decoder.push(&file[100..]), Err(DecodeError::Failed));
-    assert_eq!(decoder.finish(), Err(DecodeError::Failed));
+    assert_eq!(decoder.push(&file[100..]), Err(error));
+    assert_eq!(decoder.finish(), Err(error));
     assert_eq!(decoder.num_rows(), 0);
     assert!(decoder.rows().is_empty());
 }

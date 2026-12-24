@@ -16,8 +16,8 @@
 use crate::dsp::dec::blocks::Residual;
 use crate::dsp::dec::{BPS, DecDsp};
 
-use crate::decoder::format::Window;
-use crate::decoder::memory::{filled, zeros};
+use crate::decode::format::Window;
+use crate::decode::memory::{filled, zeros};
 use crate::error::DecodeError;
 
 use super::common::MAX_SEGMENTS;

@@ -10,9 +10,9 @@
 
 //! Where the decoded rows go: into the caller's pixels, or into planes.
 
-use crate::decoder::UpsamplingMethod;
-use crate::decoder::format::{Output, Window};
-use crate::decoder::memory::zeros;
+use crate::decode::Upsampling;
+use crate::decode::format::{Output, Window};
+use crate::decode::memory::zeros;
 use crate::dsp::dec::yuv::{ChromaRows, PixelFormat, RowPair, YuvDsp};
 use crate::error::DecodeError;
 
@@ -83,7 +83,7 @@ struct Unfinished {
 pub(super) struct PixelWriter {
     dsp: &'static YuvDsp,
     format: PixelFormat,
-    method: UpsamplingMethod,
+    upsampling: Upsampling,
     window: Window,
     width: usize,
     height: usize,
@@ -105,13 +105,13 @@ pub(super) struct PixelSink<'a> {
 
 impl PixelWriter {
     /// The first row and column of the output are even.
-    pub(super) fn new(output: &Output, method: UpsamplingMethod) -> Result<Self, DecodeError> {
+    pub(super) fn new(output: &Output, upsampling: Upsampling) -> Result<Self, DecodeError> {
         let window = output.window;
         let Window { width, height, .. } = window;
         Ok(PixelWriter {
             dsp: YuvDsp::get(),
             format: output.layout.format,
-            method,
+            upsampling,
             window,
             width,
             height,
@@ -236,14 +236,15 @@ impl RowSink for PixelSink<'_> {
         let Some(rows) = rows.cropped(&self.writer.window) else {
             return;
         };
-        match self.writer.method {
-            UpsamplingMethod::Bilinear => self.writer.emit_fancy(&rows, self.dst),
-            UpsamplingMethod::Simple => self.writer.emit_sampled(&rows, self.dst),
+        match self.writer.upsampling {
+            Upsampling::Fancy => self.writer.emit_fancy(&rows, self.dst),
+            Upsampling::Nearest => self.writer.emit_sampled(&rows, self.dst),
         }
     }
 }
 
 /// Collects whole planes, up to the last row and column of macroblocks.
+#[cfg(test)]
 #[derive(Default)]
 pub(super) struct PlaneSink {
     pub(super) y: Vec<u8>,
@@ -251,6 +252,7 @@ pub(super) struct PlaneSink {
     pub(super) v: Vec<u8>,
 }
 
+#[cfg(test)]
 impl RowSink for PlaneSink {
     fn put(&mut self, rows: &Rows<'_>) {
         let y_size = rows.height * rows.y_stride;

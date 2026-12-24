@@ -19,7 +19,7 @@
 
 use super::bit_reader::{BitReader, Lookahead};
 use super::color_cache::MAX_CACHE_BITS;
-use crate::decoder::memory::Budget;
+use crate::decode::memory::Budget;
 use crate::error::{DecodeError, LosslessError};
 
 /// Longest code the format allows.

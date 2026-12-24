@@ -1,7 +1,6 @@
 //! What a caller asks for.
 
-use crate::decoder::UpsamplingMethod;
-use crate::decoder::format::{Output, Window};
+use crate::decode::format::{Output, Window};
 use crate::error::DecodeError;
 use crate::pixel::{AlphaOutput, PixelFormat};
 
@@ -48,15 +47,6 @@ pub enum Upsampling {
     Fancy,
     /// Repeats them, which takes less time and shows at edges between colours.
     Nearest,
-}
-
-impl From<Upsampling> for UpsamplingMethod {
-    fn from(upsampling: Upsampling) -> Self {
-        match upsampling {
-            Upsampling::Fancy => Self::Bilinear,
-            Upsampling::Nearest => Self::Simple,
-        }
-    }
 }
 
 /// Which pixels to decode, and what they look like.

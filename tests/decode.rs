@@ -2,6 +2,8 @@ use std::fs::create_dir_all;
 use std::io::{Cursor, Write};
 use std::path::PathBuf;
 
+use webp_turbo::{Compression, DecodeLimits, DecodeOptions, Upsampling, read};
+
 // Write images to `out/` directory on test failure - useful for diffing with reference images.
 const WRITE_IMAGES_ON_FAILURE: bool = false;
 
@@ -37,19 +39,20 @@ fn save_image(data: &[u8], file: &str, i: Option<u32>, has_alpha: bool, width: u
 }
 
 fn reference_test(file: &str) {
-    reference_test_with_options(file, webp_turbo::WebPDecodeOptions::default(), None);
+    reference_test_with_options(file, Upsampling::Fancy, None);
 }
 
 fn reference_test_with_options(
     file: &str,
-    options: webp_turbo::WebPDecodeOptions,
+    upsampling: Upsampling,
     custom_reference_file: Option<&str>,
 ) {
     // Prepare WebP decoder
     let contents = std::fs::read(format!("tests/images/{file}.webp")).unwrap();
-    let mut decoder =
-        webp_turbo::WebPDecoder::new_with_options(Cursor::new(contents), options).unwrap();
-    let (width, height) = decoder.dimensions();
+    let decoder = read(&contents, DecodeLimits::default()).unwrap();
+    let options = DecodeOptions::new(decoder.native_format()).with_upsampling(upsampling);
+    let is_lossy = decoder.compression() == Compression::Lossy;
+    let (width, height) = (decoder.width(), decoder.height());
 
     // Decode reference PNG
     let reference_file = custom_reference_file.unwrap_or(file);
@@ -76,12 +79,10 @@ fn reference_test_with_options(
     }
 
     // Decode WebP
-    let bytes_per_pixel = if decoder.has_alpha() { 4 } else { 3 };
-    let mut data = vec![0; width as usize * height as usize * bytes_per_pixel];
-    decoder.read_image(&mut data).unwrap();
+    let data = decoder.to_pixels(&options).unwrap();
 
     // Compare pixels
-    if !decoder.is_lossy() {
+    if !is_lossy {
         if data != reference_data {
             save_image(
                 &data,
@@ -116,7 +117,8 @@ fn reference_test_with_options(
 
     // If the file is animated, then check all frames.
     if decoder.is_animated() {
-        for i in 1..=decoder.num_frames() {
+        let mut animation = decoder.animation(&options).unwrap();
+        for i in 1..=animation.num_frames() {
             let reference_path = PathBuf::from(format!("tests/reference/{file}-{i}.png"));
             assert!(reference_path.exists());
 
@@ -129,11 +131,10 @@ fn reference_test_with_options(
             reference_decoder.next_frame(&mut reference_data).unwrap();
 
             // Decode WebP
-            let bytes_per_pixel = if decoder.has_alpha() { 4 } else { 3 };
-            let mut data = vec![0; width as usize * height as usize * bytes_per_pixel];
-            decoder.read_frame(&mut data).unwrap();
+            let mut data = vec![0; animation.output_size().len];
+            animation.next_frame(&mut data).unwrap().unwrap();
 
-            if decoder.is_lossy() {
+            if is_lossy {
                 let num_bytes_different = data
                     .iter()
                     .zip(reference_data.iter())
@@ -171,11 +172,9 @@ macro_rules! reftest_nofancy {
         paste::paste! {
             #[test]
             fn [<reftest_nofancy_ $basename _ $name>]() {
-                let mut options = webp_turbo::WebPDecodeOptions::default();
-                options.lossy_upsampling = webp_turbo::UpsamplingMethod::Simple;
                 reference_test_with_options(
                     concat!(stringify!($basename), "/", stringify!($name)),
-                    options,
+                    Upsampling::Nearest,
                     Some(concat!(stringify!($basename), "_nofancy", "/", stringify!($name)))
                 );
             }
@@ -233,51 +232,47 @@ fn test_vp8l_max_width_dimensions() {
     // value is 0x3FFF, because adding 1 carries into bit 14 before the mask is applied.
     // The correct formula is `(header & 0x3FFF) + 1`.
     let data = vp8l_dimensions_only_webp(16383, 0);
-    let decoder = webp_turbo::WebPDecoder::new(Cursor::new(data)).unwrap();
-    assert_eq!(decoder.dimensions(), (16384, 1));
+    let image = read(&data, u64::MAX).unwrap();
+    assert_eq!((image.width(), image.height()), (16384, 1));
 }
 
 #[test]
 fn test_vp8l_max_height_dimensions() {
     let data = vp8l_dimensions_only_webp(0, 16383);
-    let decoder = webp_turbo::WebPDecoder::new(Cursor::new(data)).unwrap();
-    assert_eq!(decoder.dimensions(), (1, 16384));
+    let image = read(&data, u64::MAX).unwrap();
+    assert_eq!((image.width(), image.height()), (1, 16384));
 }
 
 #[test]
 fn test_vp8l_max_width_and_height_dimensions() {
     let data = vp8l_dimensions_only_webp(16383, 16383);
-    let decoder = webp_turbo::WebPDecoder::new(Cursor::new(data)).unwrap();
-    assert_eq!(decoder.dimensions(), (16384, 16384));
+    let image = read(&data, u64::MAX).unwrap();
+    assert_eq!((image.width(), image.height()), (16384, 16384));
 }
 
-/// Regression test: `reset_animation` must restore the canvas to its initial
-/// state. Frame 1 must not be composited on top of whatever the last decoded
-/// frame left behind.
+/// Regression test: `rewind` must restore the canvas to its initial state. Frame 1
+/// must not be composited on top of whatever the last decoded frame left behind.
 ///
 /// All three frames in the test image are disposed to none and not blended, so
-/// the final canvas holds red, green and blue. After resetting, decoding frame 1
+/// the final canvas holds red, green and blue. After rewinding, decoding frame 1
 /// again must yield only red; previously the green pixels from frame 2 survived.
 #[test]
-fn reset_animation_restores_initial_canvas() {
+fn rewind_restores_initial_canvas() {
     let contents = std::fs::read("tests/images/animated/reset_animation.webp").unwrap();
-    let mut decoder = webp_turbo::WebPDecoder::new(Cursor::new(contents)).unwrap();
+    let image = read(&contents, DecodeLimits::default()).unwrap();
+    let options = DecodeOptions::new(image.native_format());
+    let mut animation = image.animation(&options).unwrap();
+    let mut frame = vec![0; animation.output_size().len];
 
-    let (width, height) = decoder.dimensions();
-    let bytes_per_pixel = if decoder.has_alpha() { 4 } else { 3 };
-    let mut frame = vec![0; (width * height) as usize * bytes_per_pixel];
-
-    decoder.read_frame(&mut frame).unwrap();
+    animation.next_frame(&mut frame).unwrap();
     let first_frame = frame.clone();
-    for _ in 1..decoder.num_frames() {
-        decoder.read_frame(&mut frame).unwrap();
-    }
+    while animation.next_frame(&mut frame).unwrap().is_some() {}
 
-    decoder.reset_animation();
-    decoder.read_frame(&mut frame).unwrap();
+    animation.rewind();
+    animation.next_frame(&mut frame).unwrap();
 
     assert_eq!(
         frame, first_frame,
-        "frame 1 after reset_animation differs from the first decode"
+        "frame 1 after rewind differs from the first decode"
     );
 }

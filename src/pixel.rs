@@ -1,5 +1,7 @@
 //! What a pixel looks like to the caller.
 
+use std::fmt;
+
 use crate::dsp::dec::yuv::{PixelFormat as Order, PixelLayout};
 
 /// The channels of a pixel, 8 bits each, in the order they have in memory.
@@ -62,14 +64,40 @@ impl PixelFormat {
 /// Whether the colours of decoded pixels are multiplied by alpha.
 ///
 /// It makes no difference to a [`PixelFormat`] without alpha.
+///
+/// No other way will be added: colours are stored multiplied by alpha or not.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-#[non_exhaustive]
 pub enum AlphaOutput {
     /// The colours are as they are in the file.
     #[default]
     Straight,
     /// The colours are multiplied by alpha, with the rounding of libwebp.
     Premultiplied,
+}
+
+/// One plane of a picture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Channel {
+    /// Luma, Y.
+    Luma,
+    /// The first chroma plane, Cb.
+    Cb,
+    /// The second chroma plane, Cr.
+    Cr,
+    /// Alpha.
+    Alpha,
+}
+
+impl fmt::Display for Channel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Luma => "luma",
+            Self::Cb => "Cb",
+            Self::Cr => "Cr",
+            Self::Alpha => "alpha",
+        })
+    }
 }
 
 /// A colour of 8 bits a channel, whose red, green and blue are not multiplied by
