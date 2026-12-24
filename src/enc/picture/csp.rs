@@ -5,8 +5,9 @@
 // The licence is in LICENSE-BSD-3-Clause and the patent grant in PATENTS, at
 // the root of this crate.
 //
-// Changes from the original: translated to Rust; the
-// inverse-alpha table is computed rather than written out.
+// Changes from the original: translated to Rust; the inverse-alpha table is
+// computed rather than written out; the random numbers for dithering are made
+// many at a time.
 
 //! Importing pixels and converting between ARGB and YUV 4:2:0.
 
@@ -126,25 +127,33 @@ impl Source<'_> {
     }
 
     /// `ConvertRowToY`, or the kernel that does the same, from column `x` on.
-    fn luma(&self, y: usize, x: usize, random: Option<&mut Random>, dst: &mut [u8]) {
+    fn luma(&self, y: usize, x: usize, dst: &mut [u8]) {
         let kernels = yuv::kernels();
         let row = &self.row(y, x + dst.len())[x * self.step..];
         let [r, g, b] = self.rgb;
-        let pixels = row.chunks_exact(self.step).zip(&mut *dst);
-        if let Some(random) = random {
-            for (p, dst) in pixels {
-                *dst = rgb_to_y(p[r].into(), p[g].into(), p[b].into(), random.bits(YUV_FIX));
-            }
-        } else if let Some((argb, stride)) = self.argb {
+        if let Some((argb, stride)) = self.argb {
             (kernels.argb_to_y)(&argb[y * stride + x..][..dst.len()], dst);
         } else if self.step == 3 && r < b {
             (kernels.rgb24_to_y)(row, dst);
         } else if self.step == 3 {
             (kernels.bgr24_to_y)(row, dst);
         } else {
-            for (p, dst) in pixels {
+            for (p, dst) in row.chunks_exact(self.step).zip(dst) {
                 *dst = rgb_to_y(p[r].into(), p[g].into(), p[b].into(), YUV_HALF);
             }
+        }
+    }
+
+    /// `ConvertRowToY` with dithering.
+    fn dithered_luma(&self, y: usize, random: &mut Random, dst: &mut [u8]) {
+        let row = self.row(y, dst.len());
+        // Offsets that are known here are what lets the compiler use vectors.
+        match (self.step, self.rgb) {
+            (3, [0, 1, 2]) => dithered_luma::<3>(row, [0, 1, 2], random, dst),
+            (3, rgb) => dithered_luma::<3>(row, rgb, random, dst),
+            (_, [2, 1, 0]) => dithered_luma::<4>(row, [2, 1, 0], random, dst),
+            (_, [0, 1, 2]) => dithered_luma::<4>(row, [0, 1, 2], random, dst),
+            (_, rgb) => dithered_luma::<4>(row, rgb, random, dst),
         }
     }
 
@@ -154,6 +163,27 @@ impl Source<'_> {
             let has_alpha = alpha::kernels().has_alpha_32b;
             (0..height).any(|y| has_alpha(&self.row(y, width)[alpha..], width))
         })
+    }
+}
+
+/// How many samples are dithered at a time.
+const DITHERED: usize = 64;
+
+#[inline(always)]
+fn dithered_luma<const STEP: usize>(
+    row: &[u8],
+    [r, g, b]: [usize; 3],
+    random: &mut Random,
+    dst: &mut [u8],
+) {
+    let mut roundings = [0; DITHERED];
+    let (pixels, _) = row.as_chunks::<STEP>();
+    for (pixels, dst) in pixels.chunks(DITHERED).zip(dst.chunks_mut(DITHERED)) {
+        let roundings = &mut roundings[..dst.len()];
+        random.fill(YUV_FIX, roundings);
+        for ((p, dst), &mut rounding) in pixels.iter().zip(dst).zip(roundings) {
+            *dst = rgb_to_y(p[r].into(), p[g].into(), p[b].into(), rounding);
+        }
     }
 }
 
@@ -243,11 +273,21 @@ fn accumulate_rgba(
     });
 }
 
-fn convert_rows_to_uv(rgb: &[u16], u: &mut [u8], v: &mut [u8], random: &mut Random) {
-    for ((rgb, u), v) in rgb.chunks_exact(4).zip(u).zip(v) {
-        let (r, g, b) = (rgb[0].into(), rgb[1].into(), rgb[2].into());
-        *u = rgb_to_u(r, g, b, random.bits(YUV_FIX + 2));
-        *v = rgb_to_v(r, g, b, random.bits(YUV_FIX + 2));
+/// `ConvertRowsToUV` with dithering.
+fn dithered_uv(rgb: &[u16], u: &mut [u8], v: &mut [u8], random: &mut Random) {
+    // One for U, then one for V.
+    let mut roundings = [0; 2 * DITHERED];
+    let rgb = rgb.chunks(4 * DITHERED);
+    for ((rgb, u), v) in rgb.zip(u.chunks_mut(DITHERED)).zip(v.chunks_mut(DITHERED)) {
+        let roundings = &mut roundings[..2 * u.len()];
+        random.fill(YUV_FIX + 2, roundings);
+        let (rgb, _) = rgb.as_chunks::<4>();
+        let (roundings, _) = roundings.as_chunks::<2>();
+        for (((rgb, u), v), roundings) in rgb.iter().zip(u).zip(v).zip(roundings) {
+            let [r, g, b] = [rgb[0], rgb[1], rgb[2]].map(i32::from);
+            *u = rgb_to_u(r, g, b, roundings[0]);
+            *v = rgb_to_v(r, g, b, roundings[1]);
+        }
     }
 }
 
@@ -316,7 +356,7 @@ fn import_yuva(
         convert_rows,
         ..
     } = *yuv::kernels();
-    // Dithering needs the pixels one by one.
+    // The kernels do not dither.
     let pixel_bytes = source.pixel_bytes().filter(|_| random.is_none());
     let uv_width = picture.uv_width();
     let mut sums = zeroed::<u16>(uv_width.checked_mul(4))?;
@@ -371,7 +411,10 @@ fn import_yuva(
         }
 
         for (row, luma) in luma.chunks_exact_mut(width).enumerate() {
-            source.luma(y + row, done, random.as_mut(), &mut luma[done..]);
+            match &mut random {
+                Some(random) => source.dithered_luma(y + row, random, luma),
+                None => source.luma(y + row, done, &mut luma[done..]),
+            }
         }
         let [row0, row1] = [row0, row1].map(|row| &row[done * source.step..]);
         let (u, v) = (&mut u[done / 2..], &mut v[done / 2..]);
@@ -384,7 +427,7 @@ fn import_yuva(
             accumulate_rgb::<4>(gamma, source.rgb, row0, row1, sums);
         }
         match &mut random {
-            Some(random) => convert_rows_to_uv(sums, u, v, random),
+            Some(random) => dithered_uv(sums, u, v, random),
             None => rgba32_to_uv(sums, u, v),
         }
     }

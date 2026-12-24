@@ -6,13 +6,16 @@
 // The licence is in LICENSE-BSD-3-Clause and the patent grant in PATENTS, at
 // the root of this crate.
 //
-// Changes from the original: translated to Rust.
+// Changes from the original: translated to Rust; the table is brought up to
+// date as a whole, once all of it is used, and numbers can be had many at a time.
 
 //! The pseudo-random numbers used for dithering.
 
 /// Fixed-point precision of the amplitude.
 const DITHER_FIX: u32 = 8;
 const TABLE_SIZE: usize = 55;
+/// What is subtracted from an entry is this far ahead of it, going round.
+const LAG: usize = 31;
 
 /// 31-bit values.
 #[rustfmt::skip]
@@ -31,9 +34,9 @@ const RANDOM_TABLE: [u32; TABLE_SIZE] = [
 
 /// Knuth's difference-based random generator.
 pub(super) struct Random {
-    index1: usize,
-    index2: usize,
+    /// The next numbers, from `next` on, before they are given their range.
     table: [u32; TABLE_SIZE],
+    next: usize,
     amplitude: i32,
 }
 
@@ -41,25 +44,77 @@ impl Random {
     /// A generator with an amplitude in 0.0..=1.0.
     pub(super) fn new(dithering: f32) -> Random {
         Random {
-            index1: 0,
-            index2: 31,
             table: RANDOM_TABLE,
+            // The first numbers are made from the table.
+            next: TABLE_SIZE,
             amplitude: ((1 << DITHER_FIX) as f32 * dithering.clamp(0.0, 1.0)) as i32,
         }
     }
 
-    /// A number of `num_bits` bits, centred on half of the range.
+    /// Replaces each number of the table with its difference from another,
+    /// modulo 2^31. The later ones use the new values of the earlier ones.
+    fn refill(&mut self) {
+        let subtract = |to: &mut [u32], from: &[u32]| {
+            for (to, &from) in to.iter_mut().zip(from) {
+                *to = to.wrapping_sub(from) & (u32::MAX >> 1);
+            }
+        };
+        const FIRST: usize = TABLE_SIZE - LAG;
+        let (first, rest) = self.table.split_at_mut(LAG);
+        subtract(first, rest);
+        let (first, rest) = self.table.split_at_mut(FIRST);
+        subtract(&mut rest[..FIRST], first);
+        let (first, rest) = self.table.split_at_mut(2 * FIRST);
+        subtract(rest, &first[FIRST..]);
+        self.next = 0;
+    }
+
+    /// Numbers of `num_bits` bits, centred on half of the range.
     #[inline]
-    pub(super) fn bits(&mut self, num_bits: u32) -> i32 {
+    pub(super) fn fill(&mut self, num_bits: u32, mut dst: &mut [i32]) {
         debug_assert!(num_bits + DITHER_FIX <= 31);
-        // The difference modulo 2^31.
-        let diff = self.table[self.index1].wrapping_sub(self.table[self.index2]) & (u32::MAX >> 1);
-        self.table[self.index1] = diff;
-        self.index1 = (self.index1 + 1) % TABLE_SIZE;
-        self.index2 = (self.index2 + 1) % TABLE_SIZE;
-        // Sign-extend and centre on zero.
-        let diff = (diff << 1) as i32 >> (32 - num_bits);
-        // Restrict the range, then centre on a half again.
-        ((diff * self.amplitude) >> DITHER_FIX) + (1 << (num_bits - 1))
+        while !dst.is_empty() {
+            if self.next == TABLE_SIZE {
+                self.refill();
+            }
+            let numbers = &self.table[self.next..];
+            let count = numbers.len().min(dst.len());
+            let (now, later) = dst.split_at_mut(count);
+            for (dst, &number) in now.iter_mut().zip(numbers) {
+                // Sign-extend and centre on zero.
+                let number = (number << 1) as i32 >> (32 - num_bits);
+                // Restrict the range, then centre on a half again.
+                *dst = ((number * self.amplitude) >> DITHER_FIX) + (1 << (num_bits - 1));
+            }
+            self.next += count;
+            dst = later;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The numbers as libwebp makes them, one by one.
+    #[test]
+    fn numbers_follow_the_recurrence() {
+        let (mut table, mut index) = (RANDOM_TABLE, 0);
+        let mut one = |num_bits: u32, amplitude: i32| {
+            let diff = table[index].wrapping_sub(table[(index + LAG) % TABLE_SIZE]) & 0x7FFF_FFFF;
+            table[index] = diff;
+            index = (index + 1) % TABLE_SIZE;
+            let diff = (diff << 1) as i32 >> (32 - num_bits);
+            ((diff * amplitude) >> DITHER_FIX) + (1 << (num_bits - 1))
+        };
+        let mut random = Random::new(0.75);
+        for len in 0..150 {
+            let num_bits = 16 + 2 * (len as u32 % 2);
+            let mut numbers = vec![0; len];
+            random.fill(num_bits, &mut numbers);
+            for number in numbers {
+                assert_eq!(number, one(num_bits, 192));
+            }
+        }
     }
 }
