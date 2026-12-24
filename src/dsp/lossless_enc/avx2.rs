@@ -6,8 +6,9 @@
 // the root of this crate.
 //
 // Changes from the original: translated to Rust; the predictors share one
-// loop; the loops over histograms and matches go one vector at a time, and a
-// mismatch is located from its mask.
+// loop; the loops over histograms go one vector at a time; a mismatch is
+// located from its mask; the pixels of large tiles are counted in several
+// histograms.
 
 //! The kernels for x86 AVX2.
 
@@ -124,9 +125,9 @@ fn added_slog2(x: &[u32; 256], y: &[u32; 256], slog2_y: &[u64; 256]) -> u64 {
     unsafe { added_slog2_avx2(x, y, slog2_y) }
 }
 
-fn vector_mismatch(array1: &[u32], array2: &[u32]) -> usize {
-    // SAFETY: only `init` hands this function out, and its caller promises
-    // AVX2.
+pub(super) fn vector_mismatch(array1: &[u32], array2: &[u32]) -> usize {
+    // SAFETY: either `init` handed this function out, and its caller promises
+    // AVX2, or it is called directly, in a build for CPUs that all have AVX2.
     unsafe { vector_mismatch_avx2(array1, array2) }
 }
 
@@ -231,14 +232,81 @@ fn transform_color_avx2(m: &Multipliers, argb_data: &mut [u32]) {
 
 //------------------------------------------------------------------------------
 
-/// Counts byte `BYTE` of each pixel.
+/// The new blue of each pixel if `BLUE` is set, or its new red, in the lowest
+/// byte of the pixel.
 #[inline]
 #[target_feature(enable = "avx2")]
-fn count<const BYTE: usize>(pixels: __m256i, histo: &mut [u32; 256]) {
-    let mut unpacked = [0; 8];
-    store(&mut unpacked, pixels);
-    for pixel in unpacked {
-        histo[usize::from(pixel.to_le_bytes()[BYTE])] += 1;
+fn new_color<const BLUE: bool>(a: __m256i, mult: __m256i) -> __m256i {
+    if BLUE {
+        // The indices are within each half of the vector.
+        let perm = _mm256_setr_epi8(
+            -1, 1, -1, 2, -1, 5, -1, 6, -1, 9, -1, 10, -1, 13, -1, 14, -1, 1, -1, 2, -1, 5, -1, 6,
+            -1, 9, -1, 10, -1, 13, -1, 14,
+        );
+        let b = _mm256_shuffle_epi8(a, perm);
+        let c = _mm256_mulhi_epi16(b, mult);
+        let d = _mm256_sub_epi16(a, c);
+        _mm256_add_epi16(_mm256_srli_epi32::<16>(d), d)
+    } else {
+        let mask_g = _mm256_set1_epi32(0x0000_FF00);
+        let b = _mm256_and_si256(a, mask_g);
+        let c = _mm256_madd_epi16(b, mult);
+        _mm256_srli_epi32::<16>(_mm256_sub_epi16(a, c))
+    }
+}
+
+/// The pixels of a tile.
+#[derive(Clone, Copy)]
+struct Tile<'a> {
+    argb: &'a [u32],
+    stride: usize,
+    width: usize,
+    height: usize,
+}
+
+/// Counts the new blue or red of the pixels of a tile, but for the last ones of
+/// each row that do not fill a vector.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn count_tile<const BLUE: bool>(tile: Tile<'_>, mult: __m256i, histo: &mut [u32; 256]) {
+    // Values next to each other go to separate histograms where there are
+    // enough of them: an increment of a count that was just stored has to wait
+    // for it.
+    match tile.width * tile.height {
+        ..256 => count_rows::<BLUE, 1>(tile, mult, std::array::from_mut(histo)),
+        256..1024 => {
+            let mut parts = [[0; 256]; 2];
+            count_rows::<BLUE, 2>(tile, mult, &mut parts);
+            for part in &parts {
+                add_vector_eq_avx2(part, histo);
+            }
+        }
+        1024.. => {
+            let mut parts = [[0; 256]; 4];
+            count_rows::<BLUE, 4>(tile, mult, &mut parts);
+            for part in &parts {
+                add_vector_eq_avx2(part, histo);
+            }
+        }
+    }
+}
+
+#[inline]
+#[target_feature(enable = "avx2")]
+fn count_rows<const BLUE: bool, const PARTS: usize>(
+    tile: Tile<'_>,
+    mult: __m256i,
+    parts: &mut [[u32; 256]; PARTS],
+) {
+    for row in tile.argb.chunks(tile.stride).take(tile.height) {
+        for src in row[..tile.width].as_chunks::<8>().0 {
+            let new = new_color::<BLUE>(load(src), mult);
+            let mut unpacked = [0; 8];
+            store(&mut unpacked, new);
+            for (i, pixel) in unpacked.into_iter().enumerate() {
+                parts[i % PARTS][pixel as usize & 0xFF] += 1;
+            }
+        }
     }
 }
 
@@ -253,21 +321,13 @@ fn collect_color_blue_avx2(
     histo: &mut [u32; 256],
 ) {
     let mult = mk_cst_16(cst_5b(red_to_blue) + 256, cst_5b(green_to_blue));
-    // The indices are within each half of the vector.
-    let perm = _mm256_setr_epi8(
-        -1, 1, -1, 2, -1, 5, -1, 6, -1, 9, -1, 10, -1, 13, -1, 14, -1, 1, -1, 2, -1, 5, -1, 6, -1,
-        9, -1, 10, -1, 13, -1, 14,
-    );
-    for row in argb.chunks(stride).take(tile_height) {
-        for src in row[..tile_width].as_chunks::<8>().0 {
-            let a = load(src);
-            let b = _mm256_shuffle_epi8(a, perm);
-            let c = _mm256_mulhi_epi16(b, mult);
-            let d = _mm256_sub_epi16(a, c);
-            let e = _mm256_add_epi16(_mm256_srli_epi32::<16>(d), d);
-            count::<0>(e, histo);
-        }
-    }
+    let tile = Tile {
+        argb,
+        stride,
+        width: tile_width,
+        height: tile_height,
+    };
+    count_tile::<true>(tile, mult, histo);
     let left_over = tile_width % 8;
     if left_over > 0 {
         sse41::collect_color_blue_sse41(
@@ -292,15 +352,13 @@ fn collect_color_red_avx2(
     histo: &mut [u32; 256],
 ) {
     let mult = mk_cst_16(0, cst_5b(green_to_red));
-    let mask_g = _mm256_set1_epi32(0x0000_FF00);
-    for row in argb.chunks(stride).take(tile_height) {
-        for src in row[..tile_width].as_chunks::<8>().0 {
-            let a = load(src);
-            let b = _mm256_and_si256(a, mask_g);
-            let c = _mm256_madd_epi16(b, mult);
-            count::<2>(_mm256_sub_epi16(a, c), histo);
-        }
-    }
+    let tile = Tile {
+        argb,
+        stride,
+        width: tile_width,
+        height: tile_height,
+    };
+    count_tile::<false>(tile, mult, histo);
     let left_over = tile_width % 8;
     if left_over > 0 {
         sse41::collect_color_red_sse41(
@@ -355,7 +413,9 @@ fn nonzero_mask(counts: &[u32; 32]) -> u32 {
     // back in order.
     let order = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
     let ordered = _mm256_permutevar8x32_epi32(packed, order);
-    _mm256_movemask_epi8(_mm256_cmpgt_epi8(ordered, _mm256_setzero_si256())) as u32
+    // Saturated, a count that is not zero stays so. One of 1 << 31 or more
+    // turns negative, so compare with zero for equality.
+    !(_mm256_movemask_epi8(_mm256_cmpeq_epi8(ordered, _mm256_setzero_si256())) as u32)
 }
 
 #[target_feature(enable = "avx2")]
@@ -382,9 +442,21 @@ fn added_slog2_avx2(x: &[u32; 256], y: &[u32; 256], slog2_y: &[u64; 256]) -> u64
 #[target_feature(enable = "avx2")]
 fn vector_mismatch_avx2(array1: &[u32], array2: &[u32]) -> usize {
     let length = array1.len().min(array2.len());
-    let (chunks1, rest1) = array1[..length].as_chunks::<8>();
-    let (chunks2, rest2) = array2[..length].as_chunks::<8>();
+    let (array1, array2) = (&array1[..length], &array2[..length]);
     let mut match_len = 0;
+    let pairs1 = array1.as_chunks::<8>().0.as_chunks::<2>().0;
+    let pairs2 = array2.as_chunks::<8>().0.as_chunks::<2>().0;
+    for ([a0, a1], [b0, b1]) in pairs1.iter().zip(pairs2) {
+        let equal0 = _mm256_cmpeq_epi32(load(a0), load(b0));
+        let equal1 = _mm256_cmpeq_epi32(load(a1), load(b1));
+        // -1 if all bits are set.
+        if _mm256_movemask_epi8(_mm256_and_si256(equal0, equal1)) != -1 {
+            break;
+        }
+        match_len += 16;
+    }
+    let (chunks1, rest1) = array1[match_len..].as_chunks::<8>();
+    let (chunks2, rest2) = array2[match_len..].as_chunks::<8>();
     for (values1, values2) in chunks1.iter().zip(chunks2) {
         let equal = _mm256_cmpeq_epi32(load(values1), load(values2));
         let mask = _mm256_movemask_epi8(equal) as u32;
@@ -400,7 +472,7 @@ fn vector_mismatch_avx2(array1: &[u32], array2: &[u32]) -> usize {
 
 /// Bundles multiple (1, 2, 4 or 8) pixels into a single pixel.
 #[target_feature(enable = "avx2")]
-fn bundle_color_map_avx2(row: &[u8], xbits: u32, dst: &mut [u32]) {
+pub(super) fn bundle_color_map_avx2(row: &[u8], xbits: u32, dst: &mut [u32]) {
     let (chunks, rest) = row.as_chunks::<32>();
     match xbits {
         0 => {

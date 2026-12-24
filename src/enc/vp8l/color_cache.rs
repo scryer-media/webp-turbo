@@ -34,16 +34,6 @@ impl ColorCache {
     }
 
     #[inline]
-    pub(super) fn lookup(&self, key: usize) -> u32 {
-        self.colors[key]
-    }
-
-    #[inline]
-    pub(super) fn set(&mut self, key: usize, argb: u32) {
-        self.colors[key] = argb;
-    }
-
-    #[inline]
     pub(super) fn insert(&mut self, argb: u32) {
         let key = self.index(argb);
         self.colors[key] = argb;
@@ -60,5 +50,17 @@ impl ColorCache {
     pub(super) fn contains(&self, argb: u32) -> Option<usize> {
         let key = self.index(argb);
         (self.colors[key] == argb).then_some(key)
+    }
+
+    /// The slot of a colour if the cache holds it; otherwise stores it.
+    #[inline]
+    pub(super) fn find_or_insert(&mut self, argb: u32) -> Option<usize> {
+        let key = self.index(argb);
+        let slot = &mut self.colors[key];
+        if *slot == argb {
+            return Some(key);
+        }
+        *slot = argb;
+        None
     }
 }

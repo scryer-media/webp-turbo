@@ -6,8 +6,8 @@
 // the root of this crate.
 //
 // Changes from the original: translated to Rust; the predictors share one
-// loop; the loops over histograms and matches go one vector at a time, and a
-// mismatch is located from its mask.
+// loop; the loops over histograms go one vector at a time; a mismatch is
+// located from its mask.
 
 //! The kernels for x86 SSE2.
 
@@ -373,7 +373,9 @@ fn nonzero_mask(counts: &[u32; 16]) -> u32 {
     let lo = _mm_packs_epi32(load(&counts[0]), load(&counts[1]));
     let hi = _mm_packs_epi32(load(&counts[2]), load(&counts[3]));
     let packed = _mm_packs_epi16(lo, hi);
-    _mm_movemask_epi8(_mm_cmpgt_epi8(packed, _mm_setzero_si128())) as u32
+    // Saturated, a count that is not zero stays so. One of 1 << 31 or more
+    // turns negative, so compare with zero for equality.
+    !(_mm_movemask_epi8(_mm_cmpeq_epi8(packed, _mm_setzero_si128())) as u32) & 0xFFFF
 }
 
 #[target_feature(enable = "sse2")]
@@ -397,12 +399,24 @@ fn added_slog2_sse2(x: &[u32; 256], y: &[u32; 256], slog2_y: &[u64; 256]) -> u64
 
 //------------------------------------------------------------------------------
 
+#[inline]
 #[target_feature(enable = "sse2")]
-fn vector_mismatch_sse2(array1: &[u32], array2: &[u32]) -> usize {
+pub(super) fn vector_mismatch_sse2(array1: &[u32], array2: &[u32]) -> usize {
     let length = array1.len().min(array2.len());
-    let (chunks1, rest1) = array1[..length].as_chunks::<4>();
-    let (chunks2, rest2) = array2[..length].as_chunks::<4>();
+    let (array1, array2) = (&array1[..length], &array2[..length]);
     let mut match_len = 0;
+    let pairs1 = array1.as_chunks::<4>().0.as_chunks::<2>().0;
+    let pairs2 = array2.as_chunks::<4>().0.as_chunks::<2>().0;
+    for ([a0, a1], [b0, b1]) in pairs1.iter().zip(pairs2) {
+        let equal0 = _mm_cmpeq_epi32(load(a0), load(b0));
+        let equal1 = _mm_cmpeq_epi32(load(a1), load(b1));
+        if _mm_movemask_epi8(_mm_and_si128(equal0, equal1)) != 0xFFFF {
+            break;
+        }
+        match_len += 8;
+    }
+    let (chunks1, rest1) = array1[match_len..].as_chunks::<4>();
+    let (chunks2, rest2) = array2[match_len..].as_chunks::<4>();
     for (values1, values2) in chunks1.iter().zip(chunks2) {
         let equal = _mm_cmpeq_epi32(load(values1), load(values2));
         let mask = _mm_movemask_epi8(equal) as u32;

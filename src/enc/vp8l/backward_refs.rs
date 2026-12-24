@@ -213,11 +213,22 @@ fn find_match_length(
 // -----------------------------------------------------------------------------
 // Hash chains
 
+/// The offset of a match. It is in the 20 most significant bits, which are the
+/// limit defined by the window size.
+#[inline]
+pub(super) fn match_offset(offset_length: u32) -> u32 {
+    offset_length >> MAX_LENGTH_BITS
+}
+
+/// The length of a match, which is in the lower 12 bits.
+#[inline]
+pub(super) fn match_length(offset_length: u32) -> usize {
+    offset_length as usize & MAX_LENGTH
+}
+
 /// The best match of each pixel with pixels before it.
 pub(super) struct HashChain {
-    /// The 20 most significant bits contain the offset at which the best match
-    /// is found. These 20 bits are the limit defined by the window size.
-    /// The lower 12 bits contain the length of the match.
+    /// To be read with [`match_offset`] and [`match_length`].
     offset_length: Vec<u32>,
 }
 
@@ -293,12 +304,18 @@ impl HashChain {
 
     #[inline]
     pub(super) fn find_offset(&self, base_position: usize) -> u32 {
-        self.offset_length[base_position] >> MAX_LENGTH_BITS
+        match_offset(self.offset_length[base_position])
     }
 
     #[inline]
     pub(super) fn find_length(&self, base_position: usize) -> usize {
-        self.offset_length[base_position] as usize & MAX_LENGTH
+        match_length(self.offset_length[base_position])
+    }
+
+    /// The match of every pixel.
+    #[inline]
+    pub(super) fn matches(&self) -> &[u32] {
+        &self.offset_length
     }
 
     /// Finds the matches of the pixels of an image, which may be smaller than
@@ -509,11 +526,8 @@ fn add_single_literal(
 ) -> Result<(), EncodeError> {
     let mut v = PixOrCopy::Literal(pixel);
     if let Some(hashers) = hashers {
-        let key = hashers.index(pixel);
-        if hashers.lookup(key) == pixel {
+        if let Some(key) = hashers.find_or_insert(pixel) {
             v = PixOrCopy::CacheIdx(key as u16);
-        } else {
-            hashers.set(key, pixel);
         }
     }
     refs.push(v)
@@ -579,6 +593,7 @@ fn backward_references_lz77(
     refs: &mut BackwardRefs,
 ) -> Result<(), EncodeError> {
     let pix_count = xsize * ysize;
+    let matches = &hash_chain.matches()[..pix_count];
     let mut hashers = (cache_bits > 0).then(|| ColorCache::new(cache_bits));
     refs.clear();
     // The first position whose reach has not been checked yet, less one.
@@ -587,8 +602,8 @@ fn backward_references_lz77(
     while i < pix_count {
         // Alternative#1: Code the pixels starting at 'i' using backward
         // reference.
-        let offset = hash_chain.find_offset(i);
-        let mut len = hash_chain.find_length(i);
+        let offset = match_offset(matches[i]);
+        let mut len = match_length(matches[i]);
         if len >= MIN_LENGTH {
             let mut max_reach = 0;
             let j_max = (i + len).min(pix_count - 1);
@@ -601,8 +616,9 @@ fn backward_references_lz77(
             // [i,i+len) + [i+len, length of best match at i+len)
             // while we check if we can use:
             // [i,j) (where j<=i+len) + [j, length of best match at j)
-            for j in first + 1..=j_max {
-                let len_j = hash_chain.find_length(j);
+            let ahead = matches.get(first + 1..=j_max).unwrap_or_default();
+            for (j, &next) in (first + 1..).zip(ahead) {
+                let len_j = match_length(next);
                 // 1 for single literal.
                 let reach = j + if len_j >= MIN_LENGTH { len_j } else { 1 };
                 if reach > max_reach {
