@@ -116,6 +116,10 @@ type Convert = unsafe fn(src: *const u32, num_pixels: usize, dst: *mut u8);
 /// was written for.
 type LookUp = unsafe fn(colors: &Colors, src: *const u8, num_pixels: usize, dst: *mut u8);
 
+/// The most colours that the x86 kernels look up in tables of 16.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+const MAX_COLORS_X86: usize = 64;
+
 /// A colour for each byte.
 pub(crate) struct Colors {
     /// Red in the lowest byte, then green, blue and alpha, which is 0 if the
@@ -258,6 +262,8 @@ impl Kernels {
     const SSE41: Kernels = Kernels {
         transform_color_inverse: sse41::transform_color_inverse,
         convert_bgra_to_rgb: sse41::convert_bgra_to_rgb,
+        look_up_rgb: sse41::look_up_rgb,
+        look_up_rgba: sse41::look_up_rgba,
         ..Kernels::SSE2
     };
 
@@ -286,8 +292,8 @@ impl Kernels {
         transform_color_inverse: avx2::transform_color_inverse,
         convert_bgra_to_rgb: sse41::convert_bgra_to_rgb,
         convert_bgra_to_rgba: avx2::convert_bgra_to_rgba,
-        look_up_rgb: portable::look_up_rgb,
-        look_up_rgba: portable::look_up_rgba,
+        look_up_rgb: avx2::look_up_rgb,
+        look_up_rgba: avx2::look_up_rgba,
     };
 
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
@@ -315,8 +321,8 @@ impl Kernels {
         transform_color_inverse: avx512::transform_color_inverse,
         convert_bgra_to_rgb: avx512::convert_bgra_to_rgb,
         convert_bgra_to_rgba: avx512::convert_bgra_to_rgba,
-        look_up_rgb: portable::look_up_rgb,
-        look_up_rgba: portable::look_up_rgba,
+        look_up_rgb: avx2::look_up_rgb,
+        look_up_rgba: avx2::look_up_rgba,
     };
 }
 

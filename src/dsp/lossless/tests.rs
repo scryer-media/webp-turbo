@@ -404,7 +404,7 @@ fn colours_are_looked_up_as_by_the_portable_kernel() {
     let mut rng = Rng(6);
     // Miri is slow, and has only the portable kernels, four pixels at a time.
     let longest = if cfg!(miri) { 14 } else { 70 };
-    for num_colors in [1, 16, 64, 65, 128, 129, 256] {
+    for num_colors in [1, 16, 32, 33, 64, 65, 128, 129, 256] {
         let colors = rng.pixels(num_colors, 0);
         let color = |index: usize| colors.get(index).copied().unwrap_or(0).to_le_bytes();
         let table = Colors::new(color);

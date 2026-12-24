@@ -6,7 +6,8 @@
 // the root of this crate.
 //
 // Changes from the original: translated to Rust; predictors 10 and 11 are the
-// SSE2 ones; predictors 6, 7 and 11 to 13 for several rows are new.
+// SSE2 ones; predictors 6, 7 and 11 to 13 for several rows, `look_up_rgb` and
+// `look_up_rgba` are new.
 
 //! The kernels AVX2 improves on. Each does blocks of eight pixels and leaves
 //! the rest of the row to the SSE version. Predictors 5 to 7 and 10 to 13
@@ -20,7 +21,9 @@ use std::arch::x86_64::*;
 
 use super::portable::ARGB_BLACK;
 use super::sse2::cst;
-use super::{Multipliers, PredictorAdd, PredictorBlock, sse2, sse41};
+use super::{
+    Colors, MAX_COLORS_X86, Multipliers, PredictorAdd, PredictorBlock, portable, sse2, sse41,
+};
 
 /// Eight pixels.
 ///
@@ -472,5 +475,124 @@ pub(super) unsafe fn convert_bgra_to_rgba(src: *const u32, num_pixels: usize, ds
             i += 8;
         }
         sse2::convert_bgra_to_rgba(src.add(i), num_pixels - i, dst.add(4 * i));
+    }
+}
+
+/// # Safety
+///
+/// As for [`super::LookUp`], with three bytes per pixel.
+#[target_feature(enable = "avx2")]
+pub(super) unsafe fn look_up_rgb(colors: &Colors, src: *const u8, num_pixels: usize, dst: *mut u8) {
+    // SAFETY: what the caller vouches for is the same, and the number of tables
+    // is right for the number of colours.
+    unsafe {
+        match colors.len {
+            0..=32 => look_up::<2, 3>(colors, src, num_pixels, dst),
+            33..=MAX_COLORS_X86 => look_up::<4, 3>(colors, src, num_pixels, dst),
+            // More tables take longer than one colour at a time.
+            _ => portable::look_up_rgb(colors, src, num_pixels, dst),
+        }
+    }
+}
+
+/// # Safety
+///
+/// As for [`super::LookUp`], with four bytes per pixel.
+#[target_feature(enable = "avx2")]
+pub(super) unsafe fn look_up_rgba(
+    colors: &Colors,
+    src: *const u8,
+    num_pixels: usize,
+    dst: *mut u8,
+) {
+    // SAFETY: what the caller vouches for is the same, and the number of tables
+    // is right for the number of colours.
+    unsafe {
+        match colors.len {
+            0..=32 => look_up::<2, 4>(colors, src, num_pixels, dst),
+            33..=MAX_COLORS_X86 => look_up::<4, 4>(colors, src, num_pixels, dst),
+            // More tables take longer than one colour at a time.
+            _ => portable::look_up_rgba(colors, src, num_pixels, dst),
+        }
+    }
+}
+
+/// Pixels of `BYTES` bytes, 3 or 4, from `N` tables of 16 colours, at most 4,
+/// that hold all that are not 0.
+///
+/// # Safety
+///
+/// As for [`super::LookUp`].
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn look_up<const N: usize, const BYTES: usize>(
+    colors: &Colors,
+    src: *const u8,
+    num_pixels: usize,
+    dst: *mut u8,
+) {
+    const { assert!(N <= 4 && (BYTES == 3 || BYTES == 4)) }
+    // The last register of a block of three bytes per pixel has 8 more, which
+    // the next pixels are written over.
+    let past_end = if BYTES == 3 { 3 } else { 0 };
+    let mut i = 0;
+    // SAFETY: a table is 16 of a channel's 256 bytes, from `16 * k` on with
+    // `k < N <= 4`. A block is pixels `i..i + 32` with `i + 32 + past_end <=
+    // num_pixels`: 32 bytes of `src` and `128` of `dst`, or with three bytes per
+    // pixel `3 * 32 + 8`, inside both ranges. The SSE4.1 version, whose
+    // instructions AVX2 implies, gets what is left.
+    unsafe {
+        let tables: [[__m256i; N]; BYTES] = std::array::from_fn(|channel| {
+            std::array::from_fn(|k| {
+                let table = colors.channels[channel].as_ptr().add(16 * k);
+                _mm256_broadcastsi128_si256(_mm_loadu_si128(table.cast()))
+            })
+        });
+        while i + 32 + past_end <= num_pixels {
+            // Unpacking works in each half. This order of the groups of four
+            // makes up for that.
+            let order = _mm256_setr_epi32(0, 2, 4, 6, 1, 3, 5, 7);
+            let index = _mm256_loadu_si256(src.add(i).cast());
+            let index = _mm256_permutevar8x32_epi32(index, order);
+            let mut v = [_mm256_setzero_si256(); 4];
+            for k in 0..N {
+                // Below 128 only for the indices of this table, which keep their
+                // low four bits. The others give 0.
+                let index = _mm256_sub_epi8(index, _mm256_set1_epi8(16 * k as i8));
+                let index = _mm256_adds_epu8(index, _mm256_set1_epi8(0x70));
+                for (value, tables) in v.iter_mut().zip(&tables) {
+                    *value = _mm256_or_si256(*value, _mm256_shuffle_epi8(tables[k], index));
+                }
+            }
+            let [r, g, b, a] = v;
+            let (rg0, rg1) = (_mm256_unpacklo_epi8(r, g), _mm256_unpackhi_epi8(r, g));
+            let (ba0, ba1) = (_mm256_unpacklo_epi8(b, a), _mm256_unpackhi_epi8(b, a));
+            let pixels = [
+                _mm256_unpacklo_epi16(rg0, ba0),
+                _mm256_unpackhi_epi16(rg0, ba0),
+                _mm256_unpacklo_epi16(rg1, ba1),
+                _mm256_unpackhi_epi16(rg1, ba1),
+            ];
+            for (j, mut pixels) in pixels.into_iter().enumerate() {
+                if BYTES == 3 {
+                    // 12 bytes of each half, then the halves together.
+                    let pack = _mm256_setr_epi8(
+                        0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, -1, -1, -1, -1, //
+                        0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, -1, -1, -1, -1,
+                    );
+                    let halves = _mm256_setr_epi32(0, 1, 2, 4, 5, 6, 3, 7);
+                    pixels = _mm256_shuffle_epi8(pixels, pack);
+                    pixels = _mm256_permutevar8x32_epi32(pixels, halves);
+                }
+                _mm256_storeu_si256(dst.add(BYTES * (i + 8 * j)).cast(), pixels);
+            }
+            i += 32;
+        }
+        let (src, dst) = (src.add(i), dst.add(BYTES * i));
+        if BYTES == 3 {
+            sse41::look_up_rgb(colors, src, num_pixels - i, dst);
+        } else {
+            sse41::look_up_rgba(colors, src, num_pixels - i, dst);
+        }
     }
 }

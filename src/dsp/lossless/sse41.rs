@@ -6,7 +6,7 @@
 // the root of this crate.
 //
 // Changes from the original: translated to Rust; only the kernels the decoder
-// calls are here.
+// calls are here; `look_up_rgb` and `look_up_rgba` are new.
 
 //! The kernels SSE4.1 improves on over SSE2.
 
@@ -16,7 +16,7 @@ use std::arch::x86::*;
 use std::arch::x86_64::*;
 
 use super::sse2::cst;
-use super::{Multipliers, portable};
+use super::{Colors, MAX_COLORS_X86, Multipliers, portable};
 
 /// # Safety
 ///
@@ -82,5 +82,121 @@ pub(super) unsafe fn convert_bgra_to_rgb(src: *const u32, num_pixels: usize, dst
             i += 16;
         }
         portable::convert_bgra_to_rgb(src.add(i), num_pixels - i, dst.add(3 * i));
+    }
+}
+
+/// # Safety
+///
+/// As for [`super::LookUp`], with three bytes per pixel.
+#[target_feature(enable = "sse4.1")]
+pub(super) unsafe fn look_up_rgb(colors: &Colors, src: *const u8, num_pixels: usize, dst: *mut u8) {
+    // SAFETY: what the caller vouches for is the same, and the number of tables
+    // is right for the number of colours.
+    unsafe {
+        match colors.len {
+            0..=32 => look_up::<2, 3>(colors, src, num_pixels, dst),
+            33..=MAX_COLORS_X86 => look_up::<4, 3>(colors, src, num_pixels, dst),
+            // More tables take longer than one colour at a time.
+            _ => portable::look_up_rgb(colors, src, num_pixels, dst),
+        }
+    }
+}
+
+/// # Safety
+///
+/// As for [`super::LookUp`], with four bytes per pixel.
+#[target_feature(enable = "sse4.1")]
+pub(super) unsafe fn look_up_rgba(
+    colors: &Colors,
+    src: *const u8,
+    num_pixels: usize,
+    dst: *mut u8,
+) {
+    // SAFETY: what the caller vouches for is the same, and the number of tables
+    // is right for the number of colours.
+    unsafe {
+        match colors.len {
+            0..=32 => look_up::<2, 4>(colors, src, num_pixels, dst),
+            33..=MAX_COLORS_X86 => look_up::<4, 4>(colors, src, num_pixels, dst),
+            // More tables take longer than one colour at a time.
+            _ => portable::look_up_rgba(colors, src, num_pixels, dst),
+        }
+    }
+}
+
+/// Pixels of `BYTES` bytes, 3 or 4, from `N` tables of 16 colours, at most 4,
+/// that hold all that are not 0.
+///
+/// # Safety
+///
+/// As for [`super::LookUp`].
+#[inline]
+#[target_feature(enable = "sse4.1")]
+unsafe fn look_up<const N: usize, const BYTES: usize>(
+    colors: &Colors,
+    src: *const u8,
+    num_pixels: usize,
+    dst: *mut u8,
+) {
+    const { assert!(N <= 4 && (BYTES == 3 || BYTES == 4)) }
+    let zero = _mm_setzero_si128();
+    let mut i = 0;
+    // SAFETY: a table is 16 of a channel's 256 bytes, from `16 * k` on with
+    // `k < N <= 4`. A block is pixels `i..i + 16` with `i + 16 <= num_pixels`: 16
+    // bytes of `src` and `16 * BYTES` of `dst`, inside both ranges. The portable
+    // version gets what is left.
+    unsafe {
+        let tables: [[__m128i; N]; BYTES] = std::array::from_fn(|channel| {
+            std::array::from_fn(|k| {
+                _mm_loadu_si128(colors.channels[channel].as_ptr().add(16 * k).cast())
+            })
+        });
+        while i + 16 <= num_pixels {
+            let index = _mm_loadu_si128(src.add(i).cast());
+            let mut v = [zero; 4];
+            for k in 0..N {
+                // Below 128 only for the indices of this table, which keep their
+                // low four bits. The others give 0.
+                let index = _mm_sub_epi8(index, _mm_set1_epi8(16 * k as i8));
+                let index = _mm_adds_epu8(index, _mm_set1_epi8(0x70));
+                for (value, tables) in v.iter_mut().zip(&tables) {
+                    *value = _mm_or_si128(*value, _mm_shuffle_epi8(tables[k], index));
+                }
+            }
+            let [r, g, b, a] = v;
+            let (rg0, rg1) = (_mm_unpacklo_epi8(r, g), _mm_unpackhi_epi8(r, g));
+            let (ba0, ba1) = (_mm_unpacklo_epi8(b, a), _mm_unpackhi_epi8(b, a));
+            let pixels = [
+                _mm_unpacklo_epi16(rg0, ba0),
+                _mm_unpackhi_epi16(rg0, ba0),
+                _mm_unpacklo_epi16(rg1, ba1),
+                _mm_unpackhi_epi16(rg1, ba1),
+            ];
+            let out = dst.add(BYTES * i).cast::<__m128i>();
+            if BYTES == 3 {
+                // 12 bytes of each, without a gap.
+                let pack = _mm_setr_epi8(0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, -1, -1, -1, -1);
+                let [p0, p1, p2, p3] = pixels.map(|pixels| _mm_shuffle_epi8(pixels, pack));
+                let packed = [
+                    _mm_or_si128(p0, _mm_slli_si128::<12>(p1)),
+                    _mm_or_si128(_mm_srli_si128::<4>(p1), _mm_slli_si128::<8>(p2)),
+                    _mm_or_si128(_mm_srli_si128::<8>(p2), _mm_slli_si128::<4>(p3)),
+                ];
+                for (j, packed) in packed.into_iter().enumerate() {
+                    _mm_storeu_si128(out.add(j), packed);
+                }
+            } else {
+                for (j, pixels) in pixels.into_iter().enumerate() {
+                    _mm_storeu_si128(out.add(j), pixels);
+                }
+            }
+            i += 16;
+        }
+        let (src, dst) = (src.add(i), dst.add(BYTES * i));
+        if BYTES == 3 {
+            portable::look_up_rgb(colors, src, num_pixels - i, dst);
+        } else {
+            portable::look_up_rgba(colors, src, num_pixels - i, dst);
+        }
     }
 }
