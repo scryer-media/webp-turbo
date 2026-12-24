@@ -8,9 +8,9 @@
 // the root of this crate.
 //
 // Changes from the original: translated to Rust; only the kernels the decoder
-// calls are here; predictors 5 to 7 and 13 keep the left pixel in a register;
-// predictor 12 works on bytes; the conversion to RGBA does four pixels at a
-// time, not eight.
+// calls are here; predictors 5 to 7, 10 and 13 keep the left pixel in a
+// register, inverted; predictor 11 looks ahead; predictors 12 and 13 work on
+// bytes; the conversion to RGBA does four pixels at a time, not eight.
 
 //! SSE2 kernels. Each does blocks of pixels and leaves the rest of the row to
 //! the portable version.
@@ -77,22 +77,39 @@ fn average2(a0: __m128i, a1: __m128i) -> __m128i {
     _mm_sub_epi8(avg1, one)
 }
 
-/// Of the low pixels.
+/// A pixel with every bit inverted in the low lane.
+///
+/// `_mm_avg_epu8` rounds up, but between inverted values that is the inverted
+/// average rounded down, which takes three instructions more to work out from
+/// the values themselves. The predictors that need the pixel just written wait
+/// for these instructions, so they keep that pixel inverted.
+///
+/// # Safety
+///
+/// `p` is readable.
 #[inline]
 #[target_feature(enable = "sse2")]
-fn clamped_add_subtract_half(c0: __m128i, c1: __m128i, c2: __m128i) -> __m128i {
-    let zero = _mm_setzero_si128();
-    let c0 = _mm_unpacklo_epi8(c0, zero);
-    let c1 = _mm_unpacklo_epi8(c1, zero);
-    let b0 = _mm_unpacklo_epi8(c2, zero);
-    let avg = _mm_add_epi16(c1, c0);
-    let a0 = _mm_srli_epi16::<1>(avg);
-    let a1 = _mm_sub_epi16(a0, b0);
-    let bgta = _mm_cmpgt_epi16(b0, a0);
-    let a2 = _mm_sub_epi16(a1, bgta);
-    let a3 = _mm_srai_epi16::<1>(a2);
-    let a4 = _mm_add_epi16(a0, a3);
-    _mm_packus_epi16(a4, a4)
+unsafe fn load1_inverted(p: *const u32) -> __m128i {
+    // SAFETY: the caller vouches for the pixel.
+    _mm_cvtsi32_si128(!unsafe { *p } as i32)
+}
+
+/// ClampedAddSubtractHalf, from the average of the left and the top to the
+/// result, all of them inverted.
+///
+/// With `avg` the average and `tl` the top-left, the result is
+/// `avg + (avg - tl) / 2`, held to `0..=255`. The division rounds towards zero,
+/// so the half is that of the distance, and only one of the two below is not
+/// zero. `_mm_avg_epu8` with zero is a half rounded up, and the half rounded
+/// down is that of one less.
+#[inline]
+#[target_feature(enable = "sse2")]
+fn add_subtract_half_inverted(avg: __m128i, tl: __m128i) -> __m128i {
+    let (zero, one) = (_mm_setzero_si128(), _mm_set1_epi8(1));
+    let less = _mm_subs_epu8(_mm_subs_epu8(tl, one), avg);
+    let more = _mm_subs_epu8(avg, _mm_adds_epu8(tl, one));
+    let sum = _mm_adds_epu8(avg, _mm_avg_epu8(more, zero));
+    _mm_subs_epu8(sum, _mm_avg_epu8(less, zero))
 }
 
 /// Defines a `PredictorAdd` whose prediction does not depend on the pixels it
@@ -208,7 +225,8 @@ pub(super) unsafe fn predictor_add1(
 }
 
 /// Defines a `PredictorAdd` that takes one pixel at a time: averages round, so
-/// they cannot be accumulated in parallel.
+/// they cannot be accumulated in parallel. The left pixel and the prediction
+/// are inverted.
 macro_rules! generate_predictor_add {
     ($($(#[$doc:meta])* $name:ident: |$left:ident, $top:ident| $prediction:expr;)*) => {$(
         $(#[$doc])*
@@ -225,13 +243,15 @@ macro_rules! generate_predictor_add {
         ) {
             // SAFETY: the caller makes `out[-1]`, `upper[-1..=num_pixels]` and
             // `input[..num_pixels]` readable and `out[..num_pixels]` writable;
-            // `x < num_pixels`.
+            // `x < num_pixels`. A residual is read before its pixel is written.
             unsafe {
-                let mut $left = load1(out.sub(1));
+                let mut $left = load1_inverted(out.sub(1));
                 for x in 0..num_pixels {
                     let $top = upper.add(x);
-                    $left = _mm_add_epi8($prediction, load1(input.add(x)));
-                    *out.add(x) = low_pixel($left);
+                    // The inverse of a sum is the inverse of one part less the
+                    // other.
+                    $left = _mm_sub_epi8($prediction, load1(input.add(x)));
+                    *out.add(x) = !low_pixel($left);
                 }
             }
         }
@@ -240,14 +260,18 @@ macro_rules! generate_predictor_add {
 
 generate_predictor_add! {
     /// Predictor5: average(average(left, TR), T).
-    predictor_add5: |left, top| average2(average2(left, load1(top.add(1))), load1(top));
+    predictor_add5: |left, top| {
+        _mm_avg_epu8(_mm_avg_epu8(left, load1_inverted(top.add(1))), load1_inverted(top))
+    };
     /// Predictor6: average(left, TL).
-    predictor_add6: |left, top| average2(left, load1(top.sub(1)));
+    predictor_add6: |left, top| _mm_avg_epu8(left, load1_inverted(top.sub(1)));
     /// Predictor7: average(left, T).
-    predictor_add7: |left, top| average2(left, load1(top));
+    predictor_add7: |left, top| _mm_avg_epu8(left, load1_inverted(top));
     /// Predictor13: ClampedAddSubtractHalf.
-    predictor_add13: |left, top|
-        clamped_add_subtract_half(left, load1(top), load1(top.sub(1)));
+    predictor_add13: |left, top| add_subtract_half_inverted(
+        _mm_avg_epu8(left, load1_inverted(top)),
+        load1_inverted(top.sub(1)),
+    );
 }
 
 /// Predictor10: average of (average of (L,TL), average of (T, TR)).
@@ -268,15 +292,19 @@ pub(super) unsafe fn predictor_add10(
     // `upper[-1..=num_pixels]` and `input[..num_pixels]`, and writes inside
     // `out[..num_pixels]`. The portable version gets the ranges that are left.
     unsafe {
-        let mut l = load1(out.sub(1));
+        // All but the residuals is inverted, as in the predictors above.
+        let ones = _mm_set1_epi8(-1);
+        let mut l = load1_inverted(out.sub(1));
         while i + 4 <= num_pixels {
             let mut src = load(input.add(i));
-            let mut tl = load(upper.add(i).sub(1));
-            let mut avg_ttr = average2(load(upper.add(i)), load(upper.add(i + 1)));
+            let mut tl = _mm_xor_si128(load(upper.add(i).sub(1)), ones);
+            let t = _mm_xor_si128(load(upper.add(i)), ones);
+            let tr = _mm_xor_si128(load(upper.add(i + 1)), ones);
+            let mut avg_ttr = _mm_avg_epu8(t, tr);
             for j in 0..4 {
-                let avg = average2(avg_ttr, average2(l, tl));
-                l = _mm_add_epi8(avg, src);
-                *out.add(i + j) = low_pixel(l);
+                let avg = _mm_avg_epu8(avg_ttr, _mm_avg_epu8(l, tl));
+                l = _mm_sub_epi8(avg, src);
+                *out.add(i + j) = !low_pixel(l);
                 // Shift the precomputed values for the next pixel.
                 avg_ttr = _mm_srli_si128::<4>(avg_ttr);
                 tl = _mm_srli_si128::<4>(tl);
@@ -288,7 +316,27 @@ pub(super) unsafe fn predictor_add10(
     }
 }
 
+/// The sum of the absolute differences of two pixels in the low lanes, whose
+/// other lanes are zero.
+#[inline]
+#[target_feature(enable = "sse2")]
+fn distance(a: __m128i, b: __m128i) -> __m128i {
+    _mm_sad_epu8(a, b)
+}
+
+/// Lanes of `a` where the mask is set, and of `b` elsewhere.
+#[inline]
+#[target_feature(enable = "sse2")]
+fn select(mask: __m128i, a: __m128i, b: __m128i) -> __m128i {
+    _mm_or_si128(_mm_and_si128(mask, a), _mm_andnot_si128(mask, b))
+}
+
 /// Predictor11: select.
+///
+/// Whether a pixel is predicted from its left or its top depends on the pixel
+/// before it, and that on how the one before it was predicted. Here a pixel's
+/// choice is worked out for both choices of the pixel before it, while that is
+/// not known yet, so that it takes the time of one selection once it is.
 ///
 /// # Safety
 ///
@@ -300,37 +348,29 @@ pub(super) unsafe fn predictor_add11(
     num_pixels: usize,
     out: *mut u32,
 ) {
-    let mut i = 0;
-    // SAFETY: as for `predictor_add10`.
+    // SAFETY: `i < num_pixels`, so that this reads `upper[-1..=num_pixels]`,
+    // `out[-1]` and `input[..num_pixels]` and writes `out[..num_pixels]`. A
+    // residual is read before its pixel is written.
     unsafe {
-        let mut l = load1(out.sub(1));
-        while i + 4 <= num_pixels {
-            let mut t = load(upper.add(i));
-            let mut tl = load(upper.add(i).sub(1));
-            let mut src = load(input.add(i));
-            // Any value will do in the upper 32 bits provided it is the same
-            // on both sides, so that their sum of absolute differences is
-            // zero. Here it is T.
-            let s_lo = _mm_sad_epu8(_mm_unpacklo_epi32(t, t), _mm_unpacklo_epi32(tl, t));
-            let s_hi = _mm_sad_epu8(_mm_unpackhi_epi32(t, t), _mm_unpackhi_epi32(tl, t));
-            // pa = sum |T-TL|
-            let mut pa = _mm_packs_epi32(s_lo, s_hi);
-            for j in 0..4 {
-                // pb = sum |L-TL|
-                let pb = _mm_sad_epu8(_mm_unpacklo_epi32(l, t), _mm_unpacklo_epi32(tl, t));
-                let mask = _mm_cmpgt_epi32(pb, pa);
-                let pred = _mm_or_si128(_mm_and_si128(mask, l), _mm_andnot_si128(mask, t));
-                l = _mm_add_epi8(src, pred);
-                *out.add(i + j) = low_pixel(l);
-                // Shift the precomputed values for the next pixel.
-                t = _mm_srli_si128::<4>(t);
-                tl = _mm_srli_si128::<4>(tl);
-                src = _mm_srli_si128::<4>(src);
-                pa = _mm_srli_si128::<4>(pa);
-            }
-            i += 4;
+        let mut left = load1(out.sub(1));
+        let top_left = load1(upper.sub(1));
+        let mut top = load1(upper);
+        // Whether this pixel is predicted from the left: |L - TL| > |T - TL|.
+        let mut from_left = _mm_cmpgt_epi32(distance(left, top_left), distance(top, top_left));
+        for i in 0..num_pixels {
+            let src = load1(input.add(i));
+            let if_top = _mm_add_epi8(top, src);
+            let if_left = _mm_add_epi8(left, src);
+            left = select(from_left, if_left, if_top);
+            *out.add(i) = low_pixel(left);
+
+            let top_left = top;
+            top = load1(upper.add(i + 1));
+            let top_distance = distance(top, top_left);
+            let next_if_top = _mm_cmpgt_epi32(distance(if_top, top_left), top_distance);
+            let next_if_left = _mm_cmpgt_epi32(distance(if_left, top_left), top_distance);
+            from_left = select(from_left, next_if_left, next_if_top);
         }
-        portable::predictor_add11(input.add(i), upper.add(i), num_pixels - i, out.add(i));
     }
 }
 

@@ -5,12 +5,13 @@
 // The licence is in LICENSE-BSD-3-Clause and the patent grant in PATENTS, at
 // the root of this crate.
 //
-// Changes from the original: translated to Rust.
+// Changes from the original: translated to Rust; predictors 10 and 11 are the
+// SSE2 ones.
 
 //! The kernels AVX2 improves on. Each does blocks of eight pixels and leaves
-//! the rest of the row to the SSE version. Predictors 5 to 7, 12 and 13
-//! have no wider form: they round or saturate, so they cannot be accumulated in
-//! parallel.
+//! the rest of the row to the SSE version. Predictors 5 to 7 and 10 to 13
+//! have no wider form: they round, choose or saturate, so they cannot be
+//! accumulated in parallel.
 
 #[cfg(target_arch = "x86")]
 use std::arch::x86::*;
@@ -43,32 +44,6 @@ unsafe fn store(p: *mut u32, v: __m256i) {
     // SAFETY: the caller vouches for the 32 bytes; the store takes any
     // alignment.
     unsafe { _mm256_storeu_si256(p.cast(), v) }
-}
-
-/// One pixel in the lowest lane, the others zero.
-///
-/// # Safety
-///
-/// `p` is readable.
-#[inline]
-#[target_feature(enable = "avx2")]
-unsafe fn load1(p: *const u32) -> __m256i {
-    // SAFETY: the caller vouches for the pixel.
-    _mm256_setr_epi32(unsafe { *p } as i32, 0, 0, 0, 0, 0, 0, 0)
-}
-
-/// The pixel in the lowest lane.
-#[inline]
-#[target_feature(enable = "avx2")]
-fn low_pixel(v: __m256i) -> u32 {
-    _mm256_cvtsi256_si32(v) as u32
-}
-
-/// Exchanges the two halves.
-#[inline]
-#[target_feature(enable = "avx2")]
-fn swap_halves(v: __m256i) -> __m256i {
-    _mm256_permute2x128_si256::<1>(v, v)
 }
 
 /// The average of each byte, rounded down.
@@ -197,110 +172,6 @@ pub(super) unsafe fn predictor_add1(
             i += 8;
         }
         sse2::predictor_add1(input.add(i), upper.add(i), num_pixels - i, out.add(i));
-    }
-}
-
-/// Predictor10: average of (average of (L,TL), average of (T, TR)).
-///
-/// # Safety
-///
-/// As for [`super::PredictorAdd`].
-#[target_feature(enable = "avx2")]
-pub(super) unsafe fn predictor_add10(
-    input: *const u32,
-    upper: *const u32,
-    num_pixels: usize,
-    out: *mut u32,
-) {
-    let mut i = 0;
-    // SAFETY: `out[-1]` is readable. A block is pixels `i..i + 8` with
-    // `i + 8 <= num_pixels`, so it reads no further than
-    // `upper[-1..=num_pixels]` and `input[..num_pixels]`, and writes inside
-    // `out[..num_pixels]`. The SSE2 version, whose instructions AVX2 implies,
-    // gets the ranges that are left.
-    unsafe {
-        let mut l = load1(out.sub(1));
-        while i + 8 <= num_pixels {
-            let src = load(input.add(i));
-            let tl = load(upper.add(i).sub(1));
-            let avg_ttr = average2(load(upper.add(i)), load(upper.add(i + 1)));
-            let halves = [
-                (src, tl, avg_ttr),
-                (swap_halves(src), swap_halves(tl), swap_halves(avg_ttr)),
-            ];
-            for (half, (mut src, mut tl, mut avg_ttr)) in halves.into_iter().enumerate() {
-                for j in 0..4 {
-                    let avg = average2(avg_ttr, average2(l, tl));
-                    l = _mm256_add_epi8(avg, src);
-                    *out.add(i + 4 * half + j) = low_pixel(l);
-                    // Shift the precomputed values for the next pixel.
-                    avg_ttr = _mm256_srli_si256::<4>(avg_ttr);
-                    tl = _mm256_srli_si256::<4>(tl);
-                    src = _mm256_srli_si256::<4>(src);
-                }
-            }
-            i += 8;
-        }
-        sse2::predictor_add10(input.add(i), upper.add(i), num_pixels - i, out.add(i));
-    }
-}
-
-/// Predictor11: select.
-///
-/// # Safety
-///
-/// As for [`super::PredictorAdd`].
-#[target_feature(enable = "avx2")]
-pub(super) unsafe fn predictor_add11(
-    input: *const u32,
-    upper: *const u32,
-    num_pixels: usize,
-    out: *mut u32,
-) {
-    let mut i = 0;
-    // SAFETY: as for `predictor_add10`.
-    unsafe {
-        let mut l = load1(out.sub(1));
-        while i + 8 <= num_pixels {
-            let t = load(upper.add(i));
-            let tl = load(upper.add(i).sub(1));
-            let src = load(input.add(i));
-            // Any value will do in the upper 32 bits provided it is the same
-            // on both sides, so that their sum of absolute differences is
-            // zero. Here it is T.
-            let s_lo = _mm256_sad_epu8(_mm256_unpacklo_epi32(t, t), _mm256_unpacklo_epi32(tl, t));
-            let s_hi = _mm256_sad_epu8(_mm256_unpackhi_epi32(t, t), _mm256_unpackhi_epi32(tl, t));
-            // pa = sum |T-TL|
-            let pa = _mm256_packs_epi32(s_lo, s_hi);
-            let halves = [
-                (t, tl, src, pa),
-                (
-                    swap_halves(t),
-                    swap_halves(tl),
-                    swap_halves(src),
-                    swap_halves(pa),
-                ),
-            ];
-            for (half, (mut t, mut tl, mut src, mut pa)) in halves.into_iter().enumerate() {
-                for j in 0..4 {
-                    // pb = sum |L-TL|
-                    let pb =
-                        _mm256_sad_epu8(_mm256_unpacklo_epi32(l, t), _mm256_unpacklo_epi32(tl, t));
-                    let mask = _mm256_cmpgt_epi32(pb, pa);
-                    let pred =
-                        _mm256_or_si256(_mm256_and_si256(mask, l), _mm256_andnot_si256(mask, t));
-                    l = _mm256_add_epi8(src, pred);
-                    *out.add(i + 4 * half + j) = low_pixel(l);
-                    // Shift the precomputed values for the next pixel.
-                    t = _mm256_srli_si256::<4>(t);
-                    tl = _mm256_srli_si256::<4>(tl);
-                    src = _mm256_srli_si256::<4>(src);
-                    pa = _mm256_srli_si256::<4>(pa);
-                }
-            }
-            i += 8;
-        }
-        sse2::predictor_add11(input.add(i), upper.add(i), num_pixels - i, out.add(i));
     }
 }
 

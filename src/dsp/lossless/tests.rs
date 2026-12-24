@@ -137,6 +137,28 @@ fn predictors_12_and_13_work_on_bytes() {
     }
 }
 
+/// What the SSE2 predictors calculate for inverted bytes: an average that rounds
+/// up is the inverse of the one that rounds down, and predictor 13 follows from
+/// the averages.
+#[test]
+fn averages_work_on_inverted_bytes() {
+    let average_up = |a: u8, b: u8| ((u16::from(a) + u16::from(b) + 1) >> 1) as u8;
+    for a in 0..=255u8 {
+        for b in 0..=255u8 {
+            let down = ((u16::from(a) + u16::from(b)) >> 1) as u8;
+            assert_eq!(!average_up(!a, !b), down);
+
+            // Here `a` is the average of the left and the top, `b` the top-left.
+            let expected = i32::from(a) + (i32::from(a) - i32::from(b)) / 2;
+            let (avg, tl) = (!a, !b);
+            let less = average_up(tl.saturating_sub(1).saturating_sub(avg), 0);
+            let more = average_up(avg.saturating_sub(tl.saturating_add(1)), 0);
+            let res = avg.saturating_add(more).saturating_sub(less);
+            assert_eq!(!res, expected.clamp(0, 255) as u8);
+        }
+    }
+}
+
 #[test]
 fn pixel_kernels_match_libwebp() {
     let mut rng = Rng(2);

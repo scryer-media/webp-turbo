@@ -11,10 +11,12 @@ use std::arch::x86::*;
 use std::arch::x86_64::*;
 
 use super::sse2::{
-    self, Counters, horizontal_add16b, horizontal_add32b, itransform_one, load4, load7, load8,
-    load16, next_blocks, shuffle, store8,
+    self, Counters, POSITION_BITS, horizontal_add8b, horizontal_add16b, horizontal_add32b,
+    itransform_one, load4, load7, load8, load16, next_blocks, shuffle, store_two_s32, store8,
+    store16, two_sums,
 };
 use super::ssim::{DistoStats, ssim_from_stats};
+use super::trellis::{MAX_TWICE_LEVEL, TrellisCoeffs, positions, search};
 use super::*;
 
 //------------------------------------------------------------------------------
@@ -42,6 +44,13 @@ fn store_s16x16(dst: &mut [i16], v: __m256i) {
 fn load_u16x16(src: &[u16; 16]) -> __m256i {
     // SAFETY: `src` is 32 bytes and the load needs no alignment.
     unsafe { _mm256_loadu_si256(src.as_ptr().cast()) }
+}
+
+#[inline]
+#[target_feature(enable = "avx2")]
+fn store_u16x16(dst: &mut [u16; 16], v: __m256i) {
+    // SAFETY: `dst` is 32 writable bytes and the store needs no alignment.
+    unsafe { _mm256_storeu_si256(dst.as_mut_ptr().cast(), v) }
 }
 
 #[inline]
@@ -82,15 +91,26 @@ fn load_rows_of_two(src: &[u8], y: usize) -> __m256i {
     _mm256_cvtepu8_epi16(_mm_unpacklo_epi32(row0, row1))
 }
 
+/// Rows `y` and `y + 1` of one block, as `load_rows_of_two` gives them for two
+/// that are the same.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn load_rows_twice(src: &[u8], y: usize) -> __m256i {
+    let rows = _mm_unpacklo_epi32(load4(&src[y * BPS..]), load4(&src[(y + 1) * BPS..]));
+    both(_mm_cvtepu8_epi16(rows))
+}
+
 //------------------------------------------------------------------------------
 // Transforms
 
 /// Two inverse transforms: that of the SSE2 `itransform_one`, with a block in
 /// each lane. See `sse2.rs` for the constants. The sums must fit in 16 bits, as
 /// they do for what the encoder makes; the SSE2 version has the same limit.
+/// Gives the pixels of the first block in the low lane, and those of the second
+/// in the high one.
 #[inline]
 #[target_feature(enable = "avx2")]
-fn itransform_two(reference: &[u8], input: &[i16], dst: &mut [u8]) {
+fn itransform_blocks(reference: &[u8], input: &[i16]) -> __m256i {
     const K1: i16 = sse2::K1;
     const K2: i16 = sse2::K2;
     let k1k2 = both(_mm_set_epi16(K2, K2, K2, K2, K1, K1, K1, K1));
@@ -153,11 +173,16 @@ fn itransform_two(reference: &[u8], input: &[i16], dst: &mut [u8]) {
     let (tmp01, tmp23) = pass(t01, t23, _mm256_add_epi16(t01, zero_four));
     let (t01, t23) = transpose(_mm256_srai_epi16::<3>(tmp01), _mm256_srai_epi16::<3>(tmp23));
 
-    // Add inverse transform to 'reference' and store.
+    // Add inverse transform to 'reference'.
     let sum01 = _mm256_add_epi16(load_rows_of_two(reference, 0), t01);
     let sum23 = _mm256_add_epi16(load_rows_of_two(reference, 2), t23);
-    // The four rows of the first block, and those of the second.
-    let rows = _mm256_packus_epi16(sum01, sum23);
+    _mm256_packus_epi16(sum01, sum23)
+}
+
+#[inline]
+#[target_feature(enable = "avx2")]
+fn itransform_two(reference: &[u8], input: &[i16], dst: &mut [u8]) {
+    let rows = itransform_blocks(reference, input);
     let block0 = _mm256_castsi256_si128(rows);
     let block1 = _mm256_extracti128_si256::<1>(rows);
     let rows01 = _mm_unpacklo_epi32(block0, block1);
@@ -177,17 +202,18 @@ fn itransform(reference: &[u8], input: &[i16], dst: &mut [u8], do_two: bool) {
     }
 }
 
-/// Two forward transforms: that of SSE2, with a block in each lane. Gives the
-/// coefficients of the first block, then those of the second. No input
+/// Two forward transforms: that of SSE2, with a block in each lane. Takes the
+/// rows 0 and 1 of the sources, then 2 and 3, as `load_rows_of_two` gives them.
+/// Gives the coefficients of the first block, then those of the second. No input
 /// overflows.
 #[inline]
 #[target_feature(enable = "avx2")]
-fn transform_two(src: &[u8], reference: &[u8]) -> (__m256i, __m256i) {
+fn transform_two(src: [__m256i; 2], reference: &[u8]) -> (__m256i, __m256i) {
     // Compute the difference.
     // 00 01 02 03   10 11 12 13
-    let diff01 = _mm256_sub_epi16(load_rows_of_two(src, 0), load_rows_of_two(reference, 0));
+    let diff01 = _mm256_sub_epi16(src[0], load_rows_of_two(reference, 0));
     // 20 21 22 23   30 31 32 33
-    let diff23 = _mm256_sub_epi16(load_rows_of_two(src, 2), load_rows_of_two(reference, 2));
+    let diff23 = _mm256_sub_epi16(src[1], load_rows_of_two(reference, 2));
 
     // First pass
     // Each constant is a pair, for the first and the second value of a sum.
@@ -269,6 +295,7 @@ fn transform_two(src: &[u8], reference: &[u8]) -> (__m256i, __m256i) {
 
 #[target_feature(enable = "avx2")]
 fn ftransform2(src: &[u8], reference: &[u8], out: &mut [i16]) {
+    let src = [load_rows_of_two(src, 0), load_rows_of_two(src, 2)];
     let (block0, block1) = transform_two(src, reference);
     store_s16x16(out, block0);
     store_s16x16(&mut out[16..], block1);
@@ -294,7 +321,12 @@ fn collect_histogram(
     while let Some((scan, two)) = next_blocks(&mut blocks) {
         let mut out = [0i16; 32];
         if two {
-            let (block0, block1) = transform_two(&reference[scan..], &pred[scan..]);
+            let reference = &reference[scan..];
+            let src = [
+                load_rows_of_two(reference, 0),
+                load_rows_of_two(reference, 2),
+            ];
+            let (block0, block1) = transform_two(src, &pred[scan..]);
             store_s16x16(&mut out, bins(block0));
             store_s16x16(&mut out[16..], bins(block1));
             counters.add(&out);
@@ -486,6 +518,63 @@ fn disto16x16(a: &[u8], b: &[u8], w: &[u16; 16]) -> i32 {
 //------------------------------------------------------------------------------
 // Quantization
 
+/// Puts values in zigzag order.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn zigzag(v: __m256i) -> __m256i {
+    // The re-ordering is:
+    //    0 1 2 3 4 5 6 7 | 8  9 10 11 12 13 14 15
+    // -> 0 1 4[8]5 2 3 6 | 9 12 13 10 [7]11 14 15
+    // Only [8] and [7] come from the other lane.
+    #[rustfmt::skip]
+    let same_lane = _mm256_setr_epi8(
+        0, 1, 2, 3, 8, 9, -1, -1, 10, 11, 4, 5, 6, 7, 12, 13,
+        2, 3, 8, 9, 10, 11, 4, 5, -1, -1, 6, 7, 12, 13, 14, 15,
+    );
+    #[rustfmt::skip]
+    let other_lane = _mm256_setr_epi8(
+        -1, -1, -1, -1, -1, -1, 0, 1, -1, -1, -1, -1, -1, -1, -1, -1,
+        -1, -1, -1, -1, -1, -1, -1, -1, 14, 15, -1, -1, -1, -1, -1, -1,
+    );
+    let swapped = _mm256_permute2x128_si256::<0x01>(v, v);
+    _mm256_or_si256(
+        _mm256_shuffle_epi8(v, same_lane),
+        _mm256_shuffle_epi8(swapped, other_lane),
+    )
+}
+
+/// The inverse of `zigzag`.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn unzigzag(v: __m256i) -> __m256i {
+    #[rustfmt::skip]
+    let same_lane = _mm256_setr_epi8(
+        0, 1, 2, 3, 10, 11, 12, 13, 4, 5, 8, 9, 14, 15, -1, -1,
+        -1, -1, 0, 1, 6, 7, 10, 11, 2, 3, 4, 5, 12, 13, 14, 15,
+    );
+    #[rustfmt::skip]
+    let other_lane = _mm256_setr_epi8(
+        -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 8, 9,
+        6, 7, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    );
+    let swapped = _mm256_permute2x128_si256::<0x01>(v, v);
+    _mm256_or_si256(
+        _mm256_shuffle_epi8(v, same_lane),
+        _mm256_shuffle_epi8(swapped, other_lane),
+    )
+}
+
+/// The number of 16-bit values that are not zero.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn count_non_zero(v: __m256i) -> i32 {
+    // A pack keeps what is zero and what is not.
+    let bytes = _mm_packs_epi16(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v));
+    horizontal_add8b(_mm_min_epu8(bytes, _mm_set1_epi8(1)))
+}
+
+/// Gives the levels, in their natural order.
+///
 /// Equal to the portable one for every coefficient, given a `zthresh` that
 /// follows from `iq` and `bias`, sharpening below 32768 and products that fit in
 /// 32 bits with the bias.
@@ -496,7 +585,7 @@ fn do_quantize_block(
     out: &mut [i16; 16],
     sharpen: Option<&[u16; 16]>,
     mtx: &Vp8Matrix,
-) -> bool {
+) -> __m256i {
     let in0 = load_s16x16(input);
     // coeff = abs(in) + sharpen, which is unsigned from here on.
     let mut coeff = _mm256_abs_epi16(in0);
@@ -530,39 +619,25 @@ fn do_quantize_block(
     // in = out * Q
     store_s16x16(input, _mm256_mullo_epi16(level, load_u16x16(&mtx.q)));
 
-    // zigzag the output before storing it. The re-ordering is:
-    //    0 1 2 3 4 5 6 7 | 8  9 10 11 12 13 14 15
-    // -> 0 1 4[8]5 2 3 6 | 9 12 13 10 [7]11 14 15
-    // Only [8] and [7] come from the other lane.
-    #[rustfmt::skip]
-    let same_lane = _mm256_setr_epi8(
-        0, 1, 2, 3, 8, 9, -1, -1, 10, 11, 4, 5, 6, 7, 12, 13,
-        2, 3, 8, 9, 10, 11, 4, 5, -1, -1, 6, 7, 12, 13, 14, 15,
-    );
-    #[rustfmt::skip]
-    let other_lane = _mm256_setr_epi8(
-        -1, -1, -1, -1, -1, -1, 0, 1, -1, -1, -1, -1, -1, -1, -1, -1,
-        -1, -1, -1, -1, -1, -1, -1, -1, 14, 15, -1, -1, -1, -1, -1, -1,
-    );
-    let swapped = _mm256_permute2x128_si256::<0x01>(level, level);
-    let zigzag = _mm256_or_si256(
-        _mm256_shuffle_epi8(level, same_lane),
-        _mm256_shuffle_epi8(swapped, other_lane),
-    );
-    store_s16x16(out, zigzag);
+    // zigzag the output before storing it.
+    store_s16x16(out, zigzag(level));
+    level
+}
 
-    // detect if all 'out' values are zeroes or not
-    _mm256_testz_si256(level, level) == 0
+#[inline]
+#[target_feature(enable = "avx2")]
+fn any_non_zero(v: __m256i) -> bool {
+    _mm256_testz_si256(v, v) == 0
 }
 
 #[target_feature(enable = "avx2")]
 fn quantize_block(input: &mut [i16; 16], out: &mut [i16; 16], mtx: &Vp8Matrix) -> bool {
-    do_quantize_block(input, out, Some(&mtx.sharpen), mtx)
+    any_non_zero(do_quantize_block(input, out, Some(&mtx.sharpen), mtx))
 }
 
 #[target_feature(enable = "avx2")]
 fn quantize_block_wht(input: &mut [i16; 16], out: &mut [i16; 16], mtx: &Vp8Matrix) -> bool {
-    do_quantize_block(input, out, None, mtx)
+    any_non_zero(do_quantize_block(input, out, None, mtx))
 }
 
 #[target_feature(enable = "avx2")]
@@ -570,7 +645,7 @@ fn quantize2_blocks(input: &mut [i16; 32], out: &mut [i16; 32], mtx: &Vp8Matrix)
     let mut nz = 0;
     let blocks = input.as_chunks_mut().0.iter_mut();
     for (n, (input, out)) in blocks.zip(out.as_chunks_mut().0).enumerate() {
-        nz |= u32::from(do_quantize_block(input, out, Some(&mtx.sharpen), mtx)) << n;
+        nz |= u32::from(quantize_block(input, out, mtx)) << n;
     }
     nz
 }
@@ -665,7 +740,7 @@ macro_rules! compile_again {
 
 compile_again!(ftransform = sse2(s: &[u8], r: &[u8], o: &mut [i16]));
 compile_again!(ftransform_wht = sse2(i: &[i16; 256], o: &mut [i16; 16]));
-compile_again!(intra4_preds = sse2(d: &mut [u8], e: &[u8]));
+compile_again!(intra4_preds = sse41(d: &mut [u8], e: &[u8]));
 compile_again!(intra16_preds = sse2(d: &mut [u8], l: Option<&[u8]>, t: Option<&[u8]>));
 compile_again!(intra_chroma_preds = sse2(d: &mut [u8], l: Option<&[u8]>, t: Option<&[u8]>));
 compile_again!(disto4x4 = sse41(a: &[u8], b: &[u8], w: &[u16; 16]) -> i32);
@@ -675,7 +750,204 @@ compile_again!(last_non_zero = sse2(c: &[i16; 16]) -> i32);
 //------------------------------------------------------------------------------
 // All predictions of a 4x4 block
 
-intra4_trials!(#[target_feature(enable = "avx2")]);
+/// The source next to itself, as two predictions are next to each other: rows 0
+/// and 1 in both lanes, then rows 2 and 3.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn load4x4_twice(src: &[u8]) -> [__m256i; 2] {
+    [load_rows_twice(src, 0), load_rows_twice(src, 2)]
+}
+
+#[target_feature(enable = "avx2")]
+fn transform_modes(src: &[u8], preds: &[u8], out: &mut I4Coeffs) {
+    let src = load4x4_twice(src);
+    for (out, pair) in out.as_chunks_mut::<2>().0.iter_mut().zip(I4_PAIRS) {
+        let (block0, block1) = transform_two(src, &preds[pair..]);
+        store_s16x16(&mut out[0], block0);
+        store_s16x16(&mut out[1], block1);
+    }
+}
+
+#[target_feature(enable = "avx2")]
+fn quantize_modes(
+    coeffs: &mut I4Coeffs,
+    levels: &mut I4Coeffs,
+    mtx: &Vp8Matrix,
+) -> [u8; NUM_BMODES] {
+    let mut counts = [0; NUM_BMODES];
+    let blocks = coeffs.iter_mut().zip(levels);
+    for (count, (coeffs, levels)) in counts.iter_mut().zip(blocks) {
+        let levels = do_quantize_block(coeffs, levels, Some(&mtx.sharpen), mtx);
+        *count = count_non_zero(levels) as u8;
+    }
+    counts
+}
+
+/// The sum of the four 32-bit values of each lane.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn lane_sums(v: __m256i) -> __m128i {
+    two_sums(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v))
+}
+
+/// The weighted sums of the absolute values of the transforms of two blocks, one
+/// in each lane, in the lower two values. Takes the rows 0 and 1, then 2 and 3,
+/// and the weights of the rows 0 and 1, then of 3 and 2, for both.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn weighted_sums(rows01: __m256i, rows23: __m256i, w: [__m256i; 2]) -> __m128i {
+    // One pass over [v0 v1] and [v2 v3]. Gives the rows 0 and 1, then 3 and 2.
+    let pass = |v01: __m256i, v23: __m256i| {
+        let a01 = _mm256_add_epi16(v01, v23);
+        let a32 = _mm256_sub_epi16(v01, v23);
+        let a03 = _mm256_unpacklo_epi64(a01, a32);
+        let a12 = _mm256_unpackhi_epi64(a01, a32);
+        // [a0 + a1 | a3 + a2], [a0 - a1 | a3 - a2]
+        (_mm256_add_epi16(a03, a12), _mm256_sub_epi16(a03, a12))
+    };
+    // The weights are symmetric, so the passes can go in any order.
+    let (b01, b32) = pass(rows01, rows23);
+    let b23 = _mm256_shuffle_epi32::<{ shuffle(1, 0, 3, 2) }>(b32);
+    let transpose_0 = _mm256_unpacklo_epi16(b01, b23);
+    let transpose_1 = _mm256_unpackhi_epi16(b01, b23);
+    let (b01, b32) = pass(
+        _mm256_unpacklo_epi16(transpose_0, transpose_1),
+        _mm256_unpackhi_epi16(transpose_0, transpose_1),
+    );
+    lane_sums(_mm256_add_epi32(
+        _mm256_madd_epi16(_mm256_abs_epi16(b01), w[0]),
+        _mm256_madd_epi16(_mm256_abs_epi16(b32), w[1]),
+    ))
+}
+
+/// As with the other versions, the weights are below 32768.
+#[target_feature(enable = "avx2")]
+fn score_modes(
+    src: &[u8],
+    preds: &[u8],
+    coeffs: &I4Coeffs,
+    weights: Option<&[u16; 16]>,
+    out: &mut I4Scores,
+) {
+    let zero = _mm256_setzero_si256();
+    let [src01, src23] = load4x4_twice(src);
+    let texture = weights.map(|w| {
+        let w = load_u16x16(w);
+        let w = [
+            _mm256_permute4x64_epi64::<{ shuffle(1, 0, 1, 0) }>(w),
+            _mm256_permute4x64_epi64::<{ shuffle(2, 3, 2, 3) }>(w),
+        ];
+        (w, weighted_sums(src01, src23, w))
+    });
+    let samples = out.samples.as_chunks_mut::<2>().0.iter_mut();
+    let sse = out.sse.as_chunks_mut::<2>().0.iter_mut();
+    let disto = out.disto.as_chunks_mut::<2>().0.iter_mut();
+    let pairs = coeffs.as_chunks::<2>().0.iter().zip(I4_PAIRS);
+    for (((coeffs, pair), samples), (sse, disto)) in pairs.zip(samples).zip(sse.zip(disto)) {
+        let blocks = itransform_blocks(&preds[pair..], coeffs.as_flattened());
+        store16(
+            samples[0].as_flattened_mut(),
+            _mm256_castsi256_si128(blocks),
+        );
+        store16(
+            samples[1].as_flattened_mut(),
+            _mm256_extracti128_si256::<1>(blocks),
+        );
+
+        let rows01 = _mm256_unpacklo_epi8(blocks, zero);
+        let rows23 = _mm256_unpackhi_epi8(blocks, zero);
+        let sums = _mm256_add_epi32(squares(src01, rows01), squares(src23, rows23));
+        store_two_s32(sse, lane_sums(sums));
+        *disto = [0; 2];
+        if let Some((w, source)) = texture {
+            let diff = _mm_sub_epi32(weighted_sums(rows01, rows23, w), source);
+            store_two_s32(disto, _mm_srli_epi32::<5>(_mm_abs_epi32(diff)));
+        }
+    }
+}
+
+#[target_feature(enable = "avx2")]
+fn sse_modes(src: &[u8], preds: &[u8]) -> [i32; NUM_BMODES] {
+    let [src01, src23] = load4x4_twice(src);
+    let mut sse = [0; NUM_BMODES];
+    for (sse, pair) in sse.as_chunks_mut::<2>().0.iter_mut().zip(I4_PAIRS) {
+        let preds = &preds[pair..][..3 * BPS + 8];
+        let sums = _mm256_add_epi32(
+            squares(src01, load_rows_of_two(preds, 0)),
+            squares(src23, load_rows_of_two(preds, 2)),
+        );
+        store_two_s32(sse, lane_sums(sums));
+    }
+    sse
+}
+
+//------------------------------------------------------------------------------
+// Trellis quantisation
+
+/// The same as the portable version.
+#[target_feature(enable = "avx2")]
+fn trellis_quantize_block(input: &mut [i16; 16], out: &mut [i16; 16], params: &Trellis) -> u32 {
+    let mtx = params.mtx;
+    let zero = _mm256_setzero_si256();
+    let in0 = zigzag(load_s16x16(input));
+    let v = _mm256_abs_epi16(in0);
+    let coeff = _mm256_add_epi16(v, zigzag(load_u16x16(&mtx.sharpen)));
+    // The product of 16 bits each, less its lower half. All steps but the first
+    // are the same, so their order does not matter.
+    const { assert!(QFIX == 17) };
+    let level = _mm256_mulhi_epu16(coeff, load_u16x16(&mtx.iq));
+    let level = _mm256_min_epu16(level, _mm256_set1_epi16(MAX_TWICE_LEVEL as i16));
+    let mut block = TrellisCoeffs {
+        coeffs: [0; 16],
+        levels: [0; 16],
+    };
+    store_u16x16(&mut block.coeffs, coeff);
+    store_u16x16(&mut block.levels, level);
+
+    // The positions that are not zero, from the masks of those that are.
+    let not_zero = |v: __m256i| {
+        let zeros = _mm256_cmpeq_epi16(v, zero);
+        let (low, high) = (
+            _mm256_castsi256_si128(zeros),
+            _mm256_extracti128_si256::<1>(zeros),
+        );
+        _mm_movemask_epi8(_mm_packs_epi16(low, high)) as u32 ^ 0xffff
+    };
+    // Not zero where the coefficient is above the threshold.
+    let above = _mm256_subs_epu16(v, _mm256_set1_epi16((mtx.q[1] / 2) as i16));
+    let positions = positions(params.first, not_zero(level), not_zero(above));
+
+    let path = search(params, &block, positions);
+    if path == 0 {
+        *input = [0; 16];
+        *out = [0; 16];
+        return 0; // skip!
+    }
+
+    // The positions of the path.
+    let last = path >> 16;
+    let coded = (last | (last - 1)) & (0xffff << params.first);
+    let bits = load_u16x16(&POSITION_BITS);
+    // -1 in the positions of a set.
+    let mask = |positions: u32| {
+        _mm256_cmpeq_epi16(
+            _mm256_and_si256(_mm256_set1_epi16(positions as i16), bits),
+            bits,
+        )
+    };
+    let level = _mm256_sub_epi16(_mm256_srli_epi16::<1>(level), mask(path)); // + 1 if set
+    let level = _mm256_and_si256(level, mask(coded));
+    let sign = _mm256_srai_epi16::<15>(in0);
+    let level = _mm256_sub_epi16(_mm256_xor_si256(level, sign), sign);
+    store_s16x16(out, level);
+    store_s16x16(
+        input,
+        _mm256_mullo_epi16(unzigzag(level), load_u16x16(&mtx.q)),
+    );
+    count_non_zero(level) as u32
+}
+
+//------------------------------------------------------------------------------
 
 /// The kernels. They need AVX2, and with it SSE4.1 and SSE2.
 pub(super) const TABLE: EncDsp = EncDsp {
@@ -696,7 +968,7 @@ pub(super) const TABLE: EncDsp = EncDsp {
     quantize_block: kernel!(quantize_block(i: &mut [i16; 16], o: &mut [i16; 16], m: &Vp8Matrix) -> bool),
     quantize2_blocks: kernel!(quantize2_blocks(i: &mut [i16; 32], o: &mut [i16; 32], m: &Vp8Matrix) -> u32),
     quantize_block_wht: kernel!(quantize_block_wht(i: &mut [i16; 16], o: &mut [i16; 16], m: &Vp8Matrix) -> bool),
-    trellis_quantize_block: trellis::trellis_quantize_block,
+    trellis_quantize_block: kernel!(trellis_quantize_block(i: &mut [i16; 16], o: &mut [i16; 16], t: &Trellis) -> u32),
     transform_modes: kernel!(transform_modes(s: &[u8], p: &[u8], o: &mut I4Coeffs)),
     quantize_modes: kernel!(quantize_modes(c: &mut I4Coeffs, l: &mut I4Coeffs, m: &Vp8Matrix) -> [u8; NUM_BMODES]),
     score_modes: kernel!(score_modes(s: &[u8], p: &[u8], c: &I4Coeffs, w: Option<&[u16; 16]>, o: &mut I4Scores)),
