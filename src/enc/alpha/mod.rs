@@ -15,6 +15,8 @@
 mod filter;
 mod quant_levels;
 
+use std::borrow::Cow;
+
 use self::{filter::estimate_best_filter, quant_levels::quantize_levels};
 use super::{AlphaFiltering, Config, EncodeError, Picture, picture::zeroed, vp8l};
 use crate::dsp::picture::{
@@ -56,7 +58,7 @@ fn encode_lossless(
         },
         ..Config::default()
     };
-    vp8l::encode_stream(&config, &picture, out)
+    vp8l::encode_stream(&config, Cow::Owned(picture), out)
 }
 
 /// `EncodeAlphaInternal`: the payload with one filter. `filtered` is a buffer

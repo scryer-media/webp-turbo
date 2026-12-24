@@ -9,9 +9,12 @@
 // Changes from the original: translated to Rust; the file is returned instead
 // of written through a callback, and its headers are completed in place;
 // transparent pixels are replaced as they are read, which leaves the picture
-// as it is and needs no copy.
+// as it is and needs no copy; a picture that is not needed afterwards is
+// transformed in place.
 
 //! The lossless encoder: libwebp's `src/enc/vp8l_enc.c`.
+
+use std::borrow::Cow;
 
 use self::{
     bit_writer::BitWriter,
@@ -143,12 +146,12 @@ fn check(config: &Config, picture: &Picture) -> Result<(), EncodeError> {
 ///
 /// Unless the configuration is exact, the colour of fully transparent pixels
 /// is not kept, as in `WebPEncode`.
-pub(crate) fn encode(config: &Config, picture: &Picture) -> Result<Vec<u8>, EncodeError> {
-    check(config, picture)?;
-    let has_alpha = Source::new(picture, false)
+pub(crate) fn encode(config: &Config, picture: Cow<'_, Picture>) -> Result<Vec<u8>, EncodeError> {
+    check(config, &picture)?;
+    let has_alpha = Source::new(&picture, false)
         .stored_rows()
         .any(|row| row.iter().fold(!0, |all, pixel| all & pixel) >> 24 != 0xFF);
-    let source = Source::new(picture, has_alpha && !config.exact);
+    let clear_transparent = has_alpha && !config.exact;
 
     // The size expected of photographs is 16 bits per pixel, and 8 of graphics.
     // Memory that is not written to takes no space.
@@ -172,7 +175,7 @@ pub(crate) fn encode(config: &Config, picture: &Picture) -> Result<Vec<u8>, Enco
     bw.put_bits(VP8L_VERSION, VP8L_VERSION_BITS);
 
     // Encode main image stream.
-    encoder::encode_stream(config, source, &mut bw)?;
+    encoder::encode_stream(config, picture, clear_transparent, &mut bw)?;
     let mut file = bw.finish();
 
     // Finish the RIFF chunk.
@@ -195,14 +198,14 @@ pub(crate) fn encode(config: &Config, picture: &Picture) -> Result<Vec<u8>, Enco
 /// replaced beforehand.
 pub(crate) fn encode_stream(
     config: &Config,
-    picture: &Picture,
+    picture: Cow<'_, Picture>,
     out: &mut Vec<u8>,
 ) -> Result<(), EncodeError> {
-    check(config, picture)?;
+    check(config, &picture)?;
     // One bit per pixel, as is expected of an alpha plane.
     let expected = (picture.width * picture.height) >> 3;
     let mut bw = BitWriter::append_to(std::mem::take(out), expected)?;
-    encoder::encode_stream(config, Source::new(picture, false), &mut bw)?;
+    encoder::encode_stream(config, picture, false, &mut bw)?;
     *out = bw.finish();
     Ok(())
 }

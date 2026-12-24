@@ -1,5 +1,7 @@
 //! Compares whole files with those of libwebp.
 
+use std::borrow::Cow;
+
 use libwebp_oracle::{Source, sys};
 
 use super::{encode, encode_stream};
@@ -155,7 +157,7 @@ impl Image {
     }
 
     fn check_as_is(&self, config: &Config) -> Vec<u8> {
-        let ours = encode(config, &self.picture()).unwrap();
+        let ours = encode(config, Cow::Owned(self.picture())).unwrap();
         let source = self.rgba();
         let reference = libwebp_oracle::encode(
             &to_libwebp(config),
@@ -354,13 +356,34 @@ fn a_stream_is_a_file_without_its_headers() {
         exact: true,
         ..lossless(4, 75.0)
     };
-    let file = encode(&config, &image.picture()).unwrap();
+    let file = encode(&config, Cow::Owned(image.picture())).unwrap();
     let mut stream = vec![1, 2, 3];
-    encode_stream(&config, &image.picture(), &mut stream).unwrap();
+    encode_stream(&config, Cow::Owned(image.picture()), &mut stream).unwrap();
     assert_eq!(stream[..3], [1, 2, 3]);
     // The RIFF and chunk headers, the signature, and 32 bits of image header.
     let size = u32::from_le_bytes(file[16..20].try_into().unwrap()) as usize;
     assert_eq!(stream[3..], file[25..20 + size]);
+}
+
+#[test]
+fn a_borrowed_picture_gives_the_file_of_an_owned_one() {
+    for content in [Content::Gradient, Content::Translucent] {
+        let mut picture = Image::new(content, 33, 21).picture();
+        for (i, pixel) in picture.argb.iter_mut().enumerate() {
+            if i % 7 < 3 && content == Content::Translucent {
+                *pixel &= 0xFF_FFFF;
+            }
+        }
+        for exact in [false, true] {
+            let config = Config {
+                exact,
+                ..lossless(4, 75.0)
+            };
+            let borrowed = encode(&config, Cow::Borrowed(&picture)).unwrap();
+            let owned = encode(&config, Cow::Owned(picture.clone())).unwrap();
+            assert!(borrowed == owned, "exact: {exact}");
+        }
+    }
 }
 
 #[test]
@@ -370,7 +393,7 @@ fn pictures_that_cannot_be_coded_are_refused() {
     let encode = |edit: fn(&mut Picture)| {
         let mut picture = picture.clone();
         edit(&mut picture);
-        encode(&config, &picture)
+        encode(&config, Cow::Owned(picture))
     };
     assert!(encode(|_| ()).is_ok());
     assert_eq!(encode(|p| p.width = 0), Err(EncodeError::BadDimension));

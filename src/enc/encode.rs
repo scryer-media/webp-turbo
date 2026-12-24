@@ -46,7 +46,7 @@ fn encode_cow(config: &Config, mut picture: Cow<'_, Picture>) -> Result<Vec<u8>,
             picture = Cow::Owned(picture.yuva_as_argb()?);
         }
         // This takes transparent pixels to be zero unless `exact` is set.
-        vp8l::encode(config, &picture)
+        vp8l::encode(config, picture)
     } else {
         if picture.use_argb {
             picture.to_mut().argb_to_yuva(config.yuv_conversion())?;
@@ -260,7 +260,7 @@ mod tests {
         let argb: Vec<u32> = (0..SIDE * SIDE)
             .map(|i| {
                 let (x, y) = ((i % SIDE) as u32, (i / SIDE) as u32);
-                0xff00_0000 | x << 16 | y << 8 | (x + y) % 256
+                0xff00_0000 | x << 16 | y << 8 | ((x + y) % 256)
             })
             .collect();
         let picture = Picture {

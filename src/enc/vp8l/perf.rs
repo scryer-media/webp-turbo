@@ -10,7 +10,7 @@
 //! The `memory` tests do one encode each, so that the peak of a process that
 //! runs one of them can be compared with that of the others.
 
-use std::{fs, hint::black_box, path::Path, time::Instant};
+use std::{borrow::Cow, fs, hint::black_box, path::Path, time::Instant};
 
 use libwebp_oracle::Source;
 
@@ -161,7 +161,7 @@ impl Input {
 
     /// Like libwebp's side, from RGBA samples to a file.
     fn ours(&self, config: &Config) -> Vec<u8> {
-        encode(config, &self.picture()).unwrap()
+        encode(config, Cow::Owned(self.picture())).unwrap()
     }
 
     fn theirs(&self, config: &Config) -> Vec<u8> {

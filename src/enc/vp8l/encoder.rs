@@ -11,9 +11,11 @@
 
 //! Chooses the transforms of a lossless image and codes it.
 
+use std::borrow::Cow;
+
 use super::{
     super::{
-        Config, EncodeError,
+        Config, EncodeError, Picture,
         encode::{in_parallel, uses_threads},
     },
     Source,
@@ -72,6 +74,12 @@ enum EntropyIx {
     SpatialSubGreen,
     Palette,
     PaletteAndSpatial,
+}
+
+impl EntropyIx {
+    fn uses_palette(self) -> bool {
+        matches!(self, EntropyIx::Palette | EntropyIx::PaletteAndSpatial)
+    }
 }
 
 /// In the order in which they are tried.
@@ -715,6 +723,8 @@ struct Encoder<'a> {
     analysis: &'a Analysis,
     /// The image, transformed so far. Its rows are `current_width` long.
     argb: Vec<u32>,
+    /// Whether `argb` already holds the picture, and `pic` does not.
+    has_input: bool,
     current_width: usize,
     hash_chain: HashChain,
     /// The best references, those with no cache, and temporaries.
@@ -969,12 +979,14 @@ impl Encoder<'_> {
 
     /// Makes the image buffer hold a copy of the picture.
     fn make_input_image_copy(&mut self) -> Result<(), EncodeError> {
-        self.argb.clear();
-        self.argb
-            .try_reserve_exact(self.pic.width * self.pic.height)
-            .map_err(|_| EncodeError::OutOfMemory)?;
-        for row in self.pic.rows() {
-            self.argb.extend(row);
+        if !std::mem::take(&mut self.has_input) {
+            self.argb.clear();
+            self.argb
+                .try_reserve_exact(self.pic.width * self.pic.height)
+                .map_err(|_| EncodeError::OutOfMemory)?;
+            for row in self.pic.rows() {
+                self.argb.extend(row);
+            }
         }
         self.current_width = self.pic.width;
         Ok(())
@@ -1045,10 +1057,7 @@ impl Encoder<'_> {
         is_last: bool,
     ) -> Result<(), EncodeError> {
         let entropy_idx = crunch_config.entropy_idx;
-        let use_palette = matches!(
-            entropy_idx,
-            EntropyIx::Palette | EntropyIx::PaletteAndSpatial
-        );
+        let use_palette = entropy_idx.uses_palette();
         let use_subtract_green = matches!(
             entropy_idx,
             EntropyIx::SubGreen | EntropyIx::SpatialSubGreen
@@ -1187,9 +1196,13 @@ fn apply_palette_for<'a>(
 // Main call
 
 /// `EncodeStreamHook`: writes the smallest result of some configurations.
+///
+/// The pixels are in `argb` instead of `pic` if there is one configuration and
+/// it has no palette.
 fn encode_configs(
     config: &Config,
     pic: Source<'_>,
+    argb: Option<Vec<u32>>,
     analysis: &Analysis,
     crunch_configs: &[CrunchConfig],
     bw: &mut BitWriter,
@@ -1198,7 +1211,8 @@ fn encode_configs(
         config,
         pic,
         analysis,
-        argb: Vec::new(),
+        has_input: argb.is_some(),
+        argb: argb.unwrap_or_default(),
         current_width: 0,
         hash_chain: HashChain::new(pic.width * pic.height)?,
         refs: std::array::from_fn(|_| BackwardRefs::new(pic.width * pic.height)),
@@ -1230,25 +1244,51 @@ fn encode_configs(
 }
 
 /// `VP8LEncodeStream`: appends the transforms and the entropy-coded image.
-/// The picture has been checked.
+/// The picture has been checked. If `clear_transparent`, its fully transparent
+/// pixels are taken to be zero.
 pub(super) fn encode_stream(
     config: &Config,
-    pic: Source<'_>,
+    picture: Cow<'_, Picture>,
+    clear_transparent: bool,
     bw: &mut BitWriter,
 ) -> Result<(), EncodeError> {
+    let pic = Source::new(&picture, clear_transparent);
     // Analyze image (entropy, num_palettes etc)
     let analysis = encoder_analyze(config, pic);
     let configs = &analysis.crunch_configs[..];
+    if let [only] = configs
+        && !only.entropy_idx.uses_palette()
+        && pic.stride == pic.width
+        && let Cow::Owned(picture) = picture
+    {
+        // The image is only needed once, so there is no need for a copy.
+        let (width, height) = (picture.width, picture.height);
+        let mut argb = picture.argb;
+        argb.truncate(width * height);
+        if clear_transparent {
+            for pixel in &mut argb {
+                *pixel = if *pixel >> 24 == 0 { 0 } else { *pixel };
+            }
+        }
+        let pic = Source {
+            width,
+            height,
+            argb: &[],
+            stride: width,
+            clear_transparent,
+        };
+        return encode_configs(config, pic, Some(argb), &analysis, configs, bw);
+    }
     if !uses_threads(config) || configs.len() < 2 {
-        return encode_configs(config, pic, &analysis, configs, bw);
+        return encode_configs(config, pic, None, &analysis, configs, bw);
     }
     // The second thread takes the later half of the configurations, without
     // the one in the middle.
     let (main, side) = configs.split_at(configs.len().div_ceil(2));
     let mut bw_side = bw.clone();
     let (bw_side, ()) = in_parallel(
-        || encode_configs(config, pic, &analysis, side, &mut bw_side).map(|()| bw_side),
-        || encode_configs(config, pic, &analysis, main, bw),
+        || encode_configs(config, pic, None, &analysis, side, &mut bw_side).map(|()| bw_side),
+        || encode_configs(config, pic, None, &analysis, main, bw),
     )?;
     // Of results of the same size the first is kept, as on one thread.
     if bw_side.num_bytes() < bw.num_bytes() {
