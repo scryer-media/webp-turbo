@@ -68,8 +68,6 @@ unsafe extern "C" {
     static WebPApplyAlphaMultiply4444: Option<unsafe extern "C" fn(*mut u8, c_int, c_int, c_int)>;
     static WebPDispatchAlpha:
         Option<unsafe extern "C" fn(*const u8, c_int, c_int, c_int, *mut u8, c_int) -> c_int>;
-    static WebPDispatchAlphaToGreen:
-        Option<unsafe extern "C" fn(*const u8, c_int, c_int, c_int, *mut u32, c_int)>;
     static WebPAlphaReplace: Option<unsafe extern "C" fn(*mut u32, c_int, u32)>;
 
     fn VP8FiltersInit();
@@ -321,22 +319,6 @@ pub fn dispatch_alpha(alpha: &[u8], width: usize, height: usize, dst: &[u8]) -> 
         4 * width as c_int,
     );
     (out, mask != 0)
-}
-
-/// `WebPDispatchAlphaToGreen`.
-pub fn dispatch_alpha_to_green(alpha: &[u8], width: usize, height: usize) -> Vec<u32> {
-    assert!(alpha.len() >= width * height);
-    let mut out = vec![0; width * height];
-    call!(
-        WebPDispatchAlphaToGreen,
-        alpha.as_ptr(),
-        width as c_int,
-        width as c_int,
-        height as c_int,
-        out.as_mut_ptr(),
-        width as c_int,
-    );
-    out
 }
 
 /// `WebPAlphaReplace`.

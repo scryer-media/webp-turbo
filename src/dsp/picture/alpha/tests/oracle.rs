@@ -50,12 +50,6 @@ pub(super) fn dispatch_alpha(
     (out, mask)
 }
 
-pub(super) fn dispatch_alpha_to_green(alpha: &[u8], width: usize, height: usize) -> Vec<u32> {
-    let mut out = vec![0; width * height];
-    (KERNELS.dispatch_alpha_to_green)(alpha, width, width, height, &mut out, width);
-    out
-}
-
 pub(super) fn extract_green(argb: &[u32]) -> Vec<u8> {
     argb.iter().map(|p| (p >> 8) as u8).collect()
 }

@@ -31,10 +31,6 @@ pub(super) static KERNELS: AlphaKernels = AlphaKernels {
         dispatch_alpha(alpha, alpha_stride, width, height, dst, dst_stride)
     },
     // SAFETY: as above.
-    dispatch_alpha_to_green: |alpha, alpha_stride, width, height, dst, dst_stride| unsafe {
-        dispatch_alpha_to_green(alpha, alpha_stride, width, height, dst, dst_stride)
-    },
-    // SAFETY: as above.
     extract_alpha: |argb, argb_stride, width, height, alpha, alpha_stride| unsafe {
         extract_alpha(argb, argb_stride, width, height, alpha, alpha_stride)
     },
@@ -205,28 +201,6 @@ fn dispatch_alpha(
         }
     }
     mask != 0xFF || !all_opaque(mask8)
-}
-
-#[target_feature(enable = "avx2")]
-fn dispatch_alpha_to_green(
-    alpha: &[u8],
-    alpha_stride: usize,
-    width: usize,
-    height: usize,
-    dst: &mut [u32],
-    dst_stride: usize,
-) {
-    let rows = alpha.chunks(alpha_stride).zip(dst.chunks_mut(dst_stride));
-    for (alpha, dst) in rows.take(height) {
-        let (alpha, dst) = (&alpha[..width], &mut dst[..width]);
-        let mut i = 0;
-        while i + 8 <= width {
-            let a = _mm256_cvtepu8_epi32(load_u8x8(alpha, i));
-            store_u32x8(dst, i, _mm256_slli_epi32::<8>(a));
-            i += 8;
-        }
-        portable::dispatch_alpha_to_green_row(&alpha[i..], &mut dst[i..]);
-    }
 }
 
 /// Packs 8 values of 32 bits, none of them over 0xff, to the low 8 bytes.

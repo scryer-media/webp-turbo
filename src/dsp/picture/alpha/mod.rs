@@ -56,16 +56,6 @@ pub(crate) struct AlphaKernels {
         dst: &mut [u8],
         dst_stride: usize,
     ) -> bool,
-    /// Stores an alpha plane into the green channel of `dst`, with the other
-    /// channels zero.
-    pub(crate) dispatch_alpha_to_green: fn(
-        alpha: &[u8],
-        alpha_stride: usize,
-        width: usize,
-        height: usize,
-        dst: &mut [u32],
-        dst_stride: usize,
-    ),
     /// Copies every fourth byte of `argb` to an alpha plane. Returns whether
     /// every value was opaque.
     #[allow(
@@ -338,7 +328,6 @@ mod tests {
                 let dst = random.bytes(4 * width * height);
                 let (expected, expected_mask) =
                     oracle::dispatch_alpha(&alpha, width, height, &dst[3..]);
-                let expected_green = oracle::dispatch_alpha_to_green(&alpha, width, height);
                 for table in tables() {
                     let mut out = dst.clone();
                     let mask = (table.dispatch_alpha)(
@@ -369,15 +358,6 @@ mod tests {
                         mask,
                         "width {width}"
                     );
-
-                    let mut green = vec![1; width * height];
-                    (table.dispatch_alpha_to_green)(
-                        &alpha, width, width, height, &mut green, width,
-                    );
-                    assert_eq!(green, expected_green, "width {width}");
-                    let mut extracted = vec![0; width * height];
-                    (table.extract_green)(&green, &mut extracted);
-                    assert_eq!(extracted, alpha, "width {width}");
                 }
             }
         }
@@ -460,9 +440,7 @@ mod tests {
         let mut plane = [0; 7];
         assert!(!(table.extract_alpha)(&pixels, 12, 3, 2, &mut plane, 4));
         assert_eq!(plane, alpha);
-        let mut green = [0; 6];
-        (table.dispatch_alpha_to_green)(&alpha, 4, 3, 2, &mut green, 3);
-        assert_eq!(green, [0x100, 0x200, 0x300, 0x400, 0x500, 0x600]);
+        let green = [0x100, 0x200, 0x300, 0x400, 0x500, 0x600];
         let mut back = [0; 6];
         (table.extract_green)(&green, &mut back);
         assert_eq!(back, [1, 2, 3, 4, 5, 6]);

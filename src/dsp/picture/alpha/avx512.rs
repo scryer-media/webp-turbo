@@ -31,10 +31,6 @@ pub(super) static KERNELS: AlphaKernels = AlphaKernels {
         dispatch_alpha(alpha, alpha_stride, width, height, dst, dst_stride)
     },
     // SAFETY: as above.
-    dispatch_alpha_to_green: |alpha, alpha_stride, width, height, dst, dst_stride| unsafe {
-        dispatch_alpha_to_green(alpha, alpha_stride, width, height, dst, dst_stride)
-    },
-    // SAFETY: as above.
     extract_alpha: |argb, argb_stride, width, height, alpha, alpha_stride| unsafe {
         extract_alpha(argb, argb_stride, width, height, alpha, alpha_stride)
     },
@@ -226,32 +222,6 @@ fn dispatch_alpha(
         }
     }
     translucent != 0 || _mm512_cmpneq_epi32_mask(all, opaque) != 0
-}
-
-#[target_feature(enable = "avx512f,avx512bw")]
-fn dispatch_alpha_to_green(
-    alpha: &[u8],
-    alpha_stride: usize,
-    width: usize,
-    height: usize,
-    dst: &mut [u32],
-    dst_stride: usize,
-) {
-    let rows = alpha.chunks(alpha_stride).zip(dst.chunks_mut(dst_stride));
-    for (alpha, dst) in rows.take(height) {
-        let (alpha, dst) = (&alpha[..width], &mut dst[..width]);
-        let mut i = 0;
-        while i + 16 <= width {
-            let a = _mm512_cvtepu8_epi32(load_u8x16(alpha, i));
-            store_u32x16(dst, i, _mm512_slli_epi32::<8>(a));
-            i += 16;
-        }
-        if i < width {
-            let n = width - i;
-            let a = _mm512_cvtepu8_epi32(_mm512_castsi512_si128(load_first_u8(alpha, i, n)));
-            store_first_u32(dst, i, n, _mm512_slli_epi32::<8>(a));
-        }
-    }
 }
 
 #[target_feature(enable = "avx512f,avx512bw")]

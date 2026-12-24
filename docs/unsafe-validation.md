@@ -329,7 +329,7 @@ damaged stream has, to the portable kernel.
 
 | Kernel file | Instruction set | Implements | Equals | Test |
 | --- | --- | --- | --- | --- |
-| `neon.rs` | NEON | `apply_alpha_multiply`, `dispatch_alpha`, `dispatch_alpha_to_green`, `extract_alpha`, `extract_green`, `has_alpha_8b`, `has_alpha_32b`, `alpha_replace`, `pack_rgb24` | `portable.rs` | `every_value_and_alpha_is_multiplied_alike`, `premultiplied_output_modes_match_libwebp`, `alpha_moves_as_in_libwebp`, `green_is_extracted_as_in_libwebp`, `transparent_pixels_are_replaced_as_in_libwebp`, `packed_pixels_are_opaque_and_in_order` |
+| `neon.rs` | NEON | `apply_alpha_multiply`, `dispatch_alpha`, `extract_alpha`, `extract_green`, `has_alpha_8b`, `has_alpha_32b`, `alpha_replace`, `pack_rgb24` | `portable.rs` | `every_value_and_alpha_is_multiplied_alike`, `premultiplied_output_modes_match_libwebp`, `alpha_moves_as_in_libwebp`, `green_is_extracted_as_in_libwebp`, `transparent_pixels_are_replaced_as_in_libwebp`, `packed_pixels_are_opaque_and_in_order` |
 | `sse2.rs` | SSE2 | The same, with `mult_argb_row` and `mult_row` | `portable.rs` | As above, `premultiplication_matches_libwebp` |
 | `sse41.rs` | SSE4.1 | `extract_alpha`, `pack_rgb24` | `portable.rs` | `alpha_moves_as_in_libwebp`, `packed_pixels_are_opaque_and_in_order` |
 | `avx2.rs` | AVX2 | What `sse2.rs` has | `portable.rs` | As for `sse2.rs` |
