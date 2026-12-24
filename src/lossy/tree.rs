@@ -56,15 +56,20 @@ pub(super) fn parse_proba(br: &mut BitReader<'_>) -> Proba {
     let mut probas = COEFF_PROBS;
     let updates = COEFF_UPDATE_PROBS.as_flattened().as_flattened();
     let probas_flat = probas.as_flattened_mut().as_flattened_mut();
+    // A copy, so that it can stay in registers.
+    let mut reader = *br;
     for (proba, &update) in probas_flat
         .as_flattened_mut()
         .iter_mut()
         .zip(updates.as_flattened())
     {
-        if br.get_bit(update) {
+        if reader.get_bit(update) {
+            *br = reader;
             *proba = br.get_value(8) as u8;
+            reader = *br;
         }
     }
+    *br = reader;
     let bands = probas.map(|by_band| BANDS.map(|band| by_band[band]));
     let skip_p = br.get().then(|| br.get_value(8) as u8);
     Proba { bands, skip_p }
@@ -80,6 +85,7 @@ pub(super) struct IntraContext {
     pub(super) intra_l: [u8; 4],
 }
 
+#[inline(always)]
 fn parse_intra_mode(
     br: &mut BitReader<'_>,
     segments: Option<[u8; 3]>,
@@ -168,9 +174,11 @@ pub(super) fn parse_intra_mode_row(
     context: &mut IntraContext,
     mb_data: &mut [MbData],
 ) -> bool {
+    // A copy, so that it can stay in registers.
+    let mut reader = *br;
     for (block, top) in mb_data.iter_mut().zip(&mut context.intra_t) {
         parse_intra_mode(
-            br,
+            &mut reader,
             context.segments,
             proba.skip_p,
             top,
@@ -178,6 +186,7 @@ pub(super) fn parse_intra_mode_row(
             block,
         );
     }
+    *br = reader;
     !br.eof()
 }
 
