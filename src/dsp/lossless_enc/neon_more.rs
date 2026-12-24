@@ -138,7 +138,7 @@ fn vector_mismatch_neon(array1: &[u32], array2: &[u32]) -> usize {
     allow(dead_code, reason = "only called where all CPUs have NEON")
 )]
 #[inline]
-pub(crate) fn prefetch(values: &[u32], index: usize) {
+pub(crate) fn prefetch<T>(values: &[T], index: usize) {
     let address = values.as_ptr().wrapping_add(index);
     // SAFETY: the instruction is a hint, which any address may be given to. It
     // changes neither memory nor registers.

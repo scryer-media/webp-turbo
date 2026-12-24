@@ -8,7 +8,8 @@
 // Changes from the original: translated to Rust; there are no progress reports
 // and no statistics; a palette is applied through a lookup of the sorted colours
 // when no perfect hash is found first; the pixels between two copies are written
-// in pieces of a tile, two at a time if only their green differs.
+// in pieces of a tile, two at a time if only their green differs; the indices of
+// a palette take a byte for each pixel, with a table of their colours.
 
 //! Chooses the transforms of a lossless image and codes it.
 
@@ -38,6 +39,7 @@ use super::{
         MAX_PALETTE_SIZE, PaletteSorting, get_color_palette, palette_sort, prepare_map_to_palette,
         search_color,
     },
+    pixels::{ColorTable, Pixel, Pixels},
     predictor::{
         MAX_TRANSFORM_BITS, MIN_TRANSFORM_BITS, color_space_transform, optimize_sampling,
         residual_image,
@@ -617,9 +619,16 @@ fn write_literal(bw: &mut BitWriter, codes: &HuffmanCodes, pixel: u32) {
 
 /// Writes pixels as literals. With a palette only their green takes bits.
 #[inline]
-fn write_literals(bw: &mut BitWriter, codes: &HuffmanCodes, pixels: &[u32]) {
-    let first = pixels[0];
-    let different = pixels.iter().fold(0, |bits, &pixel| bits | pixel ^ first);
+fn write_literals<P: Pixel>(
+    bw: &mut BitWriter,
+    codes: &HuffmanCodes,
+    argb: Pixels<'_, P>,
+    pixels: &[P],
+) {
+    let first = argb.color(pixels[0]);
+    let different = pixels
+        .iter()
+        .fold(0, |bits, &pixel| bits | argb.color(pixel) ^ first);
     let [blue, _, red, alpha] = first.to_le_bytes();
     let others = [(1, red), (2, blue), (3, alpha)];
     if different & 0xFFFF_00FF == 0
@@ -627,7 +636,7 @@ fn write_literals(bw: &mut BitWriter, codes: &HuffmanCodes, pixels: &[u32]) {
             .iter()
             .all(|&(i, value)| code_of(&codes[i], value).1 == 0)
     {
-        let green = |pixel: u32| code_of(&codes[0], (pixel >> 8) as u8);
+        let green = |pixel: P| code_of(&codes[0], (argb.color(pixel) >> 8) as u8);
         let mut pairs = pixels.chunks_exact(2);
         for pair in &mut pairs {
             write_two_codes(bw, green(pair[0]), green(pair[1]));
@@ -637,18 +646,18 @@ fn write_literals(bw: &mut BitWriter, codes: &HuffmanCodes, pixels: &[u32]) {
         }
     } else {
         for &pixel in pixels {
-            write_literal(bw, codes, pixel);
+            write_literal(bw, codes, argb.color(pixel));
         }
     }
 }
 
 /// Writes the symbols of an image. The index of the codes of each tile is in
 /// bits 8 to 23 of `histogram_symbols`.
-fn store_image_to_bit_mask(
+fn store_image_to_bit_mask<P: Pixel>(
     bw: &mut BitWriter,
     width: usize,
     histo_bits: u32,
-    argb: &[u32],
+    argb: Pixels<'_, P>,
     refs: &BackwardRefs,
     histogram_symbols: &[u32],
     huffman_codes: &[HuffmanCodes],
@@ -657,10 +666,11 @@ fn store_image_to_bit_mask(
         let codes = &huffman_codes[((histogram_symbols[tile] >> 8) & 0xFFFF) as usize];
         match piece {
             Piece::Singles { pixels, .. } if refs.has_no_cache() => {
-                write_literals(bw, codes, pixels);
+                write_literals(bw, codes, argb, pixels);
             }
             Piece::Singles { pos, pixels } => {
                 for (i, &pixel) in (pos..).zip(pixels) {
+                    let pixel = argb.color(pixel);
                     match refs.single(i, pixel) {
                         PixOrCopy::CacheIdx(code) => {
                             let literal_ix =
@@ -714,6 +724,7 @@ fn encode_image_no_huffman(
     quality: i32,
     low_effort: bool,
 ) -> Result<(), EncodeError> {
+    let argb = Pixels::argb(argb);
     // Calculate backward references from ARGB image.
     hash_chain.fill(quality, argb, width, height, low_effort)?;
     let cache_bits = get_backward_references(
@@ -756,6 +767,8 @@ struct Encoder<'a> {
     analysis: &'a Analysis,
     /// The image, transformed so far. Its rows are `current_width` long.
     argb: Vec<u32>,
+    /// The same instead of `argb` for an image that has a byte for each pixel.
+    bytes: Option<(Vec<u8>, ColorTable)>,
     /// Whether `argb` already holds the picture, and `pic` does not.
     has_input: bool,
     current_width: usize,
@@ -784,6 +797,24 @@ impl Encoder<'_> {
         cache_bits: u32,
         is_last_config: bool,
     ) -> Result<(), EncodeError> {
+        if let Some((bytes, colors)) = self.bytes.take() {
+            let pixels = Pixels::bytes(&bytes, &colors);
+            return self.encode_pixels(bw, pixels, cache_bits, is_last_config);
+        }
+        let argb = std::mem::take(&mut self.argb);
+        self.encode_pixels(bw, Pixels::argb(&argb), cache_bits, is_last_config)?;
+        // The memory is used again.
+        self.argb = argb;
+        Ok(())
+    }
+
+    fn encode_pixels<P: Pixel>(
+        &mut self,
+        bw: &mut BitWriter,
+        pixels: Pixels<'_, P>,
+        cache_bits: u32,
+        is_last_config: bool,
+    ) -> Result<(), EncodeError> {
         let (width, height) = (self.current_width, self.pic.height);
         let (quality, low_effort) = (self.quality(), self.low_effort());
         let histogram_bits_in = self.analysis.histo_bits;
@@ -795,7 +826,7 @@ impl Encoder<'_> {
         let mut hash_chain_histogram = HashChain::new(histogram_image_xysize)?;
 
         self.hash_chain
-            .fill(quality, &self.argb, width, height, low_effort)?;
+            .fill(quality, pixels, width, height, low_effort)?;
 
         let cache_bits_init = if cache_bits == 0 {
             MAX_COLOR_CACHE_BITS
@@ -815,7 +846,7 @@ impl Encoder<'_> {
             let cache_bits_best = get_backward_references(
                 width,
                 height,
-                &self.argb,
+                pixels,
                 quality,
                 low_effort,
                 sub_config.lz77,
@@ -842,7 +873,7 @@ impl Encoder<'_> {
                 let mut histogram_image = get_histo_image_symbols(
                     width,
                     height,
-                    &self.argb,
+                    pixels,
                     &self.refs[i_cache],
                     quality,
                     low_effort,
@@ -908,7 +939,7 @@ impl Encoder<'_> {
                     bw,
                     width,
                     histogram_bits,
-                    &self.argb,
+                    pixels,
                     &self.refs[i_cache],
                     &histogram_argb,
                     &huffman_codes,
@@ -927,10 +958,23 @@ impl Encoder<'_> {
     // -------------------------------------------------------------------------
     // Transforms
 
-    fn apply_subtract_green(&mut self, bw: &mut BitWriter) {
+    /// The transformed image as colours, for what needs those.
+    fn argb(&mut self) -> Result<&mut [u32], EncodeError> {
+        if let Some((bytes, colors)) = self.bytes.take() {
+            let mut argb = Vec::new();
+            argb.try_reserve_exact(bytes.len())
+                .map_err(|_| EncodeError::OutOfMemory)?;
+            argb.extend(bytes.iter().map(|&byte| byte.color(&colors)));
+            self.argb = argb;
+        }
+        Ok(&mut self.argb)
+    }
+
+    fn apply_subtract_green(&mut self, bw: &mut BitWriter) -> Result<(), EncodeError> {
         bw.put_bits(TRANSFORM_PRESENT, 1);
         bw.put_bits(SUBTRACT_GREEN_TRANSFORM, 2);
-        (dsp().subtract_green)(&mut self.argb);
+        (dsp().subtract_green)(self.argb()?);
+        Ok(())
     }
 
     /// Writes the image of a transform.
@@ -983,16 +1027,16 @@ impl Encoder<'_> {
         let method = u32::from(self.config.method);
         let min_bits = clamp(max_bits.saturating_sub(2 * method.saturating_sub(4)));
 
-        let low_effort = self.low_effort();
+        let (low_effort, exact) = (self.low_effort(), self.config.exact);
         let transform = residual_image(
             width,
             height,
             min_bits,
             max_bits,
             low_effort,
-            &mut self.argb,
+            self.argb()?,
             near_lossless_strength,
-            self.config.exact,
+            exact,
             used_subtract_green,
         )?;
         self.encode_transform_data(bw, PREDICTOR_TRANSFORM, transform)
@@ -1000,18 +1044,15 @@ impl Encoder<'_> {
 
     fn apply_cross_color_filter(&mut self, bw: &mut BitWriter) -> Result<(), EncodeError> {
         let quality = self.quality();
-        let transform = color_space_transform(
-            self.current_width,
-            self.pic.height,
-            self.analysis.transform_bits,
-            quality,
-            &mut self.argb,
-        )?;
+        let (width, height) = (self.current_width, self.pic.height);
+        let bits = self.analysis.transform_bits;
+        let transform = color_space_transform(width, height, bits, quality, self.argb()?)?;
         self.encode_transform_data(bw, CROSS_COLOR_TRANSFORM, transform)
     }
 
     /// Makes the image buffer hold a copy of the picture.
     fn make_input_image_copy(&mut self) -> Result<(), EncodeError> {
+        self.bytes = None;
         if !std::mem::take(&mut self.has_input) {
             self.argb.clear();
             self.argb
@@ -1025,7 +1066,7 @@ impl Encoder<'_> {
         Ok(())
     }
 
-    /// Makes the image buffer hold the packed palette indices of the picture.
+    /// Makes the image the packed palette indices of the picture.
     fn map_image_from_palette(&mut self, palette: &[u32]) -> Result<(), EncodeError> {
         // Replace each input pixel by corresponding palette index.
         // This is done line by line.
@@ -1038,14 +1079,13 @@ impl Encoder<'_> {
         let width = self.pic.width;
         self.current_width = sub_sample_size(width, xbits);
         let size = self.current_width * self.pic.height;
-        // Every pixel is written below.
-        self.argb.truncate(size);
-        self.argb
-            .try_reserve_exact(size - self.argb.len())
-            .map_err(|_| EncodeError::OutOfMemory)?;
-        self.argb.resize(size, 0);
-        let dst = self.argb.chunks_exact_mut(self.current_width);
-        apply_palette(self.pic, dst, palette, xbits)
+        self.argb = Vec::new();
+        self.bytes = None;
+        let mut indices = try_vec(size, 0)?;
+        let dst = indices.chunks_exact_mut(self.current_width);
+        apply_palette(self.pic, dst, palette, xbits)?;
+        self.bytes = Some((indices, green_colors(0xFF00_0000)));
+        Ok(())
     }
 
     /// Saves the palette to the bitstream.
@@ -1125,18 +1165,15 @@ impl Encoder<'_> {
             self.make_input_image_copy()?;
             // Apply near-lossless preprocessing.
             if self.config.near_lossless < 100 && !use_predict {
-                apply_near_lossless(
-                    self.current_width,
-                    self.pic.height,
-                    self.config.near_lossless,
-                    &mut self.argb,
-                )?;
+                let (width, height) = (self.current_width, self.pic.height);
+                let near_lossless = self.config.near_lossless;
+                apply_near_lossless(width, height, near_lossless, self.argb()?)?;
             }
         }
 
         // Apply transforms and write transform data.
         if use_subtract_green {
-            self.apply_subtract_green(bw);
+            self.apply_subtract_green(bw)?;
         }
         if use_predict {
             self.apply_predict_filter(bw, use_palette, use_subtract_green)?;
@@ -1151,11 +1188,17 @@ impl Encoder<'_> {
     }
 }
 
+/// The colours of bytes that are the green of a pixel, whose other channels are
+/// those of `others`.
+fn green_colors(others: u32) -> ColorTable {
+    std::array::from_fn(|green| others | (green as u32) << 8)
+}
+
 /// Remap argb values of the picture to packed palettes entries in the rows
 /// `dst`. All values have a corresponding entry in the palette.
 fn apply_palette<'a>(
     pic: Source<'_>,
-    dst: impl Iterator<Item = &'a mut [u32]>,
+    dst: impl Iterator<Item = &'a mut [u8]>,
     palette: &[u32],
     xbits: u32,
 ) -> Result<(), EncodeError> {
@@ -1202,25 +1245,32 @@ fn apply_palette<'a>(
 
 fn apply_palette_for<'a>(
     pic: Source<'_>,
-    dst: impl Iterator<Item = &'a mut [u32]>,
+    dst: impl Iterator<Item = &'a mut [u8]>,
     first_color: u32,
     xbits: u32,
     color_index: impl Fn(u32) -> u8,
 ) -> Result<(), EncodeError> {
     let bundle_color_map = dsp().bundle_color_map;
     let mut tmp_row = try_vec(pic.width, 0u8)?;
+    let mut packed_row = try_vec(sub_sample_size(pic.width, xbits), 0u32)?;
     // Use 1 pixel cache for ARGB pixels.
     let mut prev_pix = first_color;
     let mut prev_idx = 0;
     for (src, dst) in pic.rows().zip(dst) {
-        for (idx, pix) in tmp_row.iter_mut().zip(src) {
+        let indices = if xbits == 0 { &mut *dst } else { &mut tmp_row };
+        for (idx, pix) in indices.iter_mut().zip(src) {
             if pix != prev_pix {
                 prev_idx = color_index(pix);
                 prev_pix = pix;
             }
             *idx = prev_idx;
         }
-        bundle_color_map(&tmp_row, xbits, dst);
+        if xbits > 0 {
+            bundle_color_map(&tmp_row, xbits, &mut packed_row);
+            for (dst, &packed) in dst.iter_mut().zip(&packed_row) {
+                *dst = (packed >> 8) as u8;
+            }
+        }
     }
     Ok(())
 }
@@ -1246,6 +1296,7 @@ fn encode_configs(
         analysis,
         has_input: argb.is_some(),
         argb: argb.unwrap_or_default(),
+        bytes: None,
         current_width: 0,
         hash_chain: HashChain::new(pic.width * pic.height)?,
         refs: std::array::from_fn(|_| BackwardRefs::new(pic.width * pic.height)),

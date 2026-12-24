@@ -358,7 +358,7 @@ pub(crate) fn same_tags(tags: &[u32], tag: u32) -> u64 {
 /// the end. This one does nothing.
 #[inline]
 #[allow(dead_code, reason = "the twin of the NEON and x86 ones")]
-pub(crate) fn prefetch(_values: &[u32], _index: usize) {}
+pub(crate) fn prefetch<T>(_values: &[T], _index: usize) {}
 
 pub(super) fn vector_mismatch(array1: &[u32], array2: &[u32]) -> usize {
     array1

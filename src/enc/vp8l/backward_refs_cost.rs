@@ -8,7 +8,8 @@
 // Changes from the original: translated to Rust; the intervals are in one array
 // and linked by index; costs are kept only for the pixels that are still to be
 // decided; pixels that follow each other in an interval, with the same offset,
-// are passed over in one step.
+// are passed over in one step; the pixels are colours or bytes that stand for
+// them.
 
 //! Improves backward references with the estimated cost of each symbol.
 
@@ -21,6 +22,7 @@ use super::{
         ALPHA, BLUE, DISTANCE, Histogram, LITERAL, NUM_DISTANCE_CODES, NUM_LENGTH_CODES,
         NUM_LITERAL_CODES, RED,
     },
+    pixels::{Pixel, Pixels},
     try_vec,
 };
 use crate::{
@@ -57,9 +59,9 @@ fn convert_population_count_table_to_bit_estimates(population_counts: &[u32], ou
 }
 
 impl CostModel {
-    fn build(
+    fn build<P: Pixel>(
         xsize: usize,
-        argb: &[u32],
+        argb: Pixels<'_, P>,
         cache_bits: u32,
         refs: &BackwardRefs,
     ) -> Result<CostModel, EncodeError> {
@@ -593,9 +595,9 @@ fn add_single_literal_with_cost_model(
 }
 
 /// Finds, for each pixel, the length of the cheapest symbol that ends there.
-fn backward_references_hash_chain_distance_only(
+fn backward_references_hash_chain_distance_only<P: Pixel>(
     xsize: usize,
-    argb: &[u32],
+    argb: Pixels<'_, P>,
     cache_bits: u32,
     hash_chain: &HashChain,
     refs: &BackwardRefs,
@@ -623,9 +625,9 @@ fn backward_references_hash_chain_distance_only(
 /// false to look at every pixel.
 #[expect(clippy::too_many_arguments, reason = "all that the loop needs")]
 #[inline(never)]
-fn find_cheapest_symbols(
+fn find_cheapest_symbols<P: Pixel>(
     xsize: usize,
-    argb: &[u32],
+    argb: Pixels<'_, P>,
     mut hashers: Option<ColorCache>,
     matches: &[u32],
     cost_model: &CostModel,
@@ -644,13 +646,20 @@ fn find_cheapest_symbols(
     // We loop one pixel at a time, but store all currently best points to
     // non-processed locations from this point.
     // Add first pixel as literal.
-    add_single_literal_with_cost_model(argb[0], &mut hashers, cost_model, 0, 0, cost_manager);
+    add_single_literal_with_cost_model(
+        argb.color(argb[0]),
+        &mut hashers,
+        cost_model,
+        0,
+        0,
+        cost_manager,
+    );
     let mut prev_cost = cost_manager.cost(0);
 
     let matches = &matches[..pix_count];
     let mut i = 1;
     while i < pix_count {
-        let (color, found) = (argb[i], matches[i]);
+        let (color, found) = (argb.color(argb[i]), matches[i]);
         let (offset, len) = (match_offset(found), match_length(found));
 
         // Try adding the pixel as a literal.
@@ -723,7 +732,8 @@ fn find_cheapest_symbols(
         if i < end && !first_offset_is_constant && singles_have_a_cost {
             let first = i;
             let mut previous = color;
-            for (&color, &found) in argb[i..end].iter().zip(&matches[i..end]) {
+            for (&pixel, &found) in argb[i..end].iter().zip(&matches[i..end]) {
+                let color = argb.color(pixel);
                 let len = match_length(found);
                 let slot = &mut cost_manager.costs[i % NUM_COSTS];
                 if match_offset(found) != offset
@@ -770,8 +780,8 @@ fn pack_chosen_path(dist_array: &mut [u16]) -> usize {
     path
 }
 
-fn backward_references_hash_chain_follow_chosen_path(
-    argb: &[u32],
+fn backward_references_hash_chain_follow_chosen_path<P: Pixel>(
+    argb: Pixels<'_, P>,
     cache_bits: u32,
     chosen_path: &[u16],
     hash_chain: &HashChain,
@@ -792,16 +802,16 @@ fn backward_references_hash_chain_follow_chosen_path(
 }
 
 /// Finds the cheapest symbols, with the costs that `refs_src` lead to.
-pub(super) fn trace_backwards(
+pub(super) fn trace_backwards<P: Pixel>(
     xsize: usize,
     ysize: usize,
-    argb: &[u32],
+    argb: Pixels<'_, P>,
     cache_bits: u32,
     hash_chain: &HashChain,
     refs_src: &BackwardRefs,
     refs_dst: &mut BackwardRefs,
 ) -> Result<(), EncodeError> {
-    let argb = &argb[..xsize * ysize];
+    let argb = argb.part(0..xsize * ysize);
     let mut dist_array = try_vec(argb.len(), 0u16)?;
     backward_references_hash_chain_distance_only(
         xsize,
@@ -870,21 +880,24 @@ mod tests {
             argb[3000..9000].fill(0x300);
             argb.copy_within(1000..2500, 12_000);
             let mut hash_chain = HashChain::new(argb.len()).unwrap();
-            hash_chain.fill(75, &argb, xsize, ysize, false).unwrap();
+            hash_chain
+                .fill(75, Pixels::argb(&argb), xsize, ysize, false)
+                .unwrap();
             for cache_bits in [0, 5] {
                 let mut refs = BackwardRefs::new(argb.len());
                 refs.push_single();
                 refs.push_copy(1, 3).unwrap();
                 (4..argb.len()).for_each(|_| refs.push_single());
-                refs.use_cache(&argb, cache_bits).unwrap();
-                let cost_model = CostModel::build(xsize, &argb, cache_bits, &refs).unwrap();
+                refs.use_cache(Pixels::argb(&argb), cache_bits).unwrap();
+                let cost_model =
+                    CostModel::build(xsize, Pixels::argb(&argb), cache_bits, &refs).unwrap();
                 assert!(cost_model.singles_have_a_cost());
                 let lengths = LengthCosts::new(argb.len(), &cost_model);
                 let [stepwise, passed] = [false, true].map(|singles_have_a_cost| {
                     let mut dist_array = vec![0; argb.len()];
                     find_cheapest_symbols(
                         xsize,
-                        &argb,
+                        Pixels::argb(&argb),
                         (cache_bits > 0).then(|| ColorCache::new(cache_bits)),
                         &hash_chain.matches()[..argb.len()],
                         &cost_model,

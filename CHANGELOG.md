@@ -200,6 +200,8 @@ Memory:
    tries to code an image, so that the allocator can reuse them.
  - An alpha plane that is stored uncompressed is kept in memory only once.
  - A lossless animation is encoded with one canvas less.
+ - A lossless image with a palette is encoded from indices of one byte a pixel
+   instead of four.
 
 Memory limit:
  - `DecodeLimits::with_max_memory` covers images and frames. What takes more than

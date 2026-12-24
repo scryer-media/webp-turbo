@@ -33,6 +33,7 @@ mod near_lossless;
 mod palette;
 #[cfg(all(test, not(target_family = "wasm")))]
 mod perf;
+mod pixels;
 mod predictor;
 #[cfg(all(test, not(target_family = "wasm")))]
 mod tests;
