@@ -25,7 +25,21 @@ pub(super) fn estimate_best_filter(data: &[u8], width: usize, height: usize) -> 
         let above = &data[(j - 1) * width..][..width];
         let row = &data[j * width..][..width];
         let mut mean = row[0];
-        for i in (2..width.saturating_sub(1)).step_by(2) {
+        let end = width.saturating_sub(1);
+        let mut i = 2;
+        while i < end {
+            // Alpha is mostly flat. Where eight columns of both rows are the
+            // mean, every filter leaves nothing and the mean stays.
+            if i + 7 <= end {
+                let flat = [mean; 8];
+                if row[i - 1..i + 7] == flat && above[i - 1..i + 7] == flat {
+                    for bins in &mut bins {
+                        bins[0] = true;
+                    }
+                    i += 8;
+                    continue;
+                }
+            }
             let v = row[i];
             let gradient = gradient_predictor(row[i - 1], above[i], above[i - 1]);
             bins[FilterType::None as usize][class(v, mean)] = true;
@@ -33,6 +47,7 @@ pub(super) fn estimate_best_filter(data: &[u8], width: usize, height: usize) -> 
             bins[FilterType::Vertical as usize][class(v, above[i])] = true;
             bins[FilterType::Gradient as usize][class(v, gradient)] = true;
             mean = ((3 * u32::from(mean) + u32::from(v) + 2) >> 2) as u8;
+            i += 2;
         }
     }
 
@@ -60,18 +75,32 @@ mod tests {
     fn the_estimate_matches_libwebp() {
         let mut random = Random::new(14);
         for (width, height) in [(1, 1), (3, 3), (4, 4), (17, 9), (40, 31)] {
-            for (dx, dy, noise) in [(0, 0, 255), (3, 0, 9), (0, 5, 9), (4, 6, 40), (9, 1, 1)] {
+            for (dx, dy, noise) in [
+                (0, 0, 255),
+                (0, 0, 1),
+                (3, 0, 9),
+                (0, 5, 9),
+                (4, 6, 40),
+                (9, 1, 1),
+            ] {
                 let data: Vec<u8> = (0..width * height)
                     .map(|i| {
                         let slope = (i % width * dx + i / width * dy) as u32;
                         (slope + random.below(noise)) as u8
                     })
                     .collect();
-                assert_eq!(
-                    estimate_best_filter(&data, width, height) as i32,
-                    oracle::estimate_best_filter(&data, width, height),
-                    "{width}x{height}, {dx}, {dy}, {noise}"
-                );
+                // The same with a flat area.
+                let mut partly_flat = data.clone();
+                for row in partly_flat.chunks_mut(width) {
+                    row[width / 3..].fill(200);
+                }
+                for data in [data, partly_flat] {
+                    assert_eq!(
+                        estimate_best_filter(&data, width, height) as i32,
+                        oracle::estimate_best_filter(&data, width, height),
+                        "{width}x{height}, {dx}, {dy}, {noise}"
+                    );
+                }
             }
         }
     }
