@@ -301,6 +301,7 @@ damaged stream has, to the portable kernel.
 | `sse41.rs` | SSE4.1 | Colour transform inverse, RGB and BGR output, the RGB or RGBA colour of each byte among up to 64 | `portable.rs` | `pixel_kernels_match_libwebp`, `row_transforms_match_libwebp`, `colours_are_looked_up_as_by_the_portable_kernel` |
 | `avx2.rs` | AVX2 | Predictors 0 to 4, 8 and 9, subtract-green and colour transform inverses, RGBA output; the RGB or RGBA colour of each byte among up to 64 and predictors 6, 7 and 11 to 13 for blocks of 8 and 16 rows, both used with AVX-512 too | `portable.rs`; the blocks, the same predictors row by row | `predictors_match_libwebp`, `pixel_kernels_match_libwebp`, `row_transforms_match_libwebp`, `predictors_in_blocks_match_libwebp`, `colours_are_looked_up_as_by_the_portable_kernel` |
 | `avx512.rs` | AVX-512 | Predictors 0 to 4, 8 and 9, subtract-green and colour transform inverses, RGB and RGBA output | `portable.rs` | As above |
+| `wasm.rs` | WebAssembly `simd128` | Predictors 6, 7 and 11 to 13 for blocks of 4, 8 and 16 rows, colour transform inverse, RGB, BGR and RGBA output | `portable.rs`; the blocks, the same predictors row by row | `pixel_kernels_match_libwebp`, `row_transforms_match_libwebp`, `predictors_in_blocks_match_libwebp` |
 
 ### `src/dsp/lossless_enc`
 
