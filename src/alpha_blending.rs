@@ -20,7 +20,7 @@ fn blend_channel_nonpremult(
     let dst_channel = ((dst >> shift) & 0xff) as u8;
     let blend_unscaled =
         (u32::from(src_channel) * u32::from(src_a)) + (u32::from(dst_channel) * u32::from(dst_a));
-    debug_assert!(u64::from(blend_unscaled) < (1u64 << 32) / u64::from(scale));
+    debug_assert!(blend_unscaled.checked_mul(scale).is_some());
     ((blend_unscaled * scale) >> channel_shift(3)) as u8
 }
 
@@ -40,7 +40,7 @@ fn blend_pixel_nonpremult(src: u32, dst: u32) -> u32 {
         // however, we've found that we can use a more precise approximation without losing performance:
         let dst_factor_a = div_by_255(u32::from(dst_a) * (255 - u32::from(src_a)));
         let blend_a = u32::from(src_a) + dst_factor_a;
-        let scale = (1u32 << 24) / blend_a + 1;
+        let scale = SCALES[blend_a as usize];
 
         let blend_r =
             blend_channel_nonpremult(src, src_a, dst, dst_factor_a as u8, scale, channel_shift(0));
@@ -57,7 +57,8 @@ fn blend_pixel_nonpremult(src: u32, dst: u32) -> u32 {
     }
 }
 
-fn do_alpha_blending(buffer: [u8; 4], canvas: [u8; 4]) -> [u8; 4] {
+/// Blends one RGBA pixel over another.
+pub(crate) fn do_alpha_blending(buffer: [u8; 4], canvas: [u8; 4]) -> [u8; 4] {
     // The original C code contained different shift functions for different endianness,
     // but they didn't work when ported to Rust directly (and probably didn't work in C either).
     // So instead we reverse the order of bytes on big-endian here, at the interface.
@@ -65,14 +66,17 @@ fn do_alpha_blending(buffer: [u8; 4], canvas: [u8; 4]) -> [u8; 4] {
     blend_pixel_nonpremult(u32::from_le_bytes(buffer), u32::from_le_bytes(canvas)).to_le_bytes()
 }
 
-/// Blends a row of RGBA pixels over another of the same length.
-pub(crate) fn blend_row(frame: &[u8], canvas: &mut [u8]) {
-    let (frame, _) = frame.as_chunks::<4>();
-    let (canvas, _) = canvas.as_chunks_mut::<4>();
-    for (input, output) in frame.iter().zip(canvas) {
-        *output = do_alpha_blending(*input, *output);
+/// What brings a sum of channels weighted by alpha back to 8 bits, times 2^24,
+/// for each sum of the weights but 0, which does not come up.
+const SCALES: [u32; 256] = {
+    let mut scales = [0; 256];
+    let mut alpha = 1;
+    while alpha < 256 {
+        scales[alpha] = (1 << 24) / alpha as u32 + 1;
+        alpha += 1;
     }
-}
+    scales
+};
 
 /// Divides by 255, rounding to nearest (as opposed to down, like regular integer division does).
 /// TODO: cannot output 256, so the output is effecitively u8. Plumb that through the code.

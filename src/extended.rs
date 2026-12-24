@@ -4,7 +4,7 @@ use byteorder_lite::ReadBytesExt;
 use std::io::{self, Read};
 
 use crate::{
-    alpha_blending::blend_row,
+    dsp::anim,
     dsp::picture::{
         alpha,
         filters::{self, FilterType},
@@ -50,6 +50,7 @@ pub(crate) fn composite_frame(
     previous_frame_offset_x: u32,
     previous_frame_offset_y: u32,
 ) {
+    let kernels = anim::kernels();
     let frame_is_full_size = frame_offset_x == 0
         && frame_offset_y == 0
         && frame_width == canvas_width
@@ -59,10 +60,7 @@ pub(crate) fn composite_frame(
         if frame_has_alpha {
             canvas.copy_from_slice(frame);
         } else {
-            for (input, output) in frame.chunks_exact(3).zip(canvas.chunks_exact_mut(4)) {
-                output[..3].copy_from_slice(input);
-                output[3] = 255;
-            }
+            (kernels.rgb_to_rgba)(frame, canvas);
         }
         return;
     }
@@ -92,7 +90,7 @@ pub(crate) fn composite_frame(
                 + (y + frame_offset_y as usize) * canvas_width as usize)
                 * 4;
 
-            blend_row(
+            (kernels.blend_row)(
                 &frame[frame_index..][..width * 4],
                 &mut canvas[canvas_index..][..width * 4],
             );
@@ -113,13 +111,18 @@ pub(crate) fn composite_frame(
                 + (y + frame_offset_y as usize) * canvas_width as usize)
                 * 4;
             let input = &frame[index..][..width * 3];
-            let output = &mut canvas[canvas_index..][..width * 4];
-
-            for (input, output) in input.chunks_exact(3).zip(output.chunks_exact_mut(4)) {
-                output[..3].copy_from_slice(input);
-                output[3] = 255;
-            }
+            (kernels.rgb_to_rgba)(input, &mut canvas[canvas_index..][..width * 4]);
         }
+    }
+}
+
+/// Copies the RGBA pixels of a canvas to pixels of 4 bytes, or of 3 without
+/// the alpha.
+pub(crate) fn copy_canvas(canvas: &[u8], buf: &mut [u8], bytes_per_pixel: usize) {
+    if bytes_per_pixel == 4 {
+        buf.copy_from_slice(canvas);
+    } else {
+        (anim::kernels().rgba_to_rgb)(canvas, buf);
     }
 }
 
