@@ -59,7 +59,7 @@ fn pair(rng: &mut Rng, round: u32) -> ([u8; AREA], [u8; AREA]) {
 
 /// The tables to compare: the portable one, the one this CPU gets, and any that
 /// the CPU could use but that a better one replaces: SSE2 before SSE4.1, and
-/// NEON where there is SVE2.
+/// NEON, with and without dot products, before SVE2.
 fn tables() -> Vec<EncDsp> {
     #[allow(unused_mut)]
     let mut tables = vec![PORTABLE, *dsp()];
@@ -73,8 +73,13 @@ fn tables() -> Vec<EncDsp> {
         }
     }
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-    if features().sve2 {
-        tables.push(neon::TABLE);
+    {
+        if features().dotprod {
+            tables.push(neon_dotprod::TABLE);
+        }
+        if features().dotprod || features().sve2 {
+            tables.push(neon::TABLE);
+        }
     }
     tables
 }
@@ -300,6 +305,37 @@ fn avx2_quantises_the_full_range() {
 
 /// On slices cut to what a kernel may read, with the largest sums and counts,
 /// and for every range of blocks.
+/// With slices that end where the block does.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[test]
+fn dotprod_kernels_match_plain_code() {
+    if !features().dotprod {
+        return;
+    }
+    let (dotprod, plain) = (&neon_dotprod::TABLE, &PORTABLE);
+    let mut rng = Rng::new(9);
+    let extremes = ([0; AREA], [255; AREA]);
+    let pairs = (0..4 * ROUNDS).map(|round| pair(&mut rng, round));
+    for (round, (a, b)) in std::iter::once(extremes).chain(pairs).enumerate() {
+        for (dotprod, plain, size) in [
+            (dotprod.sse16x16, plain.sse16x16, 15 * BPS + 16),
+            (dotprod.sse16x8, plain.sse16x8, 7 * BPS + 16),
+            (dotprod.sse4x4, plain.sse4x4, 3 * BPS + 4),
+        ] {
+            for at in [0, 1, 7, AREA - size] {
+                let (a, b) = (&a[at..][..size], &b[at..][..size]);
+                assert_eq!(dotprod(a, b), plain(a, b), "{size} bytes, {round}");
+            }
+        }
+        for source in [&a, &b] {
+            let mut dc = [[7; 4]; 2];
+            (dotprod.mean16x4)(&source[..3 * BPS + 16], &mut dc[0]);
+            (plain.mean16x4)(&source[..3 * BPS + 16], &mut dc[1]);
+            assert_eq!(dc[0], dc[1], "mean16x4 {round}");
+        }
+    }
+}
+
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 #[test]
 fn sve2_kernels_match_plain_code() {
