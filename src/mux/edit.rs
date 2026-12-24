@@ -137,7 +137,8 @@ impl<'a> Mux<'a> {
     /// `WebPMuxSetChunk`. `ICCP`, `EXIF` and `XMP ` hold metadata. At most one
     /// kind of chunk the format does not define can be set. Image chunks are
     /// set with [`set_image`](Self::set_image) and
-    /// [`push_frame`](Self::push_frame) and are refused here.
+    /// [`push_frame`](Self::push_frame) and are refused here. After an error the
+    /// container is as it was.
     pub fn set_chunk(
         &mut self,
         fourcc: [u8; 4],
@@ -147,14 +148,15 @@ impl<'a> Mux<'a> {
         if data.len() > MAX_CHUNK_PAYLOAD {
             return Err(MuxError::InvalidArgument);
         }
-        match self.delete_chunk(fourcc) {
-            Ok(()) | Err(MuxError::NotFound) => {}
-            Err(error) => return Err(error),
+        let id = ChunkId::from_tag(fourcc);
+        if id.is_image_part() {
+            return Err(MuxError::InvalidArgument);
         }
-        let list = self.chunk_list_mut(ChunkId::from_tag(fourcc));
-        if !list.is_empty() {
+        let list = self.chunk_list_mut(id);
+        if list.iter().any(|chunk| chunk.tag != fourcc) {
             return Err(MuxError::NotFound);
         }
+        list.clear();
         list.push(Chunk { tag: fourcc, data });
         Ok(())
     }
@@ -176,14 +178,16 @@ impl<'a> Mux<'a> {
 
     /// Makes this a still image, dropping any images it has:
     /// `WebPMuxSetImage`. `bitstream` is a WebP file, whose first image is
-    /// taken, or the payload of a `VP8 ` or `VP8L` chunk.
+    /// taken, or the payload of a `VP8 ` or `VP8L` chunk. If it cannot be used,
+    /// the images stay.
     pub fn set_image(&mut self, bitstream: impl Into<Cow<'a, [u8]>>) -> Result<(), MuxError> {
         let bitstream = bitstream.into();
         if bitstream.len() > MAX_CHUNK_PAYLOAD {
             return Err(MuxError::InvalidArgument);
         }
+        let image = image_from_bitstream(bitstream)?;
         self.images.clear();
-        self.images.push(image_from_bitstream(bitstream)?);
+        self.images.push(image);
         Ok(())
     }
 

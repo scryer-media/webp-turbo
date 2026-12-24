@@ -394,6 +394,21 @@ fn a_still_beside_a_frame_is_refused_not_written() {
     assert_eq!(mux.assemble(), Err(MuxError::InvalidArgument));
 }
 
+/// An image or chunk that is refused does not take the place of what is there.
+#[test]
+fn a_refused_change_leaves_the_container() {
+    let animation = &sample_files()[5];
+    let mut mux = Mux::read(animation).unwrap();
+    mux.set_chunk(*b"JUNK", &b"kept"[..]).unwrap();
+    let before = mux.clone().assemble().unwrap();
+    for bad in [&b""[..], b"RIFF", b"no image"] {
+        mux.set_image(bad).unwrap_err();
+    }
+    mux.set_chunk(*b"MORE", &b"lost"[..]).unwrap_err();
+    mux.set_chunk(*b"VP8 ", &b"lost"[..]).unwrap_err();
+    assert_eq!(mux.assemble().unwrap(), before);
+}
+
 /// What follows the image in a frame is after the image of the file once the
 /// frame is written as a still. It is the file's when that is read, and makes
 /// it an extended one.

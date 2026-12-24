@@ -78,7 +78,8 @@ Animation:
 
 Containers:
  - Added `mux::Mux`, which reads a WebP file, changes its image, frames,
-   animation settings and chunks, and writes it again.
+   animation settings and chunks, and writes it again. A change that is refused
+   leaves the container as it was.
 
 Decoding:
  - Added `OutputFormat`, `WebPDecoder::set_output_format` and
