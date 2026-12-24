@@ -144,7 +144,7 @@ fn predictor_sub<const MODE: usize>(input: &[u32], upper: &[u32], out: &mut [u32
 
 #[inline]
 #[target_feature(enable = "sse2")]
-fn load(values: &[u32; 4]) -> __m128i {
+pub(super) fn load(values: &[u32; 4]) -> __m128i {
     // SAFETY: the array holds the 16 bytes read, and the load needs no
     // alignment.
     unsafe { _mm_loadu_si128(values.as_ptr().cast()) }

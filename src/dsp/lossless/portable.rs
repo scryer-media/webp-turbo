@@ -30,17 +30,17 @@ pub(super) fn add_pixels(a: u32, b: u32) -> u32 {
 }
 
 #[inline(always)]
-fn average2(a0: u32, a1: u32) -> u32 {
+pub(crate) fn average2(a0: u32, a1: u32) -> u32 {
     (((a0 ^ a1) & 0xfefe_fefe) >> 1) + (a0 & a1)
 }
 
 #[inline(always)]
-fn average3(a0: u32, a1: u32, a2: u32) -> u32 {
+pub(crate) fn average3(a0: u32, a1: u32, a2: u32) -> u32 {
     average2(average2(a0, a2), a1)
 }
 
 #[inline(always)]
-fn average4(a0: u32, a1: u32, a2: u32, a3: u32) -> u32 {
+pub(crate) fn average4(a0: u32, a1: u32, a2: u32, a3: u32) -> u32 {
     average2(average2(a0, a1), average2(a2, a3))
 }
 
@@ -57,21 +57,21 @@ fn clamped(a: i32, r: i32, g: i32, b: i32) -> u32 {
 }
 
 #[inline(always)]
-fn clamped_add_subtract_full(c0: u32, c1: u32, c2: u32) -> u32 {
+pub(crate) fn clamped_add_subtract_full(c0: u32, c1: u32, c2: u32) -> u32 {
     let (c0, c1, c2) = (components(c0), components(c1), components(c2));
     let full = |i: usize| c0[i] + c1[i] - c2[i];
     clamped(full(0), full(1), full(2), full(3))
 }
 
 #[inline(always)]
-fn clamped_add_subtract_half(c0: u32, c1: u32, c2: u32) -> u32 {
+pub(crate) fn clamped_add_subtract_half(c0: u32, c1: u32, c2: u32) -> u32 {
     let (ave, c2) = (components(average2(c0, c1)), components(c2));
     let half = |i: usize| ave[i] + (ave[i] - c2[i]) / 2;
     clamped(half(0), half(1), half(2), half(3))
 }
 
 #[inline(always)]
-fn select(a: u32, b: u32, c: u32) -> u32 {
+pub(crate) fn select(a: u32, b: u32, c: u32) -> u32 {
     let (ca, cb, cc) = (components(a), components(b), components(c));
     let sub3 = |i: usize| (cb[i] - cc[i]).abs() - (ca[i] - cc[i]).abs();
     let pa_minus_pb = sub3(0) + sub3(1) + sub3(2) + sub3(3);

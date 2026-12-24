@@ -29,6 +29,12 @@ mod neon;
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 mod neon_more;
 mod portable;
+#[cfg(any(
+    target_arch = "x86",
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_endian = "little")
+))]
+mod run_counter;
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 mod sse2;
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
@@ -132,12 +138,24 @@ pub(crate) struct LosslessEncDsp {
     pub(crate) shannon_entropy: fn(&[u32]) -> u64,
     pub(crate) get_entropy_unrefined: fn(&[u32], &mut BitEntropy, &mut Streaks),
     pub(crate) get_combined_entropy_unrefined: fn(&[u32], &[u32], &mut BitEntropy, &mut Streaks),
+    /// The runs alone that the one above counts.
+    #[allow(dead_code, reason = "called directly where all CPUs have a good one")]
+    pub(crate) combined_streaks: fn(&[u32], &[u32]) -> Streaks,
     /// The sum of two histograms.
     pub(crate) add_vector: fn(&[u32], &[u32], &mut [u32]),
     /// Adds a histogram to another.
     pub(crate) add_vector_eq: fn(&[u32], &mut [u32]),
     /// The length of the common prefix of two slices of the same length.
     pub(crate) vector_mismatch: fn(&[u32], &[u32]) -> usize,
+    /// The candidate for a match whose tag is the most like a tag, as
+    /// [`portable::closest_tag`] tells. The arguments are the tags of the
+    /// candidates, their positions, the tag, and the lowest position to accept.
+    #[allow(dead_code, reason = "called directly where all CPUs have a good one")]
+    pub(crate) closest_tag: fn(&[u32], &[u32], u32, u32) -> u32,
+    /// The index of the last of some tags that differs from a tag by no more
+    /// than a limit, as [`portable::find_last_tag`] tells.
+    #[allow(dead_code, reason = "called directly where all CPUs have a good one")]
+    pub(crate) find_last_tag: fn(&[u32], u32, u32) -> Option<usize>,
     /// Packs `1 << xbits` palette indices into each output pixel.
     pub(crate) bundle_color_map: fn(&[u8], u32, &mut [u32]),
     /// The predictors 0 to 13, and two sentinels.
@@ -218,13 +236,84 @@ pub(crate) fn vector_mismatch(array1: &[u32], array2: &[u32]) -> usize {
 ))]
 pub(crate) use neon_more::{closest_tag, combined_streaks, find_last_tag, prefetch};
 
+#[cfg(all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    target_feature = "avx2"
+))]
+pub(crate) use avx2_more::{closest_tag, combined_streaks, find_last_tag};
+
+#[cfg(all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    target_feature = "sse2"
+))]
+pub(crate) use sse2_more::prefetch;
+
 /// The compiler makes good vector code of the portable kernels for the others.
-#[cfg(not(all(
-    target_arch = "aarch64",
-    target_endian = "little",
-    target_feature = "neon"
+#[cfg(not(any(
+    all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon"
+    ),
+    all(
+        any(target_arch = "x86", target_arch = "x86_64"),
+        target_feature = "sse2"
+    )
 )))]
 pub(crate) use portable::{closest_tag, combined_streaks, find_last_tag, prefetch};
+
+/// The number of tags that are searched with SSE2 before a kernel is looked up:
+/// wider vectors have little to gain on so few.
+#[cfg(all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    target_feature = "sse2",
+    not(target_feature = "avx2")
+))]
+const FEW_TAGS: usize = 16;
+
+/// As [`portable::closest_tag`].
+#[cfg(all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    target_feature = "sse2",
+    not(target_feature = "avx2")
+))]
+#[inline]
+pub(crate) fn closest_tag(tags: &[u32], positions: &[u32], tag: u32, min_position: u32) -> u32 {
+    if tags.len() <= FEW_TAGS {
+        sse2_more::closest_tag(tags, positions, tag, min_position)
+    } else {
+        (dsp().closest_tag)(tags, positions, tag, min_position)
+    }
+}
+
+/// As [`portable::find_last_tag`].
+#[cfg(all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    target_feature = "sse2",
+    not(target_feature = "avx2")
+))]
+#[inline]
+pub(crate) fn find_last_tag(tags: &[u32], tag: u32, limit: u32) -> Option<usize> {
+    let (rest, last) = tags.split_at(tags.len().saturating_sub(FEW_TAGS));
+    if let Some(index) = sse2_more::find_last_tag(last, tag, limit) {
+        Some(rest.len() + index)
+    } else if rest.is_empty() {
+        None
+    } else {
+        (dsp().find_last_tag)(rest, tag, limit)
+    }
+}
+
+/// As [`portable::combined_streaks`].
+#[cfg(all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    target_feature = "sse2",
+    not(target_feature = "avx2")
+))]
+#[inline]
+pub(crate) fn combined_streaks(x: &[u32], y: &[u32]) -> Streaks {
+    (dsp().combined_streaks)(x, y)
+}
 
 /// Where every CPU has a good kernel, there is nothing to look up.
 #[cfg(all(
@@ -308,10 +397,16 @@ pub(crate) fn fast_slog2(v: u32) -> u64 {
 
 /// Whether [`combined_streaks`] takes much less time than the kernel that finds
 /// the entropy as well.
-pub(crate) const HAS_FAST_STREAKS: bool = cfg!(all(
-    target_arch = "aarch64",
-    target_endian = "little",
-    target_feature = "neon"
+pub(crate) const HAS_FAST_STREAKS: bool = cfg!(any(
+    all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon"
+    ),
+    all(
+        any(target_arch = "x86", target_arch = "x86_64"),
+        target_feature = "sse2"
+    )
 ));
 
 /// `v * log2(v)` in fixed point, less up to `v / 2^14`.

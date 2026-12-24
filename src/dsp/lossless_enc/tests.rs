@@ -598,22 +598,47 @@ fn vector_helpers_match_plain_code() {
 
 #[test]
 fn tag_searches_match_plain_code() {
+    // The first and last differences for each number of bytes in common, and
+    // those on both sides of the highest bit.
+    const DIFFERENCES: [u32; 11] = [
+        0,
+        1,
+        0xFF,
+        0x100,
+        0xFFFF,
+        0x1_0000,
+        0xFF_FFFF,
+        0x100_0000,
+        i32::MAX as u32,
+        1 << 31,
+        u32::MAX,
+    ];
     let mut rng = Rng(0x7A65_0001);
-    for round in 0..2000 {
+    let tables = tables();
+    for round in 0..3000 {
         let len = round % 90;
         let tag = rng.next();
-        let mut position = 0;
+        // Positions from the start on, or up to the largest there may be.
+        let first = [0, (1 << 28) - 1000][round / 90 % 2];
+        let mut position = first;
         let mut positions = Vec::new();
         let tags: Vec<u32> = (0..len)
             .map(|_| {
                 position += 1 + rng.below(9);
                 positions.push(position);
+                if rng.below(4) == 0 {
+                    return tag ^ DIFFERENCES[rng.below(11) as usize];
+                }
                 let same_bytes = rng.below(6).min(4);
-                let change = 0x0101_0101 | rng.next() & 0x7F7F_7F7F;
+                let change = 0x0101_0101 | rng.next();
                 tag ^ change.checked_shr(8 * same_bytes).unwrap_or(0)
             })
             .collect();
-        let min_position = rng.below(position + 2);
+        let min_position = match rng.below(16) {
+            0 => 1 << 31,
+            1 => u32::MAX,
+            _ => first + rng.below(position - first + 2),
+        };
         let expected = tags
             .iter()
             .zip(&positions)
@@ -621,13 +646,27 @@ fn tag_searches_match_plain_code() {
             .map(|(value, position)| (value ^ tag).leading_zeros() / 8 << 28 | position)
             .max()
             .unwrap_or(0);
-        for closest_tag in [closest_tag, portable::closest_tag] {
-            assert_eq!(closest_tag(&tags, &positions, tag, min_position), expected);
+        assert_eq!(closest_tag(&tags, &positions, tag, min_position), expected);
+        for dsp in &tables {
+            assert_eq!(
+                (dsp.closest_tag)(&tags, &positions, tag, min_position),
+                expected
+            );
         }
-        for limit in [0, 0xFF, 0xFFFF, 0xFF_FFFF, u32::MAX] {
+        for limit in DIFFERENCES {
             let expected = tags.iter().rposition(|value| value ^ tag <= limit);
-            for find_last_tag in [find_last_tag, portable::find_last_tag] {
-                assert_eq!(find_last_tag(&tags, tag, limit), expected);
+            assert_eq!(find_last_tag(&tags, tag, limit), expected);
+            for dsp in &tables {
+                assert_eq!((dsp.find_last_tag)(&tags, tag, limit), expected);
+            }
+            // The same with only the first ones close, for the search to go far.
+            let end = len.min(1 + round % 7);
+            let mut far = tags.clone();
+            far[end..].fill(!tag);
+            let expected = far.iter().rposition(|value| value ^ tag <= limit);
+            assert_eq!(find_last_tag(&far, tag, limit), expected);
+            for dsp in &tables {
+                assert_eq!((dsp.find_last_tag)(&far, tag, limit), expected);
             }
         }
     }
@@ -636,11 +675,25 @@ fn tag_searches_match_plain_code() {
 #[test]
 fn combined_streaks_match_plain_code() {
     let mut rng = Rng(0x7A65_0002);
+    let tables = tables();
     for round in 0..3000 {
         let len = [0, 1, 3, 40, 63, 64, 65, 128, 256, 280, 1304][round % 11];
         let (x, y) = (rng.histogram(len), rng.histogram(len));
-        let y = if round % 3 == 0 { x.clone() } else { y };
+        let y = match round % 4 {
+            0 => x.clone(),
+            // Sums that are zero, one, or that have only the highest bit.
+            1 => {
+                let sums = extreme_histogram(&mut rng, len);
+                (sums.iter().zip(&x))
+                    .map(|(&sum, &x)| (sum & 0x8000_0001).wrapping_sub(x))
+                    .collect()
+            }
+            _ => y,
+        };
         let expected = portable::combined_streaks(&x, &y);
         assert_eq!(combined_streaks(&x, &y), expected, "{x:?} {y:?}");
+        for dsp in &tables {
+            assert_eq!((dsp.combined_streaks)(&x, &y), expected, "{x:?} {y:?}");
+        }
     }
 }
