@@ -8,8 +8,9 @@
 // Changes from the original: translated to Rust; the buffer is a Vec, so there is no
 // error state for a failed allocation; the bits gather in a 64-bit word and are
 // written several bytes at a time, with a carry that goes back through the buffer;
-// many bits in a row are written with the state in local values; a bit that the
-// caller branches on has code for either value.
+// many bits in a row are written with the state in local values; the range is kept
+// in the highest byte of a word, and that of the bit's value comes from a single
+// multiplication without a branch on the bit.
 
 //! The boolean encoder of VP8.
 
@@ -19,7 +20,9 @@ const FLUSH_BYTES: u32 = 6;
 /// The arithmetic of the coder.
 #[derive(Clone, Copy, Debug)]
 struct State {
-    range: u32, // in [128..255]
+    /// In [128..255], in the highest byte: a part of it then only needs a shift by
+    /// its leading zeros.
+    range: u32,
     /// The low `pending + 8` bits are to be written, and there may be a carry
     /// above them.
     value: u64,
@@ -51,13 +54,22 @@ impl Run<'_> {
     /// Writes `bit`, whose probability of being zero is `prob / 256`.
     #[inline(always)]
     pub(crate) fn put_bit(&mut self, bit: bool, prob: u8) -> bool {
-        let split = self.split(prob);
-        let (low, range) = if bit {
-            (split, self.state.range - split)
-        } else {
-            (0, split)
-        };
-        self.renormalize(low, range);
+        // The part of the range that is for a zero is
+        //     ((range - 1) * prob + 256) >> 8
+        // and what remains is for a one. Both are `range * odds + rounding`, which
+        // is quicker, for each bit has to wait for the range of the one before.
+        let one = u32::from(bit);
+        let mask = one.wrapping_neg();
+        // 256 - prob for a one
+        let odds = (u32::from(prob) ^ (mask & 255)) + one;
+        let rounding = 256 - one.wrapping_add(odds) as i32; // -1 for a one and `prob` 0
+        let scaled = u64::from(self.state.range) * u64::from(odds);
+        let scaled = scaled.wrapping_add_signed(i64::from(rounding) << 24);
+        let range = (scaled >> 32) as u32;
+        let low = ((self.state.range >> 24) - range) & mask;
+        let zeros = range.leading_zeros();
+        // at most 7 bits
+        self.shift(low, range << zeros, zeros - 24);
         bit
     }
 
@@ -65,28 +77,18 @@ impl Run<'_> {
     /// either value.
     #[inline(always)]
     pub(crate) fn put_branch(&mut self, bit: bool, prob: u8) -> bool {
-        let split = self.split(prob);
         if bit {
-            self.renormalize(split, self.state.range - split);
-            true
+            self.put_bit(true, prob)
         } else {
-            self.renormalize(0, split);
-            false
+            self.put_bit(false, prob)
         }
     }
 
-    /// The part of the range that is for a zero.
+    /// Goes on with this `range`, which is `shift` bits longer, above `low`.
     #[inline(always)]
-    fn split(&self, prob: u8) -> u32 {
-        ((self.state.range - 1) * u32::from(prob) + 256) >> 8
-    }
-
-    #[inline(always)]
-    fn renormalize(&mut self, low: u32, range: u32) {
+    fn shift(&mut self, low: u32, range: u32, shift: u32) {
         let state = &mut self.state;
-        // at most 7 bits
-        let shift = range.leading_zeros() - 24;
-        state.range = range << shift;
+        state.range = range;
         state.value = (state.value + u64::from(low)) << shift;
         state.pending += shift;
         // Between 1 and 8 bits must remain for `finish`, as in libwebp.
@@ -98,10 +100,14 @@ impl Run<'_> {
     /// Writes `bit` with even odds.
     #[inline(always)]
     pub(crate) fn put_bit_uniform(&mut self, bit: bool) -> bool {
-        // The same as `put_bit` for 128.
+        // The same as `put_bit` for 128: half of the range needs a shift by one,
+        // except for the larger half of the largest range.
+        let one = u32::from(bit);
         let range = self.state.range;
-        let low = if bit { (range + 1) >> 1 } else { 0 };
-        self.renormalize(low, (range + u32::from(!bit)) >> 1);
+        let low = ((range >> 24) + 1) >> 1 & one.wrapping_neg();
+        let twice = (u64::from(range) + (u64::from(one ^ 1) << 24)) & !(1 << 24);
+        let whole = (twice >> 32) as u32;
+        self.shift(low, (twice >> whole) as u32, 1 - whole);
         bit
     }
 }
@@ -138,7 +144,7 @@ impl BitWriter {
     pub(crate) fn new(expected_size: usize) -> Self {
         BitWriter {
             state: State {
-                range: 255,
+                range: 255 << 24,
                 value: 0,
                 pending: 0,
             },
@@ -177,7 +183,7 @@ impl BitWriter {
     /// Writes `bit` with even odds.
     #[inline(always)]
     pub(crate) fn put_bit_uniform(&mut self, bit: bool) -> bool {
-        self.put_bit(bit, 128)
+        self.run(|run| run.put_bit_uniform(bit))
     }
 
     /// Writes the low `nb_bits` bits of `value`, the highest first.

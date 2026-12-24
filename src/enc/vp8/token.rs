@@ -169,7 +169,7 @@ impl TokenBuffer {
                     let slot = usize::from(token) % NUM_SLOTS;
                     run.put_bit(token >> 15 != 0, probas[slot]);
                     if token & SIGN_FOLLOWS != 0 {
-                        run.put_bit(token & NEGATIVE != 0, SIGN_PROBA);
+                        run.put_bit_uniform(token & NEGATIVE != 0);
                     }
                 }
             });
