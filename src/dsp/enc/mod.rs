@@ -256,11 +256,7 @@ pub(crate) struct EncDsp {
     // Nothing outside the tests reads it.
     #[allow(dead_code)]
     pub(crate) sse8x8: MetricFn,
-    // Nothing outside the tests reads it.
-    #[allow(dead_code)]
     pub(crate) sse4x4: MetricFn,
-    // Nothing outside the tests reads it.
-    #[allow(dead_code)]
     pub(crate) tdisto4x4: WMetricFn,
     pub(crate) tdisto16x16: WMetricFn,
     pub(crate) mean16x4: MeanMetricFn,

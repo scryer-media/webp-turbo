@@ -10,8 +10,9 @@
 // trellis search is a kernel, in src/dsp/enc/trellis.rs; the ten predictions of
 // a 4x4 block are tried together; the mode that seems the best one is tried
 // first, and the others are given up as soon as they cannot be better, for which
-// the least that a number of levels costs is known; the level costs are updated
-// here, and only with rate-distortion optimisation.
+// the least that a number of levels costs is known; modes with the same prediction are
+// tried once; the level costs are updated here, and only with rate-distortion
+// optimisation.
 
 //! Quantisation, trellis search and the choice of the prediction modes.
 
@@ -825,6 +826,34 @@ fn rate_limit(limit: Score, distortion: Score, lambda: i32) -> Score {
     (limit - RD_DISTO_MULT * distortion + lambda - 1).div_euclid(lambda)
 }
 
+/// The modes, a bit each, less those whose prediction is that of a mode with a
+/// cheaper header, or with one that costs the same and comes first. All else that they
+/// cost is the same, so that they cannot be better. `errors` has what the predictions
+/// differ from the source by, and `size` the width and height of them.
+fn distinct_modes(
+    preds: &[u8],
+    offsets: &[usize; NUM_PRED_MODES],
+    size: [usize; 2],
+    errors: &[i32; NUM_PRED_MODES],
+    headers: &[u16; NUM_PRED_MODES],
+) -> u32 {
+    let is_same = |a: usize, b: usize| {
+        let rows = |mode: usize| preds[offsets[mode]..].chunks(BPS).take(size[1]);
+        let mut rows = rows(a).zip(rows(b));
+        rows.all(|(a, b)| a[..size[0]] == b[..size[0]])
+    };
+    let mut modes = 0;
+    for mode in 0..NUM_PRED_MODES {
+        let is_beaten = (0..NUM_PRED_MODES).any(|other| {
+            errors[other] == errors[mode]
+                && (headers[other], other) < (headers[mode], mode)
+                && is_same(other, mode)
+        });
+        modes |= u32::from(!is_beaten) << mode;
+    }
+    modes
+}
+
 /// Puts the mode with the lowest guess first.
 fn first_guess(guesses: [Score; NUM_PRED_MODES]) -> [usize; NUM_PRED_MODES] {
     let mut order = [0, 1, 2, 3];
@@ -851,17 +880,29 @@ fn pick_best_intra16(it: &mut Iterator, enc: &mut Encoder, rd: &mut ModeScore) {
         mode: 0,
     };
 
-    // Whether a mode counts as flat depends on the ones before it.
+    let errors = std::array::from_fn(|mode| {
+        let pred = &it.yuv_p[I16_MODE_OFFSETS[mode]..];
+        (enc.dsp.sse16x16)(&it.yuv_in[Y_OFF_ENC..], pred)
+    });
+    let headers = &FIXED_COSTS_I16;
+    let mut modes = distinct_modes(&it.yuv_p[..], &I16_MODE_OFFSETS, [16, 16], &errors, headers);
     let order = if flat {
+        // Whether a mode counts as flat depends on the ones before it, so they only
+        // are the same if all of them are.
+        if modes != 1 {
+            modes = ALL_PRED_MODES;
+        }
         [0, 1, 2, 3]
     } else {
         first_guess(std::array::from_fn(|mode| {
-            let pred = &it.yuv_p[I16_MODE_OFFSETS[mode]..];
-            let d = Score::from((enc.dsp.sse16x16)(&it.yuv_in[Y_OFF_ENC..], pred));
-            d * RD_DISTO_MULT + Score::from(FIXED_COSTS_I16[mode]) * Score::from(lambda)
+            Score::from(errors[mode]) * RD_DISTO_MULT
+                + Score::from(headers[mode]) * Score::from(lambda)
         }))
     };
     for mode in order {
+        if modes >> mode & 1 == 0 {
+            continue;
+        }
         let cur = 1 - best;
         let rd_cur = &mut scores[cur];
         let limit = leader.limit(mode);
@@ -990,6 +1031,7 @@ const MIN_COST_I4_MODE: u16 = {
     min
 };
 
+const ALL_PRED_MODES: u32 = (1 << NUM_PRED_MODES) - 1;
 const ALL_BMODES: u32 = (1 << NUM_BMODES) - 1;
 
 /// The coefficients, levels and samples of a 4x4 block with each mode.
@@ -1011,6 +1053,9 @@ impl I4Trials {
         let src = &it.yuv_in[scan..];
         let preds = &it.yuv_p[I4DC4..];
         let mode_costs = get_cost_mode_i4(it, enc, modes);
+        if it.has_flat_i4_boundary() {
+            return self.pick_for_one_prediction(it, enc, mode_costs);
+        }
 
         // Reconstruct the block with each mode.
         (enc.dsp.transform_modes)(src, preds, &mut self.coeffs);
@@ -1027,6 +1072,54 @@ impl I4Trials {
         for (y, row) in self.scores.samples[best].iter().enumerate() {
             it.yuv_out2[scan + y * BPS..][..4].copy_from_slice(row);
         }
+        (best, rd)
+    }
+
+    /// The same as [`I4Trials::pick`] if all modes have the same prediction: then only
+    /// the cost of the mode is different, and the penalty for being flat.
+    fn pick_for_one_prediction(
+        &mut self,
+        it: &mut Iterator,
+        enc: &Encoder,
+        mode_costs: &[u16; NUM_BMODES],
+    ) -> (usize, RdScore) {
+        let dqm = &enc.dqm[usize::from(enc.mb_info[it.mb].segment)];
+        let at = Y_OFF_ENC + DSP_SCAN[it.i4];
+        let (src, reference) = (&it.yuv_in[at..], &it.yuv_p[I4DC4..]);
+        let (mut coeffs, mut levels) = ([0; 16], [0; 16]);
+        (enc.dsp.ftransform)(src, reference, &mut coeffs);
+        if it.do_trellis {
+            let (ctx, lambda) = (i4_context(it), dqm.lambda_trellis_i4);
+            let (coeffs, levels) = (&mut coeffs, &mut levels);
+            trellis_quantize_block(enc, coeffs, levels, ctx, TYPE_I4_AC, &dqm.y1, lambda);
+        } else {
+            (enc.dsp.quantize_block)(&mut coeffs, &mut levels, &dqm.y1);
+        }
+        let out = &mut it.yuv_out2[at..];
+        (enc.dsp.itransform)(reference, &coeffs, out, false);
+
+        let is_flat = is_flat(&[levels], FLATNESS_LIMIT_I4);
+        let penalty = if is_flat { FLATNESS_PENALTY } else { 0 };
+        let header =
+            |mode: usize| Score::from(mode_costs[mode]) + if mode > 0 { penalty } else { 0 };
+        let mut best = 0;
+        for mode in 1..NUM_BMODES {
+            if header(mode) < header(best) {
+                best = mode;
+            }
+        }
+        let mut rd = RdScore {
+            d: (enc.dsp.sse4x4)(src, out).into(),
+            h: mode_costs[best].into(),
+            ..RdScore::default()
+        };
+        if dqm.tlambda != 0 {
+            rd.sd = mult_8b(dqm.tlambda, (enc.dsp.tdisto4x4)(src, out, &WEIGHT_Y));
+        }
+        rd.r = header(best) - rd.h + Score::from(get_cost_luma4(it, enc, &levels));
+        rd.nz = u32::from(levels != [0; 16]) << it.i4;
+        rd.set_score(dqm.lambda_i4);
+        self.levels[best] = levels;
         (best, rd)
     }
 
@@ -1274,12 +1367,21 @@ fn pick_best_uv(it: &mut Iterator, enc: &mut Encoder, rd: &mut ModeScore) {
         mode: 0,
     };
 
-    let order = first_guess(std::array::from_fn(|mode| {
+    let errors = std::array::from_fn(|mode| {
         let pred = &it.yuv_p[UV_MODE_OFFSETS[mode]..];
-        let d = Score::from((enc.dsp.sse16x8)(&it.yuv_in[U_OFF_ENC..], pred));
-        d * RD_DISTO_MULT + Score::from(FIXED_COSTS_UV[mode]) * Score::from(lambda)
+        (enc.dsp.sse16x8)(&it.yuv_in[U_OFF_ENC..], pred)
+    });
+    let headers = &FIXED_COSTS_UV;
+    // The penalty is the same for all modes but the first, which has the cheapest
+    // header.
+    let modes = distinct_modes(&it.yuv_p[..], &UV_MODE_OFFSETS, [16, 8], &errors, headers);
+    let order = first_guess(std::array::from_fn(|mode| {
+        Score::from(errors[mode]) * RD_DISTO_MULT + Score::from(headers[mode]) * Score::from(lambda)
     }));
     for mode in order {
+        if modes >> mode & 1 == 0 {
+            continue;
+        }
         let limit = leader.limit(mode);
         rd_uv.rd.h = FIXED_COSTS_UV[mode].into();
         let mut penalty = 0;

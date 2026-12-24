@@ -149,6 +149,14 @@ impl Iterator {
         (enc.dsp.pred_luma4)(&mut self.yuv_p[..], edge);
     }
 
+    /// Whether all samples around the current 4x4 block that its predictions are
+    /// made of are the same, and with them all predictions.
+    #[inline]
+    pub(super) fn has_flat_i4_boundary(&self) -> bool {
+        let edge = &self.i4_boundary[self.i4_top - 5..][..13];
+        *edge == [edge[0]; 13]
+    }
+
     /// Imports uncompressed samples from the source, and those around the
     /// macroblock too if `boundary` is set.
     pub(super) fn import(&mut self, pic: &Picture, boundary: bool) {
