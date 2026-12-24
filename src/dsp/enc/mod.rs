@@ -449,18 +449,15 @@ impl Bins {
 /// Summarises the distribution of the coefficients.
 pub(crate) fn set_histogram_data(distribution: &[i32; MAX_COEFF_THRESH + 1]) -> Vp8Histogram {
     let mut max_value = 0;
-    let mut last_non_zero = 1;
-    for (k, &value) in distribution.iter().enumerate() {
-        if value > 0 {
-            if value > max_value {
-                max_value = value;
-            }
-            last_non_zero = k as i32;
-        }
+    for &value in distribution {
+        max_value = max_value.max(value);
     }
     Vp8Histogram {
         max_value,
-        last_non_zero,
+        last_non_zero: match distribution.iter().rposition(|&value| value > 0) {
+            Some(last) => last as i32,
+            None => 1,
+        },
     }
 }
 

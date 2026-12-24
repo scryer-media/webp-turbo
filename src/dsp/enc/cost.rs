@@ -157,8 +157,14 @@ pub(super) unsafe fn residual_cost_at(
 }
 
 pub(super) fn last_non_zero(coeffs: &[i16; 16]) -> i32 {
-    coeffs
-        .iter()
-        .rposition(|&c| c != 0)
-        .map_or(-1, |n| n as i32)
+    let mut last = -1;
+    for (n, four) in coeffs.as_chunks::<4>().0.iter().enumerate() {
+        // In one number, the last coefficient on top.
+        let [a, b, c, d] = four.map(|c| u64::from(c as u16));
+        let four = a | b << 16 | c << 32 | d << 48;
+        if four != 0 {
+            last = 4 * n as i32 + 3 - (four.leading_zeros() / 16) as i32;
+        }
+    }
+    last
 }
