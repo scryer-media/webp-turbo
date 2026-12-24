@@ -29,9 +29,8 @@ use crate::dsp::picture::alpha;
 use bit_reader::BitReader;
 use color_cache::{ColorCache, MAX_CACHE_BITS};
 use huffman::{
-    ALPHA, BLUE, DIST, GREEN, HTreeGroup, HUFFMAN_CODES_PER_META_CODE, HUFFMAN_PACKED_BITS,
-    HUFFMAN_TABLE_BITS, HuffmanTables, LENGTHS_TABLE_BITS, NUM_LITERAL_CODES, PackedSymbol, RED,
-    huffman_table_size,
+    ALPHA, BLUE, CodeReader, DIST, GREEN, HTreeGroup, HUFFMAN_CODES_PER_META_CODE,
+    HUFFMAN_PACKED_BITS, HuffmanTables, LengthsTable, NUM_LITERAL_CODES, PackedSymbol, RED,
 };
 
 /// Rows transformed and output at a time.
@@ -50,8 +49,8 @@ const ALPHABET_SIZE: [usize; HUFFMAN_CODES_PER_META_CODE] = [
     NUM_DISTANCE_CODES,
 ];
 
-const CODE_LENGTH_LITERALS: u16 = 16;
-const CODE_LENGTH_REPEAT_CODE: u16 = 16;
+const CODE_LENGTH_LITERALS: usize = 16;
+const CODE_LENGTH_REPEAT_CODE: usize = 16;
 const DEFAULT_CODE_LENGTH: u8 = 8;
 
 const MIN_HUFFMAN_BITS: u32 = 2;
@@ -528,24 +527,21 @@ fn read_huffman_codes(
     }
 
     let color_cache_size = hdr.color_cache.as_ref().map_or(0, ColorCache::size);
-    let mut code_lengths = vec![0; ALPHABET_SIZE[GREEN] + color_cache_size];
+    let mut code = CodeReader::new(ALPHABET_SIZE[GREEN] + color_cache_size);
     for i in 0..num_htree_groups_max {
         match &mapping {
             None => {
-                let group = read_htree_group(br, &mut hdr.huffman_tables, &mut code_lengths)?;
+                let group = read_htree_group(br, &mut hdr.huffman_tables, &mut code)?;
                 hdr.htree_groups.push(group);
             }
             Some(places) if places[i] != UNMAPPED => {
-                let group = read_htree_group(br, &mut hdr.huffman_tables, &mut code_lengths)?;
+                let group = read_htree_group(br, &mut hdr.huffman_tables, &mut code)?;
                 hdr.htree_groups[places[i] as usize] = group;
             }
             Some(_) => {
                 // Not used. The codes still have to be valid.
                 for j in 0..HUFFMAN_CODES_PER_META_CODE {
-                    let alphabet_size = alphabet_size(j, code_lengths.len());
-                    read_huffman_code(br, alphabet_size, &mut code_lengths)?;
-                    huffman_table_size(HUFFMAN_TABLE_BITS, &code_lengths[..alphabet_size])
-                        .ok_or(DecodingError::HuffmanError)?;
+                    read_huffman_code(br, j, &mut code)?;
                 }
             }
         }
@@ -553,43 +549,32 @@ fn read_huffman_codes(
     Ok(())
 }
 
-/// The number of symbols of code `j`, given that of the green one, which
-/// depends on the colour cache.
-fn alphabet_size(j: usize, green: usize) -> usize {
-    if j == GREEN { green } else { ALPHABET_SIZE[j] }
-}
-
-/// Reads the five codes of a group and builds their tables. `code_lengths` has
-/// room for the green alphabet, which is the largest.
+/// Reads the five codes of a group and builds their tables.
 fn read_htree_group(
     br: &mut BitReader<'_>,
     tables: &mut HuffmanTables,
-    code_lengths: &mut [u8],
+    code: &mut CodeReader,
 ) -> Result<HTreeGroup, DecodingError> {
     let mut group = HTreeGroup::EMPTY;
     let mut max_bits = 0;
     for (j, htree) in group.htrees.iter_mut().enumerate() {
-        let alphabet_size = alphabet_size(j, code_lengths.len());
-        read_huffman_code(br, alphabet_size, code_lengths)?;
-        let code_lengths = &code_lengths[..alphabet_size];
-        *htree = tables
-            .build(HUFFMAN_TABLE_BITS, code_lengths)
-            .ok_or(DecodingError::HuffmanError)?;
+        read_huffman_code(br, j, code)?;
+        *htree = tables.build(code).ok_or(DecodingError::HuffmanError)?;
         if j <= ALPHA {
-            max_bits += code_lengths.iter().copied().max().map_or(0, u32::from);
+            max_bits += code.max_length();
         }
     }
 
     let first = |tree: usize| tables.get(group.htrees[tree] as usize);
     let (green, red, blue, alpha) = (first(GREEN), first(RED), first(BLUE), first(ALPHA));
     let distance = first(DIST);
-    group.is_trivial_literal = red.bits == 0 && blue.bits == 0 && alpha.bits == 0;
+    group.is_trivial_literal = red.bits() == 0 && blue.bits() == 0 && alpha.bits() == 0;
     if group.is_trivial_literal {
         group.literal_arb =
-            (u32::from(alpha.value) << 24) | (u32::from(red.value) << 16) | u32::from(blue.value);
-        if green.bits == 0 && distance.bits == 0 && usize::from(green.value) < NUM_LITERAL_CODES {
+            ((alpha.value() as u32) << 24) | ((red.value() as u32) << 16) | blue.value() as u32;
+        if green.bits() == 0 && distance.bits() == 0 && green.value() < NUM_LITERAL_CODES {
             group.is_trivial_code = true;
-            group.literal_arb |= u32::from(green.value) << 8;
+            group.literal_arb |= (green.value() as u32) << 8;
         }
     }
     group.use_packed_table = !group.is_trivial_code && max_bits < HUFFMAN_PACKED_BITS;
@@ -599,27 +584,30 @@ fn read_htree_group(
     Ok(group)
 }
 
-/// Reads the lengths of a code into `code_lengths[..alphabet_size]`:
-/// `ReadHuffmanCode`. `code_lengths` has 256 entries or more.
+/// Reads code `j` of a group: `ReadHuffmanCode`. The size of the green
+/// alphabet, the largest, depends on the colour cache.
 fn read_huffman_code(
     br: &mut BitReader<'_>,
-    alphabet_size: usize,
-    code_lengths: &mut [u8],
+    j: usize,
+    code: &mut CodeReader,
 ) -> Result<(), DecodingError> {
+    let alphabet_size = match j {
+        GREEN => code.max_symbols(),
+        _ => ALPHABET_SIZE[j],
+    };
     let simple_code = br.read_flag();
-    code_lengths[..alphabet_size].fill(0);
-    if simple_code {
+    let valid = if simple_code {
         // One or two symbols, given directly. In the distance alphabet they
         // can be ones it does not have, and those are ignored.
         let num_symbols = br.read_bits(1) + 1;
         let first_symbol_len_code = br.read_bits(1);
         let first = br.read_bits(if first_symbol_len_code == 0 { 1 } else { 8 });
         let second = (num_symbols == 2).then(|| br.read_bits(8));
-        for symbol in std::iter::once(first).chain(second) {
-            if let Some(length) = code_lengths[..alphabet_size].get_mut(symbol as usize) {
-                *length = 1;
-            }
-        }
+        let known = |symbol: &u32| (*symbol as usize) < alphabet_size;
+        code.set_symbols(
+            Some(first).filter(known).map(|symbol| symbol as u16),
+            second.filter(known).map(|symbol| symbol as u16),
+        )
     } else {
         // The lengths are themselves coded.
         let mut code_length_code_lengths = [0; CODE_LENGTH_CODES];
@@ -627,16 +615,14 @@ fn read_huffman_code(
         for &symbol in &CODE_LENGTH_CODE_ORDER[..num_codes] {
             code_length_code_lengths[symbol] = br.read_bits(3) as u8;
         }
-        read_huffman_code_lengths(
-            br,
-            &code_length_code_lengths,
-            &mut code_lengths[..alphabet_size],
-        )?;
-    }
+        code.set_lengths(alphabet_size, |lengths| {
+            read_huffman_code_lengths(br, &code_length_code_lengths, lengths)
+        })?
+    };
     if br.eos() {
         return Err(DecodingError::BitStreamError);
     }
-    Ok(())
+    valid.ok_or(DecodingError::HuffmanError)
 }
 
 /// `ReadHuffmanCodeLengths`. `code_lengths` starts out all zero.
@@ -646,10 +632,7 @@ fn read_huffman_code_lengths(
     code_lengths: &mut [u8],
 ) -> Result<(), DecodingError> {
     let num_symbols = code_lengths.len();
-    let mut tables = HuffmanTables::new();
-    tables
-        .build(LENGTHS_TABLE_BITS, code_length_code_lengths)
-        .ok_or(DecodingError::HuffmanError)?;
+    let table = LengthsTable::new(code_length_code_lengths).ok_or(DecodingError::HuffmanError)?;
 
     let mut max_symbol = num_symbols;
     if br.read_flag() {
@@ -668,23 +651,23 @@ fn read_huffman_code_lengths(
             break;
         }
         br.fill_bit_window();
-        let code = tables.get(br.prefetch_bits() as usize & ((1 << LENGTHS_TABLE_BITS) - 1));
-        br.skip_bits(u32::from(code.bits));
-        if code.value < CODE_LENGTH_LITERALS {
-            let code_len = code.value as u8;
+        let code = table.get(br.prefetch_bits());
+        br.skip_bits(code.bits());
+        if code.value() < CODE_LENGTH_LITERALS {
+            let code_len = code.value() as u8;
             code_lengths[symbol] = code_len;
             symbol += 1;
             if code_len != 0 {
                 prev_code_len = code_len;
             }
         } else {
-            let (extra_bits, repeat_offset) = match code.value {
+            let (extra_bits, repeat_offset) = match code.value() {
                 16 => (2, 3),
                 17 => (3, 3),
                 _ => (7, 11),
             };
             let repeat = br.read_bits(extra_bits) as usize + repeat_offset;
-            let length = if code.value == CODE_LENGTH_REPEAT_CODE {
+            let length = if code.value() == CODE_LENGTH_REPEAT_CODE {
                 prev_code_len
             } else {
                 0
