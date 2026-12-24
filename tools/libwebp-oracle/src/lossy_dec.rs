@@ -6,6 +6,7 @@
 
 use std::ffi::c_int;
 use std::sync::Once;
+use std::sync::atomic::{AtomicPtr, Ordering};
 
 type Idct2 = unsafe extern "C" fn(*const i16, *mut u8, c_int);
 type Idct = unsafe extern "C" fn(*const i16, *mut u8);
@@ -344,6 +345,97 @@ pub fn sample_row(layout: Layout, y: &[u8], u: &[u8], v: &[u8]) -> Vec<u8> {
         );
     }
     dst
+}
+
+/// `WEBP_TRANSFORM_AC3_MUL1` of libwebp's src/dsp/dsp.h.
+fn mul1(a: i32) -> i32 {
+    (a.wrapping_mul(20091) >> 16) + a
+}
+
+/// `WEBP_TRANSFORM_AC3_MUL2` of libwebp's src/dsp/dsp.h.
+fn mul2(a: i32) -> i32 {
+    a.wrapping_mul(35468) >> 16
+}
+
+/// `TransformOne_C` of libwebp's src/dsp/dec.c.
+///
+/// # Safety
+///
+/// Sixteen coefficients are readable at `input`, and four rows of four bytes,
+/// 32 apart, are readable and writable at `dst`.
+unsafe fn transform_one_c(input: *const i16, dst: *mut u8) {
+    // SAFETY: the caller guarantees the coefficients, and arrays of them are
+    // aligned as one is.
+    let input = unsafe { *input.cast::<[i16; 16]>() }.map(i32::from);
+    let pass = |[i0, i4, i8, i12]: [i32; 4]| {
+        let (a, b) = (i0 + i8, i0 - i8);
+        let (c, d) = (mul2(i4) - mul1(i12), mul1(i4) + mul2(i12));
+        [a + d, b + c, b - c, a - d]
+    };
+    let columns: [[i32; 4]; 4] =
+        std::array::from_fn(|i| pass([input[i], input[4 + i], input[8 + i], input[12 + i]]));
+    for y in 0..4 {
+        let row = columns.map(|column| column[y]);
+        let row = pass([row[0] + 4, row[1], row[2], row[3]]);
+        for (x, value) in row.into_iter().enumerate() {
+            // SAFETY: `x` and `y` are below 4; the caller guarantees the rows.
+            unsafe {
+                let p = dst.add(32 * y + x);
+                *p = (i32::from(*p) + (value >> 3)).clamp(0, 255) as u8;
+            }
+        }
+    }
+}
+
+/// `TransformTwo_C` of libwebp's src/dsp/dec.c.
+unsafe extern "C" fn transform_two_c(input: *const i16, dst: *mut u8, do_two: c_int) {
+    // SAFETY: libwebp gives one block, and a second beside it if `do_two`.
+    unsafe {
+        transform_one_c(input, dst);
+        if do_two != 0 {
+            transform_one_c(input.add(16), dst.add(4));
+        }
+    }
+}
+
+/// `TransformAC3_C` of libwebp's src/dsp/dec.c. It gives what the full
+/// transform gives when only coefficients 0, 1 and 4 are read.
+unsafe extern "C" fn transform_ac3_c(input: *const i16, dst: *mut u8) {
+    let mut coeffs = [0; 16];
+    for i in [0, 1, 4] {
+        // SAFETY: libwebp gives sixteen coefficients.
+        coeffs[i] = unsafe { *input.add(i) };
+    }
+    // SAFETY: `coeffs` is sixteen values, and libwebp gives the block.
+    unsafe { transform_one_c(coeffs.as_ptr(), dst) }
+}
+
+/// Decodes a file to RGBA with libwebp's defaults and the inverse transforms of
+/// its C code.
+///
+/// Coefficients outside the range of a valid stream make libwebp's own vector
+/// transforms saturate (NEON) or wrap (SSE2) where the C code does not, so that
+/// what it decodes a damaged file to depends on the CPU. This does not. Those
+/// transforms are in use in the whole process from the first call on; for other
+/// files they change nothing.
+pub fn decode_rgba_c_transforms(file: &[u8]) -> Option<crate::Rgba> {
+    static INSTALL: Once = Once::new();
+    init();
+    INSTALL.call_once(|| {
+        let two: Idct2 = transform_two_c;
+        let ac3: Idct = transform_ac3_c;
+        // SAFETY: both are aligned, live function pointers of libwebp's, set
+        // by `init`, which does not set them again. Another thread may be
+        // decoding: the stores are atomic, and it calls the old kernel or the
+        // new one.
+        unsafe {
+            AtomicPtr::from_ptr((&raw mut VP8Transform).cast::<*mut ()>())
+                .store(two as *mut (), Ordering::Release);
+            AtomicPtr::from_ptr((&raw mut VP8TransformAC3).cast::<*mut ()>())
+                .store(ac3 as *mut (), Ordering::Release);
+        }
+    });
+    crate::decode_rgba(file)
 }
 
 /// Decodes a file to RGBA with `no_fancy_upsampling` set: `WebPDecode`.

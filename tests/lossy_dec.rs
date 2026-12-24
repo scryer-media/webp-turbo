@@ -4,7 +4,8 @@
 use std::io::Cursor;
 use std::path::Path;
 
-use libwebp_oracle::{Rgba, Source, lossy_dec::decode_rgba_point_sampled};
+use libwebp_oracle::lossy_dec::{decode_rgba_c_transforms, decode_rgba_point_sampled};
+use libwebp_oracle::{Rgba, Source};
 use webp_turbo::vp8::Vp8Decoder;
 use webp_turbo::{DecodingError, UpsamplingMethod, WebPDecoder};
 
@@ -322,7 +323,9 @@ fn damaged_files_give_what_libwebp_gives() {
             if let Err(DecodingError::ColorSpaceInvalid(_)) = ours {
                 continue; // libwebp ignores this field
             }
-            match libwebp_oracle::decode_rgba(&data) {
+            // Damage can give coefficients for which libwebp's result depends on
+            // the CPU. The reference is its C code.
+            match decode_rgba_c_transforms(&data) {
                 Some(theirs) => {
                     assert_same(&ours.expect(&what), &theirs, &what);
                     decoded += 1;
