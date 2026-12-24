@@ -10,7 +10,8 @@
 // and which of the other pixels are in the cache, but not the pixels; the search for a cache size counts the hits
 // of a pixel once, at the smallest size that has it, which one cache and a bit
 // for each slot of the others tell; the matches with the row
-// above and with the previous pixel are extended from one position to the next;
+// above and with the previous pixel are extended from one position to the next,
+// and others several pixels at a time;
 // at high qualities, where a sample of the image shows many positions with the
 // same hash, they are sorted into buckets, and tags tell which of them has the
 // longest match.
@@ -268,14 +269,35 @@ impl BackwardRefs {
             }
             pos += singles;
             let len = copy.map_or(0, CopyAfter::len);
-            for &pixel in &argb[pos..pos + len] {
-                colors.insert(pixel);
-            }
+            for_each_change(&argb[pos..pos + len], |pixel| colors.insert(pixel));
             pos += len;
         });
         self.cached = cached;
         self.cache_bits = cache_bits;
         Ok(())
+    }
+}
+
+/// Calls a function for each pixel that is not the same as the one before it.
+#[inline(always)]
+fn for_each_change(pixels: &[u32], mut f: impl FnMut(u32)) {
+    let mut previous = match pixels {
+        [first, ..] => !first,
+        [] => return,
+    };
+    let mut pixels = pixels;
+    while let Some((&pixel, rest)) = pixels.split_first() {
+        pixels = rest;
+        if pixel != previous {
+            f(pixel);
+            previous = pixel;
+        } else {
+            while let Some((several, rest)) = pixels.split_first_chunk::<8>()
+                && *several == [previous; 8]
+            {
+                pixels = rest;
+            }
+        }
     }
 }
 
@@ -450,6 +472,10 @@ trait Finder {
     /// To be called for each position, before the match of that position
     /// replaces what is in `chain`.
     fn reach(&mut self, argb: &[u32], chain: &mut [u32], position: usize);
+
+    /// To be called instead for the lowest of some positions with nothing to
+    /// find.
+    fn pass(&mut self, argb: &[u32], chain: &mut [u32], position: usize);
 }
 
 /// The size of an image from which on it may be worth setting up [`Buckets`].
@@ -900,10 +926,15 @@ impl Finder for Buckets {
     }
 
     #[inline]
-    fn reach(&mut self, argb: &[u32], chain: &mut [u32], position: usize) {
+    fn pass(&mut self, argb: &[u32], chain: &mut [u32], position: usize) {
         if position < self.current.start {
             self.advance(argb, chain);
         }
+    }
+
+    #[inline]
+    fn reach(&mut self, argb: &[u32], chain: &mut [u32], position: usize) {
+        self.pass(argb, chain, position);
         // What the search will read for the positions that follow, first that in
         // this segment, and once that is there, that in the one before.
         if position < self.current.start + 32 {
@@ -1036,10 +1067,23 @@ impl Finder for Links {
                 continue;
             }
 
-            let curr_length = vector_mismatch(
-                &argb[candidate..][..max_len],
-                &argb[base_position..][..max_len],
-            );
+            // Most matches are short, so compare the first pixels here.
+            let curr_length = match (
+                argb[candidate..].first_chunk::<4>(),
+                argb[base_position..].first_chunk::<4>(),
+            ) {
+                (Some(a), Some(b)) if max_len >= 4 && a != b => {
+                    let pair = |a: u32, b: u32| u64::from(a) | u64::from(b) << 32;
+                    let first = pair(a[0], a[1]) ^ pair(b[0], b[1]);
+                    let second = pair(a[2], a[3]) ^ pair(b[2], b[3]);
+                    let different = u128::from(first) | u128::from(second) << 64;
+                    different.trailing_zeros() as usize / 32
+                }
+                _ => vector_mismatch(
+                    &argb[candidate..][..max_len],
+                    &argb[base_position..][..max_len],
+                ),
+            };
             if best_length < curr_length {
                 best_length = curr_length;
                 best_distance = base_position - candidate;
@@ -1055,6 +1099,9 @@ impl Finder for Links {
 
     #[inline]
     fn reach(&mut self, _: &[u32], _: &mut [u32], _: usize) {}
+
+    #[inline]
+    fn pass(&mut self, _: &[u32], _: &mut [u32], _: usize) {}
 }
 
 impl HashChain {
@@ -1131,6 +1178,7 @@ fn find_matches(
     (xsize, iter_max, window_size, low_effort): (usize, usize, usize, bool),
     mut finder: impl Finder,
 ) {
+    const AT_ONCE: usize = 8;
     let size = argb.len();
     // Find the best match interval at each pixel, defined by an offset to
     // the pixel and a length. The right-most pixel cannot match anything to
@@ -1187,6 +1235,32 @@ fn find_matches(
         loop {
             debug_assert!(best_length <= MAX_LENGTH);
             debug_assert!(best_distance <= WINDOW_SIZE);
+            // What follows, for several pixels at once where the intervals
+            // are long.
+            while best_length >= AT_ONCE
+                && let Some(before) = base_position.checked_sub(best_distance + AT_ONCE)
+                && argb[before..].first_chunk::<AT_ONCE>()
+                    == argb[before + best_distance..].first_chunk()
+            {
+                let step = if best_length + AT_ONCE <= MAX_LENGTH {
+                    1
+                } else if best_length == MAX_LENGTH && best_distance == 1 {
+                    0
+                } else {
+                    break;
+                };
+                let highest = (best_distance << MAX_LENGTH_BITS | best_length) as u32;
+                let first = base_position + 1 - AT_ONCE;
+                for (place, i) in chain[first..=base_position].iter_mut().rev().zip(0..) {
+                    *place = highest + step * i;
+                }
+                base_position -= AT_ONCE;
+                finder.pass(argb, chain, base_position);
+                if step != 0 {
+                    best_length += AT_ONCE;
+                    max_base_position = base_position;
+                }
+            }
             chain[base_position] = (best_distance as u32) << MAX_LENGTH_BITS | best_length as u32;
             base_position -= 1;
             if base_position == 0 {
@@ -1288,17 +1362,42 @@ fn backward_references_lz77(
             // [i,i+len) + [i+len, length of best match at i+len)
             // while we check if we can use:
             // [i,j) (where j<=i+len) + [j, length of best match at j)
-            let ahead = matches.get(first + 1..=j_max).unwrap_or_default();
-            for (j, &next) in (first + 1..).zip(ahead) {
-                let len_j = match_length(next);
-                // 1 for single literal.
-                let reach = j + if len_j >= MIN_LENGTH { len_j } else { 1 };
+            let mut ahead = matches.get(first + 1..=j_max).unwrap_or_default();
+            let mut j = first + 1;
+            // 1 for single literal.
+            let reach_of = |next: u32| match match_length(next) as u32 {
+                len if len >= MIN_LENGTH as u32 => len,
+                _ => 1,
+            };
+            // Nothing reaches farther than the end, so stop there. At the end
+            // of a flat image that is at once for each of many positions.
+            while max_reach < pix_count
+                && let Some((several, rest)) = ahead.split_first_chunk::<16>()
+            {
+                let mut reaches = [0; 16];
+                for ((reach, &next), i) in reaches.iter_mut().zip(several).zip(0..) {
+                    *reach = i + reach_of(next);
+                }
+                let largest = reaches.iter().fold(0, |a, &b| a.max(b));
+                if j + largest as usize > max_reach {
+                    max_reach = j + largest as usize;
+                    len = j + reaches
+                        .iter()
+                        .take_while(|&&reach| reach != largest)
+                        .count()
+                        - i;
+                }
+                j += several.len();
+                ahead = rest;
+            }
+            for (j, &next) in (j..).zip(ahead) {
+                if max_reach >= pix_count {
+                    break;
+                }
+                let reach = j + reach_of(next) as usize;
                 if reach > max_reach {
                     len = j - i;
                     max_reach = reach;
-                    if max_reach >= pix_count {
-                        break;
-                    }
                 }
             }
         } else {
@@ -1401,6 +1500,10 @@ fn backward_references_lz77_box(
             // Find the longest match in a window around the pixel.
             for &offset in offsets {
                 if offset > i || argb[i - offset] != argb[i] {
+                    continue;
+                }
+                // A longer match has the pixel after the best one too.
+                if argb.get(i + best_length) != argb.get(i + best_length - offset) {
                     continue;
                 }
                 let mut curr_length = 0;
@@ -1605,14 +1708,10 @@ fn count_with_caches(
         lengths[code as usize] += 1;
         // Update the color caches.
         let pixels = &argb[pos..pos + copy.len()];
-        let mut argb_prev = !pixels[0];
-        for &pix in pixels {
-            if pix != argb_prev {
-                // Efficiency: insert only if the color changes.
-                caches.insert(pix, hash_pix(pix, 32 - max));
-                argb_prev = pix;
-            }
-        }
+        // Efficiency: insert only if the color changes.
+        for_each_change(pixels, |pix| {
+            caches.insert(pix, hash_pix(pix, 32 - max));
+        });
         pos += pixels.len();
     });
     Ok(CacheCounts {
@@ -1895,6 +1994,124 @@ mod tests {
                     find_matches(&argb, &mut chain, settings, buckets);
                     assert!(chain == expected);
                 }
+            }
+        }
+    }
+
+    /// What [`find_matches`] finds, with one pixel at a time.
+    fn plain_matches(argb: &[u32], xsize: usize, iter_max: usize, window_size: usize) -> Vec<u32> {
+        let size = argb.len();
+        let mut chain = vec![0; size];
+        let links = Links::new(argb, &mut chain).unwrap();
+        let mut pos = size - 2;
+        while pos > 0 {
+            let max_len = (size - 1 - pos).min(MAX_LENGTH);
+            let mut best = (0, 0);
+            for distance in [xsize, 1] {
+                let length = (0..max_len)
+                    .take_while(|i| pos >= distance && argb[pos + i] == argb[pos + i - distance])
+                    .count();
+                if length > best.0 {
+                    best = (length, distance);
+                }
+            }
+            if best.0 < MAX_LENGTH {
+                let search = Search {
+                    base_position: pos,
+                    min_pos: pos.saturating_sub(window_size),
+                    max_len,
+                    max_candidates: iter_max - usize::from(pos >= xsize) - 2,
+                };
+                best = links.find(argb, &chain, &search, best);
+            }
+            let (mut length, distance) = best;
+            let mut highest = pos;
+            loop {
+                chain[pos] = (distance << MAX_LENGTH_BITS | length) as u32;
+                pos -= 1;
+                if pos == 0
+                    || distance == 0
+                    || pos < distance
+                    || argb[pos - distance] != argb[pos]
+                    || length == MAX_LENGTH && distance != 1 && pos + MAX_LENGTH < highest
+                {
+                    break;
+                }
+                if length < MAX_LENGTH {
+                    length += 1;
+                    highest = pos;
+                }
+            }
+        }
+        chain[0] = 0;
+        chain[size - 1] = 0;
+        chain
+    }
+
+    #[test]
+    fn steps_of_several_pixels_find_what_steps_of_one_do() {
+        let mut state = 1u32;
+        let mut random = |n: u32| {
+            state = state.wrapping_mul(0x915F_77F5).wrapping_add(0x2545_F491);
+            (state >> 8) % n
+        };
+        for xsize in [5, 64, 211] {
+            // Rows like the ones above but for some pixels, runs, and a copy
+            // longer than the longest match.
+            let mut argb: Vec<u32> = (0..xsize as u32).map(|_| random(9)).collect();
+            while argb.len() < 24_000 / xsize * xsize {
+                let above = argb[argb.len() - xsize];
+                argb.push(if random(40) == 0 { random(9) } else { above });
+            }
+            argb[2000..2300].fill(3);
+            argb[12_000..18_000].fill(4);
+            argb.copy_within(3000..9000, 17_000);
+            for (iter_max, window_size) in [(8, 1000), (30, 100_000)] {
+                let expected = plain_matches(&argb, xsize, iter_max, window_size);
+                let settings = (xsize, iter_max, window_size, false);
+                let mut chain = vec![0; argb.len()];
+                let links = Links::new(&argb, &mut chain).unwrap();
+                find_matches(&argb, &mut chain, settings, links);
+                assert!(chain == expected, "links, width {xsize}");
+                // The window reaches into one other segment at most.
+                let len = window_size.max(argb.len() / 3).min(argb.len() - 1);
+                let buckets = Buckets::new(&argb, &mut chain, len).unwrap();
+                find_matches(&argb, &mut chain, settings, buckets);
+                assert!(chain == expected, "buckets, width {xsize}");
+
+                // The references: each copy ends where the one that follows
+                // reaches farthest.
+                let ysize = argb.len() / xsize;
+                let pix_count = xsize * ysize;
+                let hash_chain = HashChain {
+                    offset_length: chain,
+                };
+                let mut refs = BackwardRefs::new(pix_count);
+                backward_references_lz77(xsize, ysize, &hash_chain, &mut refs).unwrap();
+                let mut lengths = Vec::new();
+                refs.for_each(&argb, |symbol| lengths.push(symbol.len()));
+                let (mut i, mut checked) = (0, 0);
+                for len in lengths {
+                    let mut expected = hash_chain.find_length(i);
+                    if expected < MIN_LENGTH {
+                        expected = 1;
+                    } else {
+                        checked = checked.max(i);
+                        let mut max_reach = 0;
+                        for j in checked + 1..=(i + expected).min(pix_count - 1) {
+                            let reach = match hash_chain.find_length(j) {
+                                len if len >= MIN_LENGTH => j + len,
+                                _ => j + 1,
+                            };
+                            if reach > max_reach {
+                                (max_reach, expected) = (reach, j - i);
+                            }
+                        }
+                    }
+                    assert_eq!(len, expected, "at {i}, width {xsize}");
+                    i += len;
+                }
+                assert_eq!(i, pix_count);
             }
         }
     }
