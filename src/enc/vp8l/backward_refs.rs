@@ -622,12 +622,16 @@ const MIN_SIZE_FOR_BUCKETS: usize = 1 << 16;
 /// There are few where the pixels are all different, as in a photograph with
 /// noise, and where most of them only extend a match, as in a drawing. The image
 /// is larger than [`MIN_SIZE_FOR_BUCKETS`].
+///
+/// It is also not worth it for the indices of a palette with low effort: little
+/// else is in memory then, so that they would be a large part of all of it.
 #[inline(never)]
 fn has_many_candidates(
     argb: &[u32],
     xsize: usize,
     window_size: usize,
     max_candidates: usize,
+    low_effort: bool,
 ) -> Result<bool, EncodeError> {
     const PARTS: usize = 4;
     const MAX_PART: usize = 1 << 13;
@@ -644,8 +648,16 @@ fn has_many_candidates(
     let mut matches = [0; MAX_PART];
     let matches = &mut matches[..len];
     let mut visits = 0;
+    let part_start = |part| xsize + (size - xsize - len) * (2 * part + 1) / (2 * PARTS);
+    if low_effort {
+        let first = argb[0];
+        let parts = (0..PARTS).flat_map(|part| &argb[part_start(part)..][..len]);
+        if parts.fold(0, |bits, &pixel| bits | pixel ^ first) & 0xFFFF_00FF == 0 {
+            return Ok(false);
+        }
+    }
     for part in 0..PARTS {
-        let start = xsize + (size - xsize - len) * (2 * part + 1) / (2 * PARTS);
+        let start = part_start(part);
         let pixels = &argb[start..start + len];
         let links = Links::new(pixels, matches)?;
         find_matches(pixels, matches, (xsize, 8, len, false), links);
@@ -1307,7 +1319,7 @@ impl HashChain {
         let settings = (xsize, iter_max, window_size, low_effort);
         if quality > 50
             && size > MIN_SIZE_FOR_BUCKETS
-            && has_many_candidates(argb, xsize, window_size, iter_max)?
+            && has_many_candidates(argb, xsize, window_size, iter_max, low_effort)?
         {
             let len = window_size.max(HASH_SIZE).min(size - 1);
             let buckets = Buckets::new(argb, chain, len)?;
@@ -2296,14 +2308,21 @@ mod tests {
         };
         // Pairs of few colours are everywhere, those of many are not.
         let few: Vec<u32> = (0..size).map(|_| random(30)).collect();
-        assert!(has_many_candidates(&few, xsize, WINDOW_SIZE, 76).unwrap());
+        assert!(has_many_candidates(&few, xsize, WINDOW_SIZE, 76, false).unwrap());
         let many: Vec<u32> = (0..size).map(|_| random(1 << 24)).collect();
-        assert!(!has_many_candidates(&many, xsize, WINDOW_SIZE, 76).unwrap());
+        assert!(!has_many_candidates(&many, xsize, WINDOW_SIZE, 76, false).unwrap());
         // Rows that are all the same only extend matches.
         let rows: Vec<u32> = (0..size).map(|i| few[i % xsize]).collect();
-        assert!(!has_many_candidates(&rows, xsize, WINDOW_SIZE, 76).unwrap());
+        assert!(!has_many_candidates(&rows, xsize, WINDOW_SIZE, 76, false).unwrap());
+        // With a palette there are none for little effort.
+        let indices: Vec<u32> = few.iter().map(|i| 0xFF00_0000 | i << 8).collect();
+        for (low_effort, expected) in [(false, true), (true, false)] {
+            let is_worth_it =
+                has_many_candidates(&indices, xsize, WINDOW_SIZE, 76, low_effort).unwrap();
+            assert_eq!(is_worth_it, expected);
+        }
         // The widest image has no parts to look at.
-        assert!(!has_many_candidates(&few, size, WINDOW_SIZE, 76).unwrap());
+        assert!(!has_many_candidates(&few, size, WINDOW_SIZE, 76, false).unwrap());
     }
 
     #[test]
