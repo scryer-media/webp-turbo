@@ -100,6 +100,8 @@ pub(super) struct Histogram<'a> {
     is_used: [bool; 5],
     /// The sums of groups of counts.
     groups: [u32; NUM_GROUPS],
+    /// The sum of those of the green channel, which every symbol has a part in.
+    num_symbols: u32,
     /// The part of the least entropy of each population that is within its
     /// groups.
     entropy_in_groups: [i64; 5],
@@ -212,6 +214,7 @@ impl<'a> Histogram<'a> {
             // By default, the histogram is assumed to be used.
             is_used: [true; 5],
             groups: [0; NUM_GROUPS],
+            num_symbols: 0,
             entropy_in_groups: [0; 5],
             bin_id: 0,
         }
@@ -300,6 +303,7 @@ impl<'a> Histogram<'a> {
             *group = sum(counts);
         }
         self.groups = groups;
+        self.num_symbols = sum(&groups[group_range(LITERAL)]);
         for index in 0..5 {
             self.entropy_in_groups[index] = self.costs[index].min_entropy
                 - entropy_of_groups(self.groups[group_range(index)].iter().copied());
@@ -338,6 +342,9 @@ fn group_range(index: usize) -> Range<usize> {
         _ => 0..0,
     }
 }
+
+/// Two histograms of a palette with fewer symbols than this are evaluated at once.
+const MIN_SYMBOLS_FOR_STREAKS: u32 = 2000;
 
 /// The entropy of which group each symbol is in.
 #[inline]
@@ -547,7 +554,12 @@ fn get_combined_histogram_entropy(
             return None;
         }
     }
-    if HAS_FAST_STREAKS {
+    // With a palette only the green channel is left, and the logarithms of a few
+    // symbols take no longer than to look for this.
+    let is_worth_it = min_costs[RED].is_some()
+        || min_costs[BLUE].is_some()
+        || a.num_symbols.saturating_add(b.num_symbols) >= MIN_SYMBOLS_FOR_STREAKS;
+    if HAS_FAST_STREAKS && is_worth_it {
         // What the code lengths take, without the logarithms of the counts.
         for i in [LITERAL, RED, BLUE] {
             if let Some(min_cost) = &mut min_costs[i] {
