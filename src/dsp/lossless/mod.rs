@@ -759,3 +759,24 @@ pub(crate) fn convert_bgra_to_rgba(kernels: &Kernels, src: &[u32], dst: &mut [u8
     // and the kernel was chosen for this CPU.
     unsafe { (kernels.convert_bgra_to_rgba)(src.as_ptr(), src.len(), dst.as_mut_ptr()) }
 }
+
+/// [`convert_bgra_to_rgba`] for as many pixels as `dst` has, whose bytes in
+/// memory become the RGBA ones.
+pub(crate) fn convert_bgra_to_rgba_pixels(kernels: &Kernels, src: &[u32], dst: &mut [u32]) {
+    let src = &src[..dst.len()];
+    // SAFETY: `dst` has the four bytes per pixel, any of which are a `u32`, the
+    // slices cannot overlap, and the kernel was chosen for this CPU.
+    unsafe {
+        (kernels.convert_bgra_to_rgba)(src.as_ptr(), src.len(), dst.as_mut_ptr().cast::<u8>());
+    }
+}
+
+/// The same memory as pixels, if it is aligned for that and there is nothing
+/// left over.
+pub(crate) fn as_pixels(bytes: &mut [u8]) -> Option<&mut [u32]> {
+    // SAFETY: any four bytes are a `u32`, and the other way around.
+    match unsafe { bytes.align_to_mut::<u32>() } {
+        ([], pixels, []) => Some(pixels),
+        _ => None,
+    }
+}

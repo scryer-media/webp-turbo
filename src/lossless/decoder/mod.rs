@@ -9,7 +9,8 @@
 // cropping, scaling and YUV output are left out; failures are errors at the
 // point they are found instead of a status; storage for Huffman codes grows as
 // they are read; alpha comes out unfiltered; the pixels are decoded in a window
-// as long as the longest copy distance instead of a whole image; the loop over
+// as long as the longest copy distance instead of a whole image, or right where
+// the RGBA output goes; the loop over
 // them is split into runs of literals and what ends them; all but the end of the
 // data is read with a `Lookahead`, a tile's row at a time, where a table gives
 // green and red together; pixels wait for the colour cache only after a copy;
@@ -30,7 +31,7 @@ use std::hint::select_unpredictable;
 use super::{CODE_LENGTH_CODE_ORDER, CODE_LENGTH_CODES};
 use crate::decoder::DecodingError;
 use crate::decoder::memory::Budget;
-use crate::dsp::lossless::{self as dsp, Kernels, Source, Transform, TransformType};
+use crate::dsp::lossless::{self as dsp, Source, Transform, TransformType};
 use crate::dsp::picture::alpha;
 use bit_reader::{BitReader, Lookahead};
 use color_cache::{Cache, ColorCache, MAX_CACHE_BITS, NoCache};
@@ -135,7 +136,20 @@ impl<'a> LosslessDecoder<'a> {
                 }
             })
         } else {
-            self.decode_image(width, height, buf, 4, dsp::convert_bgra_to_rgba)
+            let buf = output_rows(buf, num_pixels(width, height)?, 4)?;
+            let mut dec = self.read_headers(width, height)?;
+            let (width, height) = (width as usize, height as usize);
+            if dec.width * height == width * height || dec.width * height <= MAX_DISTANCE {
+                // Unless the buffer is not aligned.
+                if let Some(pixels) = dsp::as_pixels(buf) {
+                    return dec.decode_in_place(width, height, pixels);
+                }
+            }
+            let kernels = dsp::kernels();
+            dec.decode_rows(width, height, &mut |first_row, rows| {
+                let out = &mut buf[first_row * width * 4..];
+                dsp::convert_bgra_to_rgba(kernels, rows, out);
+            })
         }
     }
 
@@ -146,7 +160,14 @@ impl<'a> LosslessDecoder<'a> {
         height: u32,
         buf: &mut [u8],
     ) -> Result<(), DecodingError> {
-        self.decode_image(width, height, buf, 3, dsp::convert_bgra_to_rgb)
+        let buf = output_rows(buf, num_pixels(width, height)?, 3)?;
+        let mut dec = self.read_headers(width, height)?;
+        let (width, height) = (width as usize, height as usize);
+        let kernels = dsp::kernels();
+        dec.decode_rows(width, height, &mut |first_row, rows| {
+            let out = &mut buf[first_row * width * 3..];
+            dsp::convert_bgra_to_rgb(kernels, rows, out);
+        })
     }
 
     /// Decodes the data of an alpha chunk, one byte per pixel and with its
@@ -183,6 +204,7 @@ impl<'a> LosslessDecoder<'a> {
                 &mut pixels,
                 dec.width,
                 num_pixels,
+                0,
                 &mut |first_row, packed| {
                     let rows = packed.len() / dec.width;
                     let alpha = &mut alpha[..rows * width];
@@ -201,28 +223,15 @@ impl<'a> LosslessDecoder<'a> {
         }
     }
 
-    /// `VP8LDecodeHeader` and `VP8LDecodeImage`.
-    fn decode_image(
-        &mut self,
-        width: u32,
-        height: u32,
-        buf: &mut [u8],
-        bytes_per_pixel: usize,
-        convert: fn(&Kernels, &[u32], &mut [u8]),
-    ) -> Result<(), DecodingError> {
-        let buf = output_rows(buf, num_pixels(width, height)?, bytes_per_pixel)?;
+    /// `VP8LDecodeHeader`.
+    fn read_headers(&self, width: u32, height: u32) -> Result<Decoder<'a>, DecodingError> {
         if self.data.len() < FRAME_HEADER_SIZE {
             return Err(DecodingError::BitStreamError);
         }
         let mut dec = Decoder::new(self.data, self.memory);
         dec.read_image_info(width, height)?;
-        let (width, height) = (width as usize, height as usize);
-        dec.read_header(width, height)?;
-        let kernels = dsp::kernels();
-        dec.decode_rows(width, height, &mut |first_row, rows| {
-            let out = &mut buf[first_row * width * bytes_per_pixel..];
-            convert(kernels, rows, out);
-        })
+        dec.read_header(width as usize, height as usize)?;
+        Ok(dec)
     }
 }
 
@@ -412,15 +421,11 @@ impl<'a> Decoder<'a> {
     ) -> Result<(), DecodingError> {
         let width = self.width;
         let mut pixels = self.memory.zeros::<u32>(window_len(width * height))?;
-        // The rows being transformed, after one that holds the last of the
-        // batch before them for the predictor transform.
         let mut argb_cache = if self.transforms.is_empty() {
             Vec::new()
         } else {
-            self.memory
-                .zeros::<u32>(final_width * (1 + NUM_ARGB_CACHE_ROWS.min(height)))?
+            argb_cache(&mut self.memory, final_width, height)?
         };
-        let kernels = dsp::kernels();
         let transforms = &self.transforms;
         decode_image_data(
             &mut self.br,
@@ -428,29 +433,103 @@ impl<'a> Decoder<'a> {
             &mut pixels,
             width,
             width * height,
+            0,
             &mut |first_row, pixels| {
+                if transforms.is_empty() {
+                    return emit(first_row, pixels);
+                }
                 let rows = pixels.len() / width;
-                let mut source = Source::Rows(pixels);
-                for transform in transforms.iter().rev() {
-                    dsp::inverse_transform(
-                        kernels,
-                        transform,
-                        first_row,
-                        first_row + rows,
-                        source,
-                        &mut argb_cache,
-                        final_width,
-                    );
-                    source = Source::InPlace;
-                }
-                match source {
-                    Source::Rows(pixels) => emit(first_row, pixels),
-                    Source::InPlace => {
-                        emit(first_row, &argb_cache[final_width..][..final_width * rows]);
-                    }
-                }
+                let cache = &mut argb_cache;
+                undo_transforms(transforms, first_row, rows, pixels, cache, final_width);
+                emit(first_row, &cache[final_width..][..final_width * rows]);
             },
         )
+    }
+
+    /// Decodes the pixels to where they end up as RGBA, `out`, which is as large
+    /// as the image. Rows get their final values once no copy reaches them.
+    ///
+    /// Packed pixels take less room than there is. There can be no more of them
+    /// than [`MAX_DISTANCE`].
+    fn decode_in_place(
+        &mut self,
+        final_width: usize,
+        height: usize,
+        out: &mut [u32],
+    ) -> Result<(), DecodingError> {
+        let width = self.width;
+        let mut argb_cache = argb_cache(&mut self.memory, final_width, height)?;
+        let kernels = dsp::kernels();
+        let transforms = &self.transforms;
+        let num_packed = width * height;
+        let is_packed = num_packed < out.len();
+        decode_image_data(
+            &mut self.br,
+            &mut self.hdr,
+            &mut out[..num_packed],
+            width,
+            num_packed,
+            MAX_DISTANCE,
+            &mut |first_row, pixels| {
+                if !is_packed {
+                    let rows = pixels.len() / width;
+                    let cache = &mut argb_cache;
+                    undo_transforms(transforms, first_row, rows, pixels, cache, final_width);
+                    dsp::convert_bgra_to_rgba_pixels(kernels, &cache[final_width..], pixels);
+                }
+            },
+        )?;
+        if is_packed {
+            // From the end of the buffer, the packed rows stay ahead of the
+            // output.
+            let start = out.len() - num_packed;
+            out.copy_within(..num_packed, start);
+            for first_row in (0..height).step_by(NUM_ARGB_CACHE_ROWS) {
+                let rows = NUM_ARGB_CACHE_ROWS.min(height - first_row);
+                let packed = &out[start + first_row * width..][..rows * width];
+                let cache = &mut argb_cache;
+                undo_transforms(transforms, first_row, rows, packed, cache, final_width);
+                let out = &mut out[first_row * final_width..][..rows * final_width];
+                dsp::convert_bgra_to_rgba_pixels(kernels, &cache[final_width..], out);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Room for the rows being transformed, after one that holds the last of the
+/// batch before them for the predictor transform.
+fn argb_cache(memory: &mut Budget, width: usize, height: usize) -> Result<Vec<u32>, DecodingError> {
+    memory.zeros(width * (1 + NUM_ARGB_CACHE_ROWS.min(height)))
+}
+
+/// Gives rows of `pixels`, from `first_row` on, back their transforms. The
+/// result goes to `argb_cache` after its first row.
+fn undo_transforms(
+    transforms: &[Transform],
+    first_row: usize,
+    rows: usize,
+    pixels: &[u32],
+    argb_cache: &mut [u32],
+    width: usize,
+) {
+    if transforms.is_empty() {
+        argb_cache[width..][..pixels.len()].copy_from_slice(pixels);
+        return;
+    }
+    let kernels = dsp::kernels();
+    let mut source = Source::Rows(pixels);
+    for transform in transforms.iter().rev() {
+        dsp::inverse_transform(
+            kernels,
+            transform,
+            first_row,
+            first_row + rows,
+            source,
+            argb_cache,
+            width,
+        );
+        source = Source::InPlace;
     }
 }
 
@@ -491,7 +570,15 @@ fn decode_sub_image(
     let mut hdr = read_metadata(br, &mut inner, xsize, ysize, false)?;
     let num_pixels = xsize * ysize;
     let mut data = inner.zeros::<u32>(num_pixels)?;
-    decode_image_data(br, &mut hdr, &mut data, xsize, num_pixels, &mut |_, _| {})?;
+    decode_image_data(
+        br,
+        &mut hdr,
+        &mut data,
+        xsize,
+        num_pixels,
+        0,
+        &mut |_, _| {},
+    )?;
     memory.take::<u32>(num_pixels)?;
     Ok(data)
 }
@@ -1325,14 +1412,17 @@ impl Pixel for u8 {
 /// `data` has room for the whole image, or [`window_len`] pixels.
 /// `process_rows` gets the number of the first of up to
 /// [`NUM_ARGB_CACHE_ROWS`] rows and their pixels, from the first row to the
-/// last.
+/// last. It may change them, and gets them once no copy can reach them if `keep`
+/// is [`MAX_DISTANCE`]. That needs room for the whole image. With 0 it gets them
+/// as soon as they are there.
 fn decode_image_data<P: Pixel>(
     br: &mut BitReader<'_>,
     hdr: &mut Metadata,
     data: &mut [P],
     width: usize,
     num_pixels: usize,
-    process_rows: &mut dyn FnMut(usize, &[P]),
+    keep: usize,
+    process_rows: &mut dyn FnMut(usize, &mut [P]),
 ) -> Result<(), DecodingError> {
     let mut color_cache = hdr.color_cache.take();
     let hdr = &*hdr;
@@ -1352,13 +1442,15 @@ fn decode_image_data<P: Pixel>(
     // A copy, so that it can stay in registers.
     let mut reader = *br;
 
-    let mut process = |data: &[P], unprocessed: &mut usize, row: usize| {
-        let first_row = row.saturating_sub(1) / NUM_ARGB_CACHE_ROWS * NUM_ARGB_CACHE_ROWS;
-        let rows = &data[*unprocessed..][..(row - first_row) * width];
-        if !rows.is_empty() {
-            process_rows(first_row, rows);
+    let mut first_row = 0;
+    let mut process = |data: &mut [P], unprocessed: &mut usize, end_row: usize| {
+        while first_row < end_row {
+            let rows = NUM_ARGB_CACHE_ROWS.min(end_row - first_row);
+            let pixels = &mut data[*unprocessed..][..rows * width];
+            process_rows(first_row, pixels);
+            *unprocessed += pixels.len();
+            first_row += rows;
         }
-        *unprocessed += rows.len();
     };
 
     while pos < end {
@@ -1420,7 +1512,18 @@ fn decode_image_data<P: Pixel>(
             col -= width;
             row += 1;
             if row % NUM_ARGB_CACHE_ROWS == 0 {
-                process(data, &mut unprocessed, row);
+                let mut end_row = row;
+                if keep > 0 {
+                    let rows = pos.saturating_sub(keep) / width;
+                    end_row = rows - rows % NUM_ARGB_CACHE_ROWS;
+                    if last_cached < end_row * width
+                        && let Some(color_cache) = &mut color_cache
+                    {
+                        P::insert_all(color_cache, &data[last_cached..pos]);
+                        last_cached = pos;
+                    }
+                }
+                process(data, &mut unprocessed, end_row);
             }
         }
 
@@ -1440,8 +1543,6 @@ fn decode_image_data<P: Pixel>(
 
     *br = reader;
     // The rows after the last multiple.
-    if row % NUM_ARGB_CACHE_ROWS != 0 {
-        process(data, &mut unprocessed, row);
-    }
+    process(data, &mut unprocessed, row);
     Ok(())
 }

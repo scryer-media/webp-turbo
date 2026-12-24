@@ -91,6 +91,15 @@ fn check(payload: &[u8], width: u32, height: u32, what: &str) -> bool {
     assert_eq!((expected.width, expected.height), (width, height));
     assert!(rgba == expected.data, "{what}: pixels differ");
 
+    // Into a buffer that cannot hold pixels.
+    let mut bytes = vec![0; 4 * num_pixels + 1];
+    let unaligned = usize::from(bytes.as_ptr().addr().is_multiple_of(4));
+    let unaligned = &mut bytes[unaligned..][..4 * num_pixels];
+    LosslessDecoder::new(payload, Budget::UNLIMITED)
+        .decode_frame(width, height, false, unaligned)
+        .unwrap();
+    assert!(unaligned == rgba, "{what}: unaligned pixels differ");
+
     let mut rgb = vec![0; 3 * num_pixels];
     LosslessDecoder::new(payload, Budget::UNLIMITED)
         .decode_frame_rgb(width, height, &mut rgb)

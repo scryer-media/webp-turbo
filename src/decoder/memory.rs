@@ -94,10 +94,16 @@ pub(super) fn lossy(width: u32) -> u64 {
     macroblocks * per_macroblock + unfinished
 }
 
-/// The least memory to decode a VP8L chunk to pixels, so that an image that is
-/// far too large is refused before anything is done for it.
-pub(super) fn lossless(width: u32, height: u32) -> u64 {
-    4 * least_window(width, height)
+/// The least memory to decode a VP8L chunk to pixels of `bytes_per_pixel`, so
+/// that an image that is far too large is refused before anything is done for
+/// it.
+pub(super) fn lossless(width: u32, height: u32, bytes_per_pixel: usize) -> u64 {
+    if bytes_per_pixel == 4 {
+        // The pixels are where they go in the end, but for some rows.
+        4 * u64::from(width) * u64::from(height.min(16))
+    } else {
+        4 * least_window(width, height)
+    }
 }
 
 /// The least memory to decode an ALPH chunk that starts with `info`.

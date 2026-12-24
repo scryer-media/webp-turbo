@@ -174,9 +174,28 @@ fn pixel_kernels_match_libwebp() {
                 let mut rgba = vec![0; 4 * n];
                 convert_bgra_to_rgba(&kernels, &src, &mut rgba);
                 assert_eq!(rgba, oracle::convert_bgra_to_rgba(&src), "{n} pixels");
+
+                let mut pixels = vec![0; n];
+                convert_bgra_to_rgba_pixels(&kernels, &src, &mut pixels);
+                let bytes = pixels.iter().flat_map(|pixel| pixel.to_ne_bytes());
+                assert!(bytes.eq(rgba), "{n} pixels");
             }
         }
     }
+}
+
+#[test]
+fn bytes_are_pixels_if_they_are_aligned() {
+    let mut pixels = [0u32; 4];
+    // SAFETY: any four bytes are a `u32`, and the other way around.
+    let bytes = unsafe { pixels.align_to_mut::<u8>().1 };
+    assert_eq!(as_pixels(bytes).unwrap().len(), 4);
+    assert_eq!(as_pixels(&mut bytes[4..12]).unwrap().len(), 2);
+    for range in [1..13, 2..14, 0..15, 4..5] {
+        assert!(as_pixels(&mut bytes[range]).is_none());
+    }
+    as_pixels(bytes).unwrap()[1] = u32::from_ne_bytes([1, 2, 3, 4]);
+    assert_eq!(bytes[4..8], [1, 2, 3, 4]);
 }
 
 /// Runs a transform over the whole image in batches of `batch` rows, from
