@@ -8,7 +8,8 @@
 //
 // Changes from the original: translated to Rust; the references hold the copies
 // and which of the other pixels are in the cache, but not the pixels; the search for a cache size counts the hits
-// of a pixel once, at the smallest size that has it; the matches with the row
+// of a pixel once, at the smallest size that has it, which one cache and a bit
+// for each slot of the others tell; the matches with the row
 // above and with the previous pixel are extended from one position to the next;
 // at high qualities the positions with the same hash are sorted into buckets, and
 // tags tell which of them has the longest match.
@@ -1398,6 +1399,102 @@ fn backward_references_2d_locality(xsize: usize, refs: &mut BackwardRefs) {
     }
 }
 
+/// The colour caches of all sizes up to `1 << max`, with what tells the smallest
+/// that has a colour.
+///
+/// A slot of a cache holds the last colour that belongs in it, and the keys of
+/// the slots are the first bits of one hash. So the slots are the nodes of
+/// binary trees, whose leaves are the slots of the largest cache: a slot holds
+/// what its last used child holds. A colour is in a cache if it is in the
+/// largest one and each node on the way there, from its slot in that cache on,
+/// was last left towards it. There is a bit for each node that tells where to,
+/// and only the largest cache needs colours.
+struct NestedCaches {
+    max: u32,
+    colors: Vec<u32>,
+    /// The nodes for the first five bits of a key, and for each value of these
+    /// those for the last five: node `i` is followed by `2 * i` and `2 * i + 1`.
+    first: u32,
+    last: [u32; 32],
+}
+
+/// For the five bits of a part of a key the nodes they lead through, and those
+/// of them that are left by a one.
+const PATHS: [(u32, u32); 32] = {
+    let mut paths = [(0, 0); 32];
+    let mut bits = 0;
+    while bits < 32 {
+        let mut node = 1;
+        let mut i = 5;
+        while i > 0 {
+            i -= 1;
+            let bit = bits as u32 >> i & 1;
+            paths[bits].0 |= 1 << node;
+            paths[bits].1 |= bit << node;
+            node = 2 * node + bit;
+        }
+        bits += 1;
+    }
+    paths
+};
+
+/// The smallest cache that has a colour of the largest one, by the number of
+/// leading zeros of the nodes that lead elsewhere: those for the last bits of
+/// the key and below them those for the first.
+const SMALLEST_CACHE: [u8; 65] = {
+    let mut sizes = [1; 65];
+    let mut zeros = 0;
+    while zeros < 64 {
+        let node = 63 - zeros as u32;
+        let level = if node > 32 {
+            5 + (node - 32).ilog2()
+        } else if node > 0 && node < 32 {
+            node.ilog2()
+        } else {
+            0
+        };
+        sizes[zeros] = level as u8 + 1;
+        zeros += 1;
+    }
+    sizes
+};
+
+impl NestedCaches {
+    fn new(max: u32) -> Result<NestedCaches, EncodeError> {
+        debug_assert!((1..=MAX_COLOR_CACHE_BITS).contains(&max));
+        Ok(NestedCaches {
+            max,
+            colors: try_vec(1 << max, 0)?,
+            first: 0,
+            last: [0; 32],
+        })
+    }
+
+    /// Puts a colour in all caches, whose key in the largest one is given.
+    /// Returns the size of the smallest that had it as a power of two, or one
+    /// more than that of the largest if none did.
+    #[inline(always)]
+    fn insert(&mut self, color: u32, key: usize) -> u32 {
+        let slot = &mut self.colors[key];
+        let is_known = *slot == color;
+        *slot = color;
+        // The bits that a smaller key does not have are zero, and so are their
+        // nodes.
+        let key = key << (MAX_COLOR_CACHE_BITS - self.max);
+        let (first, last) = (key >> 5 & 31, key & 31);
+        let (path, ones) = PATHS[first];
+        // The first node is not the slot of a cache.
+        let first_others = (self.first ^ ones) & path & !2;
+        self.first ^= first_others;
+        let (path, ones) = PATHS[last];
+        let last_others = (self.last[first] ^ ones) & path;
+        self.last[first] ^= last_others;
+        let others = u64::from(last_others) << 32 | u64::from(first_others);
+        let smallest = u32::from(SMALLEST_CACHE[others.leading_zeros() as usize]);
+        std::hint::select_unpredictable(is_known, smallest, self.max + 1)
+    }
+}
+
 /// What the symbols of an image are with each size of the colour cache.
 struct CacheCounts {
     /// The literals, by the size of the smallest cache that has them, which is
@@ -1417,45 +1514,24 @@ fn count_with_caches(
     refs: &BackwardRefs,
     max: u32,
 ) -> Result<CacheCounts, EncodeError> {
-    // The caches of `1 << i` colours start at index `1 << i`.
-    let mut caches = try_vec(2 << max, 0u32)?;
-    // A slot of a cache holds the last colour that belongs in it. The colours
-    // of a slot of a larger cache are some of those of one slot of a smaller
-    // cache, so a colour that a cache holds is in all the larger ones too. A
-    // literal is thus counted once, at the size of the smallest cache that has
-    // it.
+    let mut caches = NestedCaches::new(max)?;
+    // A literal is counted once, at the size of the smallest cache that has it.
     let mut literals = try_vec(max as usize + 2, [[0u32; 256]; 4])?;
-    let mut hits = try_vec(max as usize * (1 << max), 0u32)?;
+    // There is one size more, so that those that no cache has need no branch.
+    let mut hits = try_vec((max as usize + 1) << max, 0u32)?;
     let mut lengths = [0u32; NUM_LENGTH_CODES];
-    // Puts a colour in all caches and returns the size of the smallest that had
-    // it. Leaving out those that have it is not worth a branch.
-    let caches = &mut caches[..2 << max];
-    let mut insert = |pix: u32, key: usize| {
-        // The slot of the smallest cache has the highest bit of the key.
-        let key = 1 << max | key & ((1 << max) - 1);
-        let mut smallest = max + 1;
-        for size in 1..=max {
-            let slot = &mut caches[key >> (max - size)];
-            smallest -= u32::from(*slot == pix);
-            *slot = pix;
-        }
-        smallest
-    };
 
     let mut pos = 0;
     refs.for_each_run(|singles, copy| {
         for &pix in &argb[pos..pos + singles] {
-            // The keys of the caches can be derived from the longest one.
             let key = hash_pix(pix, 32 - max);
-            let size = insert(pix, key);
+            let size = caches.insert(pix, key);
             let [blue, green, red, alpha] = pix.to_le_bytes();
             let counts = &mut literals[size as usize];
             for (counts, component) in counts.iter_mut().zip([green, red, blue, alpha]) {
                 counts[usize::from(component)] += 1;
             }
-            if size <= max {
-                hits[(size as usize - 1) << max | key] += 1;
-            }
+            hits[(size as usize - 1) << max | key] += 1;
         }
         pos += singles;
         let Some(copy) = copy else { return };
@@ -1472,7 +1548,7 @@ fn count_with_caches(
         for &pix in pixels {
             if pix != argb_prev {
                 // Efficiency: insert only if the color changes.
-                insert(pix, hash_pix(pix, 32 - max));
+                caches.insert(pix, hash_pix(pix, 32 - max));
                 argb_prev = pix;
             }
         }
@@ -1874,6 +1950,33 @@ mod tests {
                     }
                 }
                 assert_eq!(counted_slots, slots, "{bits} of {max} bits");
+            }
+        }
+    }
+
+    #[test]
+    fn nested_caches_are_caches_of_each_size() {
+        for max in 1..=MAX_COLOR_CACHE_BITS {
+            let mut nested = NestedCaches::new(max).unwrap();
+            let mut caches: Vec<ColorCache> = (1..=max).map(ColorCache::new).collect();
+            let mut state = 0x1234_5678u32;
+            // Few colours at first, then more than there are slots. Zero is what
+            // an empty slot has.
+            for i in 0..30_000u32 {
+                state = state.wrapping_mul(0x915F_77F5).wrapping_add(0x2545_F491);
+                let color = (state >> 8) % (1 + i / 10);
+                let mut smallest = max + 1;
+                for (size, cache) in (1..).zip(&mut caches) {
+                    if cache.replace(color) {
+                        smallest = smallest.min(size);
+                    }
+                }
+                let key = hash_pix(color, 32 - max);
+                assert_eq!(
+                    nested.insert(color, key),
+                    smallest,
+                    "{color:x}, up to {max}"
+                );
             }
         }
     }
