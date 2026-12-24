@@ -32,28 +32,32 @@ impl Rng {
     }
 }
 
-/// Widths that leave every possible tail after 4, 8 and 16-pixel blocks.
-const LENGTHS: [usize; 24] = [
-    1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 12, 13, 15, 16, 17, 19, 23, 24, 25, 31, 32, 33, 47, 100,
+/// Widths that leave every possible tail after 4, 8 and 16-pixel blocks, and
+/// for the 64-pixel ones no block, one and two, with several tails.
+const LENGTHS: [usize; 34] = [
+    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 19, 23, 24, 25, 31, 32, 33, 47, 48,
+    63, 64, 65, 79, 100, 127, 128, 150,
 ];
 
 /// Every table this CPU can run, the portable one first.
 fn tables() -> Vec<Kernels> {
     let f = cpu::features();
-    let up_to = |sse2, sse41, avx2, neon| {
+    let up_to = |sse2, sse41, avx2, avx512, neon| {
         Kernels::select(CpuFeatures {
             sse2: f.sse2 && sse2,
             sse41: f.sse41 && sse41,
             avx2: f.avx2 && avx2,
+            avx512: f.avx512 && avx512,
             neon: f.neon && neon,
             ..CpuFeatures::default()
         })
     };
     vec![
         Kernels::PORTABLE,
-        up_to(true, false, false, false),
-        up_to(true, true, false, false),
-        up_to(true, true, true, true),
+        up_to(true, false, false, false, false),
+        up_to(true, true, false, false, false),
+        up_to(true, true, true, false, false),
+        up_to(true, true, true, true, true),
     ]
 }
 

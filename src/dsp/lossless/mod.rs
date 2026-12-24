@@ -21,6 +21,8 @@ use super::cpu::{self, CpuFeatures};
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 mod avx2;
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+mod avx512;
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 mod neon;
 mod portable;
@@ -103,6 +105,7 @@ impl Kernels {
     fn select(features: CpuFeatures) -> Kernels {
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         {
+            // AVX512-PENDING: if features.avx512 { return Kernels::AVX512; }
             if features.avx2 {
                 return Kernels::AVX2;
             }
@@ -203,6 +206,32 @@ impl Kernels {
         transform_color_inverse: avx2::transform_color_inverse,
         convert_bgra_to_rgb: sse41::convert_bgra_to_rgb,
         convert_bgra_to_rgba: avx2::convert_bgra_to_rgba,
+    };
+
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    const AVX512: Kernels = Kernels {
+        predictors_add: [
+            avx512::predictor_add0,
+            avx512::predictor_add1,
+            avx512::predictor_add2,
+            avx512::predictor_add3,
+            avx512::predictor_add4,
+            sse2::predictor_add5,
+            sse2::predictor_add6,
+            sse2::predictor_add7,
+            avx512::predictor_add8,
+            avx512::predictor_add9,
+            avx2::predictor_add10,
+            avx2::predictor_add11,
+            avx2::predictor_add12,
+            sse2::predictor_add13,
+            avx512::predictor_add0,
+            avx512::predictor_add0,
+        ],
+        add_green_to_blue_and_red: avx512::add_green_to_blue_and_red,
+        transform_color_inverse: avx512::transform_color_inverse,
+        convert_bgra_to_rgb: avx512::convert_bgra_to_rgb,
+        convert_bgra_to_rgba: avx512::convert_bgra_to_rgba,
     };
 }
 
