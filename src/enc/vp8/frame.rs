@@ -7,7 +7,8 @@
 //
 // Changes from the original: translated to Rust; the progress hook and the
 // statistics for the caller are left out; without rate-distortion optimisation, the
-// levels are kept from the statistics pass instead of being computed again.
+// levels are kept from the statistics pass instead of being computed again; the
+// level costs are left to the first macroblock that needs them, in quant.rs.
 
 //! The coding loops: statistics, multi-pass convergence and coefficients.
 
@@ -15,7 +16,7 @@ use std::borrow::Cow;
 use std::mem;
 
 use super::bit_writer::{BitWriter, Run};
-use super::cost::{Levels, calculate_level_costs, record_coeffs};
+use super::cost::{Levels, record_coeffs};
 use super::filter::{adjust_filter_strength, init_filter, store_filter_stats};
 use super::iterator::Iterator;
 use super::quant::{decimate, set_segment_params};
@@ -513,8 +514,7 @@ fn set_loop_params(enc: &mut Encoder, q: f32) {
     set_segment_params(enc, q); // setup segment quantizations and filters
     set_segment_probas(enc); // compute segment probabilities
 
-    // Reset the statistics about: number of skips, token proba, level cost,...
-    calculate_level_costs(&mut enc.proba);
+    // Reset the statistics about the number of skips.
     enc.proba.nb_skip = 0;
 }
 
@@ -644,7 +644,6 @@ fn stat_loop(enc: &mut Encoder, mut recording: Option<&mut Recording>) -> Option
         finalize_skip_proba(enc);
         finalize_token_probas(&mut enc.proba);
     }
-    calculate_level_costs(&mut enc.proba); // finalize costs
     next
 }
 
@@ -785,8 +784,7 @@ pub(super) fn encode_token_loop(enc: &mut Encoder) {
         loop {
             it.import(&enc.pic, false);
             if cnt == 0 {
-                finalize_token_probas(&mut enc.proba);
-                calculate_level_costs(&mut enc.proba); // refresh cost tables for rd-opt
+                finalize_token_probas(&mut enc.proba); // refreshes the cost tables for rd-opt
                 cnt = max_count;
             } else {
                 cnt -= 1;

@@ -10,13 +10,14 @@
 // trellis search is a kernel, in src/dsp/enc/trellis.rs; the ten predictions of
 // a 4x4 block are tried together; the mode that seems the best one is tried
 // first, and the others are given up as soon as they cannot be better, for which
-// the least that a number of levels costs is known.
+// the least that a number of levels costs is known; the level costs are updated
+// here, and only with rate-distortion optimisation.
 
 //! Quantisation, trellis search and the choice of the prediction modes.
 
 use std::hint::select_unpredictable;
 
-use super::cost::{get_cost_luma4, get_cost_luma16, get_cost_uv};
+use super::cost::{calculate_level_costs, get_cost_luma4, get_cost_luma16, get_cost_uv};
 use super::filter::filter_strength_from_delta;
 use super::iterator::Iterator;
 use super::tables::{
@@ -1443,6 +1444,7 @@ pub(super) fn decimate(
     it.make_chroma8_preds(enc);
 
     if rd_opt > RdLevel::None {
+        calculate_level_costs(&mut enc.proba);
         it.do_trellis = rd_opt >= RdLevel::TrellisAll;
         pick_best_intra16(it, enc, rd);
         if method >= 2 {
