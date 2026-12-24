@@ -1,6 +1,8 @@
 //! Each kernel against libwebp's, and each vector kernel against the portable
 //! one.
 
+use std::slice;
+
 use libwebp_oracle::lossless_dec as oracle;
 
 use super::*;
@@ -342,6 +344,85 @@ fn color_indexing_matches_libwebp() {
                 &bytes,
             );
             assert_eq!(alpha, expected, "bits {bits} width {width}");
+        }
+    }
+}
+
+/// Straight from the packed indices to bytes in their final order.
+#[test]
+fn palettes_match_two_steps_of_libwebp() {
+    fn check<const BYTES: usize>(
+        transform: &Transform,
+        packed: &[u32],
+        convert: impl Fn(&[u32]) -> Vec<u8>,
+    ) {
+        let (bits, width) = (transform.bits, transform.xsize);
+        // After room for a row, which only the predictor transform needs.
+        let mut pixels = vec![0; width * (1 + transform.ysize)];
+        oracle::inverse_transform(
+            &oracle::Transform {
+                kind: transform.kind as u32,
+                bits,
+                xsize: width,
+                ysize: transform.ysize,
+                data: &transform.data,
+            },
+            0,
+            transform.ysize,
+            packed,
+            false,
+            &mut pixels,
+        );
+        let pixels = &pixels[width..];
+        let palette =
+            Palette::<BYTES>::new(slice::from_ref(transform)).expect("it is the only transform");
+        let bytes: Vec<u8> = packed.iter().map(|p| (p >> 8) as u8).collect();
+        let mut out = vec![0; BYTES * pixels.len()];
+        palette.unpack(&bytes, &mut out);
+        assert_eq!(out, convert(pixels), "bits {bits} width {width}");
+    }
+    let mut rng = Rng(5);
+    for bits in 0..=3 {
+        for width in [1, 2, 7, 8, 9, 33, 70] {
+            let transform = Transform {
+                kind: TransformType::ColorIndexing,
+                bits,
+                xsize: width,
+                ysize: 7,
+                data: rng.pixels(1 << (8 >> bits), 0),
+            };
+            let packed = rng.pixels(sub_sample_size(width, bits) * 7, 0);
+            check::<3>(&transform, &packed, oracle::convert_bgra_to_rgb);
+            check::<4>(&transform, &packed, oracle::convert_bgra_to_rgba);
+        }
+    }
+}
+
+/// With any number of colours, the others being 0.
+#[test]
+fn colours_are_looked_up_as_by_the_portable_kernel() {
+    let mut rng = Rng(6);
+    for num_colors in [1, 16, 64, 65, 128, 129, 256] {
+        let colors = rng.pixels(num_colors, 0);
+        let color = |index: usize| colors.get(index).copied().unwrap_or(0).to_le_bytes();
+        let table = Colors::new(color);
+        let without_alpha = Colors::new(|index| {
+            let [r, g, b, _] = color(index);
+            [r, g, b, 0]
+        });
+        for n in 1..70 {
+            let src: Vec<u8> = (0..n).map(|_| rng.next() as u8).collect();
+            let rgba: Vec<[u8; 4]> = src.iter().map(|&i| color(i.into())).collect();
+            let rgb = rgba.iter().flat_map(|color| color[..3].to_vec());
+            let expected: Vec<u8> = rgb.collect();
+            for kernels in tables() {
+                let mut rgb = vec![0; 3 * n];
+                without_alpha.look_up::<3>(&kernels, &src, &mut rgb);
+                assert_eq!(rgb, expected, "{num_colors} colours, {n} pixels");
+                let mut out = vec![0; 4 * n];
+                table.look_up::<4>(&kernels, &src, &mut out);
+                assert_eq!(out, rgba.as_flattened(), "{num_colors} colours, {n} pixels");
+            }
         }
     }
 }

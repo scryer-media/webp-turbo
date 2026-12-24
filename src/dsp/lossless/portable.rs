@@ -8,7 +8,7 @@
 // the root of this crate.
 //
 // Changes from the original: translated to Rust; only the kernels the decoder
-// calls are here.
+// calls are here; `look_up_rgb` and `look_up_rgba` are new.
 
 //! The portable kernels. Every one is complete on its own, and the vector
 //! versions fall back to them for the pixels left over at the end of a row.
@@ -16,7 +16,9 @@
 //! They take pointers because the source, the row above and the destination
 //! are ranges of one buffer and may be the same range.
 
-use super::Multipliers;
+use std::slice;
+
+use super::{Colors, Multipliers};
 
 /// Opaque black, the prediction for the first pixel of an image.
 pub(super) const ARGB_BLACK: u32 = 0xff00_0000;
@@ -233,5 +235,52 @@ pub(super) unsafe fn convert_bgra_to_rgba(src: *const u32, num_pixels: usize, ds
             let [a, r, g, b] = (*src.add(i)).to_be_bytes();
             dst.add(4 * i).cast::<[u8; 4]>().write([r, g, b, a]);
         }
+    }
+}
+
+/// # Safety
+///
+/// As for [`super::LookUp`], with three bytes per pixel.
+pub(super) unsafe fn look_up_rgb(colors: &Colors, src: *const u8, num_pixels: usize, dst: *mut u8) {
+    // SAFETY: the caller vouches for both ranges, and that they do not overlap.
+    let (src, dst) = unsafe {
+        (
+            slice::from_raw_parts(src, num_pixels),
+            slice::from_raw_parts_mut(dst, 3 * num_pixels),
+        )
+    };
+    let color = |index: u8| colors.colors[usize::from(index)];
+    let (src, src_rest) = src.as_chunks::<4>();
+    let (dst, dst_rest) = dst.as_chunks_mut::<12>();
+    for (pixels, &indices) in dst.iter_mut().zip(src) {
+        let [a, b, c, d] = indices.map(color);
+        let (first, last) = pixels.split_at_mut(8);
+        let start = u64::from(a) | (u64::from(b) << 24) | (u64::from(c) << 48);
+        first.copy_from_slice(&start.to_le_bytes());
+        last.copy_from_slice(&((c >> 16) | (d << 8)).to_le_bytes());
+    }
+    for (pixel, &index) in dst_rest.chunks_exact_mut(3).zip(src_rest) {
+        pixel.copy_from_slice(&color(index).to_le_bytes()[..3]);
+    }
+}
+
+/// # Safety
+///
+/// As for [`super::LookUp`], with four bytes per pixel.
+pub(super) unsafe fn look_up_rgba(
+    colors: &Colors,
+    src: *const u8,
+    num_pixels: usize,
+    dst: *mut u8,
+) {
+    // SAFETY: the caller vouches for both ranges, and that they do not overlap.
+    let (src, dst) = unsafe {
+        (
+            slice::from_raw_parts(src, num_pixels),
+            slice::from_raw_parts_mut(dst, 4 * num_pixels),
+        )
+    };
+    for (pixel, &index) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src) {
+        *pixel = colors.colors[usize::from(index)].to_le_bytes();
     }
 }

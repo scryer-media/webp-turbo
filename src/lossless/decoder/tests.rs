@@ -556,8 +556,8 @@ fn a_small_colour_cache_has_the_last_colour_of_each_key() {
                 for &pixel in &pixels {
                     small.expect(pixel);
                 }
-                small.insert_all(&pixels);
-                in_order.insert_all(&pixels);
+                small.insert_all(pixels.iter().copied());
+                in_order.insert_all(pixels.iter().copied());
                 for key in 0..1 << bits {
                     assert_eq!(small.get(key), in_order.get(key), "{bits} bits, key {key}");
                 }
@@ -659,7 +659,12 @@ fn cached_colours_and_copies_are_read_like_libwebp() {
     const WIDTH: usize = 20;
     const HEIGHT: usize = 300;
     let mut rng = 0x4d59_5df4;
-    for cache_bits in [1, 2, 3, 4, 7, 10] {
+    // Without a palette, and with one and nothing but indices, which can be the
+    // same as a colour that was never put in the cache.
+    for (cache_bits, palette, rest) in [1, 2, 3, 4, 7, 10]
+        .into_iter()
+        .flat_map(|bits| [(bits, false, 0), (bits, true, 0), (bits, true, 9)])
+    {
         // 16 green symbols of 4 bits: colours of the cache, copies of 1, 2, 4
         // or 33 to 48 pixels, and literals.
         let cached = 8.min(1 << cache_bits);
@@ -678,11 +683,26 @@ fn cached_colours_and_copies_are_read_like_libwebp() {
         // How many of 16 pixels are copies.
         for copies in [0, 1, 4, 12] {
             let mut w = BitWriter::header(WIDTH as u32, HEIGHT as u32);
+            if palette {
+                // 200 colours, each a little more than the one before.
+                w.put(1, 1).put(3, 2).put(199, 8).put(0, 1);
+                w.put_simple_code(&[1, 7])
+                    .put_simple_code(&[2])
+                    .put_rest()
+                    .put_noise(200);
+            }
             w.put(0, 1).put(1, 1).put(cache_bits, 4).put(0, 1);
-            w.put_code(&lengths(&symbols, 4))
-                .put_simple_code(&[1, 2])
-                .put_simple_code(&[3])
-                .put_simple_code(&[255])
+            w.put_code(&lengths(&symbols, 4));
+            if palette {
+                w.put_simple_code(&[rest])
+                    .put_simple_code(&[0])
+                    .put_simple_code(&[rest]);
+            } else {
+                w.put_simple_code(&[1, 2])
+                    .put_simple_code(&[3])
+                    .put_simple_code(&[255]);
+            }
+            w
                 // The pixel above, the one before, the one above that, and 9 to
                 // 72 pixels back.
                 .put_code(&lengths(&[0, 1, 2, 14], 2));
@@ -700,7 +720,9 @@ fn cached_colours_and_copies_are_read_like_libwebp() {
                 }
                 w.put((i as u32).reverse_bits() >> 28, 4);
                 if i < num_literals {
-                    w.put(random as u32 >> 14 & 1, 1);
+                    if !palette {
+                        w.put(random as u32 >> 14 & 1, 1);
+                    }
                     pos += 1;
                 } else if i < num_literals + 4 {
                     let extra = random >> 14 & 15;
@@ -718,7 +740,7 @@ fn cached_colours_and_copies_are_read_like_libwebp() {
                 }
             }
             let bytes = w.bytes();
-            let what = format!("{cache_bits} bits, {copies} copies");
+            let what = format!("{cache_bits} bits, {copies} copies, {palette} {rest}");
             let (width, height) = (WIDTH as u32, HEIGHT as u32);
             assert!(check(&bytes, width, height, &what), "{what}");
             for len in [start + 1, (start + bytes.len()) / 2, bytes.len() - 3] {

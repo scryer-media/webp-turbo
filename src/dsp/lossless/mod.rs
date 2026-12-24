@@ -107,6 +107,26 @@ type TransformColorInverse =
 /// was written for.
 type Convert = unsafe fn(src: *const u32, num_pixels: usize, dst: *mut u8);
 
+/// Writes the colour of each byte, in three or four bytes.
+///
+/// # Safety
+///
+/// `src[..num_pixels]` is readable and `dst` writable for the bytes that many
+/// pixels take; they do not overlap. The CPU has the instructions the kernel
+/// was written for.
+type LookUp = unsafe fn(colors: &Colors, src: *const u8, num_pixels: usize, dst: *mut u8);
+
+/// A colour for each byte.
+pub(crate) struct Colors {
+    /// Red in the lowest byte, then green, blue and alpha, which is 0 if the
+    /// pixels have none.
+    colors: [u32; 256],
+    /// The same by channel.
+    channels: [[u8; 256]; 4],
+    /// All from here on are 0.
+    len: usize,
+}
+
 /// The kernels in use.
 #[derive(Clone, Copy)]
 pub(crate) struct Kernels {
@@ -118,6 +138,8 @@ pub(crate) struct Kernels {
     transform_color_inverse: TransformColorInverse,
     convert_bgra_to_rgb: Convert,
     convert_bgra_to_rgba: Convert,
+    look_up_rgb: LookUp,
+    look_up_rgba: LookUp,
 }
 
 impl Kernels {
@@ -145,6 +167,8 @@ impl Kernels {
         transform_color_inverse: portable::transform_color_inverse,
         convert_bgra_to_rgb: portable::convert_bgra_to_rgb,
         convert_bgra_to_rgba: portable::convert_bgra_to_rgba,
+        look_up_rgb: portable::look_up_rgb,
+        look_up_rgba: portable::look_up_rgba,
     };
 
     /// The fastest kernels for a CPU: `VP8LDspInit`.
@@ -197,6 +221,8 @@ impl Kernels {
         transform_color_inverse: neon::transform_color_inverse,
         convert_bgra_to_rgb: neon::convert_bgra_to_rgb,
         convert_bgra_to_rgba: neon::convert_bgra_to_rgba,
+        look_up_rgb: neon::look_up_rgb,
+        look_up_rgba: neon::look_up_rgba,
     };
 
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
@@ -224,6 +250,8 @@ impl Kernels {
         transform_color_inverse: sse2::transform_color_inverse,
         convert_bgra_to_rgb: sse2::convert_bgra_to_rgb,
         convert_bgra_to_rgba: sse2::convert_bgra_to_rgba,
+        look_up_rgb: portable::look_up_rgb,
+        look_up_rgba: portable::look_up_rgba,
     };
 
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
@@ -258,6 +286,8 @@ impl Kernels {
         transform_color_inverse: avx2::transform_color_inverse,
         convert_bgra_to_rgb: sse41::convert_bgra_to_rgb,
         convert_bgra_to_rgba: avx2::convert_bgra_to_rgba,
+        look_up_rgb: portable::look_up_rgb,
+        look_up_rgba: portable::look_up_rgba,
     };
 
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
@@ -285,6 +315,8 @@ impl Kernels {
         transform_color_inverse: avx512::transform_color_inverse,
         convert_bgra_to_rgb: avx512::convert_bgra_to_rgb,
         convert_bgra_to_rgba: avx512::convert_bgra_to_rgba,
+        look_up_rgb: portable::look_up_rgb,
+        look_up_rgba: portable::look_up_rgba,
     };
 }
 
@@ -741,6 +773,143 @@ impl AlphaUnpacker {
                 rest.copy_from_slice(&alphas_of(last)[..rest.len()]);
             }
         }
+    }
+}
+
+/// Undoes a colour-indexing transform and the order of the bytes in one step,
+/// for pixels of `BYTES` bytes, 3 or 4, in the output.
+pub(crate) struct Palette<const BYTES: usize> {
+    width: usize,
+    bits: u32,
+    /// The pixels that each byte stands for, from the low bits on.
+    unpacked: [[u8; 32]; 256],
+    /// The first of them.
+    colors: Colors,
+    /// Whether all of them are opaque.
+    opaque: [bool; 256],
+}
+
+impl<const BYTES: usize> Palette<BYTES> {
+    /// Nothing if there are other transforms.
+    pub(crate) fn new(transforms: &[Transform]) -> Option<Self> {
+        let [transform] = transforms else {
+            return None;
+        };
+        if transform.kind != TransformType::ColorIndexing {
+            return None;
+        }
+        assert!(transform.bits <= 3 && transform.xsize > 0);
+        assert!(BYTES == 3 || BYTES == 4);
+        let bits_per_pixel = 8 >> transform.bits;
+        let bit_mask = (1usize << bits_per_pixel) - 1;
+        let mut palette = Self {
+            width: transform.xsize,
+            bits: transform.bits,
+            unpacked: [[0; 32]; 256],
+            colors: Colors::new(|_| [0; 4]),
+            opaque: [true; 256],
+        };
+        for (packed, pixels) in palette.unpacked.iter_mut().enumerate() {
+            for (x, pixel) in pixels
+                .chunks_exact_mut(BYTES)
+                .take(1 << transform.bits)
+                .enumerate()
+            {
+                let index = (packed >> (x * bits_per_pixel)) & bit_mask;
+                let argb = transform.data.get(index).copied().unwrap_or_default();
+                let [b, g, r, a] = argb.to_le_bytes();
+                pixel.copy_from_slice(&[r, g, b, a][..BYTES]);
+                palette.opaque[packed] &= a == 0xff;
+            }
+        }
+        if transform.bits == 0 {
+            palette.colors = Colors::new(|index| {
+                let mut color = [0; 4];
+                color[..BYTES].copy_from_slice(&palette.unpacked[index][..BYTES]);
+                color
+            });
+        }
+        Some(palette)
+    }
+
+    /// Whether the pixels that `packed` stands for are all opaque. In a row
+    /// whose last byte is not full, the rest counts too.
+    pub(crate) fn is_opaque(&self, packed: &[u8]) -> bool {
+        let is_opaque = |&packed: &u8| self.opaque[usize::from(packed)];
+        packed
+            .iter()
+            .map(is_opaque)
+            .fold(true, |all, one| all & one)
+    }
+
+    /// Unpacks rows, as many as `src` has.
+    ///
+    /// # Panics
+    ///
+    /// If `dst` is too short.
+    pub(crate) fn unpack(&self, src: &[u8], dst: &mut [u8]) {
+        let packed_width = sub_sample_size(self.width, self.bits);
+        let dst = &mut dst[..src.len() / packed_width * self.width * BYTES];
+        match (self.bits, BYTES) {
+            (0, _) => self.colors.look_up::<BYTES>(kernels(), src, dst),
+            (1, 3) => self.unpack_rows::<6>(src, dst),
+            (1, _) => self.unpack_rows::<8>(src, dst),
+            (2, 3) => self.unpack_rows::<12>(src, dst),
+            (2, _) => self.unpack_rows::<16>(src, dst),
+            (_, 3) => self.unpack_rows::<24>(src, dst),
+            _ => self.unpack_rows::<32>(src, dst),
+        }
+    }
+
+    /// With `N` bytes of output to a byte.
+    #[inline]
+    fn unpack_rows<const N: usize>(&self, src: &[u8], dst: &mut [u8]) {
+        let rows = src.chunks_exact(sub_sample_size(self.width, self.bits));
+        for (src, dst) in rows.zip(dst.chunks_exact_mut(self.width * BYTES)) {
+            let (whole, rest) = dst.as_chunks_mut::<N>();
+            for (pixels, &packed) in whole.iter_mut().zip(src) {
+                pixels.copy_from_slice(&self.unpacked[usize::from(packed)][..N]);
+            }
+            if let Some(&last) = src.last() {
+                rest.copy_from_slice(&self.unpacked[usize::from(last)][..rest.len()]);
+            }
+        }
+    }
+}
+
+impl Colors {
+    /// `color` gives the red, green, blue and alpha for a byte.
+    fn new(color: impl Fn(usize) -> [u8; 4]) -> Self {
+        let mut colors = Self {
+            colors: [0; 256],
+            channels: [[0; 256]; 4],
+            len: 0,
+        };
+        for index in 0..256 {
+            let color = color(index);
+            colors.colors[index] = u32::from_le_bytes(color);
+            for (channel, value) in colors.channels.iter_mut().zip(color) {
+                channel[index] = value;
+            }
+            if colors.colors[index] != 0 {
+                colors.len = index + 1;
+            }
+        }
+        colors
+    }
+
+    /// To pixels of `BYTES` bytes, 3 or 4.
+    fn look_up<const BYTES: usize>(&self, kernels: &Kernels, src: &[u8], dst: &mut [u8]) {
+        assert!(BYTES == 3 || BYTES == 4);
+        let look_up = if BYTES == 3 {
+            kernels.look_up_rgb
+        } else {
+            kernels.look_up_rgba
+        };
+        let dst = &mut dst[..BYTES * src.len()];
+        // SAFETY: `dst` has the bytes for each pixel, the slices cannot overlap,
+        // and the kernel was chosen for this CPU.
+        unsafe { look_up(self, src.as_ptr(), src.len(), dst.as_mut_ptr()) }
     }
 }
 

@@ -29,6 +29,8 @@ pub(super) struct ColorCache {
     hash_bits: u32,
     /// The keys of all colours so far, for a [`SmallCache`].
     keys: u32,
+    /// What all pixels have besides green, where only that is kept of them.
+    pub(super) rest: u32,
 }
 
 impl ColorCache {
@@ -40,6 +42,7 @@ impl ColorCache {
             colors: Box::new([0; MAX_SIZE]),
             hash_bits,
             keys: 0,
+            rest: 0,
         })
     }
 
@@ -82,8 +85,8 @@ pub(super) trait Cache<P: Copy> {
     /// Inserts the pixels in order. Those that were read as literals have to be
     /// [expected](Self::expect).
     #[inline(always)]
-    fn insert_all(&mut self, pixels: &[P]) {
-        for &pixel in pixels {
+    fn insert_all(&mut self, pixels: impl DoubleEndedIterator<Item = P>) {
+        for pixel in pixels {
             self.insert(pixel);
         }
     }
@@ -129,9 +132,9 @@ impl Cache<u32> for SmallCache<'_> {
     /// Goes back from the last pixel, until all keys have been seen. Only the
     /// last colour of each matters.
     #[inline(always)]
-    fn insert_all(&mut self, pixels: &[u32]) {
+    fn insert_all(&mut self, pixels: impl DoubleEndedIterator<Item = u32>) {
         let mut missing = self.0.keys;
-        for &argb in pixels.iter().rev() {
+        for argb in pixels.rev() {
             let key = self.0.key(argb);
             let bit = 1 << (key & 31);
             if missing & bit != 0 {
@@ -142,6 +145,40 @@ impl Cache<u32> for SmallCache<'_> {
                 }
             }
         }
+    }
+}
+
+/// A cache for pixels that all have the same besides green, given with it, and
+/// that are only green.
+pub(super) struct GreenCache<'a, C>(pub(super) &'a mut C, pub(super) u32);
+
+impl<C: Cache<u32>> Cache<u8> for GreenCache<'_, C> {
+    const KEEPS_COLORS: bool = true;
+
+    /// Nothing for a key that has no colour yet. It stands for transparent
+    /// black, which is not one of these pixels, unless they have no more than
+    /// green.
+    #[inline(always)]
+    fn get(&self, key: usize) -> Option<u8> {
+        let argb = self.0.get(key)?;
+        (argb != 0 || self.1 == 0).then_some((argb >> 8) as u8)
+    }
+
+    #[inline(always)]
+    fn insert(&mut self, green: u8) {
+        self.0.insert(self.1 | (u32::from(green) << 8));
+    }
+
+    #[inline(always)]
+    fn expect(&mut self, green: u8) {
+        self.0.expect(self.1 | (u32::from(green) << 8));
+    }
+
+    #[inline(always)]
+    fn insert_all(&mut self, pixels: impl DoubleEndedIterator<Item = u8>) {
+        let rest = self.1;
+        self.0
+            .insert_all(pixels.map(|green| rest | (u32::from(green) << 8)));
     }
 }
 
@@ -163,5 +200,5 @@ impl<P: Copy> Cache<P> for NoCache {
     fn expect(&mut self, _: P) {}
 
     #[inline(always)]
-    fn insert_all(&mut self, _: &[P]) {}
+    fn insert_all(&mut self, _: impl DoubleEndedIterator<Item = P>) {}
 }

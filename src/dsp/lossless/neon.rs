@@ -9,7 +9,7 @@
 // Changes from the original: translated to Rust; AArch64 only, so the green
 // shuffles are always one table lookup; only the kernels the decoder calls are
 // here; Predictor11 works on two possible pixels at a time; Predictors 12 and
-// 13 work on bytes.
+// 13 work on bytes; `look_up_rgb` and `look_up_rgba` are new.
 
 //! NEON kernels. Each does blocks of 4 or 16 pixels and leaves the rest of the
 //! row to the portable version.
@@ -18,7 +18,7 @@ use std::arch::aarch64::*;
 use std::arch::asm;
 
 use super::portable::{self, ARGB_BLACK};
-use super::{Multipliers, PredictorAdd, PredictorBlock};
+use super::{Colors, Multipliers, PredictorAdd, PredictorBlock};
 
 /// Four pixels as bytes.
 ///
@@ -680,5 +680,93 @@ pub(super) unsafe fn convert_bgra_to_rgba(src: *const u32, num_pixels: usize, ds
             i += 16;
         }
         portable::convert_bgra_to_rgba(src.add(i), num_pixels - i, dst.add(4 * i));
+    }
+}
+
+/// # Safety
+///
+/// As for [`super::LookUp`], with three bytes per pixel.
+#[target_feature(enable = "neon")]
+pub(super) unsafe fn look_up_rgb(colors: &Colors, src: *const u8, num_pixels: usize, dst: *mut u8) {
+    // SAFETY: what the caller vouches for is the same.
+    unsafe {
+        match colors.len {
+            0..=64 => look_up::<1, 3>(colors, src, num_pixels, dst),
+            65..=128 => look_up::<2, 3>(colors, src, num_pixels, dst),
+            // More tables take longer than one colour at a time.
+            _ => portable::look_up_rgb(colors, src, num_pixels, dst),
+        }
+    }
+}
+
+/// # Safety
+///
+/// As for [`super::LookUp`], with four bytes per pixel.
+#[target_feature(enable = "neon")]
+pub(super) unsafe fn look_up_rgba(
+    colors: &Colors,
+    src: *const u8,
+    num_pixels: usize,
+    dst: *mut u8,
+) {
+    // SAFETY: what the caller vouches for is the same.
+    unsafe {
+        match colors.len {
+            0..=64 => look_up::<1, 4>(colors, src, num_pixels, dst),
+            65..=128 => look_up::<2, 4>(colors, src, num_pixels, dst),
+            _ => portable::look_up_rgba(colors, src, num_pixels, dst),
+        }
+    }
+}
+
+/// Pixels of `BYTES` bytes, 3 or 4, from `N` tables of 64 colours, 1 or 2, that
+/// hold all that are not 0.
+///
+/// # Safety
+///
+/// As for [`super::LookUp`].
+#[inline]
+#[target_feature(enable = "neon")]
+unsafe fn look_up<const N: usize, const BYTES: usize>(
+    colors: &Colors,
+    src: *const u8,
+    num_pixels: usize,
+    dst: *mut u8,
+) {
+    const { assert!(N <= 2 && (BYTES == 3 || BYTES == 4)) }
+    let mut i = 0;
+    // SAFETY: a table is 64 of a channel's 256 bytes, from `64 * k` on with
+    // `k < N <= 2`. A block is pixels `i..i + 16` with `i + 16 <= num_pixels`: 16
+    // bytes of `src` and `16 * BYTES` of `dst`, inside both ranges. The portable
+    // version gets what is left.
+    unsafe {
+        let tables: [[uint8x16x4_t; N]; BYTES] = std::array::from_fn(|channel| {
+            std::array::from_fn(|k| vld1q_u8_x4(colors.channels[channel].as_ptr().add(64 * k)))
+        });
+        while i + 16 <= num_pixels {
+            let index = vld1q_u8(src.add(i));
+            let mut v = [vdupq_n_u8(0); 4];
+            for (value, tables) in v.iter_mut().zip(&tables) {
+                *value = vqtbl4q_u8(tables[0], index);
+                for (k, &table) in tables.iter().enumerate().skip(1) {
+                    // An index that is below the table's wraps to one past it,
+                    // and leaves the value as it is.
+                    let index = vsubq_u8(index, vdupq_n_u8(64 * k as u8));
+                    *value = vqtbx4q_u8(*value, table, index);
+                }
+            }
+            if BYTES == 3 {
+                vst3q_u8(dst.add(3 * i), uint8x16x3_t(v[0], v[1], v[2]));
+            } else {
+                vst4q_u8(dst.add(4 * i), uint8x16x4_t(v[0], v[1], v[2], v[3]));
+            }
+            i += 16;
+        }
+        let (src, dst) = (src.add(i), dst.add(BYTES * i));
+        if BYTES == 3 {
+            portable::look_up_rgb(colors, src, num_pixels - i, dst);
+        } else {
+            portable::look_up_rgba(colors, src, num_pixels - i, dst);
+        }
     }
 }

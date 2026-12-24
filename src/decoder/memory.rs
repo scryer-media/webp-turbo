@@ -94,16 +94,12 @@ pub(super) fn lossy(width: u32) -> u64 {
     macroblocks * per_macroblock + unfinished
 }
 
-/// The least memory to decode a VP8L chunk to pixels of `bytes_per_pixel`, so
-/// that an image that is far too large is refused before anything is done for
-/// it.
-pub(super) fn lossless(width: u32, height: u32, bytes_per_pixel: usize) -> u64 {
-    if bytes_per_pixel == 4 {
-        // The pixels are where they go in the end, but for some rows.
-        4 * u64::from(width) * u64::from(height.min(16))
-    } else {
-        4 * least_window(width, height)
-    }
+/// The least memory to decode a VP8L chunk, so that an image that is far too
+/// large is refused before anything is done for it.
+pub(super) fn lossless(width: u32, height: u32) -> u64 {
+    // Up to eight pixels are packed in one byte, and those are where the pixels
+    // go in the end, but for 16 rows.
+    u64::from(width.div_ceil(8)) * u64::from(height.min(16))
 }
 
 /// The least memory to decode an ALPH chunk that starts with `info`.
@@ -113,12 +109,8 @@ pub(super) fn alpha(width: u32, height: u32, info: u8) -> u64 {
     if info & 0b11 == 0 {
         rows
     } else {
-        rows + least_window(width, height)
+        // Twice as many are kept while decoding, with up to eight pixels packed
+        // in one. Copies from further back need more.
+        rows + u64::from(width.div_ceil(8)) * u64::from(height.min(32))
     }
-}
-
-/// The least number of pixels that are kept while decoding: twice 16 rows, with
-/// up to eight pixels packed in one. Copies from further back need more.
-fn least_window(width: u32, height: u32) -> u64 {
-    u64::from(width.div_ceil(8)) * u64::from(height.min(32))
 }

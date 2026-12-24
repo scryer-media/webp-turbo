@@ -9,9 +9,10 @@
 // cropping, scaling and YUV output are left out; failures are errors at the
 // point they are found instead of a status; storage for Huffman codes grows as
 // they are read; alpha comes out unfiltered; the pixels are decoded in a window
-// sized by the longest distance that the image has a code for, not a whole image, or right where
-// the RGBA output goes; the loop over
-// them is split into runs of literals and what ends them; all but the end of the
+// sized by the longest distance that the image has a code for, not a whole
+// image, or right where the RGBA output goes; an image with only a palette is
+// decoded to indices at the end of the output, and those to RGB or RGBA; the
+// loop over them is split into runs of literals and what ends them; all but the end of the
 // data is read with a `Lookahead`, a tile's row at a time, where a table gives
 // green and red together, or the whole colour; pixels wait for the colour cache
 // only after a copy; what is allocated is counted.
@@ -34,7 +35,7 @@ use crate::decoder::memory::Budget;
 use crate::dsp::lossless::{self as dsp, Source, Transform, TransformType};
 use crate::dsp::picture::alpha;
 use bit_reader::{BitReader, Lookahead};
-use color_cache::{Cache, ColorCache, MAX_CACHE_BITS, NoCache};
+use color_cache::{Cache, ColorCache, GreenCache, MAX_CACHE_BITS, NoCache};
 use huffman::{
     ALPHA, BLUE, CodeReader, DIST, GREEN, HTreeGroup, HUFFMAN_CODES_PER_META_CODE,
     HUFFMAN_PACKED_BITS, HuffmanTables, LengthsTable, NUM_LITERAL_CODES, PackedSymbol, PixelEntry,
@@ -137,9 +138,11 @@ impl<'a> LosslessDecoder<'a> {
             })
         } else {
             let buf = output_rows(buf, num_pixels(width, height)?, 4)?;
-            let mut dec = self.read_headers(width, height)?;
+            let Some(mut dec) = self.decode_indexed::<4>(width, height, buf, |_, _| {})? else {
+                return Ok(());
+            };
             let (width, height) = (width as usize, height as usize);
-            if dec.width * height == width * height || dec.width * height <= MAX_DISTANCE {
+            if dec.can_be_in_place(width, height) {
                 // Unless the buffer is not aligned.
                 if let Some(pixels) = dsp::as_pixels(buf) {
                     return dec.decode_in_place(width, height, pixels);
@@ -171,11 +174,14 @@ impl<'a> LosslessDecoder<'a> {
         height: u32,
         buf: &mut [u8],
     ) -> Result<bool, DecodingError> {
-        let mut common = u32::MAX;
-        self.decode_rgb(width, height, buf, |argb| {
-            common = argb.iter().fold(common, |common, argb| common & argb);
+        let mut opaque = true;
+        self.decode_rgb(width, height, buf, |rows| {
+            opaque &= match rows {
+                Rows::Pixels(argb) => argb.iter().fold(u32::MAX, |a, b| a & b) >> 24 == 0xff,
+                Rows::Indices(palette, packed) => palette.is_opaque(packed),
+            };
         })?;
-        Ok(common >> 24 == 0xff)
+        Ok(opaque)
     }
 
     /// `inspect` gets all the pixels.
@@ -184,17 +190,57 @@ impl<'a> LosslessDecoder<'a> {
         width: u32,
         height: u32,
         buf: &mut [u8],
-        mut inspect: impl FnMut(&[u32]),
+        mut inspect: impl FnMut(Rows<'_>),
     ) -> Result<(), DecodingError> {
         let buf = output_rows(buf, num_pixels(width, height)?, 3)?;
-        let mut dec = self.read_headers(width, height)?;
+        let Some(mut dec) = self.decode_indexed(width, height, buf, |palette, packed| {
+            inspect(Rows::Indices(palette, packed));
+        })?
+        else {
+            return Ok(());
+        };
         let (width, height) = (width as usize, height as usize);
         let kernels = dsp::kernels();
         dec.decode_rows(width, height, &mut |first_row, rows| {
             let out = &mut buf[first_row * width * 3..];
             dsp::convert_bgra_to_rgb(kernels, rows, out);
-            inspect(rows);
+            inspect(Rows::Pixels(rows));
         })
+    }
+
+    /// Decodes a frame that has a palette and no other transform to pixels of
+    /// `BYTES` bytes. For any other, gives a decoder that has read its headers.
+    ///
+    /// `inspect` gets all that the pixels are packed in.
+    fn decode_indexed<const BYTES: usize>(
+        &self,
+        width: u32,
+        height: u32,
+        buf: &mut [u8],
+        inspect: impl FnMut(&dsp::Palette<BYTES>, &[u8]),
+    ) -> Result<Option<Decoder<'a>>, DecodingError> {
+        let mut dec = self.read_headers(width, height)?;
+        if !dec.hdr.has_only_green() {
+            return Ok(Some(dec));
+        }
+        let Some(palette) = dsp::Palette::new(&dec.transforms) else {
+            return Ok(Some(dec));
+        };
+        let (final_width, rows) = (width as usize, height as usize);
+        // A colour can be read from the cache that was never put there, which is
+        // not one of the indices. Then the image is decoded again as whole
+        // pixels, and there has to be memory for that before any is written.
+        let can_miss = dec.hdr.color_cache.as_ref().is_some_and(|c| c.rest != 0);
+        if can_miss && !dec.has_memory_for_pixels(final_width, rows, buf) {
+            return Ok(Some(dec));
+        }
+        match dec.decode_indices(rows, &palette, buf, inspect) {
+            Err(DecodingError::BitStreamError) if can_miss => {
+                drop(dec);
+                self.read_headers(width, height).map(Some)
+            }
+            result => result.map(|()| None),
+        }
     }
 
     /// Decodes the data of an alpha chunk, one byte per pixel and with its
@@ -214,6 +260,7 @@ impl<'a> LosslessDecoder<'a> {
 
         let mut dec = Decoder::new(self.data, self.memory);
         dec.read_header(width, height)?;
+        dec.hdr.may_end_late = true;
         let mut alpha = dec.memory.zeros(width * NUM_ARGB_CACHE_ROWS.min(height))?;
         // Paletted alpha with no colour cache, a frequent case, needs only the
         // green symbols and one byte per pixel: `DecodeAlphaData` with
@@ -264,6 +311,13 @@ impl<'a> LosslessDecoder<'a> {
     }
 }
 
+/// Some rows of an image that is decoded to RGB.
+enum Rows<'a> {
+    Pixels(&'a [u32]),
+    /// What the pixels are packed in.
+    Indices(&'a dsp::Palette<3>, &'a [u8]),
+}
+
 /// The size of an image whose sides the format allows.
 fn num_pixels(width: u32, height: u32) -> Result<usize, DecodingError> {
     if width == 0 || height == 0 {
@@ -304,6 +358,9 @@ struct Metadata {
     huffman_tables: HuffmanTables,
     /// The highest distance symbol that has a code.
     last_dist_symbol: usize,
+    /// Whether the last pixels may take more bits than there are, if they are
+    /// bytes.
+    may_end_late: bool,
 }
 
 impl Metadata {
@@ -316,6 +373,7 @@ impl Metadata {
         htree_groups: Vec::new(),
         huffman_tables: HuffmanTables::new(),
         last_dist_symbol: 0,
+        may_end_late: false,
     };
 
     /// The codes for a pixel: `GetHtreeGroupForPos`. There always are some
@@ -367,6 +425,19 @@ impl Metadata {
     /// Whether only the green symbols take any bits: `Is8bOptimizable`.
     fn is_8b_optimizable(&self) -> bool {
         self.color_cache.is_none() && self.htree_groups.iter().all(|g| g.is_trivial_literal)
+    }
+
+    /// Whether only the green symbols take any bits, and those of the colour
+    /// cache stand for pixels that differ only in green. Has the cache use that.
+    fn has_only_green(&mut self) -> bool {
+        let Some(cache) = &mut self.color_cache else {
+            return self.is_8b_optimizable();
+        };
+        // One without bits has its green there too.
+        let rest = |group: &HTreeGroup| group.literal_arb & 0xffff_00ff;
+        cache.rest = self.htree_groups.first().map_or(0, rest);
+        let is_same = |g: &HTreeGroup| g.is_trivial_literal && rest(g) == cache.rest;
+        self.htree_groups.iter().all(is_same)
     }
 }
 
@@ -473,6 +544,29 @@ impl<'a> Decoder<'a> {
         Ok(())
     }
 
+    /// Whether [`Self::decode_in_place`] can be used.
+    fn can_be_in_place(&self, final_width: usize, height: usize) -> bool {
+        self.width == final_width || self.width * height <= MAX_DISTANCE
+    }
+
+    /// Whether what [`Self::decode_in_place`] or [`Self::decode_rows`] allocates
+    /// for this output, with some transform, is within the limit.
+    fn has_memory_for_pixels(&self, final_width: usize, height: usize, out: &mut [u8]) -> bool {
+        let is_rgba = out.len() == 4 * final_width * height;
+        let is_in_place =
+            is_rgba && self.can_be_in_place(final_width, height) && dsp::as_pixels(out).is_some();
+        let window_len = if is_in_place {
+            0
+        } else {
+            self.hdr.window_len(self.width, height)
+        };
+        let mut memory = self.memory;
+        memory.take::<u32>(window_len).is_ok()
+            && memory
+                .take::<u32>(argb_cache_len(final_width, height))
+                .is_ok()
+    }
+
     /// Decodes the pixels, gives them back their transforms and passes them to
     /// `emit` a few rows at a time, with the number of the first.
     fn decode_rows(
@@ -507,6 +601,45 @@ impl<'a> Decoder<'a> {
                 emit(first_row, &cache[final_width..][..final_width * rows]);
             },
         )
+    }
+
+    /// Decodes an image where [`Metadata::has_only_green`] to `out`, which is as
+    /// large as the pixels of `palette` are.
+    ///
+    /// The indices, or bytes with several, go to the end of `out` first. The
+    /// pixels are put in from the start, and never reach the indices that were
+    /// not used yet.
+    fn decode_indices<const BYTES: usize>(
+        &mut self,
+        height: usize,
+        palette: &dsp::Palette<BYTES>,
+        out: &mut [u8],
+        mut inspect: impl FnMut(&dsp::Palette<BYTES>, &[u8]),
+    ) -> Result<(), DecodingError> {
+        let width = self.width;
+        let mut batch = self
+            .memory
+            .zeros::<u8>(width * NUM_ARGB_CACHE_ROWS.min(height))?;
+        let num_packed = width * height;
+        let start = out.len() - num_packed;
+        decode_image_data(
+            &mut self.br,
+            &mut self.hdr,
+            &mut out[start..],
+            width,
+            num_packed,
+            0,
+            &mut |_, _| {},
+        )?;
+        let row_len = out.len() / height;
+        for first_row in (0..height).step_by(NUM_ARGB_CACHE_ROWS) {
+            let rows = NUM_ARGB_CACHE_ROWS.min(height - first_row);
+            let packed = &mut batch[..rows * width];
+            packed.copy_from_slice(&out[start + first_row * width..][..rows * width]);
+            palette.unpack(packed, &mut out[first_row * row_len..]);
+            inspect(palette, packed);
+        }
+        Ok(())
     }
 
     /// Decodes the pixels to where they end up as RGBA, `out`, which is as large
@@ -564,7 +697,11 @@ impl<'a> Decoder<'a> {
 /// Room for the rows being transformed, after one that holds the last of the
 /// batch before them for the predictor transform.
 fn argb_cache(memory: &mut Budget, width: usize, height: usize) -> Result<Vec<u32>, DecodingError> {
-    memory.zeros(width * (1 + NUM_ARGB_CACHE_ROWS.min(height)))
+    memory.zeros(argb_cache_len(width, height))
+}
+
+fn argb_cache_len(width: usize, height: usize) -> usize {
+    width * (1 + NUM_ARGB_CACHE_ROWS.min(height))
 }
 
 /// Gives rows of `pixels`, from `first_row` on, back their transforms. The
@@ -986,9 +1123,6 @@ const MAX_LENGTH: usize = 1 << 12;
 
 /// A pixel being decoded.
 trait Pixel: Copy {
-    /// Whether the last pixels may take more bits than there are.
-    const MAY_END_LATE: bool;
-
     /// Decodes up to the end of `run` or near the end of the data.
     fn decode_ahead(
         run: Run<'_, Self>,
@@ -1009,13 +1143,11 @@ trait Pixel: Copy {
 
     fn insert_all(cache: &mut ColorCache, pixels: &[Self]);
 
-    fn lookup(cache: &ColorCache, key: usize) -> Option<Self>;
+    fn lookup(cache: &mut ColorCache, key: usize) -> Option<Self>;
 }
 
 /// All four channels.
 impl Pixel for u32 {
-    const MAY_END_LATE: bool = false;
-
     fn decode_ahead(
         run: Run<'_, u32>,
         group: &HTreeGroup,
@@ -1116,11 +1248,11 @@ impl Pixel for u32 {
         if let Some(mut small) = cache.as_small() {
             pixels.iter().for_each(|&pixel| small.insert(pixel));
         } else {
-            cache.insert_all(pixels);
+            cache.insert_all(pixels.iter().copied());
         }
     }
 
-    fn lookup(cache: &ColorCache, key: usize) -> Option<u32> {
+    fn lookup(cache: &mut ColorCache, key: usize) -> Option<u32> {
         cache.get(key)
     }
 }
@@ -1245,7 +1377,7 @@ impl<P: Pixel> Run<'_, P> {
             };
             if code >= LEN_CODE_LIMIT {
                 // The first cached colour after a copy.
-                cache.insert_all(&data[*last_cached..pos]);
+                cache.insert_all(data[*last_cached..pos].iter().copied());
                 let Some(value) = cache.get(code - LEN_CODE_LIMIT) else {
                     return Err(DecodingError::BitStreamError);
                 };
@@ -1491,23 +1623,31 @@ impl<F: First> Literals<u32> for Full<'_, F> {
     }
 }
 
-/// Only green, for images where [`Metadata::is_8b_optimizable`].
+/// Only green, for images where [`Metadata::is_8b_optimizable`] or
+/// [`Metadata::has_only_green`].
 impl Pixel for u8 {
-    const MAY_END_LATE: bool = true;
-
     fn decode_ahead(
-        run: Run<'_, u8>,
+        mut run: Run<'_, u8>,
         group: &HTreeGroup,
         tables: &HuffmanTables,
         ahead: &mut Lookahead<'_>,
     ) -> Result<usize, DecodingError> {
         let codes = Codes::new(group, tables).ok_or(DecodingError::HuffmanError)?;
-        match &group.pixel_table {
-            Some(table) => {
-                let literals = OnlyGreen(OnlyPairs(Pairs { codes, table }));
-                run.decode_with(&mut NoCache, group, tables, ahead, literals)
-            }
-            None => run.decode_with(&mut NoCache, group, tables, ahead, OnlyGreen(codes)),
+        if let Some(table) = &group.pixel_table {
+            let literals = OnlyGreen(OnlyPairs(Pairs { codes, table }));
+            return run.decode_with(&mut NoCache, group, tables, ahead, literals);
+        }
+        let literals = OnlyGreen(codes);
+        let Some(cache) = run.color_cache.take() else {
+            return run.decode_with(&mut NoCache, group, tables, ahead, literals);
+        };
+        let rest = cache.rest;
+        if let Some(mut small) = cache.as_small() {
+            let mut cache = GreenCache(&mut small, rest);
+            run.decode_with(&mut cache, group, tables, ahead, literals)
+        } else {
+            let mut cache = GreenCache(cache, rest);
+            run.decode_with(&mut cache, group, tables, ahead, literals)
         }
     }
 
@@ -1533,11 +1673,20 @@ impl Pixel for u8 {
         (out.len(), None)
     }
 
-    // There is no cache with these pixels.
-    fn insert_all(_: &mut ColorCache, _: &[u8]) {}
+    fn insert_all(cache: &mut ColorCache, pixels: &[u8]) {
+        let rest = cache.rest;
+        // These can be literals that a small cache was not told about.
+        if let Some(mut small) = cache.as_small() {
+            let mut cache = GreenCache(&mut small, rest);
+            pixels.iter().for_each(|&pixel| cache.insert(pixel));
+        } else {
+            GreenCache(cache, rest).insert_all(pixels.iter().copied());
+        }
+    }
 
-    fn lookup(_: &ColorCache, _: usize) -> Option<u8> {
-        None
+    fn lookup(cache: &mut ColorCache, key: usize) -> Option<u8> {
+        let rest = cache.rest;
+        GreenCache(cache, rest).get(key)
     }
 }
 
@@ -1561,6 +1710,8 @@ fn decode_image_data<P: Pixel>(
 ) -> Result<(), DecodingError> {
     let mut color_cache = hdr.color_cache.take();
     let hdr = &*hdr;
+    // Not for whole pixels, as in libwebp.
+    let may_end_late = hdr.may_end_late && size_of::<P>() == 1;
     let num_kept = hdr.num_kept(width);
     let tables = &hdr.huffman_tables;
     let mask = hdr.huffman_mask;
@@ -1638,13 +1789,13 @@ fn decode_image_data<P: Pixel>(
                         last_cached = pos;
                     }
                     data[pos] = color_cache
-                        .as_ref()
+                        .as_mut()
                         .and_then(|cache| P::lookup(cache, code - LEN_CODE_LIMIT))
                         .ok_or(DecodingError::BitStreamError)?;
                     pos += 1;
                 }
             }
-            if reader.is_end_of_stream() && (pos < end || !P::MAY_END_LATE) {
+            if reader.is_end_of_stream() && (pos < end || !may_end_late) {
                 return Err(DecodingError::BitStreamError);
             }
         }

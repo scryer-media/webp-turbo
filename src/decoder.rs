@@ -1029,7 +1029,7 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
             result?;
         } else if let Some(range) = self.chunks.get(WebPRiffChunk::VP8L) {
             let (width, height, has_alpha) = (self.width, self.height, self.has_alpha);
-            let least = memory::lossless(width, height, if has_alpha { 4 } else { 3 });
+            let least = memory::lossless(width, height);
             let memory = self.budget_for(range.clone(), 0, least)?;
             with_range(&mut self.r, range, |data| {
                 let mut decoder = LosslessDecoder::new(data, memory);
@@ -1350,9 +1350,7 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
             // Where the data of the image is, and where the reader has to stay.
             let start = self.r.stream_position()?;
             let least = match chunk {
-                WebPRiffChunk::VP8L => {
-                    memory::lossless(frame_width, frame_height, frame_bytes_per_pixel)
-                }
+                WebPRiffChunk::VP8L => memory::lossless(frame_width, frame_height),
                 _ => memory::lossy(frame_width),
             };
             color_memory = self.budget_for(start..start + chunk_size, decoding, least)?;
