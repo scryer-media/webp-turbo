@@ -178,6 +178,99 @@ fn lossless_images_and_alpha_need_a_limit_close_to_what_they_take() {
     check_all(files, 1.25);
 }
 
+/// Writes bits, least significant first.
+#[derive(Default)]
+struct BitWriter(Vec<bool>);
+
+impl BitWriter {
+    fn put(&mut self, value: u32, n_bits: u32) -> &mut Self {
+        let bit = |i| value.checked_shr(i).unwrap_or(0) & 1 != 0;
+        self.0.extend((0..n_bits).map(bit));
+        self
+    }
+
+    /// A Huffman code with one or two symbols.
+    fn put_code(&mut self, symbols: &[u32]) -> &mut Self {
+        self.put(1, 1).put(symbols.len() as u32 - 1, 1).put(1, 1);
+        for &symbol in symbols {
+            self.put(symbol, 8);
+        }
+        self
+    }
+
+    fn lossless_file(&self) -> Vec<u8> {
+        let byte = |bits: &[bool]| (0..bits.len()).map(|i| u8::from(bits[i]) << i).sum();
+        let mut data: Vec<u8> = self.0.chunks(8).map(byte).collect();
+        data.resize(data.len().next_multiple_of(2), 0);
+        let len = data.len() as u32;
+        let riff_len = (len + 12).to_le_bytes();
+        let parts = [
+            &b"RIFF"[..],
+            &riff_len,
+            b"WEBPVP8L",
+            &len.to_le_bytes(),
+            &data,
+        ];
+        parts.concat()
+    }
+}
+
+/// An image that names groups of Huffman codes with numbers of 1280 at most, and
+/// uses 512 of them, or one.
+fn many_groups(all: bool) -> Vec<u8> {
+    let (width, height) = (128, 64);
+    let mut w = BitWriter::default();
+    // No transforms and no color cache. The groups are for 4x4 pixels.
+    w.put(0x2f, 8)
+        .put(width - 1, 14)
+        .put(height - 1, 14)
+        .put(0, 4)
+        .put(0, 2)
+        .put(1, 1)
+        .put(0, 3);
+    // The image of group numbers: green is the low byte, and red the high one.
+    w.put(0, 1);
+    if all {
+        // Lengths of 8 for the first 256 symbols. That is the only length, so
+        // none takes any bits.
+        w.put(0, 1).put(12 - 4, 4).put(0, 11 * 3).put(1, 3);
+        w.put(1, 1).put(3, 3).put(254, 8);
+        w.put_code(&[0, 4]);
+    } else {
+        w.put_code(&[255]).put_code(&[4]);
+    }
+    w.put_code(&[0]).put_code(&[0]).put_code(&[0]);
+    if all {
+        for i in 0..512 {
+            w.put(i, 9);
+        }
+    }
+    for group in 0..1280 {
+        w.put_code(&[group & 0xff, group >> 8 | 0x80])
+            .put_code(&[11])
+            .put_code(&[12])
+            .put_code(&[255])
+            .put_code(&[0]);
+    }
+    for i in 0..width * height {
+        w.put(i / 7, 1);
+    }
+    w.lossless_file()
+}
+
+/// The groups that are used get other places than their numbers then.
+#[test]
+fn many_groups_of_codes_need_a_limit_close_to_what_they_take() {
+    let files = [true, false].map(|all| (format!("groups, all: {all}"), many_groups(all)));
+    for (name, file) in &files {
+        let expected = libwebp_oracle::decode_rgba(file).unwrap();
+        let actual = decode(Cursor::new(file), None).0.unwrap();
+        let expected = expected.data.chunks(4).map(|pixel| &pixel[..3]);
+        assert!(actual[0].chunks(3).eq(expected), "{name}");
+    }
+    check_all(files.into(), 1.25);
+}
+
 /// An image that was refused, from its headers or while it was read, can be read
 /// with the same decoder.
 #[test]
