@@ -72,8 +72,8 @@ The `fuzz` lane is short: a fixed seed and a number of runs that take a minute
 or two. The three targets that read files, `decode_still`, `decode_animated` and
 `mux_read`, start from the images under `tests/images/` and the tags in
 `fuzz/webp.dict`; random bytes do not get past the headers. The two that decode
-do it twice: from memory, then through a reader with a small buffer, with a
-memory limit and the other upsampling. The animations are then also put on a
+do it twice: from memory, then through a reader with a small buffer, with the
+other upsampling and, for two inputs in three, a memory limit and larger images. The animations are then also put on a
 background color. For a longer run:
 
 ```
