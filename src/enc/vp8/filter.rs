@@ -6,18 +6,16 @@
 // the root of this crate.
 //
 // Changes from the original: translated to Rust; the iterator and the encoder are
-// separate arguments.
+// separate arguments; V is filtered in a copy.
 
 //! Selecting the strength of the loop filter.
 
 use super::iterator::Iterator;
 use super::tables::LEVELS_FROM_DELTA;
 use super::types::{Encoder, MAX_LF_LEVELS, NUM_MB_SEGMENTS};
-use crate::dsp::enc::filter::{
-    hfilter8i, hfilter16i, simple_hfilter16i, simple_vfilter16i, vfilter8i, vfilter16i,
-};
+use crate::dsp::dec::DecDsp;
 use crate::dsp::enc::ssim::{SSIM_KERNEL, ssim_get_clipped};
-use crate::dsp::enc::{BPS, U_OFF_ENC, V_OFF_ENC, Y_OFF_ENC, YUV_SIZE_ENC};
+use crate::dsp::enc::{BPS, U_OFF_ENC, V_OFF_ENC, Y_OFF_ENC, YUV_SIZE_ENC, copy};
 
 /// The filter strength that smooths an edge of height `delta`.
 pub(super) fn filter_strength_from_delta(sharpness: i32, delta: i32) -> i32 {
@@ -42,11 +40,12 @@ fn do_filter(it: &mut Iterator, enc: &Encoder, level: i32) {
 
     // copy current block to yuv_out2
     it.yuv_out2.copy_from_slice(&it.yuv_out[..]);
-    let dst = &mut it.yuv_out2;
+    let dst = &mut it.yuv_out2[..];
+    let dsp = DecDsp::get();
 
     if enc.filter_hdr.simple {
-        simple_hfilter16i(&mut dst[Y_OFF_ENC..], limit);
-        simple_vfilter16i(&mut dst[Y_OFF_ENC..], limit);
+        dsp.simple_h_filter16i(dst, Y_OFF_ENC, BPS, limit);
+        dsp.simple_v_filter16i(dst, Y_OFF_ENC, BPS, limit);
     } else {
         let hev_thresh = if level >= 40 {
             2
@@ -55,12 +54,18 @@ fn do_filter(it: &mut Iterator, enc: &Encoder, level: i32) {
         } else {
             0
         };
-        hfilter16i(&mut dst[Y_OFF_ENC..], limit, ilevel, hev_thresh);
-        hfilter8i(&mut dst[U_OFF_ENC..], limit, ilevel, hev_thresh);
-        hfilter8i(&mut dst[V_OFF_ENC..], limit, ilevel, hev_thresh);
-        vfilter16i(&mut dst[Y_OFF_ENC..], limit, ilevel, hev_thresh);
-        vfilter8i(&mut dst[U_OFF_ENC..], limit, ilevel, hev_thresh);
-        vfilter8i(&mut dst[V_OFF_ENC..], limit, ilevel, hev_thresh);
+        dsp.h_filter16i(dst, Y_OFF_ENC, BPS, limit, ilevel, hev_thresh);
+        dsp.v_filter16i(dst, Y_OFF_ENC, BPS, limit, ilevel, hev_thresh);
+
+        // The chroma kernels take the planes as two slices, as the decoder has
+        // them. Here the rows of U and V alternate in one buffer, which cannot
+        // be borrowed twice, so V is filtered in a copy.
+        let mut v = [0; 8 * BPS];
+        copy(&dst[V_OFF_ENC..], &mut v, 8, 8);
+        let u = &mut dst[U_OFF_ENC..];
+        dsp.h_filter8i(u, &mut v, 0, BPS, limit, ilevel, hev_thresh);
+        dsp.v_filter8i(u, &mut v, 0, BPS, limit, ilevel, hev_thresh);
+        copy(&v, &mut dst[V_OFF_ENC..], 8, 8);
     }
 }
 

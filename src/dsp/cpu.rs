@@ -2,9 +2,9 @@
 //!
 //! Detected once. `WEBP_TURBO_CPU` caps the answer for testing: `portable`
 //! turns every vector path off; `sse2`, `sse41`, `avx2` and `avx512` on x86,
-//! and `neon` and `dotprod` on AArch64, allow nothing newer than the one named.
-//! A name from the other architecture turns every vector path off. It is read
-//! once, with the first detection.
+//! and `neon`, `dotprod` and `sve2` on AArch64, allow nothing newer than the one
+//! named. A name from the other architecture turns every vector path off. It is
+//! read once, with the first detection.
 
 use std::sync::OnceLock;
 
@@ -39,6 +39,7 @@ enum Cap {
     Avx512,
     Neon,
     Dotprod,
+    Sve2,
     Native,
 }
 
@@ -52,6 +53,7 @@ impl Cap {
             "avx512" => Cap::Avx512,
             "neon" => Cap::Neon,
             "dotprod" => Cap::Dotprod,
+            "sve2" => Cap::Sve2,
             _ => Cap::Native,
         }
     }
@@ -104,7 +106,7 @@ impl CpuFeatures {
             avx512: self.avx512 && x86(Cap::Avx512),
             neon: self.neon && cap >= Cap::Neon,
             dotprod: self.dotprod && cap >= Cap::Dotprod,
-            sve2: self.sve2 && cap == Cap::Native,
+            sve2: self.sve2 && cap >= Cap::Sve2,
         }
     }
 }
@@ -168,7 +170,32 @@ mod tests {
                 ..CpuFeatures::default()
             }
         );
+        assert_eq!(
+            ALL.capped(Cap::Sve2),
+            CpuFeatures {
+                neon: true,
+                dotprod: true,
+                sve2: true,
+                ..CpuFeatures::default()
+            }
+        );
         assert_eq!(ALL.capped(Cap::Native), ALL);
+    }
+
+    #[test]
+    fn a_cap_enables_nothing_the_cpu_lacks() {
+        let neon = CpuFeatures {
+            neon: true,
+            ..CpuFeatures::default()
+        };
+        assert_eq!(neon.capped(Cap::Sve2), neon);
+        let sse2 = CpuFeatures {
+            sse2: true,
+            ..CpuFeatures::default()
+        };
+        assert_eq!(sse2.capped(Cap::Avx512), sse2);
+        assert_eq!(sse2.capped(Cap::Sve2), CpuFeatures::default());
+        assert_eq!(neon.capped(Cap::Avx512), CpuFeatures::default());
     }
 
     #[test]
@@ -178,5 +205,6 @@ mod tests {
         assert_eq!(Cap::parse("avx512"), Cap::Avx512);
         assert_eq!(Cap::parse("neon"), Cap::Neon);
         assert_eq!(Cap::parse("dotprod"), Cap::Dotprod);
+        assert_eq!(Cap::parse("sve2"), Cap::Sve2);
     }
 }

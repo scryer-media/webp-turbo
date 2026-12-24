@@ -2,8 +2,8 @@
 //! portable ones.
 
 use super::*;
+use crate::dsp::dec::DecDsp;
 use libwebp_oracle::lossy_enc as oracle;
-use libwebp_oracle::lossy_enc::InnerFilter;
 
 /// A small generator with a fixed seed (xorshift).
 pub(crate) struct Rng(u32);
@@ -122,7 +122,7 @@ fn transforms_match_libwebp() {
             assert_eq!(wht[0], wht[1], "ftransform_wht {t} {round}");
         }
         let mut dcs = [[3i16; 256]; 2];
-        filter::transform_wht(&y2, &mut dcs[0]);
+        DecDsp::get().transform_wht(&y2, &mut dcs[0]);
         oracle::transform_wht(&y2, &mut dcs[1]);
         assert_eq!(dcs[0], dcs[1], "transform_wht {round}");
     }
@@ -818,44 +818,6 @@ fn residual_costs_match_libwebp() {
     }
 }
 
-#[test]
-fn inner_filters_match_libwebp() {
-    let mut rng = Rng::new(6);
-    for round in 0..4 * ROUNDS {
-        let (_, p) = pair(&mut rng, round);
-        let thresh = rng.below(64) as i32;
-        let ithresh = 1 + rng.below(63) as i32;
-        let hev = rng.below(4) as i32;
-        for filter in [
-            InnerFilter::SimpleV16,
-            InnerFilter::SimpleH16,
-            InnerFilter::V16,
-            InnerFilter::H16,
-            InnerFilter::V8,
-            InnerFilter::H8,
-        ] {
-            let mut a = p;
-            let mut b = p;
-            oracle::inner_filter(filter, &mut b, thresh, ithresh, hev);
-            match filter {
-                InnerFilter::SimpleV16 => filter::simple_vfilter16i(&mut a, thresh),
-                InnerFilter::SimpleH16 => filter::simple_hfilter16i(&mut a, thresh),
-                InnerFilter::V16 => filter::vfilter16i(&mut a, thresh, ithresh, hev),
-                InnerFilter::H16 => filter::hfilter16i(&mut a, thresh, ithresh, hev),
-                InnerFilter::V8 => {
-                    filter::vfilter8i(&mut a, thresh, ithresh, hev);
-                    filter::vfilter8i(&mut a[8..], thresh, ithresh, hev);
-                }
-                InnerFilter::H8 => {
-                    filter::hfilter8i(&mut a, thresh, ithresh, hev);
-                    filter::hfilter8i(&mut a[8..], thresh, ithresh, hev);
-                }
-            }
-            assert!(a == b, "{filter:?} {round}");
-        }
-    }
-}
-
 /// Values worked out by hand and sums that must agree, so that this runs
 /// without libwebp.
 #[test]
@@ -884,7 +846,7 @@ fn the_portable_kernels_agree_with_each_other() {
     (dsp.ftransform_wht)(&dc, &mut wht);
     assert_eq!((wht[0], &wht[1..]), (64, &[0; 15][..]));
     let mut back = [0; 256];
-    filter::transform_wht(&wht, &mut back);
+    DecDsp::get().transform_wht(&wht, &mut back);
     assert_eq!(back, dc);
 
     // A larger block's error is the sum of the smaller ones'.
