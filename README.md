@@ -98,8 +98,8 @@ checks them.
 
 For tests and comparisons, the environment variable `WEBP_TURBO_CPU` limits
 what is used: `portable` for no vector kernels, or the newest set to allow,
-one of `sse2`, `sse41`, `avx2`, `avx512`, `neon` and `dotprod`. It is read once
-for each process.
+one of `sse2`, `sse41`, `avx2`, `avx512`, `neon`, `dotprod` and `sve2`. It is
+read once for each process.
 
 `tools/webp-bench` measures this crate against libwebp on a directory of WebP
 files of your own:

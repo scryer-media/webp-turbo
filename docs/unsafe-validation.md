@@ -42,6 +42,7 @@ process.
 | `avx512` | Nothing newer than AVX-512 (F, BW, DQ and VL); NEON off |
 | `neon` | NEON without dot product or SVE2; every x86 set off |
 | `dotprod` | NEON and dot product without SVE2; every x86 set off |
+| `sve2` | Nothing newer than SVE2; every x86 set off |
 | unset, or any other value | Everything the CPU has |
 
 A cap never turns on what the CPU lacks, so a capped run needs a CPU that has
