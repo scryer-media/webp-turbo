@@ -23,6 +23,7 @@ use super::types::{
     Encoder, MAX_COST, ModeScore, NUM_MB_SEGMENTS, NUM_PRED_MODES, RdLevel, RdScore, Score,
     SegmentInfo,
 };
+use crate::contraction::mul_add_f64;
 use crate::dsp::dec::DecDsp;
 use crate::dsp::enc::{
     BPS, C8DC8, C8HE8, C8TM8, C8VE8, DSP_SCAN, I4Coeffs, I4DC4, I4HD4, I4HE4, I4HU4, I4LD4, I4RD4,
@@ -213,7 +214,7 @@ fn quality_to_jpeg_compression(c: f64, alpha: f64) -> f64 {
     } else if alpha < amin {
         exp_max
     } else {
-        exp_max + slope * (alpha - amin)
+        mul_add_f64(slope, alpha - amin, exp_max)
     };
     c.powf(expn)
 }
@@ -270,7 +271,7 @@ pub(super) fn set_segment_params(enc: &mut Encoder, quality: f32) {
     for dqm in &mut enc.dqm[..num_segments] {
         // We modulate the base coefficient to accommodate for the quantization
         // susceptibility and allow denser segments to be quantized more.
-        let expn = 1. - amp * f64::from(dqm.alpha);
+        let expn = mul_add_f64(-amp, dqm.alpha.into(), 1.);
         let c = c_base.powf(expn);
         dqm.quant = ((127. * (1. - c)) as i32).clamp(0, 127);
     }
