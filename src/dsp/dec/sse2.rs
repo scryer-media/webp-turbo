@@ -7,7 +7,9 @@
 // the root of this crate.
 //
 // Changes from the original: translated to Rust; pixels move through
-// functions by value instead of through macros and pointers.
+// functions by value instead of through macros and pointers; the transform of
+// three coefficients carries 32 bits; the transform of one, that of the
+// second-order block, `dc4` and `he8uv` are new.
 
 //! The lossy decoder's kernels for x86 SSE2.
 //!
@@ -20,12 +22,16 @@ use std::arch::x86::*;
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
 
+use super::portable::{transform_ac3_mul1, transform_ac3_mul2};
 use super::{BPS, DecDsp};
 
 /// Puts every kernel of this file into `dsp`.
 pub(super) fn init(dsp: &mut DecDsp) {
     dsp.transform_one = transform_one;
     dsp.transform_two = transform_two;
+    dsp.transform_ac3 = transform_ac3;
+    dsp.transform_dc = transform_dc;
+    dsp.transform_wht = transform_wht;
 
     dsp.v_filter16 = v_filter16;
     dsp.h_filter16 = h_filter16;
@@ -40,6 +46,7 @@ pub(super) fn init(dsp: &mut DecDsp) {
     dsp.simple_v_filter16i = simple_v_filter16i;
     dsp.simple_h_filter16i = simple_h_filter16i;
 
+    dsp.pred_luma4[0] = dc4;
     dsp.pred_luma4[1] = tm4;
     dsp.pred_luma4[2] = ve4;
     dsp.pred_luma4[4] = rd4;
@@ -59,6 +66,7 @@ pub(super) fn init(dsp: &mut DecDsp) {
     dsp.pred_chroma8[0] = dc8uv;
     dsp.pred_chroma8[1] = tm8uv;
     dsp.pred_chroma8[2] = ve8uv;
+    dsp.pred_chroma8[3] = he8uv;
     dsp.pred_chroma8[4] = dc8uv_no_top;
     dsp.pred_chroma8[5] = dc8uv_no_left;
     dsp.pred_chroma8[6] = dc8uv_no_top_left;
@@ -225,6 +233,110 @@ unsafe fn transform_two(coeffs: &[i16; 32], dst: &mut [u8], off: usize) {
         for (y, row) in rows.into_iter().enumerate() {
             let dst = dst.add(y * BPS);
             _mm_storel_epi64(dst.cast(), add_row(_mm_loadl_epi64(dst.cast()), row));
+        }
+    }
+}
+
+/// The sixteen pixels of a 4x4 block.
+///
+/// # Safety
+///
+/// Four bytes are readable in each of four rows, `BPS` apart, from `dst`.
+#[inline]
+#[target_feature(enable = "sse2")]
+unsafe fn load_block(dst: *const u8) -> __m128i {
+    // SAFETY: the caller guarantees rows 0 to 3.
+    unsafe {
+        let rows01 = _mm_unpacklo_epi32(load_4(dst), load_4(dst.add(BPS)));
+        let rows23 = _mm_unpacklo_epi32(load_4(dst.add(2 * BPS)), load_4(dst.add(3 * BPS)));
+        _mm_unpacklo_epi64(rows01, rows23)
+    }
+}
+
+/// The transform when only coefficients 0, 1 and 4 are non-zero. Equal to the
+/// portable one for every coefficient.
+#[target_feature(enable = "sse2")]
+unsafe fn transform_ac3(coeffs: &[i16; 16], dst: &mut [u8], off: usize) {
+    let a = i32::from(coeffs[0]) + 4;
+    let c4 = transform_ac3_mul2(i32::from(coeffs[4]));
+    let d4 = transform_ac3_mul1(i32::from(coeffs[4]));
+    let c1 = transform_ac3_mul2(i32::from(coeffs[1]));
+    let d1 = transform_ac3_mul1(i32::from(coeffs[1]));
+    let cd = _mm_setr_epi32(d1, c1, -c1, -d1);
+    let row = |dc: i32| _mm_srai_epi32::<3>(_mm_add_epi32(_mm_set1_epi32(dc), cd));
+    let rows01 = _mm_packs_epi32(row(a + d4), row(a + c4));
+    let rows23 = _mm_packs_epi32(row(a - c4), row(a - d4));
+    let zero = _mm_setzero_si128();
+    // SAFETY: `TransformFn` promises the four rows of four bytes at `off`.
+    unsafe {
+        let dst = dst.as_mut_ptr().add(off);
+        let pixels = load_block(dst);
+        let rows01 = _mm_adds_epi16(_mm_unpacklo_epi8(pixels, zero), rows01);
+        let rows23 = _mm_adds_epi16(_mm_unpackhi_epi8(pixels, zero), rows23);
+        store_4x4(_mm_packus_epi16(rows01, rows23), dst, BPS as isize);
+    }
+}
+
+/// The transform when only the first coefficient is non-zero.
+#[target_feature(enable = "sse2")]
+unsafe fn transform_dc(coeffs: &[i16; 16], dst: &mut [u8], off: usize) {
+    // Within 4096, so that it has an opposite.
+    let dc = _mm_set1_epi16(((i32::from(coeffs[0]) + 4) >> 3) as i16);
+    let zero = _mm_setzero_si128();
+    // What to add and what to subtract. One of them is zero.
+    let more = _mm_packus_epi16(dc, dc);
+    let less = _mm_sub_epi16(zero, dc);
+    let less = _mm_packus_epi16(less, less);
+    // SAFETY: `TransformFn` promises the four rows of four bytes at `off`.
+    unsafe {
+        let dst = dst.as_mut_ptr().add(off);
+        let pixels = _mm_subs_epu8(_mm_adds_epu8(load_block(dst), more), less);
+        store_4x4(pixels, dst, BPS as isize);
+    }
+}
+
+/// Spreads the second-order luma block over the first coefficient of the
+/// sixteen luma blocks. With sums of 32 bits, of which the low half is kept, as
+/// in the portable version.
+#[target_feature(enable = "sse2")]
+unsafe fn transform_wht(coeffs: &[i16; 16], out: &mut [i16; 256]) {
+    // One pass over four columns, without the last sums' order.
+    let pass = |[v0, v1, v2, v3]: [__m128i; 4]| {
+        let a0 = _mm_add_epi32(v0, v3);
+        let a1 = _mm_add_epi32(v1, v2);
+        let a2 = _mm_sub_epi32(v1, v2);
+        let a3 = _mm_sub_epi32(v0, v3);
+        [
+            _mm_add_epi32(a0, a1),
+            _mm_add_epi32(a3, a2),
+            _mm_sub_epi32(a0, a1),
+            _mm_sub_epi32(a3, a2),
+        ]
+    };
+    let p = coeffs.as_ptr();
+    let row = |y: usize| {
+        // SAFETY: four of the sixteen coefficients, as `y` is at most 3.
+        let row = unsafe { _mm_loadl_epi64(p.add(4 * y).cast()) };
+        _mm_srai_epi32::<16>(_mm_unpacklo_epi16(row, row))
+    };
+    let [r0, r1, r2, r3] = pass([row(0), row(1), row(2), row(3)]);
+    // Arrange the temporary results column-wise.
+    let (t0, t1) = (_mm_unpacklo_epi32(r0, r1), _mm_unpacklo_epi32(r2, r3));
+    let (t2, t3) = (_mm_unpackhi_epi32(r0, r1), _mm_unpackhi_epi32(r2, r3));
+    let dc = _mm_unpacklo_epi64(t0, t1);
+    let rows = pass([
+        _mm_add_epi32(dc, _mm_set1_epi32(3)), // w/ rounder
+        _mm_unpackhi_epi64(t0, t1),
+        _mm_unpacklo_epi64(t2, t3),
+        _mm_unpackhi_epi64(t2, t3),
+    ]);
+    for (i, row) in rows.into_iter().enumerate() {
+        let mut values = [0i32; 4];
+        // SAFETY: `values` is 16 writable bytes, and the store needs no
+        // alignment.
+        unsafe { _mm_storeu_si128(values.as_mut_ptr().cast(), _mm_srai_epi32::<3>(row)) }
+        for (k, value) in values.into_iter().enumerate() {
+            out[16 * i + 64 * k] = value as i16;
         }
     }
 }
@@ -964,6 +1076,20 @@ fn avg3(a: __m128i, b: __m128i, c: __m128i) -> __m128i {
 
 /// Vertical.
 #[target_feature(enable = "sse2")]
+unsafe fn dc4(buf: &mut [u8], off: usize) {
+    // SAFETY: `PredictFn` promises the row above, the column to the left and
+    // four rows of four bytes.
+    unsafe {
+        let dst = buf.as_mut_ptr().add(off);
+        let top = _mm_sad_epu8(load_4(dst.sub(BPS)), _mm_setzero_si128());
+        let dc = (_mm_cvtsi128_si32(top) + sum_left(dst, 4) + 4) >> 3;
+        for y in 0..4 {
+            store_4(dst.add(y * BPS), _mm_set1_epi8(dc as i8));
+        }
+    }
+}
+
+#[target_feature(enable = "sse2")]
 unsafe fn ve4(buf: &mut [u8], off: usize) {
     // SAFETY: `PredictFn` promises the row above and the byte before it, and
     // four bytes in each row.
@@ -1297,6 +1423,19 @@ unsafe fn ve8uv(buf: &mut [u8], off: usize) {
     unsafe {
         let dst = buf.as_mut_ptr().add(off);
         put8x8uv(_mm_loadl_epi64(dst.sub(BPS).cast()), dst);
+    }
+}
+
+#[target_feature(enable = "sse2")]
+unsafe fn he8uv(buf: &mut [u8], off: usize) {
+    for y in 0..8 {
+        // SAFETY: `PredictFn` promises eight rows of eight bytes and the byte
+        // before each.
+        unsafe {
+            let dst = buf.as_mut_ptr().add(off + y * BPS);
+            let left = _mm_set1_epi8(dst.sub(1).read() as i8);
+            _mm_storel_epi64(dst.cast(), left);
+        }
     }
 }
 
