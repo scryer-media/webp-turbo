@@ -24,13 +24,25 @@ use super::cost::{BAND_START, CTX_STRIDE, residual_cost_at};
 use super::trellis::{MAX_TWICE_LEVEL, TrellisCoeffs, positions, search};
 use super::*;
 
-/// Returns `v`, and the compiler does not know that it does. It takes the constants
-/// of a loop apart otherwise: factors are widened ahead of the products, and equal
-/// halves become one, which each cost an instruction more in the loop.
+/// Returns `v`, and the compiler does not know that it does.
+///
+/// It rewrites intrinsics it can see through, at the cost of instructions in a
+/// loop: factors that do not change are widened ahead of the products, constants
+/// with equal halves become one, and pairwise additions are taken apart. A value
+/// that comes from here is one it knows nothing about. Only the speed depends on
+/// that, never the result, so nothing is wrong if a compiler sees through this
+/// too.
+///
+/// `std::hint::black_box` is no substitute: it takes a vector through memory.
 #[inline]
 #[target_feature(enable = "neon")]
 fn opaque(mut v: int16x8_t) -> int16x8_t {
-    // SAFETY: there is no instruction, only a register that is read and written.
+    // SAFETY: the template is a comment, so nothing is executed. The one operand is
+    // a vector register that holds an initialised `v` and is given back unchanged,
+    // and every bit pattern is a valid `int16x8_t`. With no instruction there is no
+    // access to memory, no use of the stack, no change of the flags and no effect
+    // beside the output, which is what the options state. NEON, which the register
+    // class needs, is enabled for this function.
     unsafe { asm!("/* {0:v} */", inout(vreg) v, options(pure, nomem, nostack, preserves_flags)) };
     v
 }
