@@ -124,6 +124,7 @@ impl Iterator {
     }
 
     /// Whether the iteration is finished.
+    #[allow(dead_code)]
     pub(super) fn is_done(&self) -> bool {
         self.count_down == 0
     }

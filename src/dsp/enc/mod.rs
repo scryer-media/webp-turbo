@@ -147,6 +147,8 @@ pub(crate) struct Vp8Residual<'a> {
     /// The index of the last non-zero coefficient, or -1.
     pub(crate) last: i32,
     pub(crate) coeffs: &'a [i16; 16],
+    // Nothing outside the tests reads it.
+    #[allow(dead_code)]
     pub(crate) coeff_type: usize,
     pub(crate) prob: &'a ProbaArray,
     pub(crate) costs: &'a CostArray,
@@ -197,6 +199,8 @@ pub(crate) struct EncDsp {
     pub(crate) pred_chroma8: IntraPredsFn,
     pub(crate) sse16x16: MetricFn,
     pub(crate) sse16x8: MetricFn,
+    // Nothing outside the tests reads it.
+    #[allow(dead_code)]
     pub(crate) sse8x8: MetricFn,
     pub(crate) sse4x4: MetricFn,
     pub(crate) tdisto4x4: WMetricFn,
@@ -209,7 +213,11 @@ pub(crate) struct EncDsp {
     pub(crate) collect_histogram: CHistoFn,
     pub(crate) get_residual_cost: ResidualCostFn,
     pub(crate) last_non_zero: LastNonZeroFn,
+    // Nothing outside the tests reads it.
+    #[allow(dead_code)]
     pub(crate) ssim_get: SsimGetFn,
+    // Nothing outside the tests reads it.
+    #[allow(dead_code)]
     pub(crate) accumulate_sse: AccumulateSseFn,
 }
 
@@ -243,7 +251,6 @@ pub(crate) const PORTABLE: EncDsp = EncDsp {
 pub(crate) fn dsp() -> &'static EncDsp {
     static TABLE: OnceLock<EncDsp> = OnceLock::new();
     TABLE.get_or_init(|| {
-        #[allow(unused_variables)]
         let features = features();
         #[cfg(target_arch = "aarch64")]
         if features.neon {
@@ -255,6 +262,7 @@ pub(crate) fn dsp() -> &'static EncDsp {
         } else if features.sse2 {
             return sse2::TABLE;
         }
+        let _ = features;
         PORTABLE
     })
 }

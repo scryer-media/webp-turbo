@@ -8,12 +8,15 @@
 //! portable version's output.
 
 #![allow(unsafe_code)]
-// The port lands in pieces; a kernel can precede its caller.
-#![allow(dead_code)]
 
 pub(crate) mod cpu;
 pub(crate) mod dec;
 pub(crate) mod enc;
 pub(crate) mod lossless;
+// `right_shift_round` has no caller.
+#[allow(dead_code)]
 pub(crate) mod lossless_enc;
+// The rescaler, premultiplication and the shared loads and stores serve
+// picture operations that the public API does not reach.
+#[allow(dead_code)]
 pub(crate) mod picture;
