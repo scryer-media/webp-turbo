@@ -508,7 +508,7 @@ fn predictors_of_constant_channels_match_libwebp() {
             }
             // A tile that is not like the others.
             source[width * height / 2] ^= 0x0101_0101;
-            for (min_bits, max_bits) in [(2, 2), (2, 5), (4, 5)] {
+            for (min_bits, max_bits) in [(2, 2), (2, 5), (4, 5), (5, 5)] {
                 for exact in [false, true] {
                     let case = format!(
                         "{keep:x} {set:x} {width}x{height}, bits {min_bits} to {max_bits}, \

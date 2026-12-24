@@ -9,7 +9,8 @@
 // their own type; runs that need no change to the source are predicted by the
 // batch kernels even when transparent pixels may be changed; costs leave out
 // what is the same for all choices, and keep what is the same for several;
-// channels that are constant around a tile are not predicted; the cross-colour multipliers
+// channels that are constant around a tile are not predicted; the residuals of
+// one channel in a large tile are counted in several histograms; the cross-colour multipliers
 // are chosen from the colours of a tile and their numbers when there are few.
 
 //! Image transform methods for the lossless encoder: the choice of the spatial
@@ -31,6 +32,8 @@ const SPATIAL_PREDICTOR_BIAS: i64 = 15 << LOG_2_PRECISION_BITS;
 const PRED_LOW_EFFORT: usize = 11;
 const MASK_ALPHA: u32 = 0xFF00_0000;
 const NUM_PRED_MODES: usize = 14;
+/// The size of a tile from which [`count_channel`] is worth its histograms.
+const MIN_PIXELS_FOR_PARTS: usize = 256;
 
 /// The histograms of the alpha, red, green and blue residuals.
 type Histo = [[u32; 256]; 4];
@@ -157,6 +160,22 @@ fn update_histo(histo: &mut Histo, channels: [bool; 4], residuals: &[u32]) {
                 }
             }
         }
+    }
+}
+
+/// Counts the residuals of a channel. Values next to each other go to separate
+/// histograms, as an increment of a count that was just stored has to wait for
+/// it.
+#[inline]
+fn count_channel(parts: &mut [[u32; 256]; 4], channel: usize, residuals: &[u32]) {
+    let (groups, rest) = residuals.as_chunks::<4>();
+    for group in groups {
+        for (part, &argb) in parts.iter_mut().zip(group) {
+            part[channel_of(argb, channel)] += 1;
+        }
+    }
+    for &argb in rest {
+        parts[0][channel_of(argb, channel)] += 1;
     }
 }
 
@@ -714,6 +733,31 @@ impl Search {
                 if constant == [true; 4] {
                     return;
                 }
+            }
+            let only_varying = match varying {
+                [true, false, false, false] => Some(0),
+                [false, true, false, false] => Some(1),
+                [false, false, true, false] => Some(2),
+                [false, false, false, true] => Some(3),
+                _ => None,
+            };
+            if let Some(channel) = only_varying
+                && let [histos] = &mut *histos
+                && max_x * max_y >= MIN_PIXELS_FOR_PARTS
+            {
+                for (mode, histo) in histos.iter_mut().enumerate() {
+                    let mut parts = [[0; 256]; 4];
+                    for y in start_y..start_y + max_y {
+                        let current = &argb[y * width..];
+                        let upper = if y > 0 { &argb[(y - 1) * width..] } else { &[] };
+                        predict_batch(mode, start_x, y, current, upper, residuals);
+                        count_channel(&mut parts, channel, residuals);
+                    }
+                    for part in &parts {
+                        (dsp().add_vector_eq)(part, &mut histo[channel]);
+                    }
+                }
+                return;
             }
             for y in start_y..start_y + max_y {
                 let current = &argb[y * width..];
