@@ -12,7 +12,10 @@
 
 use std::ops::Range;
 
-use super::{backward_refs::PixOrCopy, try_vec};
+use super::{
+    backward_refs::{BackwardRefs, PixOrCopy},
+    try_vec,
+};
 use crate::{
     dsp::lossless_enc::{
         BitEntropy, LOG_2_PRECISION_BITS, NON_TRIVIAL_SYM, Streaks, bits_entropy_unrefined,
@@ -85,9 +88,9 @@ impl Histogram {
     }
 
     /// The histogram of some symbols.
-    pub(super) fn create(refs: &[PixOrCopy], cache_bits: u32) -> Result<Histogram, EncodeError> {
+    pub(super) fn create(refs: &BackwardRefs, cache_bits: u32) -> Result<Histogram, EncodeError> {
         let mut histo = Histogram::new(cache_bits)?;
-        for v in refs {
+        for v in refs.iter() {
             histo.add_single_pix_or_copy(v, |distance| distance);
         }
         Ok(histo)
@@ -129,12 +132,6 @@ impl Histogram {
         self.counts[LITERAL_START + NUM_LITERAL_CODES + NUM_LENGTH_CODES + idx] += 1;
     }
 
-    /// Counts the prefix code of a length.
-    #[inline]
-    pub(super) fn add_length_code(&mut self, code: u32) {
-        self.counts[LITERAL_START + NUM_LITERAL_CODES + code as usize] += 1;
-    }
-
     /// Counts a symbol, after a change to its distance if it has one.
     #[inline]
     pub(super) fn add_single_pix_or_copy(
@@ -147,7 +144,7 @@ impl Histogram {
             PixOrCopy::CacheIdx(idx) => self.add_cache_idx(usize::from(idx)),
             PixOrCopy::Copy { distance, len } => {
                 let (code, _) = prefix_encode_bits(u32::from(len));
-                self.add_length_code(code);
+                self.counts[LITERAL_START + NUM_LITERAL_CODES + code as usize] += 1;
                 let (code, _) = prefix_encode_bits(distance_modifier(distance));
                 self.counts[DISTANCE_START + code as usize] += 1;
             }
@@ -499,14 +496,14 @@ fn get_bin_id_for_entropy((min, max): (u64, u64), val: u64) -> usize {
 fn histogram_build(
     xsize: usize,
     histo_bits: u32,
-    backward_refs: &[PixOrCopy],
+    backward_refs: &BackwardRefs,
     image_histo: &mut HistogramSet,
 ) {
     debug_assert!(histo_bits > 0);
     let histo_xsize = sub_sample_size(xsize, histo_bits);
     let mut x = 0;
     let mut y = 0;
-    for v in backward_refs {
+    for v in backward_refs.iter() {
         let ix = (y >> histo_bits) * histo_xsize + (x >> histo_bits);
         image_histo.histograms[ix].add_single_pix_or_copy(v, |distance| distance);
         x += v.len();
@@ -956,7 +953,7 @@ fn get_combine_cost_factor(histo_size: usize, quality: i32) -> i64 {
 pub(super) fn get_histo_image_symbols(
     xsize: usize,
     ysize: usize,
-    refs: &[PixOrCopy],
+    refs: &BackwardRefs,
     quality: i32,
     low_effort: bool,
     histogram_bits: u32,

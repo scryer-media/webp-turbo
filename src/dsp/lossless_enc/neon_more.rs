@@ -22,6 +22,7 @@ pub(super) unsafe fn init(dsp: &mut LosslessEncDsp) {
     dsp.get_combined_entropy_unrefined = get_combined_entropy_unrefined;
     dsp.collect_color_blue = collect_color_blue;
     dsp.collect_color_red = collect_color_red;
+    dsp.vector_mismatch = vector_mismatch;
     dsp.predictors_sub = PREDICTORS_SUB;
 }
 
@@ -83,6 +84,49 @@ fn get_combined_entropy_unrefined(
             stats,
         );
     }
+}
+
+fn vector_mismatch(array1: &[u32], array2: &[u32]) -> usize {
+    // SAFETY: only `init` hands this function out, and its caller promises
+    // NEON.
+    unsafe { vector_mismatch_neon(array1, array2) }
+}
+
+#[target_feature(enable = "neon")]
+fn vector_mismatch_neon(array1: &[u32], array2: &[u32]) -> usize {
+    let (blocks1, _) = array1.as_chunks::<16>();
+    let (blocks2, _) = array2.as_chunks::<16>();
+    let mut len = 0;
+    for (block1, block2) in blocks1.iter().zip(blocks2) {
+        // SAFETY: both blocks are 64 bytes.
+        let (a, b) = unsafe {
+            (
+                vld1q_u8_x4(block1.as_ptr().cast()),
+                vld1q_u8_x4(block2.as_ptr().cast()),
+            )
+        };
+        let same = vandq_u8(
+            vandq_u8(vceqq_u8(a.0, b.0), vceqq_u8(a.1, b.1)),
+            vandq_u8(vceqq_u8(a.2, b.2), vceqq_u8(a.3, b.3)),
+        );
+        if vminvq_u8(same) != 0xFF {
+            break;
+        }
+        len += 16;
+    }
+    let (blocks1, _) = array1[len..].as_chunks::<4>();
+    let (blocks2, _) = array2[len..].as_chunks::<4>();
+    for (block1, block2) in blocks1.iter().zip(blocks2) {
+        // SAFETY: both blocks are 16 bytes.
+        let same = unsafe { vceqq_u32(vld1q_u32(block1.as_ptr()), vld1q_u32(block2.as_ptr())) };
+        // 16 bits for each pixel.
+        let same = vget_lane_u64::<0>(vreinterpret_u64_u16(vmovn_u32(same)));
+        if same != u64::MAX {
+            return len + (same.trailing_ones() / 16) as usize;
+        }
+        len += 4;
+    }
+    len + portable::vector_mismatch(&array1[len..], &array2[len..])
 }
 
 fn collect_color_blue(

@@ -583,7 +583,7 @@ fn store_image_to_bit_mask(
     bw: &mut BitWriter,
     width: usize,
     histo_bits: u32,
-    refs: &[PixOrCopy],
+    refs: &BackwardRefs,
     histogram_symbols: &[u32],
     huffman_codes: &[HuffmanCodes],
 ) -> Result<(), EncodeError> {
@@ -603,7 +603,7 @@ fn store_image_to_bit_mask(
     let (mut x, mut y) = (0, 0);
     let (mut tile_x, mut tile_y) = (0, 0);
     let mut codes = codes_at(0);
-    for v in refs {
+    for v in refs.iter() {
         if tile_x != x & tile_mask || tile_y != y & tile_mask {
             tile_x = x & tile_mask;
             tile_y = y & tile_mask;
@@ -1187,7 +1187,7 @@ fn encode_configs(
         argb: Vec::new(),
         current_width: 0,
         hash_chain: HashChain::new(pic.width * pic.height)?,
-        refs: Default::default(),
+        refs: std::array::from_fn(|_| BackwardRefs::new(pic.width * pic.height)),
         scratch: CodeScratch::default(),
     };
     let bw_init = bw.mark();

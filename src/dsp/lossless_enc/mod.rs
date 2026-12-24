@@ -177,6 +177,24 @@ pub(crate) fn dsp() -> &'static LosslessEncDsp {
     DSP.get_or_init(|| LosslessEncDsp::select(cpu::features()))
 }
 
+/// The length of the common prefix of two slices, which have the same length.
+///
+/// Most are short, so the first pixels are compared here and only what is
+/// left goes to the kernel.
+#[inline]
+pub(crate) fn vector_mismatch(array1: &[u32], array2: &[u32]) -> usize {
+    let pair = |pixels: &[u32; 2]| u64::from(pixels[0]) | u64::from(pixels[1]) << 32;
+    let pairs = array1.as_chunks().0.iter().zip(array2.as_chunks().0);
+    for (i, (pair1, pair2)) in pairs.take(2).enumerate() {
+        let diff = pair(pair1) ^ pair(pair2);
+        if diff != 0 {
+            return 2 * i + (diff.trailing_zeros() / 32) as usize;
+        }
+    }
+    let start = if array1.len() < 4 { 0 } else { 4 };
+    start + (dsp().vector_mismatch)(&array1[start..], &array2[start..])
+}
+
 /// The number of tiles of `1 << sampling_bits` that cover `size`.
 #[inline]
 pub(crate) fn sub_sample_size(size: usize, sampling_bits: u32) -> usize {

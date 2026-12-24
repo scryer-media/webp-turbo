@@ -7,7 +7,9 @@
 // the root of this crate.
 //
 // Changes from the original: translated to Rust; the
-// references are kept in vectors.
+// references are kept in vectors; the search for a cache size counts the hits
+// of a pixel once, at the smallest size that has it; the matches with the row
+// above and with the previous pixel are extended from one position to the next.
 
 //! Finds the backward references of an image, and the size of its colour
 //! cache.
@@ -15,11 +17,11 @@
 use super::{
     backward_refs_cost::trace_backwards,
     color_cache::{ColorCache, hash_pix},
-    histogram::Histogram,
+    histogram::{ALPHA, BLUE, Histogram, LITERAL, NUM_LENGTH_CODES, NUM_LITERAL_CODES, RED},
     try_vec,
 };
 use crate::{
-    dsp::lossless_enc::{dsp, prefix_encode_bits},
+    dsp::lossless_enc::{prefix_encode_bits, vector_mismatch},
     enc::EncodeError,
 };
 
@@ -75,24 +77,85 @@ impl PixOrCopy {
 }
 
 /// The symbols of an image, in order.
-pub(super) type BackwardRefs = Vec<PixOrCopy>;
-
-/// Adds a symbol.
-#[inline]
-pub(super) fn add_ref(refs: &mut BackwardRefs, v: PixOrCopy) -> Result<(), EncodeError> {
-    if refs.len() == refs.capacity() {
-        refs.try_reserve(1).map_err(|_| EncodeError::OutOfMemory)?;
-    }
-    refs.push(v);
-    Ok(())
+///
+/// They are in blocks, so that the memory they take follows their number and
+/// none of them moves when there are more.
+pub(super) struct BackwardRefs {
+    /// The blocks that have symbols are full but for the last of them. The
+    /// others are kept for later.
+    blocks: Vec<Vec<PixOrCopy>>,
+    /// The block that takes the next symbol, if it has room.
+    current: usize,
+    block_size: usize,
 }
 
-fn clone_refs(from: &BackwardRefs, to: &mut BackwardRefs) -> Result<(), EncodeError> {
-    to.clear();
-    to.try_reserve(from.len())
-        .map_err(|_| EncodeError::OutOfMemory)?;
-    to.extend_from_slice(from);
-    Ok(())
+impl BackwardRefs {
+    /// No symbols, with blocks that suit an image of `pix_count` pixels.
+    pub(super) fn new(pix_count: usize) -> BackwardRefs {
+        /// The number of blocks if every pixel has its own symbol.
+        const MAX_REFS_BLOCK_PER_IMAGE: usize = 16;
+        const MIN_BLOCK_SIZE: usize = 256;
+        BackwardRefs {
+            blocks: Vec::new(),
+            current: 0,
+            block_size: (pix_count.saturating_sub(1) / MAX_REFS_BLOCK_PER_IMAGE + 1)
+                .max(MIN_BLOCK_SIZE),
+        }
+    }
+
+    pub(super) fn clear(&mut self) {
+        for block in &mut self.blocks {
+            block.clear();
+        }
+        self.current = 0;
+    }
+
+    /// Adds a symbol.
+    #[inline]
+    pub(super) fn push(&mut self, v: PixOrCopy) -> Result<(), EncodeError> {
+        if let Some(block) = self.blocks.get_mut(self.current)
+            && block.len() < block.capacity()
+        {
+            block.push(v);
+            return Ok(());
+        }
+        self.push_in_next_block(v)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_in_next_block(&mut self, v: PixOrCopy) -> Result<(), EncodeError> {
+        if !self.blocks.is_empty() {
+            self.current += 1;
+        }
+        if self.current == self.blocks.len() {
+            let mut block = Vec::new();
+            block
+                .try_reserve_exact(self.block_size)
+                .map_err(|_| EncodeError::OutOfMemory)?;
+            self.blocks.push(block);
+        }
+        self.blocks[self.current].push(v);
+        Ok(())
+    }
+
+    fn clone_from(&mut self, from: &BackwardRefs) -> Result<(), EncodeError> {
+        self.clear();
+        for &v in from.iter() {
+            self.push(v)?;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub(super) fn iter(&self) -> impl Iterator<Item = &PixOrCopy> {
+        self.blocks.iter().flatten()
+    }
+
+    #[inline]
+    fn iter_mut(&mut self) -> impl Iterator<Item = &mut PixOrCopy> {
+        self.blocks.iter_mut().flatten()
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -144,7 +207,7 @@ fn find_match_length(
     if argb[pos1 + best_len_match] != argb[pos2 + best_len_match] {
         return 0;
     }
-    (dsp().vector_mismatch)(&argb[pos1..][..max_limit], &argb[pos2..][..max_limit])
+    vector_mismatch(&argb[pos1..][..max_limit], &argb[pos2..][..max_limit])
 }
 
 // -----------------------------------------------------------------------------
@@ -156,6 +219,41 @@ pub(super) struct HashChain {
     /// is found. These 20 bits are the limit defined by the window size.
     /// The lower 12 bits contain the length of the match.
     offset_length: Vec<u32>,
+}
+
+/// How far the pixels match those at a fixed distance before them, for
+/// positions that only go down. What was found for a position is used for those
+/// before it.
+struct FixedMatch {
+    distance: usize,
+    /// The lowest position seen so far.
+    position: usize,
+    /// Where the match of that position ends.
+    end: usize,
+}
+
+impl FixedMatch {
+    /// No match may go past `end`.
+    fn new(distance: usize, end: usize) -> FixedMatch {
+        FixedMatch {
+            distance,
+            position: end,
+            end,
+        }
+    }
+
+    /// The length of the match of a position, which is at least `distance`.
+    #[inline]
+    fn length_at(&mut self, argb: &[u32], position: usize) -> usize {
+        let pixels = &argb[position..self.position];
+        let before = &argb[position - self.distance..][..pixels.len()];
+        let len = vector_mismatch(pixels, before);
+        if len < pixels.len() {
+            self.end = position + len;
+        }
+        self.position = position;
+        self.end - position
+    }
 }
 
 /// The hash of two consecutive pixels.
@@ -289,7 +387,8 @@ impl HashChain {
         // to the left (hence an offset of 0).
         chain[0] = 0;
         chain[size - 1] = 0;
-        let vector_mismatch = dsp().vector_mismatch;
+        let mut above = FixedMatch::new(xsize, size - 1);
+        let mut previous = FixedMatch::new(1, size - 1);
         let mut base_position = size - 2;
         while base_position > 0 {
             let max_len = (size - 1 - base_position).min(MAX_LENGTH);
@@ -305,13 +404,7 @@ impl HashChain {
                 // Heuristic: use the comparison with the above line as an
                 // initialization.
                 if base_position >= xsize {
-                    let curr_length = find_match_length(
-                        argb,
-                        base_position - xsize,
-                        base_position,
-                        best_length,
-                        max_len,
-                    );
+                    let curr_length = above.length_at(argb, base_position).min(max_len);
                     if curr_length > best_length {
                         best_length = curr_length;
                         best_distance = xsize;
@@ -319,8 +412,7 @@ impl HashChain {
                     iter -= 1;
                 }
                 // Heuristic: compare to the previous pixel.
-                let curr_length =
-                    find_match_length(argb, base_position - 1, base_position, best_length, max_len);
+                let curr_length = previous.length_at(argb, base_position).min(max_len);
                 if curr_length > best_length {
                     best_length = curr_length;
                     best_distance = 1;
@@ -341,6 +433,13 @@ impl HashChain {
                 let candidate = pos as usize;
                 pos = chain[candidate];
                 if argb[candidate + best_length] != best_argb {
+                    continue;
+                }
+                // Most of the others differ just before that.
+                if best_length >= 3
+                    && argb[candidate + best_length - 3..][..3]
+                        != argb[base_position + best_length - 3..][..3]
+                {
                     continue;
                 }
 
@@ -417,7 +516,7 @@ fn add_single_literal(
             hashers.set(key, pixel);
         }
     }
-    add_ref(refs, v)
+    refs.push(v)
 }
 
 fn backward_references_rle(
@@ -446,7 +545,7 @@ fn backward_references_rle(
                 distance: 1,
                 len: rle_len as u16,
             };
-            add_ref(refs, v)?;
+            refs.push(v)?;
             // We don't need to update the color cache here since it is always
             // the same pixel being copied, and that does not change the color
             // cache state.
@@ -456,7 +555,7 @@ fn backward_references_rle(
                 distance: xsize as u32,
                 len: prev_row_len as u16,
             };
-            add_ref(refs, v)?;
+            refs.push(v)?;
             if let Some(hashers) = &mut hashers {
                 for &pixel in &argb[i..i + prev_row_len] {
                     hashers.insert(pixel);
@@ -526,7 +625,7 @@ fn backward_references_lz77(
                 distance: offset,
                 len: len as u16,
             };
-            add_ref(refs, v)?;
+            refs.push(v)?;
             if let Some(hashers) = &mut hashers {
                 for &pixel in &argb[i..i + len] {
                     hashers.insert(pixel);
@@ -677,7 +776,7 @@ fn backward_references_lz77_box(
 // -----------------------------------------------------------------------------
 
 fn backward_references_2d_locality(xsize: usize, refs: &mut BackwardRefs) {
-    for v in refs {
+    for v in refs.iter_mut() {
         if let PixOrCopy::Copy { distance, .. } = v {
             *distance = distance_to_plane_code(xsize, *distance);
         }
@@ -700,18 +799,39 @@ fn calculate_best_cache_size(
         return Ok(0);
     }
 
-    // The histogram for each size, and the cache for each size but 0.
-    let mut histo0 = Histogram::new(0)?;
-    let mut caches = Vec::with_capacity(cache_bits_max as usize);
-    for i in 1..=cache_bits_max {
-        caches.push((Histogram::new(i)?, ColorCache::new(i)));
-    }
+    // The caches of `1 << i` colours start at index `1 << i`.
+    let max = cache_bits_max;
+    let mut caches = try_vec(2 << max, 0u32)?;
+    // A slot of a cache holds the last colour that belongs in it. The colours
+    // of a slot of a larger cache are some of those of one slot of a smaller
+    // cache, so a colour that a cache holds is in all the larger ones too. A
+    // literal is thus counted once, at the size of the smallest cache that has
+    // it, which is `max + 1` if none does.
+    let mut literals = try_vec(max as usize + 2, [[0u32; 256]; 4])?;
+    // How often each slot of the largest cache was hit, for each such size.
+    let mut hits = try_vec(max as usize * (1 << max), 0u32)?;
+    let mut lengths = [0u32; NUM_LENGTH_CODES];
+    // Puts a colour in the caches that do not have it.
+    let mut insert = |pix: u32, key: usize| {
+        // The slot of the smallest cache has the highest bit of the key.
+        let key = 1 << max | key;
+        let mut size = 1;
+        while size <= max {
+            let slot = &mut caches[key >> (max - size)];
+            if *slot == pix {
+                break;
+            }
+            *slot = pix;
+            size += 1;
+        }
+        size
+    };
 
     // Find the cache_bits giving the lowest entropy. The search is done in a
     // brute-force way as the function (entropy w.r.t cache_bits) can be
     // anything in practice.
     let mut pos = 0;
-    for v in refs {
+    for v in refs.iter() {
         match *v {
             PixOrCopy::Copy { len, .. } => {
                 // We should compute the contribution of the (distance,length)
@@ -721,21 +841,14 @@ fn calculate_best_cache_size(
                 // for the length prefix that is part of the 'literal'
                 // histogram.
                 let (code, _) = prefix_encode_bits(u32::from(len));
-                histo0.add_length_code(code);
-                for (histo, _) in &mut caches {
-                    histo.add_length_code(code);
-                }
+                lengths[code as usize] += 1;
                 // Update the color caches.
                 let pixels = &argb[pos..pos + usize::from(len)];
                 let mut argb_prev = !pixels[0];
                 for &pix in pixels {
                     if pix != argb_prev {
                         // Efficiency: insert only if the color changes.
-                        let mut key = hash_pix(pix, 32 - cache_bits_max);
-                        for (_, cache) in caches.iter_mut().rev() {
-                            cache.set(key, pix);
-                            key >>= 1;
-                        }
+                        insert(pix, hash_pix(pix, 32 - max));
                         argb_prev = pix;
                     }
                 }
@@ -744,30 +857,57 @@ fn calculate_best_cache_size(
             _ => {
                 let pix = argb[pos];
                 pos += 1;
-                // Do not use the color cache for cache_bits = 0.
-                histo0.add_literal(pix);
                 // The keys of the caches can be derived from the longest one.
-                let mut key = hash_pix(pix, 32 - cache_bits_max);
-                for (histo, cache) in caches.iter_mut().rev() {
-                    if cache.lookup(key) == pix {
-                        histo.add_cache_idx(key);
-                    } else {
-                        cache.set(key, pix);
-                        histo.add_literal(pix);
-                    }
-                    key >>= 1;
+                let key = hash_pix(pix, 32 - max);
+                let size = insert(pix, key);
+                let [blue, green, red, alpha] = pix.to_le_bytes();
+                let counts = &mut literals[size as usize];
+                for (counts, component) in counts.iter_mut().zip([green, red, blue, alpha]) {
+                    counts[usize::from(component)] += 1;
+                }
+                if size <= max {
+                    hits[(size as usize - 1) << max | key] += 1;
                 }
             }
         }
     }
 
     let mut best_cache_bits = 0;
-    let mut entropy_min = histo0.estimate_bits();
-    for (i, (histo, _)) in caches.iter().enumerate() {
+    let mut entropy_min = u64::MAX;
+    let (hits, larger_hits) = hits.split_at_mut(1 << max);
+    let mut larger_hits = larger_hits.chunks_exact(1 << max);
+    for cache_bits in 0..=max {
+        let mut histo = Histogram::new(cache_bits)?;
+        // The literals are the pixels that this cache does not have.
+        for counts in &literals[cache_bits as usize + 1..] {
+            for (index, counts) in [LITERAL, RED, BLUE, ALPHA].into_iter().zip(counts) {
+                for (total, &count) in histo.population_mut(index).iter_mut().zip(counts) {
+                    *total += count;
+                }
+            }
+        }
+        let codes = &mut histo.population_mut(LITERAL)[NUM_LITERAL_CODES..];
+        let (length_codes, slots) = codes.split_at_mut(NUM_LENGTH_CODES);
+        length_codes.copy_from_slice(&lengths);
+        if cache_bits > 0 {
+            if cache_bits > 1
+                && let Some(counts) = larger_hits.next()
+            {
+                for (total, &count) in hits.iter_mut().zip(counts) {
+                    *total += count;
+                }
+            }
+            for (slot, counts) in slots
+                .iter_mut()
+                .zip(hits.chunks_exact(1 << (max - cache_bits)))
+            {
+                *slot = counts.iter().sum();
+            }
+        }
         let entropy = histo.estimate_bits();
         if entropy < entropy_min {
             entropy_min = entropy;
-            best_cache_bits = i as u32 + 1;
+            best_cache_bits = cache_bits;
         }
     }
     Ok(best_cache_bits)
@@ -777,7 +917,7 @@ fn calculate_best_cache_size(
 fn backward_refs_with_local_cache(argb: &[u32], cache_bits: u32, refs: &mut BackwardRefs) {
     let mut pixel_index = 0;
     let mut hashers = ColorCache::new(cache_bits);
-    for v in refs {
+    for v in refs.iter_mut() {
         match *v {
             PixOrCopy::Copy { len, .. } => {
                 let len = usize::from(len);
@@ -846,7 +986,7 @@ fn get_backward_references_best(
                 // Do not swap as the full cache analysis would have the wrong
                 // references to start with.
                 let (best, refs_tmp) = refs.split_at_mut(tmp);
-                clone_refs(&refs_tmp[0], &mut best[1])?;
+                best[1].clone_from(&refs_tmp[0])?;
                 bit_costs_best[1] = bit_cost;
                 lz77_types_best[1] = lz77_type;
             }
@@ -905,7 +1045,7 @@ fn get_backward_references_best(
             // If the best cache size is 0 and we have the same best LZ77, just
             // copy the data over and stop here.
             let (first, second) = refs.split_at_mut(1);
-            clone_refs(&second[0], &mut first[0])?;
+            first[0].clone_from(&second[0])?;
             break;
         }
     }
@@ -955,7 +1095,7 @@ mod tests {
     /// The pixels the symbols stand for, with distances in pixels.
     fn expand(refs: &BackwardRefs) -> Vec<u32> {
         let mut argb = Vec::new();
-        for v in refs {
+        for v in refs.iter() {
             match *v {
                 PixOrCopy::Literal(pixel) => argb.push(pixel),
                 PixOrCopy::CacheIdx(_) => unreachable!(),
@@ -984,12 +1124,12 @@ mod tests {
                 hash_chain
                     .fill(quality, &argb, xsize, ysize, low_effort)
                     .unwrap();
-                let mut refs = Vec::new();
+                let mut refs = BackwardRefs::new(argb.len());
                 backward_references_rle(xsize, ysize, &argb, 0, &mut refs).unwrap();
                 assert!(expand(&refs) == argb);
                 backward_references_lz77(xsize, ysize, &argb, 0, &hash_chain, &mut refs).unwrap();
                 assert!(expand(&refs) == argb);
-                let mut traced = Vec::new();
+                let mut traced = BackwardRefs::new(argb.len());
                 trace_backwards(xsize, ysize, &argb, 0, &hash_chain, &refs, &mut traced).unwrap();
                 assert!(expand(&traced) == argb);
                 let mut chain = HashChain::new(argb.len()).unwrap();

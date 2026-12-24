@@ -254,6 +254,7 @@ fn vector_helpers_match_libwebp() {
             b[rng.below(len as u32) as usize] ^= 1 << rng.below(32);
         }
         let expected = oracle::vector_mismatch(&a, &b);
+        assert_eq!(vector_mismatch(&a, &b), expected);
         let b = rng.pixels(len);
         let sum: Vec<u32> = a.iter().zip(&b).map(|(&a, &b)| a.wrapping_add(b)).collect();
         for dsp in tables() {
