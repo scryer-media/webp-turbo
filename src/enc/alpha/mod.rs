@@ -345,7 +345,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs the lossless encoder"]
     fn compressed_alpha_matches_libwebp() {
         for (width, height) in SIZES {
             for alpha in planes(width, height) {

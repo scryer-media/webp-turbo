@@ -327,9 +327,8 @@ fn transparent_pictures() {
 }
 
 /// The whole file, with this crate's own `ALPH` payload.
-// Compressed alpha joins this once the lossless encoder is in.
 #[test]
-fn transparent_pictures_with_uncompressed_alpha() {
+fn transparent_pictures_with_own_alpha() {
     for (width, height) in [(1, 1), (37, 29), (64, 48)] {
         let mut yuva = yuv(MIXED, width, height);
         let alpha = (0..height).flat_map(|y| (0..width).map(move |x| (x, y)));
@@ -349,9 +348,11 @@ fn transparent_pictures_with_uncompressed_alpha() {
             AlphaFiltering::Fast,
             AlphaFiltering::Best,
         ] {
-            for alpha_quality in [100, 60] {
+            for (alpha_quality, alpha_compression) in
+                [(100, false), (60, false), (100, true), (60, true)]
+            {
                 let config = Config {
-                    alpha_compression: false,
+                    alpha_compression,
                     alpha_filtering,
                     alpha_quality,
                     ..config(60., 4)
