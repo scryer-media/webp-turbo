@@ -8,7 +8,8 @@
 // Changes from the original: translated to Rust; the header is parsed
 // before the decoder is made; only whole keyframes are decoded, on one thread;
 // a colour space other than 0 is refused; a macroblock is reconstructed as soon
-// as its coefficients are read, instead of a row at a time.
+// as its coefficients are read, instead of a row at a time; the parsing is
+// compiled twice, for `DecDsp::run_scalar`.
 
 //! The main loop: frame header, residuals and the walk over macroblocks.
 
@@ -397,6 +398,7 @@ fn nz_code_bits(nz_coeffs: u32, nz: usize, dc_nz: bool) -> u32 {
 }
 
 /// Reads the coefficients of a macroblock. True if there are none.
+#[inline(always)]
 #[allow(
     clippy::too_many_arguments,
     reason = "the caller lends separate parts of the decoder"
@@ -497,14 +499,19 @@ fn parse_residuals(
 
 /// Reads the coefficients of a macroblock, if it has any. Returns whether it
 /// has none.
+///
+/// One argument, and always inlined, for [`DecDsp::run_scalar`].
+#[inline(always)]
 fn decode_mb(
-    dsp: &DecDsp,
-    headers: &Headers<'_>,
-    mb: &mut Mb,
-    left: &mut Mb,
-    block: &mut MbData,
-    coeffs: &mut Coeffs,
-    token_br: &mut BitReader<'_>,
+    (dsp, headers, mb, left, block, coeffs, token_br): (
+        &DecDsp,
+        &Headers<'_>,
+        &mut Mb,
+        &mut Mb,
+        &mut MbData,
+        &mut Coeffs,
+        &mut BitReader<'_>,
+    ),
 ) -> bool {
     if !block.skip {
         // The segment number is made of two bits.
@@ -551,14 +558,24 @@ pub(super) fn parse_frame(
     for mb_y in 0..mb_h {
         // Parse bitstream for this row.
         context.intra_l = [B_DC_PRED; 4];
-        if !parse_intra_mode_row(&mut br, &headers.proba, &mut context, &mut mb_data) {
+        let args = (&mut br, &headers.proba, &mut context, &mut mb_data[..]);
+        if !dsp.run_scalar(parse_intra_mode_row, args) {
             return Err(DecodingError::BitStreamError);
         }
         let token_br = &mut parts[mb_y & headers.num_parts_minus_one];
         let mut left = Mb::default();
         buffers.start_row(mb_y);
         for (mb_x, (block, mb)) in mb_data.iter_mut().zip(&mut mb_info).enumerate() {
-            let skip = decode_mb(dsp, &headers, mb, &mut left, block, &mut coeffs, token_br);
+            let args = (
+                dsp,
+                &headers,
+                mb,
+                &mut left,
+                &mut *block,
+                &mut coeffs,
+                &mut *token_br,
+            );
+            let skip = dsp.run_scalar(decode_mb, args);
             if token_br.eof() {
                 return Err(DecodingError::BitStreamError);
             }

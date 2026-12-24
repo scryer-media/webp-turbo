@@ -178,11 +178,11 @@ fn parse_intra_mode(
 }
 
 /// Reads the modes of a row of macroblocks. False if the data ran out.
+///
+/// One argument, and always inlined, for `DecDsp::run_scalar`.
+#[inline(always)]
 pub(super) fn parse_intra_mode_row(
-    br: &mut BitReader<'_>,
-    proba: &Proba,
-    context: &mut IntraContext,
-    mb_data: &mut [MbData],
+    (br, proba, context, mb_data): (&mut BitReader<'_>, &Proba, &mut IntraContext, &mut [MbData]),
 ) -> bool {
     // A copy, so that it can stay in registers.
     let mut reader = *br;

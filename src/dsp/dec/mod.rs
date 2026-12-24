@@ -19,6 +19,7 @@ use crate::dsp::cpu::{self, CpuFeatures};
 
 pub(crate) mod blocks;
 mod portable;
+mod scalar;
 pub(crate) mod yuv;
 
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
@@ -162,6 +163,10 @@ pub(crate) struct DecDsp {
 
     /// The kernels for whole macroblocks, where there are any.
     blocks: Option<blocks::Kernels>,
+
+    /// Whether scalar code can use BMI1, BMI2 and LZCNT.
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    bmi2: bool,
 }
 
 /// Panics unless `before` bytes precede `off` and `after` follow it.
@@ -328,6 +333,8 @@ impl DecDsp {
             h_filters16: None,
             h_filters8: None,
             blocks: None,
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            bmi2: false,
         };
         #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
         if features.neon {
@@ -346,6 +353,8 @@ impl DecDsp {
             if features.avx2 {
                 avx2::init(&mut dsp);
                 dsp.blocks = Some(blocks::sse41::KERNELS_AVX2);
+                // They came with AVX2, but are extensions of their own.
+                dsp.bmi2 = scalar::has_bmi2();
             }
         }
         let _ = features;

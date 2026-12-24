@@ -131,6 +131,7 @@ CPU. Its `unsafe` calls the kernels it has selected, after the length checks.
 | `sse2.rs` | SSE2 | All transforms (`transform_one`, `transform_two`, `transform_ac3`, `transform_dc`, `transform_wht`) and loop filters, with those of all vertical edges in one; 16x16 and chroma prediction, `he8uv` included; 4x4 prediction modes 0 (`dc4`) to 2 and 4 to 7 | `portable.rs` | As above |
 | `sse41.rs` | SSE4.1 | 16x16 prediction mode 3 (`he16`) | `portable.rs` | `vector_kernels_match_the_portable_ones`, `predictors_match_libwebp`, `kernels_stay_within_the_smallest_buffers` |
 | `avx2.rs` | AVX2 | `transform_two`; 16x16 prediction modes 1 and 3. `transform_one`, all loop filters and prediction mode 1 for 4x4 and chroma are the kernels of `sse2.rs` compiled for AVX2 | `portable.rs` | As for `sse2.rs` |
+| `scalar.rs` | BMI1, BMI2 and LZCNT, on a CPU with AVX2 | No code of its own: the reading of modes and coefficients in `src/lossy`, compiled again | The same code compiled for any CPU | `tests/lossy_dec.rs`, with and without `WEBP_TURBO_CPU` |
 
 The kernels for `transform_one` and `transform_two` work in 16 bits and equal
 the portable ones for coefficients up to `MAX_COEFF_16`, 2200, either way.
