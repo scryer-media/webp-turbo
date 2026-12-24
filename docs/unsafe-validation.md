@@ -188,7 +188,7 @@ damaged stream has, to the portable kernel.
 | `sse2_more.rs` | SSE2 | `get_entropy_unrefined`, `get_combined_entropy_unrefined`, `closest_tag`, `find_last_tag`, `combined_streaks`; `prefetch`, a hint that has no output | `portable.rs` | `entropies_match_libwebp`, `entropies_match_plain_code`, `tag_searches_match_plain_code`, `combined_streaks_match_plain_code` |
 | `sse41.rs` | SSE4.1 | `extra_cost`, `subtract_green`, `collect_color_blue`, `collect_color_red` | `portable.rs` | `entropies_match_libwebp`, `entropies_match_plain_code`, `colour_transforms_match_libwebp`, `pixel_kernels_match_plain_code`, `colour_histograms_match_plain_code` |
 | `avx2.rs` | AVX2 | What `sse2.rs` has | `portable.rs` | As for `sse2.rs` |
-| `avx2_more.rs` | AVX2 | What `sse2_more.rs` has, less `prefetch` | `portable.rs` | As for `sse2_more.rs` |
+| `avx2_more.rs` | AVX2, and POPCNT for `combined_streaks` | What `sse2_more.rs` has, less `prefetch` | `portable.rs` | As for `sse2_more.rs` |
 | `avx512.rs` | AVX-512 | What `sse2.rs` has, with `get_entropy_unrefined`, `get_combined_entropy_unrefined` and `shannon_entropy` | `portable.rs` | As for `sse2.rs` |
 
 ### `src/dsp/picture`

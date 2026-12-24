@@ -16,7 +16,7 @@ pub(crate) struct CpuFeatures {
     pub(crate) sse2: bool,
     /// x86 SSE4.1. Implies `sse2`.
     pub(crate) sse41: bool,
-    /// x86 AVX2. Implies `sse41`.
+    /// x86 AVX2 and POPCNT, which every processor with AVX2 has. Implies `sse41`.
     pub(crate) avx2: bool,
     /// x86 AVX-512 with the F, BW, DQ and VL extensions, which is what a
     /// kernel working on bytes and words needs. Implies `avx2`.
@@ -66,7 +66,9 @@ impl CpuFeatures {
         {
             let sse2 = std::arch::is_x86_feature_detected!("sse2");
             let sse41 = sse2 && std::arch::is_x86_feature_detected!("sse4.1");
-            let avx2 = sse41 && std::arch::is_x86_feature_detected!("avx2");
+            let avx2 = sse41
+                && std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("popcnt");
             let avx512 = avx2
                 && std::arch::is_x86_feature_detected!("avx512f")
                 && std::arch::is_x86_feature_detected!("avx512bw")

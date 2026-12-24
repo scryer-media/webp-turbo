@@ -19,7 +19,7 @@ use super::{
 ///
 /// # Safety
 ///
-/// The CPU has AVX2.
+/// The CPU has AVX2 and POPCNT.
 pub(super) unsafe fn init(dsp: &mut LosslessEncDsp) {
     dsp.get_entropy_unrefined = get_entropy_unrefined;
     dsp.get_combined_entropy_unrefined = get_combined_entropy_unrefined;
@@ -59,7 +59,8 @@ pub(crate) fn find_last_tag(tags: &[u32], tag: u32, limit: u32) -> Option<usize>
 }
 
 pub(crate) fn combined_streaks(x: &[u32], y: &[u32]) -> Streaks {
-    // SAFETY: as for `closest_tag`.
+    // SAFETY: as for `closest_tag`, and `init` is promised POPCNT too. A build for
+    // CPUs that all have AVX2 leaves POPCNT out if they need not have it.
     unsafe { combined_streaks_avx2(x, y) }
 }
 
@@ -229,7 +230,14 @@ fn entropy_of_runs<const COMBINED: bool>(
     runs.finish(bit_entropy, stats);
 }
 
-#[target_feature(enable = "avx2")]
+#[cfg_attr(
+    any(not(target_feature = "avx2"), target_feature = "popcnt"),
+    target_feature(enable = "avx2,popcnt")
+)]
+#[cfg_attr(
+    all(target_feature = "avx2", not(target_feature = "popcnt")),
+    target_feature(enable = "avx2")
+)]
 fn combined_streaks_avx2(x: &[u32], y: &[u32]) -> Streaks {
     streaks_of_sums(x, y, _mm256_setzero_si256(), |x, y, last| {
         // SAFETY: the caller has AVX2, as the target feature says.
