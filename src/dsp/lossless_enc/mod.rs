@@ -58,6 +58,8 @@ mod tables;
 #[cfg(test)]
 #[cfg_attr(target_family = "wasm", allow(dead_code, unused_imports))]
 mod tests;
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+mod wasm;
 
 pub(crate) use portable::{bits_entropy_unrefined, predict};
 
@@ -227,6 +229,7 @@ impl LosslessEncDsp {
                 sse2_more::init(&mut dsp);
                 sse41::init(&mut dsp);
             }
+            wasm::init(&mut dsp);
         }
         let _ = features;
         dsp
@@ -288,7 +291,8 @@ pub(crate) use sse2_more::{prefetch, same_tags};
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 pub(crate) use {
     portable::prefetch,
-    sse2_more::{closest_tag, combined_streaks, find_last_tag, same_tags},
+    sse2_more::{combined_streaks, find_last_tag, same_tags},
+    wasm::closest_tag,
 };
 
 /// The compiler makes good vector code of the portable kernels for the others.
@@ -374,7 +378,7 @@ use neon_more::vector_mismatch as rest_mismatch;
 use avx2::vector_mismatch as rest_mismatch;
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-use sse2::vector_mismatch as rest_mismatch;
+use wasm::vector_mismatch as rest_mismatch;
 
 /// The same with some more pixels compared before the kernel is looked up.
 #[cfg(all(
