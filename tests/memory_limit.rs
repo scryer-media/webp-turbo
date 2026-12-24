@@ -202,24 +202,36 @@ fn an_image_can_be_read_after_the_limit_is_raised() {
 /// A refusal leaves the canvas and the animation as they were.
 #[test]
 fn an_animation_goes_on_after_the_limit_is_raised() {
-    let file = std::fs::read("tests/images/animated/random_lossy.webp").unwrap();
-    let expected = decode(Cursor::new(&file), None).0.unwrap();
-    let mut decoder = WebPDecoder::new(Cursor::new(&file)).unwrap();
-    let mut frame = vec![0; decoder.output_buffer_size().unwrap()];
-    let canvas = 4 * decoder.dimensions().0 as usize * decoder.dimensions().1 as usize;
-    for (i, expected) in expected[..3].iter().enumerate() {
-        let before = frame.clone();
-        // Too little for the canvas, and for a frame beside it, once it is kept.
-        let limits = [1000, canvas + 100];
-        for &limit in &limits[..1 + usize::from(i > 0)] {
-            decoder.set_memory_limit(limit);
-            let result = decoder.read_frame(&mut frame);
-            assert!(matches!(result, Err(DecodingError::MemoryLimitExceeded)));
-            assert!(frame == before);
+    let files = [
+        std::fs::read("tests/images/animated/random_lossy.webp").unwrap(),
+        std::fs::read("tests/images/animated/random_lossless.webp").unwrap(),
+        std::fs::read("tests/images/animated/dispose_background.webp").unwrap(),
+        animated(320, 240, true, false),
+        animated(320, 240, true, true),
+        animated(320, 240, false, true),
+    ];
+    for (n, file) in files.iter().enumerate() {
+        let mut unlimited = WebPDecoder::new(Cursor::new(file)).unwrap();
+        let mut decoder = WebPDecoder::new(Cursor::new(file)).unwrap();
+        let mut frame = vec![0; decoder.output_buffer_size().unwrap()];
+        let mut expected = frame.clone();
+        for i in 0..decoder.num_frames() {
+            let before = frame.clone();
+            let (result, memory) = peak(|| unlimited.read_frame(&mut expected));
+            result.unwrap();
+            // Less than what is allocated for the frame is not enough.
+            for limit in [0, memory / 2, memory - 1] {
+                decoder.set_memory_limit(limit);
+                let result = decoder.read_frame(&mut frame);
+                assert!(
+                    matches!(result, Err(DecodingError::MemoryLimitExceeded)),
+                    "file {n}, frame {i}, {limit} of {memory} bytes"
+                );
+                assert!(frame == before, "file {n}, frame {i}");
+            }
+            decoder.set_memory_limit(usize::MAX);
+            decoder.read_frame(&mut frame).unwrap();
+            assert!(frame == expected, "file {n}, frame {i}");
         }
-        decoder.set_memory_limit(usize::MAX);
-        decoder.read_frame(&mut frame).unwrap();
-        // The first was read again last, as a still image, which is the same.
-        assert!(&frame == expected);
     }
 }

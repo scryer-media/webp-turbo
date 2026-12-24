@@ -160,6 +160,32 @@ impl<'a> LosslessDecoder<'a> {
         height: u32,
         buf: &mut [u8],
     ) -> Result<(), DecodingError> {
+        self.decode_rgb(width, height, buf, |_| {})
+    }
+
+    /// Decodes a frame to RGB. Returns whether all of it is opaque, whatever its
+    /// header says.
+    pub(crate) fn decode_opaque_frame(
+        &mut self,
+        width: u32,
+        height: u32,
+        buf: &mut [u8],
+    ) -> Result<bool, DecodingError> {
+        let mut common = u32::MAX;
+        self.decode_rgb(width, height, buf, |argb| {
+            common = argb.iter().fold(common, |common, argb| common & argb);
+        })?;
+        Ok(common >> 24 == 0xff)
+    }
+
+    /// `inspect` gets all the pixels.
+    fn decode_rgb(
+        &mut self,
+        width: u32,
+        height: u32,
+        buf: &mut [u8],
+        mut inspect: impl FnMut(&[u32]),
+    ) -> Result<(), DecodingError> {
         let buf = output_rows(buf, num_pixels(width, height)?, 3)?;
         let mut dec = self.read_headers(width, height)?;
         let (width, height) = (width as usize, height as usize);
@@ -167,6 +193,7 @@ impl<'a> LosslessDecoder<'a> {
         dec.decode_rows(width, height, &mut |first_row, rows| {
             let out = &mut buf[first_row * width * 3..];
             dsp::convert_bgra_to_rgb(kernels, rows, out);
+            inspect(rows);
         })
     }
 

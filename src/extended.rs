@@ -32,11 +32,15 @@ pub(crate) struct WebPExtendedInfo {
 ///
 /// As in libwebp, nothing is blended with what was cleared to transparent
 /// black: the pixels of the frame are taken as they are there.
+///
+/// The canvas has `canvas_bytes` per pixel, 4, or 3 if everything is opaque. So
+/// has the frame, which can be RGB on an RGBA canvas too.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn composite_frame(
     canvas: &mut [u8],
     canvas_width: u32,
     canvas_height: u32,
+    canvas_bytes: usize,
     clear_color: Option<[u8; 4]>,
     frame: &[u8],
     frame_offset_x: u32,
@@ -56,8 +60,9 @@ pub(crate) fn composite_frame(
         && frame_width == canvas_width
         && frame_height == canvas_height;
 
+    let frame_bytes = if frame_has_alpha { 4 } else { 3 };
     if frame_is_full_size && !frame_use_alpha_blending {
-        if frame_has_alpha {
+        if frame_bytes == canvas_bytes {
             canvas.copy_from_slice(frame);
         } else {
             (kernels.rgb_to_rgba)(frame, canvas);
@@ -65,18 +70,16 @@ pub(crate) fn composite_frame(
         return;
     }
 
-    // Clear rectangle occupied by previous frame.
-    // The canvas is always RGBA (4 bytes/pixel) regardless of whether the
-    // current frame carries alpha, so we always clear with 4-byte pixels.
+    // Clear rectangle occupied by previous frame, whatever the format of this one.
     if let Some(clear_color) = clear_color {
-        let start = previous_frame_offset_x as usize * 4;
+        let start = previous_frame_offset_x as usize * canvas_bytes;
+        let len = previous_frame_width as usize * canvas_bytes;
         let rows = canvas
-            .chunks_exact_mut(canvas_width as usize * 4)
+            .chunks_exact_mut(canvas_width as usize * canvas_bytes)
             .skip(previous_frame_offset_y as usize)
             .take(previous_frame_height as usize);
         for row in rows {
-            let (pixels, _) = row[start..][..previous_frame_width as usize * 4].as_chunks_mut();
-            pixels.fill(clear_color);
+            fill(&mut row[start..][..len], canvas_bytes, clear_color);
         }
     }
 
@@ -110,14 +113,15 @@ pub(crate) fn composite_frame(
                 (kernels.blend_row)(frame, canvas);
             }
         }
-    } else if frame_has_alpha {
+    } else if frame_bytes == canvas_bytes {
         for y in 0..height {
-            let frame_index = (y * frame_width as usize) * 4;
+            let frame_index = y * frame_width as usize * frame_bytes;
             let canvas_index = (frame_offset_x as usize
                 + (y + frame_offset_y as usize) * canvas_width as usize)
-                * 4;
+                * canvas_bytes;
 
-            canvas[canvas_index..][..width * 4].copy_from_slice(&frame[frame_index..][..width * 4]);
+            canvas[canvas_index..][..width * canvas_bytes]
+                .copy_from_slice(&frame[frame_index..][..width * frame_bytes]);
         }
     } else {
         for y in 0..height {
@@ -131,10 +135,20 @@ pub(crate) fn composite_frame(
     }
 }
 
-/// Copies the RGBA pixels of a canvas to pixels of 4 bytes, or of 3 without
-/// the alpha.
-pub(crate) fn copy_canvas(canvas: &[u8], buf: &mut [u8], bytes_per_pixel: usize) {
+/// Fills pixels of `bytes_per_pixel`, 4 or 3, with an RGBA color.
+pub(crate) fn fill(pixels: &mut [u8], bytes_per_pixel: usize, color: [u8; 4]) {
     if bytes_per_pixel == 4 {
+        pixels.as_chunks_mut().0.fill(color);
+    } else {
+        let [r, g, b, _] = color;
+        pixels.as_chunks_mut().0.fill([r, g, b]);
+    }
+}
+
+/// Copies the pixels of a canvas to as many of the same format, or RGBA ones to
+/// RGB without the alpha.
+pub(crate) fn copy_canvas(canvas: &[u8], buf: &mut [u8]) {
+    if buf.len() == canvas.len() {
         buf.copy_from_slice(canvas);
     } else {
         (anim::kernels().rgba_to_rgb)(canvas, buf);
@@ -376,6 +390,7 @@ mod tests {
             &mut canvas,
             4,
             3,
+            4,
             Some([0; 4]),
             &frame,
             0,
@@ -408,6 +423,7 @@ mod tests {
             &mut canvas,
             w,
             h,
+            4,
             Some([0, 0, 0, 0]),
             &frame,
             0,
@@ -451,6 +467,7 @@ mod tests {
             &mut canvas,
             canvas_w,
             canvas_h,
+            4,
             Some([0, 0, 0, 0]),
             &frame,
             0,

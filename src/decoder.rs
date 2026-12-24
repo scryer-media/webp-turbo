@@ -274,6 +274,15 @@ struct AnimationState {
     previous_frame_height: u32,
     previous_frame_x_offset: u32,
     previous_frame_y_offset: u32,
+    /// Where the previous frame is. `None` if there is none to go back to.
+    previous_frame_start: Option<u64>,
+    /// The number of frames the caller has got. More than `next_frame` while they
+    /// are read again.
+    num_read: u32,
+    /// The last image, before the previous frame is disposed of.
+    ///
+    /// `None` if that is the previous frame, and nothing of it is needed for the
+    /// next one. In place of a canvas is an empty one then.
     canvas: Option<Vec<u8>>,
 }
 impl Default for AnimationState {
@@ -287,6 +296,8 @@ impl Default for AnimationState {
             previous_frame_height: 0,
             previous_frame_x_offset: 0,
             previous_frame_y_offset: 0,
+            previous_frame_start: None,
+            num_read: 0,
             canvas: None,
         }
     }
@@ -333,6 +344,9 @@ struct FrameChunks {
     alpha: Option<Range<u64>>,
     /// The kind and size of the image, or what is wrong with the frame.
     image: Result<(WebPRiffChunk, u64), DecodingError>,
+    /// Whether there is an ALPH chunk, or the header of a VP8L image says that
+    /// its alpha is used. That does not change the pixels.
+    uses_alpha: bool,
     /// Where to look for the next frame.
     end: u64,
 }
@@ -396,6 +410,9 @@ pub struct WebPDecoder<R> {
 
     is_lossy: bool,
     has_alpha: bool,
+    /// Whether the canvas of an animation is RGBA. It is RGB as long as every
+    /// frame is opaque, which makes no difference to what comes out.
+    canvas_has_alpha: bool,
     num_frames: u32,
     loop_count: LoopCount,
     loop_duration: u64,
@@ -435,6 +452,7 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
             memory_limit: usize::MAX,
             is_lossy: false,
             has_alpha: false,
+            canvas_has_alpha: false,
             loop_count: LoopCount::Times(NonZeroU16::new(1).unwrap()),
             loop_duration: 0,
             webp_decode_options,
@@ -588,10 +606,7 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
                     image = Some(chunk);
                     self.chunks.insert_first(chunk, range.clone());
                     if chunk == WebPRiffChunk::VP8L {
-                        // The signature, two sizes of 14 bits, and the bit for alpha.
-                        let mut header = Vec::with_capacity(5);
-                        self.r.by_ref().take(size.min(5)).read_to_end(&mut header)?;
-                        has_alpha = header.get(4).is_some_and(|bits| bits & 0x10 != 0);
+                        (has_alpha, _) = self.read_alpha_bit(size)?;
                         self.r.seek(io::SeekFrom::Start(position))?;
                         continue;
                     }
@@ -613,6 +628,16 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
         Ok(has_alpha)
     }
 
+    /// Reads the header of a VP8L chunk of `size` bytes. Returns whether it says
+    /// that alpha is used, and how much was read.
+    fn read_alpha_bit(&mut self, size: u64) -> Result<(bool, usize), DecodingError> {
+        // The signature, two sizes of 14 bits, and the bit for alpha.
+        let mut header = Vec::with_capacity(5);
+        self.r.by_ref().take(size.min(5)).read_to_end(&mut header)?;
+        let uses_alpha = header.get(4).is_some_and(|bits| bits & 0x10 != 0);
+        Ok((uses_alpha, header.len()))
+    }
+
     /// Finds the chunks of an animation, from `position` on, and counts its
     /// frames.
     ///
@@ -625,8 +650,10 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
         self.r.seek(io::SeekFrom::Start(position))?;
         self.first_frame_start = position;
         self.animation = self.first_frame();
+        self.canvas_has_alpha = info.alpha;
         let mut next = position;
         while let Some(frame) = self.find_frame(next)? {
+            self.canvas_has_alpha |= frame.uses_alpha;
             self.num_frames += 1;
             self.loop_duration = (self.loop_duration).wrapping_add(u64::from(frame.info.duration));
             // VP8 chunks store lossy data and the spec says that lossless images SHOULD NOT
@@ -713,6 +740,7 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
             info: FrameInfo::default(),
             alpha: None,
             image: Err(DecodingError::ChunkMissing),
+            uses_alpha: false,
             end,
         };
         let mut fields = [0; ANMF_CHUNK_SIZE as usize];
@@ -746,6 +774,7 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
             match chunk {
                 WebPRiffChunk::ALPH if frame.alpha.is_none() && position <= end => {
                     frame.alpha = Some(data..data + size);
+                    frame.uses_alpha = true;
                     self.r.seek_relative(size_rounded as i64)?;
                 }
                 WebPRiffChunk::VP8 if position <= end => {
@@ -755,6 +784,9 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
                 }
                 // It has its own alpha.
                 WebPRiffChunk::VP8L if position <= end && frame.alpha.is_none() => {
+                    let (uses_alpha, len) = self.read_alpha_bit(size)?;
+                    self.r.seek_relative(-(len as i64))?;
+                    frame.uses_alpha = uses_alpha;
                     frame.image = Ok((chunk, size));
                     frame.end = position;
                     return Ok(Some(frame));
@@ -960,8 +992,17 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
             let first = self.first_frame();
             let saved = std::mem::replace(&mut self.animation, first);
             let canvas = saved.canvas.as_ref().map_or(0, Vec::len);
-            let result = self.read_next_frame(buf, false, canvas);
-            self.animation = saved;
+            let had_alpha = self.canvas_has_alpha;
+            let result = self.read_frame_with_limit(buf, false, canvas);
+            // A canvas of the other format is of no use.
+            self.animation = if saved.canvas.is_some() && self.canvas_has_alpha != had_alpha {
+                AnimationState {
+                    num_read: saved.num_read.max(saved.next_frame),
+                    ..self.first_frame()
+                }
+            } else {
+                saved
+            };
             result?;
         } else if let Some(range) = self.chunks.get(WebPRiffChunk::VP8L) {
             let (width, height, has_alpha) = (self.width, self.height, self.has_alpha);
@@ -1018,6 +1059,7 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
     /// with `MemoryLimitExceeded` if the frame takes more memory than
     /// [`set_memory_limit`](Self::set_memory_limit) allows. `buf` is unchanged then or holds the
     /// canvas as it was before the frame, and the frame can be read after the limit is raised.
+    /// The canvas is not always kept. If the limit is too low for decoding it again, `buf` is blank.
     ///
     /// # Panics
     ///
@@ -1027,18 +1069,107 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
         if Some(buf.len()) != self.output_buffer_size() {
             return Err(DecodingError::ImageTooLarge);
         }
-        self.read_next_frame(buf, true, 0)
+        self.read_frame_with_limit(buf, true, 0)
     }
 
-    /// Reads the next frame. The one after it can be read only if
-    /// `more_follow`, for which the canvas has to be kept. `held` is memory that
-    /// is in use besides, which counts towards the limit.
-    fn read_next_frame(
+    /// [`Self::read_next_frame`], after those that have to be read again.
+    fn read_frame_with_limit(
         &mut self,
         buf: &mut [u8],
         more_follow: bool,
         held: usize,
     ) -> Result<u32, DecodingError> {
+        loop {
+            let again = self.animation.next_frame < self.animation.num_read;
+            match self.read_next_frame(buf, more_follow || again, held)? {
+                Some(duration) if !again => return Ok(duration),
+                Some(_) => {}
+                // This happens once for a file.
+                None => {
+                    self.canvas_has_alpha = true;
+                    let num_read = self.animation.num_read.max(self.animation.next_frame);
+                    self.animation = AnimationState {
+                        num_read,
+                        ..self.first_frame()
+                    };
+                }
+            }
+        }
+    }
+
+    /// Whether an image takes the place of the whole canvas.
+    fn replaces_canvas(&self, frame: &FrameChunks) -> bool {
+        let FrameInfo {
+            width,
+            height,
+            blend,
+            ..
+        } = frame.info;
+        let is_vp8 = matches!(frame.image, Ok((WebPRiffChunk::VP8, _)));
+        let is_opaque = !self.canvas_has_alpha || (is_vp8 && !frame.uses_alpha);
+        (width, height) == (self.width, self.height)
+            && (is_opaque || !blend || (!frame.uses_alpha && self.canvas_color() == [0; 4]))
+    }
+
+    /// The color of the empty canvas.
+    fn canvas_color(&self) -> [u8; 4] {
+        match &self.kind {
+            ImageKind::Extended(info) => info.background_color.unwrap_or([0; 4]),
+            _ => [0; 4],
+        }
+    }
+
+    /// Whether the frame at `position` shows anything of the image before it.
+    /// Leaves the reader somewhere else.
+    fn needs_canvas(&mut self, position: u64) -> bool {
+        let frame = self
+            .r
+            .seek(io::SeekFrom::Start(position))
+            .map_err(DecodingError::from)
+            .and_then(|_| self.find_frame(position));
+        match frame {
+            Ok(Some(frame)) if frame.image.is_ok() => !self.replaces_canvas(&frame),
+            // It will not be read, or could be after all.
+            _ => true,
+        }
+    }
+
+    /// Puts the last image back into `buf`. `held` is as for
+    /// [`Self::read_next_frame`].
+    fn restore(&mut self, buf: &mut [u8], held: usize) {
+        if let Some(canvas) = &self.animation.canvas {
+            return extended::copy_canvas(canvas, buf);
+        }
+        let Some(start) = self.animation.previous_frame_start else {
+            return buf.fill(0);
+        };
+        // The image is the previous frame as it is on an empty canvas.
+        let previous = AnimationState {
+            next_frame: self.animation.next_frame - 1,
+            next_frame_start: start,
+            dispose_next_frame: true,
+            previous_frame_was_key: true,
+            ..Default::default()
+        };
+        let current = std::mem::replace(&mut self.animation, previous);
+        if !matches!(self.read_next_frame(buf, false, held), Ok(Some(_))) {
+            buf.fill(0);
+        }
+        self.animation = current;
+    }
+
+    /// Reads the next frame. The one after it can be read only if
+    /// `more_follow`, for which the canvas has to be kept. `held` is memory that
+    /// is in use besides, which counts towards the limit.
+    ///
+    /// `None` if the canvas was RGB and has to be RGBA, for which all frames have
+    /// to be read again.
+    fn read_next_frame(
+        &mut self,
+        buf: &mut [u8],
+        more_follow: bool,
+        held: usize,
+    ) -> Result<Option<u32>, DecodingError> {
         if self.animation.next_frame == self.num_frames {
             return Err(DecodingError::NoMoreFrames);
         }
@@ -1049,7 +1180,7 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
 
         let position = self.animation.next_frame_start;
         let frame = self.find_frame(position)?;
-        let frame = frame.ok_or(DecodingError::ChunkMissing)?;
+        let mut frame = frame.ok_or(DecodingError::ChunkMissing)?;
         let FrameInfo {
             x: frame_x,
             y: frame_y,
@@ -1067,32 +1198,63 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
         if frame_x + frame_width > self.width || frame_y + frame_height > self.height {
             return Err(DecodingError::FrameOutsideImage);
         }
-        let ImageKind::Extended(info) = &self.kind else {
-            unreachable!()
-        };
-        let canvas_color = info.background_color;
+        if frame.uses_alpha && !self.canvas_has_alpha {
+            return Ok(None);
+        }
 
         // The frame is decoded to where the canvas goes in the end, if it fits
         // there. It does unless it has alpha and the file says it has none.
         let bytes_per_pixel = if self.has_alpha { 4 } else { 3 };
+        let canvas_bytes_per_pixel = if self.canvas_has_alpha { 4 } else { 3 };
         let frame_bytes_per_pixel = match (chunk, &frame.alpha) {
             (WebPRiffChunk::VP8, None) => bytes_per_pixel,
-            _ => 4,
+            _ => canvas_bytes_per_pixel,
         };
         let frame_len = frame_width as usize * frame_height as usize * frame_bytes_per_pixel;
         let mut separate = (frame_len > buf.len()).then(Vec::new);
 
+        // `IsKeyFrame`: whether all of the canvas that the frame does not cover
+        // is empty.
+        let animation = &self.animation;
+        let canvas_size = (self.width, self.height);
+        let is_full = (frame_width, frame_height) == canvas_size;
+        let previous_size = (
+            animation.previous_frame_width,
+            animation.previous_frame_height,
+        );
+        let is_key = animation.next_frame == 0
+            || (is_full && !(frame.uses_alpha && use_alpha_blending))
+            || (animation.dispose_next_frame
+                && (previous_size == canvas_size || animation.previous_frame_was_key));
+
+        // A frame is not blended with an empty canvas. Its transparent pixels
+        // keep their colors then. A canvas with a background color is not empty.
+        let background_color = self.canvas_color();
+        let on_empty_canvas = is_key && background_color == [0; 4];
+        let blend_alpha = use_alpha_blending && !on_empty_canvas;
+        let frame_has_alpha =
+            self.canvas_has_alpha && (chunk == WebPRiffChunk::VP8L || frame.uses_alpha);
+        let blend = frame_has_alpha && blend_alpha;
+        // A frame that replaces the canvas is what comes out. The canvas is not
+        // needed then, unless the next frame is put on top.
+        let is_canvas = is_full && !blend && frame_bytes_per_pixel == bytes_per_pixel;
+        let keep_canvas = more_follow
+            && !(is_canvas && dispose)
+            && (!is_canvas || {
+                let start = self.r.stream_position()?;
+                let is_needed = self.needs_canvas(frame.end);
+                self.r.seek(io::SeekFrom::Start(start))?;
+                is_needed
+            });
+
         let (mut color_memory, mut alpha_memory) = (Budget::UNLIMITED, Budget::UNLIMITED);
         if self.memory_limit != usize::MAX {
-            let canvas_len = u64::from(self.width) * u64::from(self.height) * 4;
+            let canvas_len =
+                u64::from(self.width) * u64::from(self.height) * canvas_bytes_per_pixel as u64;
             let separate_len = separate.as_ref().map_or(0, |_| frame_len as u64);
             let has_canvas = self.animation.canvas.is_some();
-            // While the frame is decoded, and when it is put on the canvas. There
-            // is no canvas for a last frame that replaces it.
-            let replaces_canvas = (frame_width, frame_height) == (self.width, self.height)
-                && frame_bytes_per_pixel == bytes_per_pixel
-                && !(frame_bytes_per_pixel == 4 && use_alpha_blending);
-            let needs_canvas = has_canvas || more_follow || !replaces_canvas;
+            // While the frame is decoded, and when it is put on the canvas.
+            let needs_canvas = has_canvas || keep_canvas || !is_canvas;
             let held = held as u64 + separate_len;
             let decoding = held + if has_canvas { canvas_len } else { 0 };
             memory::budget(
@@ -1104,7 +1266,9 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
             // Where the data of the image is, and where the reader has to stay.
             let start = self.r.stream_position()?;
             let least = match chunk {
-                WebPRiffChunk::VP8L => memory::lossless(frame_width, frame_height, 4),
+                WebPRiffChunk::VP8L => {
+                    memory::lossless(frame_width, frame_height, frame_bytes_per_pixel)
+                }
                 _ => memory::lossy(frame_width),
             };
             color_memory = self.budget_for(start..start + chunk_size, decoding, least)?;
@@ -1115,7 +1279,8 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
 
         let method = self.webp_decode_options.lossy_upsampling;
         let r = &mut self.r;
-        let decoded = match (chunk, frame.alpha) {
+        // Whether the frame is as opaque as it has to be.
+        let decoded = match (chunk, frame.alpha.take()) {
             (WebPRiffChunk::VP8, None) => with_data(r, chunk_size, |data| {
                 let format = if frame_bytes_per_pixel == 4 {
                     PixelFormat::Rgba
@@ -1125,8 +1290,15 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
                 let frame = &mut buf[..frame_len];
                 decode_pixels_into(data, frame_width, frame_height, format, method, frame)
             })
-            .map(|()| (false, false)),
+            .map(|()| true),
             (WebPRiffChunk::VP8L, _) => with_data(r, chunk_size, |data| {
+                let mut decoder = LosslessDecoder::new(data, color_memory);
+                if frame_bytes_per_pixel == 3 {
+                    let frame = &mut buf[..frame_len];
+                    let is_opaque =
+                        decoder.decode_opaque_frame(frame_width, frame_height, frame)?;
+                    return Ok(is_opaque || !(blend_alpha || keep_canvas));
+                }
                 let frame = match &mut separate {
                     Some(frame) => {
                         set_len(frame, frame_len);
@@ -1134,11 +1306,8 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
                     }
                     None => &mut buf[..frame_len],
                 };
-                let mut decoder = LosslessDecoder::new(data, color_memory);
                 decoder.decode_frame(frame_width, frame_height, false, frame)?;
-                // The bit of the header that says whether alpha is used. It
-                // does not change the pixels.
-                Ok((true, data.get(4).is_some_and(|bits| bits & 0x10 != 0)))
+                Ok(true)
             }),
             (_, Some(alpha)) => read_frame_with_alpha(r, chunk_size, alpha, |data, part| {
                 let (width, height, format) = (frame_width, frame_height, PixelFormat::Rgba);
@@ -1159,80 +1328,67 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
                     }
                 }
             })
-            .map(|()| (true, true)),
+            .map(|()| true),
             _ => return Err(DecodingError::ChunkHeaderInvalid(chunk.to_fourcc())),
         };
-        // Whether there can be alpha in the pixels, and whether the file says so.
-        let (frame_has_alpha, alpha_is_used) = match decoded {
-            Ok(alpha) => alpha,
+        match decoded {
+            Ok(true) => {}
+            Ok(false) => return Ok(None),
             Err(error) => {
-                // In place of the part of the frame that was decoded.
-                match &self.animation.canvas {
-                    Some(canvas) => extended::copy_canvas(canvas, buf, bytes_per_pixel),
-                    None => buf.fill(0),
+                // Lossless data gets all its memory before the first pixel.
+                let is_untouched = chunk == WebPRiffChunk::VP8L
+                    && matches!(error, DecodingError::MemoryLimitExceeded);
+                if !is_untouched {
+                    // In place of the part of the frame that was decoded.
+                    drop(separate);
+                    self.restore(buf, held);
                 }
                 return Err(error);
             }
-        };
+        }
 
-        // `IsKeyFrame`: whether all of the canvas that the frame does not cover
-        // is empty.
-        let animation = &self.animation;
-        let canvas_size = (self.width, self.height);
-        let is_full = (frame_width, frame_height) == canvas_size;
-        let previous_size = (
-            animation.previous_frame_width,
-            animation.previous_frame_height,
-        );
-        let is_key = animation.next_frame == 0
-            || (is_full && !(alpha_is_used && use_alpha_blending))
-            || (animation.dispose_next_frame
-                && (previous_size == canvas_size || animation.previous_frame_was_key));
-
-        // A frame is not blended with an empty canvas. Its transparent pixels
-        // keep their colors then. A canvas with a background color is not empty.
-        let background_color = canvas_color.unwrap_or([0; 4]);
-        let on_empty_canvas = is_key && background_color == [0; 4];
-        let blend = frame_has_alpha && use_alpha_blending && !on_empty_canvas;
-        // A frame that replaces the canvas is what comes out.
-        let is_canvas = is_full && !blend && frame_bytes_per_pixel == bytes_per_pixel;
-
-        if more_follow || !is_canvas {
+        if keep_canvas || !is_canvas {
+            let animation = &mut self.animation;
             // The previous frame's disposal clears its area, whatever this frame holds.
-            // The canvas is always RGBA, so transparent black is used without a background color.
-            let clear_color = (self.animation.dispose_next_frame).then_some(background_color);
-
-            // fill starting canvas with clear color
-            let canvas = self.animation.canvas.get_or_insert_with(|| {
-                let mut canvas = vec![0; self.width as usize * self.height as usize * 4];
-                if let Some(color) = canvas_color {
-                    canvas.as_chunks_mut().0.fill(color);
+            // A new canvas is clear.
+            let clear_color = (animation.dispose_next_frame && animation.canvas.is_some())
+                .then_some(background_color);
+            let canvas_len = self.width as usize * self.height as usize * canvas_bytes_per_pixel;
+            if is_canvas && canvas_len == buf.len() && animation.canvas.is_none() {
+                animation.canvas = Some(buf.to_vec());
+            } else {
+                let canvas = animation.canvas.get_or_insert_with(|| {
+                    let mut canvas = vec![0; canvas_len];
+                    if background_color != [0; 4] {
+                        extended::fill(&mut canvas, canvas_bytes_per_pixel, background_color);
+                    }
+                    canvas
+                });
+                let frame = separate.as_deref().unwrap_or_else(|| &buf[..frame_len]);
+                extended::composite_frame(
+                    canvas,
+                    self.width,
+                    self.height,
+                    canvas_bytes_per_pixel,
+                    clear_color,
+                    frame,
+                    frame_x,
+                    frame_y,
+                    frame_width,
+                    frame_height,
+                    frame_bytes_per_pixel == 4,
+                    blend,
+                    animation.previous_frame_width,
+                    animation.previous_frame_height,
+                    animation.previous_frame_x_offset,
+                    animation.previous_frame_y_offset,
+                );
+                if !is_canvas {
+                    extended::copy_canvas(canvas, buf);
                 }
-                canvas
-            });
-            let frame = separate.as_deref().unwrap_or_else(|| &buf[..frame_len]);
-            extended::composite_frame(
-                canvas,
-                self.width,
-                self.height,
-                clear_color,
-                frame,
-                frame_x,
-                frame_y,
-                frame_width,
-                frame_height,
-                frame_bytes_per_pixel == 4,
-                blend,
-                self.animation.previous_frame_width,
-                self.animation.previous_frame_height,
-                self.animation.previous_frame_x_offset,
-                self.animation.previous_frame_y_offset,
-            );
-            if !is_canvas {
-                extended::copy_canvas(canvas, buf, bytes_per_pixel);
             }
         }
-        if !more_follow {
+        if !keep_canvas {
             self.animation.canvas = None;
         }
 
@@ -1240,13 +1396,14 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
         self.animation.previous_frame_height = frame_height;
         self.animation.previous_frame_x_offset = frame_x;
         self.animation.previous_frame_y_offset = frame_y;
+        self.animation.previous_frame_start = Some(position);
 
         self.animation.dispose_next_frame = dispose;
         self.animation.previous_frame_was_key = is_key;
         self.animation.next_frame_start = frame.end;
         self.animation.next_frame += 1;
 
-        Ok(duration)
+        Ok(Some(duration))
     }
 
     /// An animation that is yet to begin.

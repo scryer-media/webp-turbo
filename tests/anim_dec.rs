@@ -237,6 +237,149 @@ fn composed_frames_match_libwebp() {
     assert!(seen.as_flattened().iter().all(|&n| n > 100), "{seen:?}");
 }
 
+/// Random frames of files that say they have no alpha. The pixels of some have,
+/// all the same.
+fn without_alpha(rng: &mut Rng, (width, height): (u32, u32), lying: bool) -> Vec<Frame> {
+    (0..8)
+        .map(|_| {
+            let (mut x, mut y, mut w, mut h) = (0, 0, width, height);
+            if rng.one_in(2) {
+                x = rng.below(width) & !1;
+                y = rng.below(height) & !1;
+                w = 1 + rng.below(width - x);
+                h = 1 + rng.below(height - y);
+            }
+            let mut pixels = picture(rng, w, h);
+            let bitstream = if lying && rng.one_in(6) {
+                without_alpha_bit(&lossless(w, h, &pixels))
+            } else {
+                pixels.iter_mut().for_each(|argb| *argb |= 0xff << 24);
+                if rng.one_in(2) {
+                    lossy(w, h, &pixels)
+                } else {
+                    lossless(w, h, &pixels)
+                }
+            };
+            Frame {
+                x_offset: x as i32,
+                y_offset: y as i32,
+                dispose_background: rng.one_in(2),
+                no_blend: rng.one_in(3),
+                ..frame(bitstream)
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn frames_without_alpha_match_libwebp() {
+    for seed in 0..150 {
+        let mut rng = Rng::new(seed);
+        let size = (2 + rng.below(50), 2 + rng.below(20));
+        let file = animation(size, without_alpha(&mut rng, size, seed % 3 != 0));
+        let decoder = WebPDecoder::new(Cursor::new(&file[..])).unwrap();
+        assert!(!decoder.has_alpha());
+        check(&file, &format!("seed {seed}"));
+    }
+}
+
+/// Reading the first frame as an image does not disturb the animation.
+#[test]
+fn an_image_can_be_read_between_frames() {
+    for seed in 0..60 {
+        let mut rng = Rng::new(seed);
+        let size = (2 + rng.below(30), 2 + rng.below(20));
+        let file = animation(size, without_alpha(&mut rng, size, true));
+        let frames = canvases(&file);
+        let mut decoder = WebPDecoder::new(Cursor::new(&file[..])).unwrap();
+        let mut canvas = vec![0; decoder.output_buffer_size().unwrap()];
+        for (n, frame) in frames.iter().enumerate() {
+            decoder.read_image(&mut canvas).unwrap();
+            assert!(canvas == frames[0], "seed {seed}, image before {n}");
+            decoder.read_frame(&mut canvas).unwrap();
+            assert!(&canvas == frame, "seed {seed}, frame {n}");
+        }
+    }
+}
+
+fn canvases(file: &[u8]) -> Vec<Vec<u8>> {
+    let mut decoder = WebPDecoder::new(Cursor::new(file)).unwrap();
+    let mut canvas = vec![0; decoder.output_buffer_size().unwrap()];
+    (0..decoder.num_frames())
+        .map(|_| {
+            decoder.read_frame(&mut canvas).unwrap();
+            canvas.clone()
+        })
+        .collect()
+}
+
+/// Cuts the image of frame `n` in half. The sizes in the file stay consistent.
+fn cut_frame(file: &[u8], n: usize) -> Vec<u8> {
+    let mut file = file.to_vec();
+    let read = |file: &[u8], at: usize| u32::from_le_bytes(file[at..at + 4].try_into().unwrap());
+    let next = |file: &[u8], at: usize| at + 8 + read(file, at + 4).next_multiple_of(2) as usize;
+    let mut at = 12;
+    let mut frame = 0;
+    while &file[at..at + 4] != b"ANMF" || frame < n {
+        frame += usize::from(&file[at..at + 4] == b"ANMF");
+        at = next(&file, at);
+    }
+    let end = next(&file, at);
+    let mut image = at + 24;
+    while next(&file, image) < end {
+        image = next(&file, image);
+    }
+    let size = read(&file, image + 4);
+    let new_size = size / 4 * 2;
+    let cut = end as u32 - (image as u32 + 8 + new_size);
+    for (at, size) in [
+        (4, read(&file, 4) - cut),
+        (at + 4, read(&file, at + 4) - cut),
+        (image + 4, new_size),
+    ] {
+        file[at..at + 4].copy_from_slice(&size.to_le_bytes());
+    }
+    file.drain(end - cut as usize..end);
+    file
+}
+
+/// The buffer has the last canvas after a damaged frame, whatever the decoder
+/// kept of it.
+#[test]
+fn a_damaged_frame_leaves_the_last_canvas() {
+    let mut damaged = 0;
+    for seed in 0..60 {
+        let mut rng = Rng::new(seed);
+        let size = (20 + rng.below(30), 20 + rng.below(20));
+        let mut frames = without_alpha(&mut rng, size, seed % 2 == 0);
+        if seed % 4 == 1 {
+            // An RGBA canvas.
+            let pixels = picture(&mut rng, size.0, size.1);
+            frames[3].bitstream = lossless(size.0, size.1, &pixels);
+            (frames[3].x_offset, frames[3].y_offset) = (0, 0);
+        }
+        let file = animation(size, frames);
+        let expected = canvases(&file);
+        for n in 1..expected.len() {
+            let cut = cut_frame(&file, n);
+            let mut decoder = WebPDecoder::new(Cursor::new(&cut[..])).unwrap();
+            let mut canvas = vec![0; decoder.output_buffer_size().unwrap()];
+            for expected in &expected[..n] {
+                decoder.read_frame(&mut canvas).unwrap();
+                assert!(&canvas == expected, "seed {seed}, before {n}");
+            }
+            for _ in 0..2 {
+                if decoder.read_frame(&mut canvas).is_ok() {
+                    break;
+                }
+                damaged += 1;
+                assert!(canvas == expected[n - 1], "seed {seed}, damaged {n}");
+            }
+        }
+    }
+    assert!(damaged > 400, "{damaged}");
+}
+
 /// Files that libwebp's own encoder makes, which picks the rectangles, the
 /// blending and the disposal.
 #[test]
