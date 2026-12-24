@@ -23,6 +23,8 @@ pub(super) unsafe fn init(dsp: &mut LosslessEncDsp) {
     dsp.collect_color_blue = collect_color_blue;
     dsp.collect_color_red = collect_color_red;
     dsp.vector_mismatch = vector_mismatch;
+    dsp.closest_tag = closest_tag;
+    dsp.find_last_tag = find_last_tag;
     dsp.predictors_sub = PREDICTORS_SUB;
 }
 
@@ -147,13 +149,10 @@ pub(crate) fn prefetch(values: &[u32], index: usize) {
     }
 }
 
-#[cfg_attr(
-    not(target_feature = "neon"),
-    allow(dead_code, reason = "only called where all CPUs have NEON")
-)]
 #[inline]
 pub(crate) fn closest_tag(tags: &[u32], positions: &[u32], tag: u32, min_position: u32) -> u32 {
-    // SAFETY: called in builds for CPUs that all have NEON only.
+    // SAFETY: either `init` handed this function out, and its caller promises
+    // NEON, or it is called directly, in a build for CPUs that all have NEON.
     unsafe { closest_tag_neon(tags, positions, tag, min_position) }
 }
 
@@ -191,13 +190,9 @@ fn closest_tag_neon(tags: &[u32], positions: &[u32], tag: u32, min_position: u32
     vmaxvq_u32(closest)
 }
 
-#[cfg_attr(
-    not(target_feature = "neon"),
-    allow(dead_code, reason = "only called where all CPUs have NEON")
-)]
 #[inline]
 pub(crate) fn find_last_tag(tags: &[u32], tag: u32, limit: u32) -> Option<usize> {
-    // SAFETY: called in builds for CPUs that all have NEON only.
+    // SAFETY: as for `closest_tag`.
     unsafe { find_last_tag_neon(tags, tag, limit) }
 }
 

@@ -9,7 +9,10 @@ use std::arch::x86::*;
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
 
-use super::{BitEntropy, LosslessEncDsp, Streaks, sse2_more::Runs};
+use super::{
+    BitEntropy, LosslessEncDsp, Streaks,
+    sse2_more::{self, DIFFERENCES, Runs, SIGN},
+};
 
 /// Installs the kernels of this file.
 ///
@@ -19,6 +22,8 @@ use super::{BitEntropy, LosslessEncDsp, Streaks, sse2_more::Runs};
 pub(super) unsafe fn init(dsp: &mut LosslessEncDsp) {
     dsp.get_entropy_unrefined = get_entropy_unrefined;
     dsp.get_combined_entropy_unrefined = get_combined_entropy_unrefined;
+    dsp.closest_tag = closest_tag;
+    dsp.find_last_tag = find_last_tag;
 }
 
 fn get_entropy_unrefined(x: &[u32], bit_entropy: &mut BitEntropy, stats: &mut Streaks) {
@@ -36,6 +41,96 @@ fn get_combined_entropy_unrefined(
     // SAFETY: only `init` hands this function out, and its caller promises
     // AVX2.
     unsafe { entropy_of_runs::<true>(x, y, bit_entropy, stats) }
+}
+
+#[inline]
+pub(crate) fn closest_tag(tags: &[u32], positions: &[u32], tag: u32, min_position: u32) -> u32 {
+    // SAFETY: either `init` handed this function out, and its caller promises
+    // AVX2, or it is called directly, in a build for CPUs that all have AVX2.
+    unsafe { closest_tag_avx2(tags, positions, tag, min_position) }
+}
+
+#[inline]
+pub(crate) fn find_last_tag(tags: &[u32], tag: u32, limit: u32) -> Option<usize> {
+    // SAFETY: as for `closest_tag`.
+    unsafe { find_last_tag_avx2(tags, tag, limit) }
+}
+
+#[inline]
+#[target_feature(enable = "avx2")]
+fn closest_tag_avx2(tags: &[u32], positions: &[u32], tag: u32, min_position: u32) -> u32 {
+    let len = tags.len().min(positions.len());
+    if len < 8 {
+        return sse2_more::closest_tag_sse2(tags, positions, tag, min_position);
+    }
+    let tag = _mm256_set1_epi32((tag ^ SIGN) as i32);
+    let [below1, below2, below3, below4] = DIFFERENCES.map(|difference| {
+        // SAFETY: the caller has AVX2, as the target feature says.
+        unsafe { _mm256_set1_epi32((difference ^ SIGN) as i32) }
+    });
+    // No position is above this one, and what is compared has no sign.
+    let min_position = _mm256_set1_epi32(min_position.min(1 << 28) as i32);
+    let mut closest = _mm256_setzero_si256();
+    let mut i = 0;
+    loop {
+        // SAFETY: `i + 8 <= len`, the length of the shorter slice, and the
+        // loads need no alignment.
+        let (tags, positions) = unsafe {
+            (
+                _mm256_loadu_si256(tags.as_ptr().add(i).cast()),
+                _mm256_loadu_si256(positions.as_ptr().add(i).cast()),
+            )
+        };
+        let difference = _mm256_xor_si256(tags, tag);
+        // Each byte in common takes one off.
+        let equal = _mm256_add_epi32(
+            _mm256_add_epi32(
+                _mm256_cmpgt_epi32(below1, difference),
+                _mm256_cmpgt_epi32(below2, difference),
+            ),
+            _mm256_add_epi32(
+                _mm256_cmpgt_epi32(below3, difference),
+                _mm256_cmpgt_epi32(below4, difference),
+            ),
+        );
+        let value = _mm256_sub_epi32(positions, _mm256_slli_epi32::<28>(equal));
+        let value = _mm256_andnot_si256(_mm256_cmpgt_epi32(min_position, positions), value);
+        // The highest bit of the values is not set.
+        closest = _mm256_max_epi32(value, closest);
+        if i + 8 == len {
+            break;
+        }
+        // The last block may overlap the one before.
+        i = (i + 8).min(len - 8);
+    }
+    let closest = _mm_max_epi32(
+        _mm256_castsi256_si128(closest),
+        _mm256_extracti128_si256::<1>(closest),
+    );
+    let closest = _mm_max_epi32(closest, _mm_shuffle_epi32::<0b01_00_11_10>(closest));
+    let closest = _mm_max_epi32(closest, _mm_shuffle_epi32::<0b10_11_00_01>(closest));
+    _mm_cvtsi128_si32(closest) as u32
+}
+
+#[inline]
+#[target_feature(enable = "avx2")]
+fn find_last_tag_avx2(tags: &[u32], tag: u32, limit: u32) -> Option<usize> {
+    let tag_v = _mm256_set1_epi32((tag ^ SIGN) as i32);
+    let limit_v = _mm256_set1_epi32((limit ^ SIGN) as i32);
+    let mut end = tags.len();
+    while end >= 8 {
+        // SAFETY: the eight values end at `end`, which is not past the slice,
+        // and the load needs no alignment.
+        let values = unsafe { _mm256_loadu_si256(tags.as_ptr().add(end - 8).cast()) };
+        let above = _mm256_cmpgt_epi32(_mm256_xor_si256(values, tag_v), limit_v);
+        // Four bits for each value.
+        let close = !(_mm256_movemask_epi8(above) as u32);
+        if close != 0 {
+            return Some(end - 8 + (close.ilog2() / 4) as usize);
+        }
+        end -= 8;
+    }
+    sse2_more::find_last_tag_sse2(&tags[..end], tag, limit)
 }
 
 /// Eight values of X from a position on, or of X + Y.

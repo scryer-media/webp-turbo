@@ -11,7 +11,10 @@ use std::arch::x86_64::*;
 
 #[cfg(all(target_feature = "sse2", not(target_feature = "avx2")))]
 use super::sse2;
-use super::{BitEntropy, LosslessEncDsp, Streaks, fast_slog2, portable::add_streak};
+use super::{
+    BitEntropy, LosslessEncDsp, Streaks, fast_slog2,
+    portable::{self, add_streak},
+};
 
 /// Installs the kernels of this file.
 ///
@@ -21,6 +24,8 @@ use super::{BitEntropy, LosslessEncDsp, Streaks, fast_slog2, portable::add_strea
 pub(super) unsafe fn init(dsp: &mut LosslessEncDsp) {
     dsp.get_entropy_unrefined = get_entropy_unrefined;
     dsp.get_combined_entropy_unrefined = get_combined_entropy_unrefined;
+    dsp.closest_tag = closest_tag;
+    dsp.find_last_tag = find_last_tag;
 }
 
 fn get_entropy_unrefined(x: &[u32], bit_entropy: &mut BitEntropy, stats: &mut Streaks) {
@@ -38,6 +43,124 @@ fn get_combined_entropy_unrefined(
     // SAFETY: only `init` hands this function out, and its caller promises
     // SSE2.
     unsafe { entropy_of_runs::<true>(x, y, bit_entropy, stats) }
+}
+
+/// Says that the value at an index is about to be read. The index may be past
+/// the end.
+#[cfg(target_feature = "sse2")]
+#[inline]
+pub(crate) fn prefetch(values: &[u32], index: usize) {
+    let address = values.as_ptr().wrapping_add(index);
+    // SAFETY: the instruction is a hint, which any address may be given to. All
+    // CPUs this function is built for have it, as SSE2 comes with SSE.
+    unsafe { _mm_prefetch::<_MM_HINT_T0>(address.cast()) }
+}
+
+#[inline]
+pub(super) fn closest_tag(tags: &[u32], positions: &[u32], tag: u32, min_position: u32) -> u32 {
+    // SAFETY: either `init` handed this function out, and its caller promises
+    // SSE2, or it is called directly, in a build for CPUs that all have SSE2.
+    unsafe { closest_tag_sse2(tags, positions, tag, min_position) }
+}
+
+#[inline]
+pub(super) fn find_last_tag(tags: &[u32], tag: u32, limit: u32) -> Option<usize> {
+    // SAFETY: as for `closest_tag`.
+    unsafe { find_last_tag_sse2(tags, tag, limit) }
+}
+
+/// The highest bit. There are only comparisons of signed values: two values
+/// compare as unsigned ones if this bit of both is inverted.
+pub(super) const SIGN: u32 = 1 << 31;
+
+/// One more than the largest differences between tags whose first, first two,
+/// first three and all four bytes are the same.
+pub(super) const DIFFERENCES: [u32; 4] = [1 << 24, 1 << 16, 1 << 8, 1];
+
+/// The largest of each pair of signed values.
+#[inline]
+#[target_feature(enable = "sse2")]
+fn max(a: __m128i, b: __m128i) -> __m128i {
+    let greater = _mm_cmpgt_epi32(a, b);
+    _mm_or_si128(_mm_and_si128(greater, a), _mm_andnot_si128(greater, b))
+}
+
+#[inline]
+#[target_feature(enable = "sse2")]
+pub(super) fn closest_tag_sse2(
+    tags: &[u32],
+    positions: &[u32],
+    tag: u32,
+    min_position: u32,
+) -> u32 {
+    let len = tags.len().min(positions.len());
+    if len < 4 {
+        return portable::closest_tag(tags, positions, tag, min_position);
+    }
+    let tag = _mm_set1_epi32((tag ^ SIGN) as i32);
+    let [below1, below2, below3, below4] = DIFFERENCES.map(|difference| {
+        // SAFETY: the caller has SSE2, as the target feature says.
+        unsafe { _mm_set1_epi32((difference ^ SIGN) as i32) }
+    });
+    // No position is above this one, and what is compared has no sign.
+    let min_position = _mm_set1_epi32(min_position.min(1 << 28) as i32);
+    let mut closest = _mm_setzero_si128();
+    let mut i = 0;
+    loop {
+        // SAFETY: `i + 4 <= len`, the length of the shorter slice, and the
+        // loads need no alignment.
+        let (tags, positions) = unsafe {
+            (
+                _mm_loadu_si128(tags.as_ptr().add(i).cast()),
+                _mm_loadu_si128(positions.as_ptr().add(i).cast()),
+            )
+        };
+        let difference = _mm_xor_si128(tags, tag);
+        // Each byte in common takes one off.
+        let equal = _mm_add_epi32(
+            _mm_add_epi32(
+                _mm_cmpgt_epi32(below1, difference),
+                _mm_cmpgt_epi32(below2, difference),
+            ),
+            _mm_add_epi32(
+                _mm_cmpgt_epi32(below3, difference),
+                _mm_cmpgt_epi32(below4, difference),
+            ),
+        );
+        let value = _mm_sub_epi32(positions, _mm_slli_epi32::<28>(equal));
+        let value = _mm_andnot_si128(_mm_cmpgt_epi32(min_position, positions), value);
+        // The highest bit of the values is not set.
+        closest = max(value, closest);
+        if i + 4 == len {
+            break;
+        }
+        // The last block may overlap the one before.
+        i = (i + 4).min(len - 4);
+    }
+    closest = max(closest, _mm_shuffle_epi32::<0b01_00_11_10>(closest));
+    closest = max(closest, _mm_shuffle_epi32::<0b10_11_00_01>(closest));
+    _mm_cvtsi128_si32(closest) as u32
+}
+
+#[inline]
+#[target_feature(enable = "sse2")]
+pub(super) fn find_last_tag_sse2(tags: &[u32], tag: u32, limit: u32) -> Option<usize> {
+    let tag_v = _mm_set1_epi32((tag ^ SIGN) as i32);
+    let limit_v = _mm_set1_epi32((limit ^ SIGN) as i32);
+    let mut end = tags.len();
+    while end >= 4 {
+        // SAFETY: the four values end at `end`, which is not past the slice,
+        // and the load needs no alignment.
+        let values = unsafe { _mm_loadu_si128(tags.as_ptr().add(end - 4).cast()) };
+        let above = _mm_cmpgt_epi32(_mm_xor_si128(values, tag_v), limit_v);
+        // Four bits for each value.
+        let close = !(_mm_movemask_epi8(above) as u32) & 0xFFFF;
+        if close != 0 {
+            return Some(end - 4 + (close.ilog2() / 4) as usize);
+        }
+        end -= 4;
+    }
+    tags[..end].iter().rposition(|&value| value ^ tag <= limit)
 }
 
 /// The number of pixels that [`short_mismatch`] compares.
