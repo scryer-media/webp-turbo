@@ -59,6 +59,27 @@ fn metadata_is_set_replaced_and_removed() {
     assert!(mux.to_bytes().unwrap() == plain);
 }
 
+/// They say as much as chunks that are not there, but stay in the file.
+#[test]
+fn empty_chunks_are_none() {
+    let options = EncodeOptions::lossless().with_xmp(b"x");
+    let mut file = still(4, 4, &options);
+    // An XMP packet of one byte and its padding, at the end.
+    file.truncate(file.len() - 10);
+    file[20] |= 0x08 | 0x20;
+    for tag in [b"ICCP", b"EXIF", b"XMP ", b"TEST"] {
+        file.extend_from_slice(tag);
+        file.extend_from_slice(&[0; 4]);
+    }
+    let size = file.len() as u32 - 8;
+    file[4..8].copy_from_slice(&size.to_le_bytes());
+    let mux = Mux::read(&file).unwrap();
+    assert_eq!((mux.icc_profile(), mux.exif()), (None, None));
+    assert_eq!((mux.xmp(), mux.unknown_chunk(VENDOR)), (None, None));
+    let written = mux.to_bytes().unwrap();
+    assert_eq!(written.len(), file.len());
+}
+
 #[test]
 fn unknown_chunks_keep_their_place() {
     let file = lossless(4, 4);

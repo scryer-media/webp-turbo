@@ -296,10 +296,10 @@ impl<'a> Mux<'a> {
         }
     }
 
-    /// The ICC profile.
+    /// The ICC profile. `None` if there is none, or an empty one.
     #[must_use]
     pub fn icc_profile(&self) -> Option<&[u8]> {
-        self.parts.chunk(ICCP).ok()
+        self.metadata(ICCP)
     }
 
     /// Sets the ICC profile, or with an empty one removes it.
@@ -311,10 +311,10 @@ impl<'a> Mux<'a> {
         self.set_metadata(ICCP, icc.into())
     }
 
-    /// The Exif metadata.
+    /// The Exif metadata. `None` if there is none, or it is empty.
     #[must_use]
     pub fn exif(&self) -> Option<&[u8]> {
-        self.parts.chunk(EXIF).ok()
+        self.metadata(EXIF)
     }
 
     /// Sets the Exif metadata, or with an empty one removes it.
@@ -326,10 +326,10 @@ impl<'a> Mux<'a> {
         self.set_metadata(EXIF, exif.into())
     }
 
-    /// The XMP packet.
+    /// The XMP packet. `None` if there is none, or an empty one.
     #[must_use]
     pub fn xmp(&self) -> Option<&[u8]> {
-        self.parts.chunk(XMP).ok()
+        self.metadata(XMP)
     }
 
     /// Sets the XMP packet, or with an empty one removes it.
@@ -341,12 +341,13 @@ impl<'a> Mux<'a> {
         self.set_metadata(XMP, xmp.into())
     }
 
-    /// The first chunk of a kind that the format does not define.
+    /// The first chunk of a kind that the format does not define. `None` if there is
+    /// none, or an empty one.
     #[must_use]
     pub fn unknown_chunk(&self, kind: FourCc) -> Option<&[u8]> {
         let mut chunks = self.parts.unknown.iter();
         let chunk = chunks.find(|chunk| chunk.tag == kind.0)?;
-        Some(&chunk.data)
+        Some(&*chunk.data).filter(|data| !data.is_empty())
     }
 
     /// Sets a chunk of a kind that the format does not define, or with an empty one
@@ -366,6 +367,11 @@ impl<'a> Mux<'a> {
             return Err(MuxError::ReservedChunk(kind));
         }
         self.set_metadata(kind.0, data.into())
+    }
+
+    fn metadata(&self, tag: [u8; 4]) -> Option<&[u8]> {
+        let data = self.parts.chunk(tag).ok();
+        data.filter(|data| !data.is_empty())
     }
 
     /// Replaces the chunks of a kind, where the first of them is.

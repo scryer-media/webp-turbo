@@ -407,11 +407,11 @@ fn planes_are_checked() {
         planes[index] = plane;
         encode_planes(&PlanarImage::new(7, 5, planes), &options)
     };
-    let stride = |plane, expected, actual| {
+    let stride = |plane, width, stride| {
         Err(EncodeError::PlaneStride {
             plane,
-            expected,
-            actual,
+            width,
+            stride,
         })
     };
     let length = |plane, expected, actual| {

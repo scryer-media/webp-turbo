@@ -65,10 +65,10 @@ pub enum EncodeError {
     PlaneStride {
         /// The plane.
         plane: Channel,
-        /// The bytes in a row.
-        expected: usize,
+        /// The samples in a row.
+        width: usize,
         /// The stride given.
-        actual: usize,
+        stride: usize,
     },
     /// Planes were to be encoded losslessly, which only pixels can be.
     PlanesNeedLossy,
@@ -197,11 +197,11 @@ impl fmt::Display for EncodeError {
             } => write!(f, "{plane} plane needs {expected} bytes but has {actual}"),
             Self::PlaneStride {
                 plane,
-                expected,
-                actual,
+                width,
+                stride,
             } => write!(
                 f,
-                "rows of {expected} bytes of the {plane} plane are {actual} bytes apart"
+                "rows of {width} samples of the {plane} plane are {stride} apart"
             ),
             Self::PlanesNeedLossy => f.write_str("planes can only be encoded lossily"),
             Self::Setting(setting) => setting.fmt(f),

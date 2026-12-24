@@ -25,8 +25,8 @@ impl<'a> InputPlane<'a> {
         if self.stride < width {
             return Err(EncodeError::PlaneStride {
                 plane,
-                expected: width,
-                actual: self.stride,
+                width,
+                stride: self.stride,
             });
         }
         let expected = (height - 1)
