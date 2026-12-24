@@ -259,18 +259,22 @@ fn accumulate_rgba(
     row1: &[u8],
     dst: &mut [u16],
 ) {
-    accumulate::<4>(row0, row1, dst, |block| {
-        let alpha = block.channel(a);
-        let total_a: u32 = alpha.iter().map(|&a| u32::from(a)).sum();
-        let sum = |offset: usize| {
-            if total_a == 4 * 0xFF || total_a == 0 {
-                gamma.sum_4(block.channel(offset))
-            } else {
-                gamma.sum_4_weighted(block.channel(offset), alpha, total_a)
-            }
-        };
-        [sum(r), sum(g), sum(b), total_a as u16]
-    });
+    let sums = yuv::kernels().accumulate_rgba;
+    let channels = [r, g, b, a];
+    let (blocks, last) = dst.split_at_mut(row0.len() / 8 * 4);
+    sums([row0, row1], channels, gamma, blocks);
+    // The last column of an odd width counts twice.
+    if let ([.., p0], [.., p1]) = (row0.as_chunks::<4>().0, row1.as_chunks::<4>().0)
+        && !last.is_empty()
+    {
+        let [row0, row1] = [p0, p1].map(|p| [*p; 2]);
+        sums(
+            [row0.as_flattened(), row1.as_flattened()],
+            channels,
+            gamma,
+            last,
+        );
+    }
 }
 
 /// `ConvertRowsToUV` with dithering.

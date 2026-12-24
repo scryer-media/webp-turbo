@@ -96,7 +96,7 @@ fn planes<const STEP: usize>(row: &[u8], at: usize) -> [__m128i; 6] {
 }
 
 /// The tables of `GammaTables::from_linear`, for lookups with a shuffle.
-struct FromLinear {
+pub(super) struct FromLinear {
     /// The first half of the start values, and the second half XOR the first.
     start: [__m128i; 2],
     /// The same of the steps.
@@ -106,7 +106,7 @@ struct FromLinear {
 impl FromLinear {
     #[inline]
     #[target_feature(enable = "sse4.1")]
-    fn new(gamma: &GammaTables) -> Self {
+    pub(super) fn new(gamma: &GammaTables) -> Self {
         let [start, step] = each!(table in [&gamma.gamma_start, &gamma.gamma_step] => {
             let first = load_u8x16(table, 0);
             [first, _mm_xor_si128(load_u8x16(table, 16), first)]
@@ -117,7 +117,7 @@ impl FromLinear {
     /// `GammaTables::from_linear` of 8 sums, each at most 4 * 4095.
     #[inline]
     #[target_feature(enable = "sse4.1")]
-    fn convert(&self, linear: __m128i) -> __m128i {
+    pub(super) fn convert(&self, linear: __m128i) -> __m128i {
         // The index is 0..=31 in the low byte. The high byte has its top bit
         // set, for which a shuffle gives zero.
         let index = _mm_or_si128(_mm_srli_epi16::<9>(linear), _mm_set1_epi16(i16::MIN));

@@ -257,12 +257,13 @@ damaged stream has, to the portable kernel.
 ### `src/dsp/picture/yuv`
 
 `convert_rows` makes luma and gamma-corrected chroma from two rows in one pass,
-and must give what the kernels for one row at a time give.
+and must give what the kernels for one row at a time give. `accumulate_rgba`
+sums up blocks of pixels weighted by alpha.
 
 | Kernel file | Instruction set | Implements | Equals | Test |
 | --- | --- | --- | --- | --- |
-| `neon.rs` | NEON | Luma from RGB, BGR and ARGB; chroma from ARGB and from summed pixels; `convert_rows` | `portable.rs` | `luma_rows_match_libwebp`, `chroma_rows_match_libwebp`, `accumulated_chroma_rows_match_libwebp`, `pairs_of_rows_match_single_kernels` |
-| `sse2.rs`, `rows_sse2.rs` | SSE2 | The same; `convert_rows` is in the second file | `portable.rs` | As above |
-| `sse41.rs`, `rows_sse41.rs` | SSE4.1 | The same | `portable.rs` | As above |
-| `avx2.rs`, `rows_avx2.rs` | AVX2 | The same | `portable.rs` | As above |
-| `avx512.rs`, `rows_avx512.rs` | AVX-512 | The same | `portable.rs` | As above |
+| `neon.rs` | NEON | Luma from RGB, BGR and ARGB; chroma from ARGB and from summed pixels; `convert_rows`; `accumulate_rgba` | `portable.rs` | `luma_rows_match_libwebp`, `chroma_rows_match_libwebp`, `accumulated_chroma_rows_match_libwebp`, `pairs_of_rows_match_single_kernels`, `sums_weighted_by_alpha_match_the_formula` |
+| `sse2.rs`, `rows_sse2.rs`, `alpha_x86.rs` | SSE2 | The same; `convert_rows` is in the second file and `accumulate_rgba` in the third | `portable.rs` | As above |
+| `sse41.rs`, `rows_sse41.rs`, `alpha_x86.rs` | SSE4.1 | The same | `portable.rs` | As above |
+| `avx2.rs`, `rows_avx2.rs` | AVX2 | The same without `accumulate_rgba`, which is that of SSE4.1 | `portable.rs` | As above |
+| `avx512.rs`, `rows_avx512.rs` | AVX-512 | The same without `accumulate_rgba`, which is that of SSE4.1 | `portable.rs` | As above |

@@ -6,9 +6,10 @@
 // the root of this crate.
 //
 // Changes from the original: translated to Rust; the RGB to YUV half only,
-// with row widths taken from the slices.
+// with row widths taken from the slices; `accumulate_rgba` is
+// `AccumulateRGBA` of src/enc/picture_csp_enc.c.
 
-use super::{YUV_FIX, YUV_HALF, YuvKernels};
+use super::{GammaTables, YUV_FIX, YUV_HALF, YuvKernels};
 
 pub(super) static KERNELS: YuvKernels = YuvKernels {
     rgb24_to_y,
@@ -16,6 +17,7 @@ pub(super) static KERNELS: YuvKernels = YuvKernels {
     argb_to_y,
     argb_to_uv,
     rgba32_to_uv,
+    accumulate_rgba,
     convert_rows: |_, _, _, _, _, _| 0,
 };
 
@@ -102,5 +104,27 @@ pub(super) fn rgba32_to_uv(rgba: &[u16], u: &mut [u8], v: &mut [u8]) {
         let (r, g, b) = (i32::from(p[0]), i32::from(p[1]), i32::from(p[2]));
         *u = rgb_to_u(r, g, b, YUV_HALF << 2);
         *v = rgb_to_v(r, g, b, YUV_HALF << 2);
+    }
+}
+
+pub(super) fn accumulate_rgba(
+    [row0, row1]: [&[u8]; 2],
+    [r, g, b, a]: [usize; 4],
+    gamma: &GammaTables,
+    sums: &mut [u16],
+) {
+    let blocks = row0.as_chunks::<8>().0.iter().zip(row1.as_chunks::<8>().0);
+    for ((row0, row1), sums) in blocks.zip(sums.as_chunks_mut::<4>().0) {
+        let channel = |c: usize| [row0[c], row0[4 + c], row1[c], row1[4 + c]];
+        let alpha = channel(a);
+        let total: u32 = alpha.iter().map(|&a| u32::from(a)).sum();
+        let sum = |c: usize| {
+            if total == 4 * 0xFF || total == 0 {
+                gamma.sum_4(channel(c))
+            } else {
+                gamma.sum_4_weighted(channel(c), alpha, total)
+            }
+        };
+        *sums = [sum(r), sum(g), sum(b), total as u16];
     }
 }

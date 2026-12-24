@@ -15,7 +15,7 @@ use crate::dsp::picture::{avx2::*, x86::*};
 
 /// Only for CPUs with AVX2: `select` hands this out after checking.
 pub(super) static KERNELS: YuvKernels = YuvKernels {
-    // SAFETY: (all six) this table is private to `yuv` and only returned when
+    // SAFETY: (all seven) this table is private to `yuv` and only returned when
     // the CPU has AVX2, the one feature these functions need.
     rgb24_to_y: |rgb, y| unsafe { rgb24_to_y::<false>(rgb, y) },
     // SAFETY: as above.
@@ -26,6 +26,10 @@ pub(super) static KERNELS: YuvKernels = YuvKernels {
     argb_to_uv: |argb, u, v, do_store| unsafe { argb_to_uv(argb, u, v, do_store) },
     // SAFETY: as above.
     rgba32_to_uv: |rgba, u, v| unsafe { rgba32_to_uv(rgba, u, v) },
+    // SAFETY: as above, and such a CPU has SSE4.1.
+    accumulate_rgba: |rows, channels, gamma, sums| unsafe {
+        super::alpha_x86::accumulate_rgba_sse41(rows, channels, gamma, sums)
+    },
     // SAFETY: as above.
     convert_rows: |rows, bytes, gamma, y, u, v| unsafe {
         super::rows_avx2::convert_rows(rows, bytes, gamma, y, u, v)

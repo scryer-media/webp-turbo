@@ -50,5 +50,6 @@ store!(store_u8x8x4, u8, 32, uint8x8x4_t, vst4_u8, u8);
 store!(store_argb_x8, u32, 8, uint8x8x4_t, vst4_u8, u8);
 store!(store_argb_x16, u32, 16, uint8x16x4_t, vst4q_u8, u8);
 store!(store_u16x8, u16, 8, uint16x8_t, vst1q_u16, u16);
+store!(store_u16x8x4, u16, 32, uint16x8x4_t, vst4q_u16, u16);
 store!(store_s16x8, i16, 8, int16x8_t, vst1q_s16, i16);
 store!(store_u32x4, u32, 4, uint32x4_t, vst1q_u32, u32);

@@ -5,6 +5,8 @@ use std::sync::OnceLock;
 use crate::dsp::cpu::{self, CpuFeatures};
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+mod alpha_x86;
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 mod avx2;
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 mod avx512;
@@ -57,6 +59,17 @@ pub(crate) struct YuvKernels {
     /// Chroma of pixels that are already the sum of four, held as R, G, B, A
     /// 16-bit values. One for each byte of `u`.
     pub(crate) rgba32_to_uv: fn(rgba: &[u16], u: &mut [u8], v: &mut [u8]),
+    /// The sums of R, G, B and alpha over each 2x2 block of two rows of 4-byte
+    /// pixels, four for each block, which is what `rgba32_to_uv` takes. R, G and
+    /// B are weighted by alpha and averaged in linear light. `channels` has the
+    /// places of R, G, B and alpha in a pixel. Alpha that is all 0 or all 255
+    /// has no weight.
+    #[allow(
+        clippy::type_complexity,
+        reason = "the type is the signature of the kernel"
+    )]
+    pub(crate) accumulate_rgba:
+        fn(rows: [&[u8]; 2], channels: [usize; 4], gamma: &GammaTables, sums: &mut [u16]),
     /// Luma of two rows of pixels and their chroma, which is averaged in
     /// linear light. Converts as many pixels from the left as suit the
     /// instruction set, a multiple of 16 and maybe none, and returns their
@@ -234,6 +247,66 @@ mod tests {
     }
 
     #[test]
+    fn sums_weighted_by_alpha_match_the_formula() {
+        let gamma = GammaTables::get();
+        let mut random = Random::new(5);
+        let check = |rows: [&[u8]; 2], channels: [usize; 4], name: &str| {
+            let blocks = rows[0].len() / 8;
+            let expected: Vec<u16> = (0..blocks)
+                .flat_map(|i| {
+                    let block = |c: usize| {
+                        let at = 8 * i + c;
+                        [rows[0][at], rows[0][at + 4], rows[1][at], rows[1][at + 4]]
+                    };
+                    let [r, g, b, a] = channels.map(block);
+                    let total: u32 = a.iter().map(|&a| u32::from(a)).sum();
+                    let sum = |v: [u8; 4]| match total {
+                        0 | 1020 => gamma.sum_4(v),
+                        _ => gamma.sum_4_weighted(v, a, total),
+                    };
+                    [sum(r), sum(g), sum(b), total as u16]
+                })
+                .collect();
+            for table in tables() {
+                let mut sums = vec![0; 4 * blocks];
+                (table.accumulate_rgba)(rows, channels, gamma, &mut sums);
+                assert_eq!(sums, expected, "{name}, {blocks} blocks");
+            }
+        };
+
+        for &width in WIDTHS {
+            for channels in [[0, 1, 2, 3], [2, 1, 0, 3], [1, 2, 3, 0], [3, 2, 1, 0]] {
+                let mut rows = [(); 2].map(|()| random.bytes(8 * (width / 2)));
+                // Every other block has the same alpha everywhere, often an
+                // extreme one.
+                for block in (0..width / 2).step_by(2) {
+                    let alpha = [0, 255, random.below(256) as u8][random.below(3) as usize];
+                    for row in &mut rows {
+                        row[8 * block + channels[3]] = alpha;
+                        row[8 * block + 4 + channels[3]] = alpha;
+                    }
+                }
+                check([&rows[0], &rows[1]], channels, "noise");
+            }
+        }
+
+        // Every sum of alpha, with the values that make the largest products,
+        // and with others.
+        for noise in [false, true] {
+            let mut rows = [vec![255; 8 * 1021], vec![255; 8 * 1021]];
+            if noise {
+                rows = rows.map(|row| random.bytes(row.len()));
+            }
+            for total in 0..1021 {
+                for i in 0..4 {
+                    rows[i / 2][8 * total + 4 * (i % 2) + 3] = ((total + i) / 4) as u8;
+                }
+            }
+            check([&rows[0], &rows[1]], [0, 1, 2, 3], "all sums");
+        }
+    }
+
+    #[test]
     fn accumulated_chroma_rows_match_libwebp() {
         let mut random = Random::new(3);
         for &width in WIDTHS {
@@ -289,5 +362,13 @@ mod tests {
             let sum = gamma.sum_4_weighted([value; 4], [255, 0, 1, 9], 265);
             assert!(sum.abs_diff(expected) <= 4, "{value}: {sum}, weighted");
         }
+
+        // Pixels without alpha have no weight, unless they all are.
+        let row0 = [255, 0, 9, 128, 7, 7, 7, 0, 255, 0, 0, 0, 255, 0, 0, 0];
+        let row1 = [255, 0, 9, 128, 7, 7, 7, 0, 255, 0, 0, 0, 255, 0, 0, 0];
+        let mut sums = [0; 8];
+        (table.accumulate_rgba)([&row0, &row1], [0, 1, 2, 3], gamma, &mut sums);
+        assert_eq!((sums[0], sums[1], sums[3]), (4 * 255, 0, 256));
+        assert_eq!(sums[4..], [4 * 255, 0, 0, 0]);
     }
 }

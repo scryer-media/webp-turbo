@@ -25,7 +25,7 @@ const GAMMA_TAB_SCALE: u32 = 1 << GAMMA_TAB_FIX;
 /// The tables between 8-bit values and linear ones.
 pub(crate) struct GammaTables {
     linear_to_gamma: [u32; GAMMA_TAB_SIZE + 1],
-    gamma_to_linear: [u16; 256],
+    pub(super) gamma_to_linear: [u16; 256],
     /// What `gamma_to_linear` has over [`linear_base`].
     pub(super) linear_excess: [u8; 256],
     /// `linear_to_gamma` without its last value.
@@ -73,7 +73,7 @@ impl GammaTables {
         clippy::wrong_self_convention,
         reason = "the counterpart of `to_linear`: the value is linear, `self` holds the tables"
     )]
-    fn from_linear(&self, v: u32) -> u16 {
+    pub(super) fn from_linear(&self, v: u32) -> u16 {
         let position = (v >> (GAMMA_TAB_FIX + 2)) as usize;
         let x = v & ((GAMMA_TAB_SCALE << 2) - 1);
         let v0 = self.linear_to_gamma[position];
@@ -110,7 +110,7 @@ impl GammaTables {
 
 /// Fixed-point precision of [`INV_ALPHA`]. With the sums that are divided by
 /// alpha, this just fits 32 bits.
-const ALPHA_FIX: u32 = 19;
+pub(super) const ALPHA_FIX: u32 = 19;
 
 /// `(1 << ALPHA_FIX) / alpha` for a sum of four alpha values.
 static INV_ALPHA: [u32; 4 * 0xFF + 1] = {
