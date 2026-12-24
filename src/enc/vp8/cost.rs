@@ -7,9 +7,10 @@
 //
 // Changes from the original: translated to Rust; the tables are in tables.rs; the
 // statistics are not part of the residual; the level costs include the fixed cost of
-// the levels that have an entry of their own; the least that a block costs is
-// computed with them; the cost of a macroblock is only added up as far as it
-// matters; the statistics of a level are added at once where no count is near its
+// the levels that have an entry of their own, and are computed for all levels of one
+// code at once, and only where a probability is another one; the least that a block
+// costs is computed with them; the cost of a macroblock is only added up as far as
+// it matters; the statistics of a level are added at once where no count is near its
 // limit, and there is a function that collects those of the token buffer without it.
 
 //! Costs of levels, blocks and modes, and the recording of token statistics.
@@ -20,7 +21,7 @@ use super::types::{Encoder, MinCosts, ModeScore, Proba, Score, StatsArray};
 use crate::dsp::enc::cost::bit_cost;
 use crate::dsp::enc::{
     CostArray, ENC_BANDS, EncDsp, LEVEL_FIXED_COSTS, MAX_VARIABLE_LEVEL, NUM_BANDS, NUM_CTX,
-    NUM_PROBAS, ProbaArray, TrellisCosts, Vp8Residual,
+    NUM_PROBAS, NUM_TYPES, ProbaArray, TrellisCosts, Vp8Residual,
 };
 
 /// The coefficients of one block.
@@ -141,6 +142,23 @@ fn add_level_stats(s: &mut [u32; NUM_PROBAS], level_stats: &LevelStats, v: usize
     }
 }
 
+/// The levels below `MAX_VARIABLE_LEVEL` where another code starts.
+const SAME_CODE_LEVELS: [usize; 10] = [1, 2, 3, 4, 5, 7, 11, 19, 35, MAX_VARIABLE_LEVEL];
+
+const _: () = {
+    let mut i = 0;
+    while i + 1 < SAME_CODE_LEVELS.len() {
+        let first = LEVEL_CODES[SAME_CODE_LEVELS[i] - 1];
+        let mut level = SAME_CODE_LEVELS[i];
+        while level < SAME_CODE_LEVELS[i + 1] {
+            let code = LEVEL_CODES[level - 1];
+            assert!(code[0] == first[0] && code[1] == first[1]);
+            level += 1;
+        }
+        i += 1;
+    }
+};
+
 fn variable_level_cost(level: usize, probas: &[u8; NUM_PROBAS]) -> i32 {
     let [mut pattern, mut bits] = LEVEL_CODES[level - 1];
     let mut cost = 0;
@@ -164,10 +182,13 @@ fn min_costs(first: usize, probas: &ProbaArray, costs: &CostArray) -> MinCosts {
     const NEVER: i32 = 1 << 24;
     // The least it takes to code so many levels from the current position on, by
     // context. The context is only 0 there after a zero, or for the first one.
-    let mut rest = [[NEVER; 18]; NUM_CTX];
+    let mut rest = [[NEVER; 17]; NUM_CTX];
     for rest in &mut rest {
         rest[0] = 0;
     }
+    let above_one = costs.map(|costs| {
+        costs.map(|table| table[2..].iter().fold(u16::MAX, |min, &cost| min.min(cost)))
+    });
     for n in (first..16).rev() {
         let band = usize::from(ENC_BANDS[n]);
         let after = rest;
@@ -175,12 +196,12 @@ fn min_costs(first: usize, probas: &ProbaArray, costs: &CostArray) -> MinCosts {
             let table = &costs[band][ctx];
             let zero = i32::from(table[0]);
             let one = i32::from(table[1]);
-            let more = table[2..].iter().fold(u16::MAX, |min, &cost| min.min(cost));
+            let more = i32::from(above_one[band][ctx]);
             rest[ctx][0] = bit_cost(false, probas[band][ctx][0]);
             for count in 1..=16 {
                 rest[ctx][count] = (zero + after[0][count])
                     .min(one + after[1][count - 1])
-                    .min(i32::from(more) + after[2][count - 1]);
+                    .min(more + after[2][count - 1]);
             }
         }
     }
@@ -203,48 +224,53 @@ fn min_costs(first: usize, probas: &ProbaArray, costs: &CostArray) -> MinCosts {
 /// The most that `min_costs` says, so that sums of it stay small.
 const MAX_MIN_COST: i32 = 1 << 15;
 
+/// Computes the costs of the levels in one band and context.
+fn level_costs(ctx: usize, p: &[u8; NUM_PROBAS], table: &mut [u16; MAX_VARIABLE_LEVEL + 1]) {
+    let cost0 = if ctx > 0 { bit_cost(true, p[0]) } else { 0 };
+    let cost_base = bit_cost(true, p[1]) + cost0;
+    table[0] = (bit_cost(false, p[1]) + cost0) as u16;
+    for levels in SAME_CODE_LEVELS.windows(2) {
+        let (first, end) = (levels[0], levels[1]);
+        let cost = (cost_base + variable_level_cost(first, p)) as u16;
+        let fixed_costs = &LEVEL_FIXED_COSTS[first..end];
+        for (entry, fixed_cost) in table[first..end].iter_mut().zip(fixed_costs) {
+            *entry = cost + fixed_cost;
+        }
+    }
+    // Starting at level 67 and up, the variable part of the cost is actually
+    // constant.
+    let cost = cost_base + variable_level_cost(MAX_VARIABLE_LEVEL, p);
+    debug_assert!(cost <= u16::MAX.into());
+    table[MAX_VARIABLE_LEVEL] = cost as u16;
+}
+
 /// Computes the level costs if the probabilities have changed.
-#[allow(
-    clippy::needless_range_loop,
-    reason = "the index is used for several arrays in step"
-)]
 pub(super) fn calculate_level_costs(proba: &mut Proba) {
     if !proba.dirty {
         return; // nothing to do.
     }
-    for (coeffs, costs) in proba.coeffs.iter().zip(&mut proba.level_cost) {
-        for (coeffs, costs) in coeffs.iter().zip(costs) {
-            for (ctx, (p, table)) in coeffs.iter().zip(costs).enumerate() {
-                let cost0 = if ctx > 0 { bit_cost(true, p[0]) } else { 0 };
-                let cost_base = bit_cost(true, p[1]) + cost0;
-                table[0] = (bit_cost(false, p[1]) + cost0) as u16;
-                for v in 1..=MAX_VARIABLE_LEVEL {
-                    let mut cost = cost_base + variable_level_cost(v, p);
-                    if v < MAX_VARIABLE_LEVEL {
-                        cost += i32::from(LEVEL_FIXED_COSTS[v]);
-                    }
-                    debug_assert!(cost <= u16::MAX.into());
-                    table[v] = cost as u16;
+    let has_costs = proba.has_costs;
+    for coeff_type in 0..NUM_TYPES {
+        let probas = &proba.coeffs[coeff_type];
+        let known_probas = &mut proba.costs_probas[coeff_type];
+        if has_costs && known_probas == probas {
+            continue;
+        }
+        let costs = &mut proba.level_cost[coeff_type];
+        for ((probas, known), costs) in probas.iter().zip(known_probas).zip(&mut *costs) {
+            for (ctx, table) in costs.iter_mut().enumerate() {
+                if !has_costs || known[ctx] != probas[ctx] {
+                    level_costs(ctx, &probas[ctx], table);
+                    known[ctx] = probas[ctx];
                 }
-                // Starting at level 67 and up, the variable part of the cost is
-                // actually constant.
             }
         }
-    }
-    for (coeff_type, costs) in proba.trellis_costs.iter_mut().enumerate() {
         // Intra16 blocks have their DC elsewhere.
         let first = usize::from(coeff_type == 0);
-        *costs = TrellisCosts::new(
-            first,
-            &proba.coeffs[coeff_type],
-            &proba.level_cost[coeff_type],
-        );
-        proba.min_costs[coeff_type] = min_costs(
-            first,
-            &proba.coeffs[coeff_type],
-            &proba.level_cost[coeff_type],
-        );
+        proba.trellis_costs[coeff_type] = TrellisCosts::new(first, probas, costs);
+        proba.min_costs[coeff_type] = min_costs(first, probas, costs);
     }
+    proba.has_costs = true;
     proba.dirty = false;
 }
 
@@ -420,7 +446,7 @@ pub(super) fn record_coeffs(ctx: u32, res: &Levels, stats: &mut StatsArray) -> b
 mod tests {
     use super::super::token::TokenBuffer;
     use super::*;
-    use crate::dsp::enc::{NUM_TYPES, PORTABLE};
+    use crate::dsp::enc::PORTABLE;
 
     #[test]
     fn statistics_are_the_same_with_and_without_room() {
@@ -510,6 +536,19 @@ mod tests {
                 *p = below(256) as u8;
             }
             calculate_level_costs(&mut proba);
+            // Only a few of them change.
+            for _ in 0..3 {
+                let (coeff_type, band) = (below(4) as usize, below(8) as usize);
+                proba.coeffs[coeff_type][band][below(3) as usize][below(11) as usize] ^= 77;
+            }
+            proba.dirty = true;
+            calculate_level_costs(&mut proba);
+            let mut expected = Proba::new();
+            expected.coeffs = proba.coeffs;
+            calculate_level_costs(&mut expected);
+            assert!(proba.level_cost == expected.level_cost);
+            assert!(proba.min_costs == expected.min_costs);
+            assert!(proba.trellis_costs == expected.trellis_costs);
             for round in 0..500 {
                 let coeff_type = below(NUM_TYPES as u32) as usize;
                 let first = usize::from(coeff_type == 0);

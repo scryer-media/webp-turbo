@@ -30,7 +30,7 @@ const MAX_COST: i64 = 0x7f_ffff_ffff_ffff;
 pub(super) const MAX_TWICE_LEVEL: u16 = 2 * MAX_LEVEL as u16;
 
 /// What it costs to stop coding, or to code zeros, for one type of blocks.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(crate) struct TrellisCosts {
     /// What saying that there are levels adds without a non-zero neighbour. It
     /// is part of the level costs otherwise.
@@ -43,7 +43,7 @@ pub(crate) struct TrellisCosts {
 }
 
 /// What depends on the position alone. The size is a power of two.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 #[repr(C, align(64))]
 struct Position {
     /// The cost of all zeros before this one, if they follow another zero.
@@ -60,7 +60,7 @@ struct Position {
     after: [[AfterLevel; 2]; 3],
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 #[repr(C, align(16))]
 struct AfterLevel {
     /// The cost of ending the block before this position. A block does not end

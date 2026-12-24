@@ -88,6 +88,9 @@ pub(super) struct Proba {
     pub(super) trellis_costs: [TrellisCosts; NUM_TYPES],
     /// If true, the costs have to be computed again.
     pub(super) dirty: bool,
+    /// Whether the costs were computed before, for `costs_probas`.
+    pub(super) has_costs: bool,
+    pub(super) costs_probas: [ProbaArray; NUM_TYPES],
     pub(super) use_skip_proba: bool,
     /// Number of skipped blocks.
     pub(super) nb_skip: i32,
@@ -105,6 +108,8 @@ impl Proba {
             min_costs: [[[0; 17]; NUM_CTX + 1]; NUM_TYPES],
             trellis_costs: [TrellisCosts::EMPTY; NUM_TYPES],
             dirty: true,
+            has_costs: false,
+            costs_probas: [[[[0; NUM_PROBAS]; NUM_CTX]; NUM_BANDS]; NUM_TYPES],
             use_skip_proba: false,
             nb_skip: 0,
         }
