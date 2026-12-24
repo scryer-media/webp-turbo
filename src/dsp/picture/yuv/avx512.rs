@@ -20,7 +20,7 @@ use crate::dsp::picture::{
 
 /// Only for CPUs with AVX-512: `select` hands this out after checking.
 pub(super) static KERNELS: YuvKernels = YuvKernels {
-    // SAFETY: (all five) this table is private to `yuv` and only returned when
+    // SAFETY: (all six) this table is private to `yuv` and only returned when
     // the CPU has AVX-512 F and BW, the features these functions need.
     rgb24_to_y: |rgb, y| unsafe { rgb24_to_y::<false>(rgb, y) },
     // SAFETY: as above.
@@ -31,16 +31,11 @@ pub(super) static KERNELS: YuvKernels = YuvKernels {
     argb_to_uv: |argb, u, v, do_store| unsafe { argb_to_uv(argb, u, v, do_store) },
     // SAFETY: as above.
     rgba32_to_uv: |rgba, u, v| unsafe { rgba32_to_uv(rgba, u, v) },
-    convert_rows: super::portable::KERNELS.convert_rows,
+    // SAFETY: as above.
+    convert_rows: |rows, bytes, gamma, y, u, v| unsafe {
+        super::rows_avx512::convert_rows(rows, bytes, gamma, y, u, v)
+    },
 };
-
-/// Where part `i` of a step starts and how many elements it has, if a part
-/// has `size` and `left` remain from `at` on. A part past the end has none.
-#[inline(always)]
-fn part(at: usize, left: usize, size: usize, i: usize) -> (usize, usize) {
-    let start = (size * i).min(left);
-    (at + start, (left - start).min(size))
-}
 
 //------------------------------------------------------------------------------
 // Luma
@@ -49,7 +44,7 @@ fn part(at: usize, left: usize, size: usize, i: usize) -> (usize, usize) {
 /// third channel of each as 16-bit values, `green` the second one twice.
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw")]
-fn luma_16<const BGR: bool>(outer: __m512i, green: __m512i) -> __m512i {
+pub(super) fn luma_16<const BGR: bool>(outer: __m512i, green: __m512i) -> __m512i {
     let factors = if BGR {
         [Y_BLUE, Y_RED]
     } else {

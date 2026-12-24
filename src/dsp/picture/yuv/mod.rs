@@ -13,6 +13,14 @@ mod gamma;
 mod neon;
 mod portable;
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+mod rows_avx2;
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+mod rows_avx512;
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+mod rows_sse2;
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+mod rows_sse41;
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 mod sse2;
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 mod sse41;
@@ -184,28 +192,35 @@ mod tests {
                     extremes.collect::<Vec<u8>>()
                 });
                 for rows in [noise, smooth, extremes] {
-                    let mut y = [vec![0; width], vec![0; width]];
-                    let mut uv = [vec![0; width / 2], vec![0; width / 2]];
-                    let [y0, y1] = &mut y;
-                    let [u, v] = &mut uv;
-                    let [row0, row1] = &rows;
-                    let convert = select(cpu::features()).convert_rows;
-                    let done = convert([row0, row1], bytes, gamma, [y0, y1], u, v);
-                    assert!(done <= width && done % 16 == 0);
-                    for (row, y) in rows.iter().zip(&y) {
-                        for (p, &y) in row.chunks(step).zip(y).take(done) {
-                            let [r, g, b] = [r, g, b].map(|i| i32::from(p[i]));
-                            assert_eq!(y, rgb_to_y(r, g, b, YUV_HALF), "{bytes:?}");
+                    // The CPU's own table comes last and is the widest.
+                    let mut widest = 0;
+                    for table in tables() {
+                        let mut y = [vec![0; width], vec![0; width]];
+                        let mut uv = [vec![0; width / 2], vec![0; width / 2]];
+                        let [y0, y1] = &mut y;
+                        let [u, v] = &mut uv;
+                        let [row0, row1] = &rows;
+                        let done = (table.convert_rows)([row0, row1], bytes, gamma, [y0, y1], u, v);
+                        assert!(done <= width && done % 16 == 0);
+                        widest = done;
+                        for (row, y) in rows.iter().zip(&y) {
+                            for (p, &y) in row.chunks(step).zip(y).take(done) {
+                                let [r, g, b] = [r, g, b].map(|i| i32::from(p[i]));
+                                assert_eq!(y, rgb_to_y(r, g, b, YUV_HALF), "{bytes:?}");
+                            }
+                        }
+                        for i in 0..done / 2 {
+                            let [r, g, b] = [r, g, b].map(|c| {
+                                let at = 2 * i * step + c;
+                                let block = [row0[at], row0[at + step], row1[at], row1[at + step]];
+                                i32::from(gamma.sum_4(block))
+                            });
+                            assert_eq!(uv[0][i], rgb_to_u(r, g, b, YUV_HALF << 2), "{bytes:?}");
+                            assert_eq!(uv[1][i], rgb_to_v(r, g, b, YUV_HALF << 2), "{bytes:?}");
                         }
                     }
-                    for i in 0..done / 2 {
-                        let [r, g, b] = [r, g, b].map(|c| {
-                            let at = 2 * i * step + c;
-                            let block = [row0[at], row0[at + step], row1[at], row1[at + step]];
-                            i32::from(gamma.sum_4(block))
-                        });
-                        assert_eq!(uv[0][i], rgb_to_u(r, g, b, YUV_HALF << 2), "{bytes:?}");
-                        assert_eq!(uv[1][i], rgb_to_v(r, g, b, YUV_HALF << 2), "{bytes:?}");
+                    if !std::ptr::eq(select(cpu::features()), &portable::KERNELS) && width >= 32 {
+                        assert_eq!(widest, width & !15, "{bytes:?}, width {width}");
                     }
                 }
             }

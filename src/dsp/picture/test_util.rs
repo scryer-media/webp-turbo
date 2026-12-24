@@ -41,7 +41,17 @@ impl Random {
     }
 }
 
-/// Row widths around every block size the vector kernels use.
-pub(crate) const WIDTHS: &[usize] = &[
-    1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 18, 23, 24, 31, 32, 33, 34, 47, 48, 63, 64, 65, 97, 130,
-];
+/// Row widths with every remainder of every block size the vector kernels use,
+/// up to 64, both with and without a full block before it. The last two are
+/// for steps of three blocks.
+pub(crate) const WIDTHS: &[usize] = &{
+    let mut widths = [0; 132];
+    let mut i = 0;
+    while i < 130 {
+        widths[i] = i + 1;
+        i += 1;
+    }
+    widths[130] = 193;
+    widths[131] = 255;
+    widths
+};

@@ -78,11 +78,17 @@ impl GammaTables {
         ((y + (GAMMA_TAB_SCALE >> 1)) >> GAMMA_TAB_FIX) as u16
     }
 
+    /// The sum of the linear values of a block, at most 4 * 4095.
+    #[inline]
+    pub(super) fn linear_sum_4(&self, block: [u8; 4]) -> u16 {
+        let [a, b, c, d] = block.map(|v| self.gamma_to_linear[usize::from(v)]);
+        a + b + c + d
+    }
+
     /// The gamma-corrected sum of a 2x2 block of one channel.
     #[inline]
     pub(crate) fn sum_4(&self, block: [u8; 4]) -> u16 {
-        let [a, b, c, d] = block.map(|v| self.to_linear(v));
-        self.from_linear(a + b + c + d)
+        self.from_linear(self.linear_sum_4(block).into())
     }
 
     /// The same with each value weighted by its alpha. `total_a` is the sum

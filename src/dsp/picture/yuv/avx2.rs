@@ -15,7 +15,7 @@ use crate::dsp::picture::{avx2::*, x86::*};
 
 /// Only for CPUs with AVX2: `select` hands this out after checking.
 pub(super) static KERNELS: YuvKernels = YuvKernels {
-    // SAFETY: (all five) this table is private to `yuv` and only returned when
+    // SAFETY: (all six) this table is private to `yuv` and only returned when
     // the CPU has AVX2, the one feature these functions need.
     rgb24_to_y: |rgb, y| unsafe { rgb24_to_y::<false>(rgb, y) },
     // SAFETY: as above.
@@ -26,7 +26,10 @@ pub(super) static KERNELS: YuvKernels = YuvKernels {
     argb_to_uv: |argb, u, v, do_store| unsafe { argb_to_uv(argb, u, v, do_store) },
     // SAFETY: as above.
     rgba32_to_uv: |rgba, u, v| unsafe { rgba32_to_uv(rgba, u, v) },
-    convert_rows: super::portable::KERNELS.convert_rows,
+    // SAFETY: as above.
+    convert_rows: |rows, bytes, gamma, y, u, v| unsafe {
+        super::rows_avx2::convert_rows(rows, bytes, gamma, y, u, v)
+    },
 };
 
 /// The factors of R, G and B in luma. That of G is over 32767, so `madd` gets
@@ -64,7 +67,7 @@ pub(super) fn four([a, b, c, d]: [i16; 4]) -> i64 {
 /// channel of each as 16-bit values, `green` the second one twice.
 #[inline]
 #[target_feature(enable = "avx2")]
-fn luma_8<const BGR: bool>(outer: __m256i, green: __m256i) -> __m256i {
+pub(super) fn luma_8<const BGR: bool>(outer: __m256i, green: __m256i) -> __m256i {
     let factors = if BGR {
         [Y_BLUE, Y_RED]
     } else {

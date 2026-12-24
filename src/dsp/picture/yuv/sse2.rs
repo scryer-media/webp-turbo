@@ -19,7 +19,7 @@ use crate::dsp::picture::x86::*;
 
 /// Only for CPUs with SSE2: `select` hands this out after checking.
 pub(super) static KERNELS: YuvKernels = YuvKernels {
-    // SAFETY: (all five) this table is private to `yuv` and only returned when
+    // SAFETY: (all six) this table is private to `yuv` and only returned when
     // the CPU has SSE2, the one feature these functions need.
     rgb24_to_y: |rgb, y| unsafe { rgb24_to_y::<false>(rgb, y) },
     // SAFETY: as above.
@@ -30,7 +30,10 @@ pub(super) static KERNELS: YuvKernels = YuvKernels {
     argb_to_uv: |argb, u, v, do_store| unsafe { argb_to_uv(argb, u, v, do_store) },
     // SAFETY: as above.
     rgba32_to_uv: |rgba, u, v| unsafe { rgba32_to_uv(rgba, u, v) },
-    convert_rows: portable::KERNELS.convert_rows,
+    // SAFETY: as above.
+    convert_rows: |rows, bytes, gamma, y, u, v| unsafe {
+        super::rows_sse2::convert_rows(rows, bytes, gamma, y, u, v)
+    },
 };
 
 /// Inserts a value of the second half of `t` between every two of the first.
@@ -50,7 +53,7 @@ fn rgb24_packed_to_planar_helper(t: [__m128i; 6]) -> [__m128i; 6] {
 /// Unpacks 32 pixels `rgbrgbrgb...` to two registers of each channel in turn.
 #[inline]
 #[target_feature(enable = "sse2")]
-fn rgb24_packed_to_planar(rgb: &[u8], at: usize) -> [__m128i; 6] {
+pub(super) fn rgb24_packed_to_planar(rgb: &[u8], at: usize) -> [__m128i; 6] {
     let mut t = [
         load_u8x16(rgb, at),
         load_u8x16(rgb, at + 16),
@@ -70,7 +73,7 @@ fn rgb24_packed_to_planar(rgb: &[u8], at: usize) -> [__m128i; 6] {
 /// significant first: A, R, G, B.
 #[inline]
 #[target_feature(enable = "sse2")]
-fn packed_32b_to_planar(t: [__m128i; 4]) -> [__m128i; 4] {
+pub(super) fn packed_32b_to_planar(t: [__m128i; 4]) -> [__m128i; 4] {
     // Column-wise transpose.
     let a0 = _mm_unpacklo_epi8(t[0], t[1]);
     let a1 = _mm_unpackhi_epi8(t[0], t[1]);
