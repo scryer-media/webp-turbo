@@ -10,7 +10,8 @@
 // table chosen once per process; the row-range entry points check their
 // buffers' lengths and take an index into one buffer instead of pointers;
 // neighbouring tiles with the same predictor are one call; predictors that wait
-// for the pixel to the left are done in several rows at once.
+// for the pixel to the left are done in several rows at once;
+// unpacking colour indices is a function for each number of pixels per byte.
 
 //! Decoder kernels for lossless images: the inverse predictor, colour and
 //! colour-indexing transforms, and the conversions out of packed pixels.
@@ -515,44 +516,54 @@ unsafe fn color_space_inverse_transform(
     }
 }
 
-/// `ColorIndexInverseTransform_C`.
+/// `ColorIndexInverseTransform_C`, for `1 << BITS` pixels per byte.
 ///
 /// # Safety
 ///
-/// For `rows = y_end - y_start`: `src[..rows * sub_sample_size(xsize, bits)]`
-/// is readable and `dst[..rows * xsize]` writable. They do not overlap, or
-/// they end at the same pixel. `transform.data` has `1 << (8 >> bits)`
-/// entries or more.
-unsafe fn color_index_inverse_transform(
+/// `BITS` is `transform.bits`. For `rows = y_end - y_start`:
+/// `src[..rows * sub_sample_size(xsize, BITS)]` is readable and
+/// `dst[..rows * xsize]` writable. They do not overlap, or they end at the same
+/// pixel. `transform.data` has `1 << (8 >> BITS)` entries or more.
+unsafe fn color_index_inverse_transform<const BITS: u32>(
     transform: &Transform,
     y_start: usize,
     y_end: usize,
     mut src: *const u32,
     mut dst: *mut u32,
 ) {
-    let bits_per_pixel = 8 >> transform.bits;
-    let pixels_per_byte = 1usize << transform.bits;
+    let bits_per_pixel = 8 >> BITS;
+    let pixels_per_byte = 1usize << BITS;
     let bit_mask = (1u32 << bits_per_pixel) - 1;
     let color_map = &transform.data[..=bit_mask as usize];
+    // SAFETY: an index is at most `bit_mask`.
+    let color = |index: u32| unsafe { *color_map.get_unchecked((index & bit_mask) as usize) };
+    let (whole, rest) = (
+        transform.xsize / pixels_per_byte,
+        transform.xsize % pixels_per_byte,
+    );
     for _ in y_start..y_end {
-        let mut left = transform.xsize;
-        while left > 0 {
-            let n = pixels_per_byte.min(left);
-            // SAFETY: a row reads one packed pixel per `pixels_per_byte`
-            // pixels written, which is what the caller vouches for. A packed
-            // pixel is read before any of its pixels is written, and with
-            // both ranges ending together the writes never pass the next one
-            // to read. An index is at most `bit_mask`.
-            unsafe {
-                let mut packed_pixels = (*src >> 8) & 0xff;
+        // SAFETY: a row reads one packed pixel per `pixels_per_byte` pixels
+        // written, the last of which may be fewer, which is what the caller
+        // vouches for. A packed pixel is read before any of its pixels is
+        // written, and with both ranges ending together the writes never pass
+        // the next one to read.
+        unsafe {
+            for _ in 0..whole {
+                let packed_pixels = *src >> 8;
                 src = src.add(1);
-                for x in 0..n {
-                    *dst.add(x) = *color_map.get_unchecked((packed_pixels & bit_mask) as usize);
-                    packed_pixels >>= bits_per_pixel;
+                for x in 0..pixels_per_byte {
+                    *dst.add(x) = color(packed_pixels >> (x as u32 * bits_per_pixel));
                 }
-                dst = dst.add(n);
+                dst = dst.add(pixels_per_byte);
             }
-            left -= n;
+            if rest > 0 {
+                let packed_pixels = *src >> 8;
+                src = src.add(1);
+                for x in 0..rest {
+                    *dst.add(x) = color(packed_pixels >> (x as u32 * bits_per_pixel));
+                }
+                dst = dst.add(rest);
+            }
         }
     }
 }
@@ -636,7 +647,13 @@ pub(crate) fn inverse_transform(
                 } else {
                     input
                 };
-                color_index_inverse_transform(transform, row_start, row_end, input, out);
+                let undo = match bits {
+                    0 => color_index_inverse_transform::<0>,
+                    1 => color_index_inverse_transform::<1>,
+                    2 => color_index_inverse_transform::<2>,
+                    _ => color_index_inverse_transform::<3>,
+                };
+                undo(transform, row_start, row_end, input, out);
             }
         }
     }
