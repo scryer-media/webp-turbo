@@ -9,6 +9,9 @@
 //! changes nothing else. `WEBP_TURBO_ROBUST_DUMP` names a directory for the
 //! files that fail.
 
+// libwebp, which these compare with, is not built for WebAssembly.
+#![cfg(not(target_family = "wasm"))]
+
 use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::io::{BufReader, Cursor};

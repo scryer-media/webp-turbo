@@ -14,7 +14,7 @@ pub(crate) use csp::{PixelLayout, YuvConversion};
 pub(crate) use distortion::{Distortion, Metric, plane_distortion};
 pub(crate) use tools::replace_transparent_pixels;
 
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
 mod test_util {
     use libwebp_oracle::{Yuva, picture::Pixels};
 

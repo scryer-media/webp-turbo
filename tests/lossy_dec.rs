@@ -1,6 +1,9 @@
 //! Compares the lossy decoder with libwebp: on the same file, both give the same
 //! pixels.
 
+// libwebp, which these compare with, is not built for WebAssembly.
+#![cfg(not(target_family = "wasm"))]
+
 use std::io::Cursor;
 use std::path::Path;
 

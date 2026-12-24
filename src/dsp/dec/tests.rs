@@ -1,6 +1,7 @@
 //! The portable kernels against libwebp's, and the vector kernels against the
 //! portable ones.
 
+#[cfg(not(target_family = "wasm"))]
 use libwebp_oracle::lossy_dec as oracle;
 
 use super::*;
@@ -79,6 +80,9 @@ fn vector_tables() -> Vec<Table> {
     if all.neon {
         tables.push(("neon", DecDsp::for_features(all)));
     }
+    if all.simd128 {
+        tables.push(("simd128", DecDsp::for_features(all)));
+    }
     if all.sse2 {
         let sse2 = CpuFeatures {
             sse2: true,
@@ -122,6 +126,7 @@ fn for_all_tables(check: impl Fn(&str, &DecDsp)) {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 #[test]
 fn transforms_match_libwebp() {
     for_all_tables(|name, dsp| {
@@ -277,6 +282,7 @@ fn transforms_of_any_coefficients_are_those_of_libwebps_c_code() {
     });
 }
 
+#[cfg(not(target_family = "wasm"))]
 #[test]
 fn predictors_match_libwebp() {
     for_all_tables(|name, dsp| {
@@ -304,6 +310,7 @@ fn predictors_match_libwebp() {
     });
 }
 
+#[cfg(not(target_family = "wasm"))]
 #[test]
 fn loop_filters_match_libwebp() {
     use oracle::{ChromaFilter as C, LumaFilter as L, SimpleFilter as S};

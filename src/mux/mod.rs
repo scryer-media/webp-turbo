@@ -11,16 +11,16 @@ mod edit;
 mod internal;
 mod read;
 
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
 mod anim_tests;
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
 mod tests;
 
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
 pub(crate) use anim::AnimEncodeError;
 #[cfg(fuzzing)]
 pub(crate) use anim::encode_still;
-#[cfg(any(test, fuzzing))]
+#[cfg(any(all(test, not(target_family = "wasm")), fuzzing))]
 pub(crate) use anim::{AnimEncoder, AnimEncoderOptions};
 pub(crate) use edit::Mux;
 pub(crate) use internal::{AnimParams, Blend, Dispose, Frame, MuxError};
@@ -150,7 +150,7 @@ pub mod api {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(target_family = "wasm")))]
     mod tests {
         use libwebp_oracle::mux::{self as oracle, AnimPicture};
 

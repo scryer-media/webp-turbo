@@ -1,6 +1,9 @@
 //! The memory limit of the decoder: it holds, it only refuses, and it lets an
 //! image through that takes about as much.
 
+// libwebp, which these compare with, is not built for WebAssembly.
+#![cfg(not(target_family = "wasm"))]
+
 use std::io::{BufRead, BufReader, Cursor, Seek};
 
 use libwebp_oracle::alloc::{Counting, peak};

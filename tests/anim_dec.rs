@@ -1,6 +1,9 @@
 //! Compares the canvases of animations with those of libwebp's
 //! `WebPAnimDecoder`, byte for byte.
 
+// libwebp, which these compare with, is not built for WebAssembly.
+#![cfg(not(target_family = "wasm"))]
+
 use std::io::Cursor;
 
 use libwebp_oracle::mux::{self as oracle, AnimDecoder, Frame, Parts};

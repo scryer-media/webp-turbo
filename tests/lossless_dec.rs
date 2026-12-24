@@ -1,6 +1,9 @@
 //! Lossless images and lossless alpha through the public decoder, compared
 //! with libwebp's output byte for byte.
 
+// libwebp, which these compare with, is not built for WebAssembly.
+#![cfg(not(target_family = "wasm"))]
+
 use std::io::Cursor;
 
 use libwebp_oracle::{self as libwebp, Rgba, Source};

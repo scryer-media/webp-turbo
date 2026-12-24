@@ -411,7 +411,7 @@ impl<W: Write> WebPEncoder<W> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
 mod tests {
     use rand::RngCore;
 

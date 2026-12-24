@@ -754,7 +754,7 @@ impl Picture {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
 mod tests {
     use libwebp_oracle::{
         Source as OracleSource, ToYuv,

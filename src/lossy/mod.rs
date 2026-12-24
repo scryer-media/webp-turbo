@@ -147,7 +147,7 @@ fn decode_rows(
     vp8::parse_frame(headers, &mut sink)
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
 mod tests {
     use std::io::Cursor;
 

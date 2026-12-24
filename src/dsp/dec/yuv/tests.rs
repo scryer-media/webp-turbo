@@ -1,7 +1,10 @@
 //! The YUV to RGB kernels against libwebp's, and the vector ones against the
 //! portable ones.
 
+#[cfg(not(target_family = "wasm"))]
 use libwebp_oracle::lossy_dec as oracle;
+#[cfg(target_family = "wasm")]
+mod oracle;
 
 use super::*;
 
@@ -11,6 +14,9 @@ fn tables() -> Vec<(&'static str, YuvDsp)> {
     let mut tables = vec![("portable", YuvDsp::for_features(CpuFeatures::default()))];
     if all.neon {
         tables.push(("neon", YuvDsp::for_features(all)));
+    }
+    if all.simd128 {
+        tables.push(("simd128", YuvDsp::for_features(all)));
     }
     if all.sse2 {
         let sse2 = CpuFeatures {
