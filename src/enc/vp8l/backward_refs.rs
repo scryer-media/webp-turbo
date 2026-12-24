@@ -413,6 +413,9 @@ fn get_window_size_for_hash_chain(quality: i32, xsize: usize) -> usize {
     max_window_size.min(WINDOW_SIZE)
 }
 
+/// More than [`get_max_iters_for_quality`] returns.
+const MAX_CANDIDATES: usize = 128;
+
 /// A search ends at a match of this length.
 const GOOD_LENGTH: usize = 256;
 
@@ -729,47 +732,76 @@ impl Finder for Buckets {
             best_distance = base_position - nearest;
             found = true;
         }
-        // Otherwise go through them, first only through those that are the
-        // same in all of the tag.
-        let first_limit = if equal == 4 && length_max > 4 {
-            0
-        } else {
-            u32::MAX
-        };
+        if found {
+            return (best_length, best_distance);
+        }
         let start = (best_length, best_distance);
-        let mut limits = [first_limit, u32::MAX].into_iter();
-        while !found && let Some(max_limit) = limits.next() {
-            (best_length, best_distance) = start;
+        // First only go through those that are the same in all of the tag. They
+        // are all over the window, so ask for all of them at once.
+        if equal == 4 && length_max > 4 {
+            let mut same = [0; MAX_CANDIDATES];
+            let mut number = 0;
+            for (tags, positions) in &candidates {
+                for (&other, &position) in tags.iter().zip(*positions).rev() {
+                    same[number % MAX_CANDIDATES] = position as usize;
+                    number += usize::from(other == tag && position as usize >= min_pos);
+                }
+            }
+            let same = &same[..number];
+            for &candidate in &same[1..] {
+                prefetch(argb, candidate);
+            }
             let mut best_argb = argb[base_position + best_length];
-            'search: for (tags, positions) in candidates {
-                let mut end = tags.len();
-                while let Some(index) =
-                    find_last_tag(&tags[..end], tag, tag_limit(best_length).min(max_limit))
-                {
-                    end = index;
-                    let candidate = positions[index] as usize;
-                    if candidate < min_pos {
-                        break 'search;
-                    }
-                    if argb[candidate + best_length] != best_argb {
-                        continue;
-                    }
-                    let curr_length = vector_mismatch(
-                        &argb[candidate..][..max_len],
-                        &argb[base_position..][..max_len],
-                    );
-                    if best_length < curr_length {
-                        best_length = curr_length;
-                        best_distance = base_position - candidate;
-                        best_argb = argb[base_position + best_length];
-                        // Stop if we have reached a good enough length.
-                        if best_length >= length_max {
-                            break 'search;
-                        }
+            for &candidate in same {
+                if argb[candidate + best_length] != best_argb {
+                    continue;
+                }
+                let curr_length = vector_mismatch(
+                    &argb[candidate..][..max_len],
+                    &argb[base_position..][..max_len],
+                );
+                if best_length < curr_length {
+                    best_length = curr_length;
+                    best_distance = base_position - candidate;
+                    best_argb = argb[base_position + best_length];
+                    // Stop if we have reached a good enough length.
+                    if best_length >= length_max {
+                        break;
                     }
                 }
             }
-            found = max_limit != 0 || best_length > 4;
+            if best_length > 4 {
+                return (best_length, best_distance);
+            }
+        }
+        // Otherwise all may have the longest match.
+        (best_length, best_distance) = start;
+        let mut best_argb = argb[base_position + best_length];
+        'search: for (tags, positions) in candidates {
+            let mut end = tags.len();
+            while let Some(index) = find_last_tag(&tags[..end], tag, tag_limit(best_length)) {
+                end = index;
+                let candidate = positions[index] as usize;
+                if candidate < min_pos {
+                    break 'search;
+                }
+                if argb[candidate + best_length] != best_argb {
+                    continue;
+                }
+                let curr_length = vector_mismatch(
+                    &argb[candidate..][..max_len],
+                    &argb[base_position..][..max_len],
+                );
+                if best_length < curr_length {
+                    best_length = curr_length;
+                    best_distance = base_position - candidate;
+                    best_argb = argb[base_position + best_length];
+                    // Stop if we have reached a good enough length.
+                    if best_length >= length_max {
+                        break 'search;
+                    }
+                }
+            }
         }
         (best_length, best_distance)
     }
