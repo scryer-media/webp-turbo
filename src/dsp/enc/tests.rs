@@ -62,7 +62,7 @@ fn pair(rng: &mut Rng, round: u32) -> ([u8; AREA], [u8; AREA]) {
 /// NEON without dot products before NEON with them.
 fn tables() -> Vec<EncDsp> {
     #[allow(unused_mut)]
-    let mut tables = vec![PORTABLE, *dsp()];
+    let mut tables = vec![PORTABLE_LANES, PORTABLE_BLOCKS, *dsp()];
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
         if features().sse2 {
@@ -849,7 +849,11 @@ fn residual_costs_match_libwebp() {
 /// without libwebp.
 #[test]
 fn the_portable_kernels_agree_with_each_other() {
-    let dsp = &PORTABLE;
+    check_kernels(&PORTABLE_LANES);
+    check_kernels(&PORTABLE_BLOCKS);
+}
+
+fn check_kernels(dsp: &EncDsp) {
     let mut rng = Rng::new(7);
     let (a, b) = pair(&mut rng, 0);
 
@@ -968,10 +972,14 @@ fn the_portable_kernels_agree_with_each_other() {
 /// without libwebp.
 #[test]
 fn the_portable_trials_and_costs_agree_with_single_kernels() {
+    check_trials_and_costs(&PORTABLE_LANES);
+    check_trials_and_costs(&PORTABLE_BLOCKS);
+}
+
+fn check_trials_and_costs(dsp: &EncDsp) {
     const OFFSETS: [usize; NUM_BMODES] = [
         I4DC4, I4TM4, I4VE4, I4HE4, I4RD4, I4VR4, I4LD4, I4VL4, I4HD4, I4HU4,
     ];
-    let dsp = &PORTABLE;
     let mut rng = Rng::new(11);
     let (src, preds) = pair(&mut rng, 1);
     let (m, _) = matrix(&mut rng);

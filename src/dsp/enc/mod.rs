@@ -17,7 +17,7 @@
 
 use std::sync::OnceLock;
 
-use crate::dsp::cpu::features;
+use crate::dsp::cpu::{self, features};
 
 /// A kernel that needs instructions beyond the baseline, as a plain function.
 #[allow(unused_macros)]
@@ -321,7 +321,23 @@ pub(crate) struct EncDsp {
 }
 
 /// The kernels written in portable Rust.
-pub(crate) const PORTABLE: EncDsp = EncDsp {
+pub(crate) const PORTABLE: EncDsp = if cpu::VECTORS {
+    PORTABLE_LANES
+} else {
+    PORTABLE_BLOCKS
+};
+
+/// Those for targets with vectors.
+const PORTABLE_LANES: EncDsp = EncDsp {
+    tdisto16x16: portable::lanes::disto16x16,
+    transform_modes: portable::lanes::transform_modes,
+    score_modes: portable::lanes::score_modes,
+    collect_histogram: portable::lanes::collect_histogram,
+    ..PORTABLE_BLOCKS
+};
+
+/// Those for targets without.
+const PORTABLE_BLOCKS: EncDsp = EncDsp {
     itransform: portable::itransform,
     ftransform: portable::ftransform,
     ftransform2: portable::ftransform2,

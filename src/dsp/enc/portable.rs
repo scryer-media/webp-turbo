@@ -17,9 +17,23 @@ use std::{array, hint::select_unpredictable};
 
 use super::*;
 
+pub(super) mod lanes;
+
 #[inline(always)]
 fn clip_8b(v: i32) -> u8 {
     v.clamp(0, 255) as u8
+}
+
+/// Counts the coefficients of the transformed difference of two blocks in their bins.
+#[inline(always)]
+fn count_bins(reference: &[u8], pred: &[u8], distribution: &mut [i32; MAX_COEFF_THRESH + 1]) {
+    let mut out = [0i16; 16];
+    ftransform(reference, pred, &mut out);
+    // Convert coefficients to bin.
+    for &c in &out {
+        let v = (i32::from(c).abs() >> 3) as usize;
+        distribution[v.min(MAX_COEFF_THRESH)] += 1;
+    }
 }
 
 /// Histogram of the transformed difference of two sets of blocks.
@@ -31,13 +45,7 @@ pub(super) fn collect_histogram(
 ) -> Vp8Histogram {
     let mut distribution = [0i32; MAX_COEFF_THRESH + 1];
     for &scan in &DSP_SCAN[start_block..end_block] {
-        let mut out = [0i16; 16];
-        ftransform(&reference[scan..], &pred[scan..], &mut out);
-        // Convert coefficients to bin.
-        for &c in &out {
-            let v = (i32::from(c).abs() >> 3) as usize;
-            distribution[v.min(MAX_COEFF_THRESH)] += 1;
-        }
+        count_bins(&reference[scan..], &pred[scan..], &mut distribution);
     }
     set_histogram_data(&distribution)
 }
