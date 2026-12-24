@@ -1,7 +1,8 @@
 //! What a caller lets a file ask for.
 
-/// The most pixels that [`DecodeLimits::default`] allows.
-const DEFAULT_MAX_PIXELS: u64 = 100_000_000;
+/// The most pixels that [`DecodeLimits::default`] allows. A file can have more: a still
+/// picture up to [`MAX_DIMENSION`](crate::MAX_DIMENSION) on each side.
+pub const MAX_PIXELS: u64 = 100_000_000;
 
 /// The largest picture a caller is ready to decode.
 ///
@@ -11,7 +12,7 @@ const DEFAULT_MAX_PIXELS: u64 = 100_000_000;
 /// are for the whole picture, which is the canvas of an animation, before any
 /// [crop](crate::Crop). No limit changes what a picture decodes to.
 ///
-/// The default allows 100 million pixels, of any width and height, which take 300
+/// The default allows [`MAX_PIXELS`], 100 million, of any width and height, which take 300
 /// to 400 megabytes. A still image can have more, up to 16383 by 16383, or 268
 /// million. Give a higher number to decode those too. A number of pixels converts
 /// to limits, so it can be given in their place.
@@ -102,9 +103,9 @@ impl DecodeLimits {
 }
 
 impl Default for DecodeLimits {
-    /// 100 million pixels, and no limit to the memory.
+    /// [`MAX_PIXELS`], and no limit to the memory.
     fn default() -> Self {
-        Self::new(DEFAULT_MAX_PIXELS)
+        Self::new(MAX_PIXELS)
     }
 }
 

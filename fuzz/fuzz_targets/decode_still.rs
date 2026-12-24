@@ -2,7 +2,7 @@
 
 use libfuzzer_sys::fuzz_target;
 use webp_turbo::{
-    Channel, DecodeError, DecodeLimits, DecodeOptions, PixelFormat, Upsampling, read,
+    Channel, DecodeError, DecodeLimits, DecodeOptions, DecodeOutput, PixelFormat, Upsampling, read,
 };
 
 /// Images with more pixels are not decoded: they only take the fuzzer's time.
@@ -23,7 +23,14 @@ fuzz_target!(|input: &[u8]| {
     if let Ok(image) = read(input, MAX_PIXELS) {
         let _ = (image.icc_profile(), image.exif(), image.xmp());
         let options = DecodeOptions::new(image.native_format());
-        let _ = image.memory_estimate(&options);
+        for output in [
+            DecodeOutput::ToPixels(options),
+            DecodeOutput::PixelRows(options),
+            DecodeOutput::Planes,
+            DecodeOutput::Rows,
+        ] {
+            let _ = image.memory_estimate(output);
+        }
         let _ = image.to_pixels(&options);
     }
 

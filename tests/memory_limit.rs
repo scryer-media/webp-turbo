@@ -8,9 +8,9 @@ use libwebp_oracle::alloc::{Counting, peak};
 use webp_turbo::mux::{Mux, MuxFrame};
 use webp_turbo::{
     AlphaOutput, AnimationEncoder, AnimationOptions, Coding, Compression, Crop, DecodeError,
-    DecodeLimits, DecodeOptions, EncodeOptions, IncrementalDecoder, Lossless, LosslessError, Lossy,
-    Malformed, PixelFormat, Pixels, ReadError, decode_from, decode_pixel_rows_from, encode_rgba8,
-    read, read_from, write_pixels_from,
+    DecodeLimits, DecodeOptions, DecodeOutput, EncodeOptions, IncrementalDecoder, Lossless,
+    LosslessError, Lossy, Malformed, PixelFormat, Pixels, ReadError, decode_from,
+    decode_pixel_rows_from, encode_rgba8, read, read_from, write_pixels_from,
 };
 
 #[global_allocator]
@@ -384,8 +384,8 @@ fn a_limit_covers_what_reading_takes() {
                     assert!(again == picture);
                     accepted += 1;
                 }
-                Err(ReadError::Decode(DecodeError::TooMuchMemory { needed, limits })) => {
-                    assert!(needed > limit as u64);
+                Err(ReadError::Decode(DecodeError::TooMuchMemory { estimate, limits })) => {
+                    assert!(estimate > limit as u64);
                     assert_eq!(limits.max_memory(), limit as u64);
                     assert_eq!(accepted, 0, "a lower limit was enough");
                 }
@@ -438,10 +438,10 @@ fn a_limit_covers_the_bytes_of_an_animation() {
         // Refused before it is read.
         let (result, memory) = decode(all, file.len() - 1);
         assert!(memory <= 16 * 1024, "{memory}");
-        let Err(ReadError::Decode(DecodeError::TooMuchMemory { needed, .. })) = result else {
+        let Err(ReadError::Decode(DecodeError::TooMuchMemory { estimate, .. })) = result else {
             panic!("{result:?}")
         };
-        assert_eq!(needed, file.len() as u64);
+        assert_eq!(estimate, file.len() as u64);
 
         // The least that is enough.
         let (mut below, mut enough) = (0, 4 * most);
@@ -451,8 +451,8 @@ fn a_limit_covers_the_bytes_of_an_animation() {
             assert!(memory <= limit, "{memory} bytes, limit {limit}");
             match result {
                 Ok(()) => enough = limit,
-                Err(ReadError::Decode(DecodeError::TooMuchMemory { needed, .. })) => {
-                    assert!(needed > limit as u64);
+                Err(ReadError::Decode(DecodeError::TooMuchMemory { estimate, .. })) => {
+                    assert!(estimate > limit as u64);
                     below = limit;
                 }
                 Err(error) => panic!("{error:?}"),
@@ -600,26 +600,56 @@ fn an_estimate_is_more_than_what_decoding_takes() {
     }
     for (name, file) in files {
         let image = read(&file, DecodeLimits::default()).unwrap();
+        let lossy_still = !image.is_animated() && image.compression() == Compression::Lossy;
+        let mut outputs = vec![DecodeOutput::WriteRgba8, DecodeOutput::ToRgba8];
         for format in [PixelFormat::Rgb8, PixelFormat::Rgba8] {
             let options = DecodeOptions::new(format);
-            let estimate = image.memory_estimate(&options).unwrap();
-            let mut pixels = vec![0; image.output_size(&options).unwrap().len];
-            let (result, memory) = peak(|| {
-                if image.is_animated() {
+            outputs.extend([
+                DecodeOutput::WritePixels(options),
+                DecodeOutput::ToPixels(options),
+                DecodeOutput::PixelRows(options),
+            ]);
+        }
+        for output in [DecodeOutput::Planes, DecodeOutput::Rows] {
+            if lossy_still {
+                outputs.push(output);
+            } else {
+                let refused = image.memory_estimate(output);
+                assert!(
+                    matches!(refused, Err(DecodeError::Unsupported(_))),
+                    "{name}"
+                );
+            }
+        }
+        let mut pixels = vec![0; image.width() as usize * image.height() as usize * 4];
+        for output in outputs {
+            let estimate = image.memory_estimate(output).unwrap();
+            let (result, memory) = peak(|| match output {
+                DecodeOutput::WriteRgba8 => image.write_rgba8(&mut pixels, AlphaOutput::Straight),
+                DecodeOutput::ToRgba8 => image.to_rgba8(AlphaOutput::Straight).map(drop),
+                DecodeOutput::WritePixels(options) if image.is_animated() => {
                     let mut animation = image.animation(&options)?;
                     while animation.next_frame(&mut pixels)?.is_some() {}
-                    return Ok(());
+                    Ok(())
                 }
-                image.write_pixels(&mut pixels, &options)
+                DecodeOutput::WritePixels(options) => image.write_pixels(&mut pixels, &options),
+                DecodeOutput::ToPixels(options) => image.to_pixels(&options).map(drop),
+                DecodeOutput::PixelRows(options) => image.decode_pixel_rows(&options, |_| Ok(())),
+                DecodeOutput::Planes => image.decode_planes().map(drop),
+                DecodeOutput::Rows => image.decode_rows(|_| Ok(())),
+                _ => unreachable!(),
             });
             result.unwrap();
             assert!(
                 memory as u64 <= estimate,
-                "{name}, {format:?}: {memory}, not {estimate}"
+                "{name}, {output:?}: {memory}, not {estimate}"
             );
             // An estimate far too high is of no use either.
             let len = pixels.len() as u64;
-            assert!(estimate <= 5 * len + (1 << 18), "{name}: {estimate}");
+            assert!(
+                estimate <= 6 * len + (1 << 18),
+                "{name}, {output:?}: {estimate}"
+            );
         }
     }
 }
@@ -685,8 +715,8 @@ fn a_few_rows_at_a_time_take_little_memory() {
                 assert!(memory <= limit, "{name}, {how}: {memory}, limit {limit}");
                 match result {
                     Ok(_) => accepted += 1,
-                    Err(ReadError::Decode(DecodeError::TooMuchMemory { needed, .. })) => {
-                        assert!(needed > limit as u64);
+                    Err(ReadError::Decode(DecodeError::TooMuchMemory { estimate, .. })) => {
+                        assert!(estimate > limit as u64);
                         assert_eq!(accepted, 0, "{name}, {how}: a lower limit was enough");
                     }
                     Err(error) => panic!("{name}, {how}: {error:?}"),
@@ -729,8 +759,8 @@ fn a_limit_covers_planes_and_what_goes_to_a_buffer() {
                 match result {
                     // What lossy colours take is estimated.
                     Ok(()) => assert!(limit >= most),
-                    Err(ReadError::Decode(DecodeError::TooMuchMemory { needed, .. })) => {
-                        assert!(needed > limit as u64);
+                    Err(ReadError::Decode(DecodeError::TooMuchMemory { estimate, .. })) => {
+                        assert!(estimate > limit as u64);
                         assert!(limit < most + most / 4, "{limit}, {most} are used");
                     }
                     Err(error) => panic!("{error:?}"),

@@ -12,8 +12,8 @@ use libwebp_oracle::decode::Mode;
 use stills::{FORMATS, Rng, encoded, files};
 use webp_turbo::{
     AlphaOutput, Animation, AnimationEncoder, Coding, Crop, DecodeError, DecodeLimits,
-    DecodeOptions, EncodeError, EncodeOptions, FourCc, Image, IncrementalDecoder, LosslessError,
-    Malformed, PixelFormat, Pixels, Rgba, Unsupported, Vp8Error, decode, mux, read,
+    DecodeOptions, DecodeOutput, EncodeError, EncodeOptions, FourCc, Image, IncrementalDecoder,
+    LosslessError, Malformed, PixelFormat, Pixels, Rgba, Unsupported, Vp8Error, decode, mux, read,
 };
 
 const LIMITS: DecodeLimits = DecodeLimits::new(1 << 22);
@@ -339,7 +339,13 @@ fn what_does_not_go_with_a_picture_is_refused() {
             height,
         };
         assert_eq!(image.output_size(&options), Err(error));
-        assert_eq!(image.memory_estimate(&options), Err(error));
+        for output in [
+            DecodeOutput::WritePixels(options),
+            DecodeOutput::ToPixels(options),
+            DecodeOutput::PixelRows(options),
+        ] {
+            assert_eq!(image.memory_estimate(output), Err(error));
+        }
         assert_eq!(image.to_pixels(&options), Err(error));
     }
     assert_eq!(

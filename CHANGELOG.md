@@ -95,15 +95,16 @@ Containers:
 Decoding:
  - Added `read`, which gives an `Image` for the bytes of a file, and `decode`,
    which gives its RGBA pixels at once. The size, the kind of compression, the
-   metadata and an estimate of the memory (`Image::memory_estimate`) are known
-   before anything is decoded. An animation is decoded to its first frame.
+   metadata and an estimate of the memory (`Image::memory_estimate`, for each
+   `DecodeOutput`) are known before anything is decoded. An animation is decoded to its
+   first frame.
  - Pixels can be RGB, BGR, RGBA, BGRA or ARGB, and those with alpha multiplied by
    it. Images are converted straight to the layout, and animations composed in it.
    ARGB is for still images only.
  - A part of a still image can be decoded (`Crop`). Rows below it are not decoded,
    and what is around it is not converted.
  - Added `DecodeLimits`, which both take: the most pixels, columns, rows and
-   bytes of memory. The default is 100 million pixels.
+   bytes of memory. The default is `MAX_PIXELS`, 100 million.
  - Added `DecodeOptions` with `PixelFormat`, `AlphaOutput`, `Crop` and
    `Upsampling`, and a stride: rows can be written into a larger buffer, whose
    padding is left alone.

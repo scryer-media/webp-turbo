@@ -469,7 +469,7 @@ impl IncrementalDecoder {
 
     fn too_much(&self, held: usize, more: usize) -> DecodeError {
         DecodeError::TooMuchMemory {
-            needed: held.saturating_add(more) as u64,
+            estimate: held.saturating_add(more) as u64,
             limits: self.limits,
         }
     }

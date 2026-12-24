@@ -54,9 +54,11 @@ pub enum DecodeError {
     },
     /// Decoding takes more memory than the caller allows.
     TooMuchMemory {
-        /// The bytes it takes, at least. It can take more than that: lossless
-        /// data is refused at the first allocation that goes over the limit.
-        needed: u64,
+        /// The bytes it takes, as far as that was known when it was refused. It can
+        /// take more: lossless data is refused at the first allocation that goes over
+        /// the limit. [`Image::memory_estimate`](crate::Image::memory_estimate) says
+        /// what it takes in all.
+        estimate: u64,
         /// What the caller allows.
         limits: DecodeLimits,
     },
@@ -236,11 +238,11 @@ impl fmt::Display for DecodeError {
                 }
                 Ok(())
             }
-            Self::TooMuchMemory { needed, limits } => {
+            Self::TooMuchMemory { estimate, limits } => {
                 let most = limits.max_memory();
                 write!(
                     f,
-                    "decoding the WebP picture takes {needed} bytes or more, over the limit of {most}"
+                    "decoding the WebP picture takes {estimate} bytes or more, over the limit of {most}"
                 )
             }
             Self::OutOfMemory => f.write_str("out of memory while decoding WebP"),

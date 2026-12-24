@@ -52,7 +52,7 @@ impl Budget {
         }
         let used = self.limits.max_memory().saturating_sub(self.left as u64);
         DecodeError::TooMuchMemory {
-            needed: used.saturating_add(size as u64),
+            estimate: used.saturating_add(size as u64),
             limits: self.limits,
         }
     }
@@ -108,7 +108,7 @@ pub(crate) fn budget(limits: DecodeLimits, used: u64, least: u64) -> Result<Budg
             limits,
         }),
         _ => Err(DecodeError::TooMuchMemory {
-            needed: used.saturating_add(least),
+            estimate: used.saturating_add(least),
             limits,
         }),
     }
@@ -213,7 +213,8 @@ pub(crate) fn lossless_estimate(width: u32, height: u32) -> u64 {
 /// The same for an ALPH chunk that starts with `info`.
 pub(crate) fn alpha_estimate(width: u32, height: u32, info: u8) -> u64 {
     if info & 0b11 == 0 {
-        return alpha(width, height, info) + u64::from(width);
+        // [`Budget::reserve`] makes room for four values or more.
+        return alpha(width, height, info).max(4) + u64::from(width).max(4);
     }
     lossless_estimate(width, height) + 17 * u64::from(width)
 }

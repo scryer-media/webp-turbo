@@ -154,6 +154,33 @@ impl DecodeOptions {
     }
 }
 
+/// What an [`Image`](crate::Image) is decoded to: one for each of its methods that decode.
+/// [`Image::memory_estimate`](crate::Image::memory_estimate) tells them apart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum DecodeOutput {
+    /// [`Image::write_rgba8`](crate::Image::write_rgba8): RGBA in the caller's buffer.
+    WriteRgba8,
+    /// [`Image::to_rgba8`](crate::Image::to_rgba8): RGBA in a new buffer.
+    ToRgba8,
+    /// [`Image::write_pixels`](crate::Image::write_pixels): what the options ask for, in
+    /// the caller's buffer. For an animation it is the frames of
+    /// [`Image::animation`](crate::Image::animation), too.
+    WritePixels(DecodeOptions),
+    /// [`Image::to_pixels`](crate::Image::to_pixels): what the options ask for, in a new
+    /// buffer.
+    ToPixels(DecodeOptions),
+    /// [`Image::decode_pixel_rows`](crate::Image::decode_pixel_rows): a few rows at a time
+    /// of what the options ask for.
+    PixelRows(DecodeOptions),
+    /// [`Image::decode_planes`](crate::Image::decode_planes): all planes of a lossy
+    /// picture.
+    Planes,
+    /// [`Image::decode_rows`](crate::Image::decode_rows): a few rows at a time of the
+    /// planes of a lossy picture.
+    Rows,
+}
+
 /// The size of what is decoded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]

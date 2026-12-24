@@ -13,7 +13,9 @@ use crate::pixel::{AlphaOutput, PixelFormat};
 
 use super::file::{self, Chunk, Content, File, Still, VP8L};
 use super::rows::{CodedRows, PixelRows, PlanarPicture, TakeRows, or_stop, until_stopped};
-use super::{Animation, Compression, DecodeLimits, DecodeOptions, OutputSize, Upsampling};
+use super::{
+    Animation, Compression, DecodeLimits, DecodeOptions, DecodeOutput, OutputSize, Upsampling,
+};
 
 /// Reads the headers of a WebP file, still or animated. Nothing is decoded.
 ///
@@ -465,34 +467,90 @@ impl<'a> Image<'a> {
         })
     }
 
-    /// The memory that decoding takes, in bytes, beside the pixels, whose size is the
-    /// [`output_size`](Self::output_size).
+    /// About the most memory that decoding to `output` takes, in bytes.
     ///
-    /// It is worked out from the headers. A lossy picture takes no more. What
-    /// lossless data takes, which compressed alpha is too, depends on what is in
-    /// it: the estimate is more than what files from common encoders take, and a
-    /// file can be made that takes more. [`DecodeLimits::with_max_memory`] stops
-    /// that one. For an animation it is for all of its frames.
+    /// It is worked out from the headers, and nothing is decoded. A lossy picture takes
+    /// no more. What lossless data takes, which compressed alpha is too, depends on what
+    /// is in it: the estimate is more than what files from common encoders take, and a
+    /// file can be made that takes more. [`DecodeLimits::with_max_memory`] stops that
+    /// one. For an animation it is for all of its frames.
     ///
-    /// The methods that hand out a few rows at a time need memory for those rows, and none
-    /// for the rest of the pixels. For a lossy picture with alpha they take more than this
-    /// estimate, because they decode both at the same time and not one after the other.
+    /// Counted is what is allocated here at one time, what the method returns included.
+    /// The caller's buffers and the bytes of the file are not. An
+    /// [`IncrementalDecoder`](crate::IncrementalDecoder) and the functions that take a
+    /// reader have no estimate, because the headers are not there when they start.
     ///
     /// ```
-    /// use webp_turbo::{DecodeLimits, DecodeOptions, PixelFormat, read};
+    /// use webp_turbo::{DecodeLimits, DecodeOptions, DecodeOutput, PixelFormat, read};
     ///
     /// # let file = std::fs::read("tests/images/gallery1/1.webp")?;
     /// let image = read(&file, DecodeLimits::default())?;
     /// let options = DecodeOptions::new(PixelFormat::Rgb8);
-    /// let pixels = image.output_size(&options)?.len as u64;
-    /// println!("{} bytes in all", pixels + image.memory_estimate(&options)?);
+    /// let whole = image.memory_estimate(DecodeOutput::ToPixels(options))?;
+    /// let rows = image.memory_estimate(DecodeOutput::PixelRows(options))?;
+    /// assert!(rows < whole);
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     ///
     /// # Errors
     ///
-    /// Those of [`output_size`](Self::output_size).
-    pub fn memory_estimate(&self, options: &DecodeOptions) -> Result<u64, DecodeError> {
+    /// Those of the method that `output` names, as far as the headers show them.
+    pub fn memory_estimate(&self, output: DecodeOutput) -> Result<u64, DecodeError> {
+        const RGBA8: DecodeOptions = rgba8(AlphaOutput::Straight);
+        match output {
+            DecodeOutput::WriteRgba8 => self.write_estimate(&RGBA8),
+            DecodeOutput::ToRgba8 => self.to_pixels_estimate(&RGBA8),
+            DecodeOutput::WritePixels(options) => self.write_estimate(&options),
+            DecodeOutput::ToPixels(options) => self.to_pixels_estimate(&options),
+            DecodeOutput::PixelRows(options) => self.pixel_rows_estimate(&options),
+            DecodeOutput::Planes => {
+                let Still { alpha, .. } = self.lossy_still()?;
+                let (width, height) = (self.width(), self.height());
+                let pixels = u64::from(width) * u64::from(height);
+                let chroma = u64::from(width.div_ceil(2)) * u64::from(height.div_ceil(2));
+                let num_full = 1 + u64::from(alpha.is_some());
+                // The two are decoded in turn.
+                let decode = memory::lossy(width, 0).max(self.alpha_estimate(alpha, width, height));
+                Ok(num_full * pixels + 2 * chroma + decode)
+            }
+            DecodeOutput::Rows => {
+                let Still { alpha, .. } = self.lossy_still()?;
+                let (width, height) = (self.width(), self.height());
+                let rows = alpha.map_or(0, |_| height.min(lossy::MAX_ROWS as u32));
+                let room = u64::from(width) * u64::from(rows);
+                Ok(memory::lossy(width, 0) + room + self.alpha_estimate(alpha, width, height))
+            }
+        }
+    }
+
+    /// The most memory that [`to_pixels`](Self::to_pixels) takes.
+    fn to_pixels_estimate(&self, options: &DecodeOptions) -> Result<u64, DecodeError> {
+        let len = self.output(options)?.len()? as u64;
+        Ok(len.saturating_add(self.write_estimate(options)?))
+    }
+
+    /// The most memory that [`decode_pixel_rows`](Self::decode_pixel_rows) takes.
+    fn pixel_rows_estimate(&self, options: &DecodeOptions) -> Result<u64, DecodeError> {
+        let output = self.output(options)?;
+        let Content::Still(Still { image, alpha }) = self.file.content else {
+            return self.to_pixels_estimate(options);
+        };
+        let bottom = output.window.bottom() as u32;
+        let is_lossless = image.kind == VP8L;
+        let decode = if is_lossless {
+            memory::lossless_estimate(self.width(), bottom)
+        } else {
+            // The two are decoded together.
+            let alpha = alpha.filter(|_| output.layout.bytes() == 4);
+            memory::lossy(self.width(), output.window.width as u32)
+                + self.alpha_estimate(alpha, self.width(), bottom)
+        };
+        Ok((room_len(&output, is_lossless)? as u64).saturating_add(decode))
+    }
+
+    /// The most memory that decoding takes beside a buffer for all pixels, for each frame
+    /// of an animation.
+    fn write_estimate(&self, options: &DecodeOptions) -> Result<u64, DecodeError> {
         let output = self.output(options)?;
         let (width, height) = (self.width(), self.height());
         let frames = match &self.file.content {
@@ -784,15 +842,18 @@ impl<'a> Image<'a> {
         if still.image.kind == VP8L {
             return memory::lossless_estimate(width, rows);
         }
-        let colors = memory::lossy(width, output.window.width as u32);
+        let alpha = still.alpha.filter(|_| output.layout.bytes() == 4);
         // The two are decoded in turn.
-        match still.alpha.filter(|_| output.layout.bytes() == 4) {
-            Some(alpha) => {
-                let info = alpha.data(self.bytes).first().copied().unwrap_or(0);
-                colors.max(memory::alpha_estimate(width, rows, info))
-            }
-            None => colors,
-        }
+        memory::lossy(width, output.window.width as u32)
+            .max(self.alpha_estimate(alpha, width, rows))
+    }
+
+    /// The memory that decoding the first `rows` rows of alpha of this width takes.
+    fn alpha_estimate(&self, alpha: Option<Chunk>, width: u32, rows: u32) -> u64 {
+        alpha.map_or(0, |alpha| {
+            let info = alpha.data(self.bytes).first().copied().unwrap_or(0);
+            memory::alpha_estimate(width, rows, info)
+        })
     }
 }
 
