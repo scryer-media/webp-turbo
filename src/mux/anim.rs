@@ -16,6 +16,7 @@
 
 use std::borrow::Cow;
 use std::collections::{HashSet, VecDeque};
+use std::fmt;
 use std::io::Cursor;
 
 use super::internal::{MAX_DURATION, MAX_IMAGE_AREA};
@@ -23,23 +24,26 @@ use super::{AnimParams, Blend, Dispose, Frame, Mux, MuxError};
 use crate::decoder::WebPDecoder;
 use crate::enc::picture::replace_transparent_pixels;
 use crate::enc::{Config, EncodeError, Picture};
+use crate::encoder::EncodingError;
 
-/// How an animation is encoded: `WebPAnimEncoderOptions`.
+/// How an animation is encoded: libwebp's `WebPAnimEncoderOptions`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct AnimEncoderOptions {
-    /// Background colour and loop count.
-    pub(crate) params: AnimParams,
-    /// Try every way of encoding each frame and keep the smallest. Slow, and
-    /// adds no key frames after the first.
-    pub(crate) minimize_size: bool,
-    /// The fewest frames from one key frame to the next. Kept below `kmax`,
-    /// and raised to at least half of it.
-    pub(crate) kmin: u32,
-    /// The most frames from one key frame to the next. 0 adds none after the
-    /// first; 1 makes every frame a key frame.
-    pub(crate) kmax: u32,
-    /// Choose between lossy and lossless for each frame.
-    pub(crate) allow_mixed: bool,
+pub struct AnimEncoderOptions {
+    /// Background colour and loop count. Default: white, forever.
+    pub params: AnimParams,
+    /// Try every way of storing each frame and keep the smallest. Slow, and
+    /// makes the first frame the only key frame. Default: false.
+    pub minimize_size: bool,
+    /// The fewest frames from one key frame to the next. It is adjusted to lie
+    /// below `kmax` and above half of it, and no more than 30 below it.
+    pub kmin: u32,
+    /// The most frames from one key frame to the next. 0 makes the first frame
+    /// the only key frame, and 1 makes every frame one. Playback can start or
+    /// seek only at a key frame. Default: no limit.
+    pub kmax: u32,
+    /// Choose between lossy and lossless for each frame, whichever is smaller,
+    /// instead of what its settings say. Default: false.
+    pub allow_mixed: bool,
 }
 
 /// `INT_MAX`, which stands for no limit.
@@ -94,28 +98,63 @@ impl AnimEncoderOptions {
 }
 
 /// Why an animation could not be encoded.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 #[non_exhaustive]
-pub(crate) enum AnimEncodeError {
-    /// The still encoder failed.
-    Encode(EncodeError),
+pub enum AnimEncodeError {
+    /// A picture could not be encoded.
+    Encode(EncodingError),
     /// The container could not be written.
     Mux(MuxError),
     /// The canvas has a zero side, or an area of 2^32 pixels or more.
     BadCanvas,
-    /// A picture is not the size of the canvas, or its planes are too short.
+    /// The pixels given are not as many as the canvas has.
     BadPicture,
     /// A timestamp is below the one before it, or 2^24 ms or more above it.
     BadTimestamp,
     /// No picture was added.
     NoFrames,
-    /// The one frame of the animation could not be decoded again.
+    /// The one frame of the animation could not be decoded again, to store it
+    /// as a still image.
     Decode,
+}
+
+impl fmt::Display for AnimEncodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            AnimEncodeError::Encode(error) => return error.fmt(f),
+            AnimEncodeError::Mux(error) => return error.fmt(f),
+            AnimEncodeError::BadCanvas => "the canvas is empty or too large",
+            AnimEncodeError::BadPicture => "a picture is not the size of the canvas",
+            AnimEncodeError::BadTimestamp => "a timestamp is out of order or too late",
+            AnimEncodeError::NoFrames => "the animation has no pictures",
+            AnimEncodeError::Decode => "the only frame could not be decoded again",
+        })
+    }
+}
+
+impl std::error::Error for AnimEncodeError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            AnimEncodeError::Encode(error) => Some(error),
+            AnimEncodeError::Mux(error) => Some(error),
+            AnimEncodeError::BadCanvas
+            | AnimEncodeError::BadPicture
+            | AnimEncodeError::BadTimestamp
+            | AnimEncodeError::NoFrames
+            | AnimEncodeError::Decode => None,
+        }
+    }
+}
+
+impl From<EncodingError> for AnimEncodeError {
+    fn from(error: EncodingError) -> Self {
+        AnimEncodeError::Encode(error)
+    }
 }
 
 impl From<EncodeError> for AnimEncodeError {
     fn from(error: EncodeError) -> Self {
-        AnimEncodeError::Encode(error)
+        AnimEncodeError::Encode(error.into())
     }
 }
 
@@ -316,7 +355,7 @@ where
             picture
         } else {
             converted = picture.yuva_as_argb().map_err(|error| match error {
-                EncodeError::OutOfMemory => AnimEncodeError::Encode(error),
+                EncodeError::OutOfMemory => error.into(),
                 _ => AnimEncodeError::BadPicture,
             })?;
             &converted
@@ -329,7 +368,7 @@ where
 
         let config = match config {
             Some(config) => {
-                config.validate().map_err(EncodeError::from)?;
+                config.validate().map_err(EncodingError::from)?;
                 config.clone()
             }
             None => Config {
@@ -1081,6 +1120,7 @@ fn get_sub_rects(
 /// Shrinks a rectangle, given as `(x, y, width, height)`, to what changed
 /// between two canvases: `WebPAnimEncoderRefineRect`. `None` when the
 /// canvases are not ARGB pictures of one size.
+#[cfg(test)]
 pub(super) fn refine_rect(
     prev_canvas: &Picture,
     curr_canvas: &Picture,
