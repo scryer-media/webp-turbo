@@ -71,8 +71,8 @@ Encoding:
 ## Kernels libwebp does not have
 
 libwebp 1.6.0 has SSE2, SSE4.1 and NEON kernels for most of its pixel work, and
-AVX2 kernels for lossless only. It has no AVX-512, BMI2, dot product or SVE2
-code. The kernels written here fill in:
+AVX2 kernels for lossless only. It has no AVX-512, BMI2 or dot product code.
+The kernels written here fill in:
 
 - **AVX2** for lossy decoding and encoding, YUV conversion in both directions,
   animation and the alpha, filter, rescaling and sharp YUV kernels, and more of
@@ -82,8 +82,8 @@ code. The kernels written here fill in:
 - **AVX-512** for YUV conversion in both directions, animation, lossless
   decoding and encoding, and the alpha, filter, rescaling and sharp YUV
   kernels;
-- **the AArch64 dot product and SVE2** for the squared errors and means of the
-  lossy encoder, and SVE2 for its coefficient histogram;
+- **the AArch64 dot product** for the squared errors and means of the lossy
+  encoder;
 - **SSE2, SSE4.1 and NEON** where libwebp has only C for them, such as the
   blending of animation frames and the entropy estimates of lossless encoding.
 
@@ -93,12 +93,11 @@ measurement on a named corpus shows it pays, and it is held to the same rule
 as every other vector kernel. [unsafe-validation.md](unsafe-validation.md) lists
 the kernels.
 
-The dot product and SVE2 kernels are written in inline assembly
-(`core::arch::asm!`) inside functions marked with `#[target_feature]`: Rust
-1.97.1 has the intrinsics only behind unstable features. The SVE2 ones must be
-correct for every vector length, not only 128 bits. The NEON kernels use
-assembly in three places: a prefetch, one instruction of a lossless predictor,
-and an empty template that keeps the compiler from rewriting a constant.
+The dot product kernels are written in inline assembly (`core::arch::asm!`)
+inside functions marked with `#[target_feature]`: Rust 1.97.1 has the intrinsics
+only behind an unstable feature. The NEON kernels use assembly in three places:
+a prefetch, one instruction of a lossless predictor, and an empty template that
+keeps the compiler from rewriting a constant.
 
 ## Header for a ported file
 

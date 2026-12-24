@@ -43,7 +43,6 @@ const ALLOWED: &[Allowed] = &[
     allowed("picture::yuv::sse41::rgba32_to_uv", "picture::yuv::portable::rgba32_to_uv", REST),
 
     allowed("enc::sse41::collect_histogram", "enc::sse2::histogram", ONCE),
-    allowed("enc::sve2::collect_histogram", "enc::set_histogram_data", ONCE),
     allowed("picture::sharpyuv::avx2::gray", "<[usize; 3]>::try_map", ONCE),
     allowed("picture::sharpyuv::avx2::subtract_gray", "<[usize; 3]>::try_map", ONCE),
     allowed("picture::yuv::alpha_x86::accumulate_rgba_sse41", "<[&[u8]; 2]>::map", ONCE),

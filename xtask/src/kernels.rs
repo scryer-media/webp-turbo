@@ -69,7 +69,6 @@ enum Level {
     Avx2,
     Sse41,
     Bits,
-    Sve,
     DotProduct,
 }
 
@@ -85,8 +84,6 @@ impl Level {
             Level::Sse41
         } else if any(&["bmi", "bmi2", "lzcnt", "popcnt"]) {
             Level::Bits
-        } else if any(&["sve", "sve2"]) {
-            Level::Sve
         } else if any(&["dotprod"]) {
             Level::DotProduct
         } else {
@@ -100,23 +97,20 @@ impl Level {
             Level::Avx2 => "AVX2",
             Level::Sse41 => "SSE4.1",
             Level::Bits => "BMI or POPCNT",
-            Level::Sve => "SVE",
             Level::DotProduct => "dot product",
         }
     }
 
     /// Whether an instruction is one of this level.
     fn has(self, mnemonic: &str, operands: &str) -> bool {
-        // Registers are `%zmm3` on x86 and `z3.b` on AArch64.
+        // Registers are written `%zmm3`.
         let register = |prefix: &str, from: u32| {
             operands.match_indices(prefix).any(|(at, _)| {
-                let before = operands[..at].chars().next_back();
                 let digits: String = operands[at + prefix.len()..]
                     .chars()
                     .take_while(char::is_ascii_digit)
                     .collect();
-                !before.is_some_and(|c| c.is_ascii_alphanumeric())
-                    && digits.parse::<u32>().is_ok_and(|n| n >= from)
+                digits.parse::<u32>().is_ok_and(|n| n >= from)
             })
         };
         match self {
@@ -130,7 +124,6 @@ impl Level {
             Level::Avx2 => mnemonic.starts_with('v') && operands.contains('%'),
             Level::Sse41 => SSE41.iter().any(|name| mnemonic.starts_with(name)),
             Level::Bits => BITS.iter().any(|name| mnemonic.starts_with(name)),
-            Level::Sve => register("z", 0) || register("p", 0),
             Level::DotProduct => ["udot", "sdot", "usdot"].contains(&mnemonic),
         }
     }
@@ -340,7 +333,13 @@ fn check(
             }
         }
     }
-    if kernels.is_empty() {
+    // Every CPU of some AArch64 targets, such as Apple's, has all the sets that
+    // the kernels use. There, the NEON ones show that the IR was read.
+    let has_all = always.contains("dotprod")
+        && declared
+            .iter()
+            .any(|(key, own)| bodies.contains_key(key) && own.features.contains("neon"));
+    if kernels.is_empty() && !has_all {
         return Err("found no kernel, so the check itself is broken".into());
     }
 
@@ -705,7 +704,5 @@ mod tests {
         assert!(!Level::Avx2.has("paddw", "%xmm0, %xmm1"));
         assert!(Level::Avx512.has("vpaddw", "%ymm16, %ymm1, %ymm2"));
         assert!(!Level::Avx512.has("vpaddw", "%ymm1, %ymm1, %ymm2"));
-        assert!(Level::Sve.has("add", "z0.h, z1.h, z2.h"));
-        assert!(!Level::Sve.has("add", "v0.8h, v1.8h, v2.8h"));
     }
 }

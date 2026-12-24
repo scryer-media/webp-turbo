@@ -59,7 +59,7 @@ fn pair(rng: &mut Rng, round: u32) -> ([u8; AREA], [u8; AREA]) {
 
 /// The tables to compare: the portable one, the one this CPU gets, and any that
 /// the CPU could use but that a better one replaces: SSE2 before SSE4.1, and
-/// NEON, with and without dot products, before SVE2.
+/// NEON without dot products before NEON with them.
 fn tables() -> Vec<EncDsp> {
     #[allow(unused_mut)]
     let mut tables = vec![PORTABLE, *dsp()];
@@ -73,13 +73,8 @@ fn tables() -> Vec<EncDsp> {
         }
     }
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-    {
-        if features().dotprod {
-            tables.push(neon_dotprod::TABLE);
-        }
-        if features().dotprod || features().sve2 {
-            tables.push(neon::TABLE);
-        }
+    if features().dotprod {
+        tables.push(neon::TABLE);
     }
     tables
 }
@@ -682,54 +677,6 @@ fn dotprod_kernels_match_plain_code() {
             (dotprod.mean16x4)(&source[..3 * BPS + 16], &mut dc[0]);
             (plain.mean16x4)(&source[..3 * BPS + 16], &mut dc[1]);
             assert_eq!(dc[0], dc[1], "mean16x4 {round}");
-        }
-    }
-}
-
-/// On slices cut to what a kernel may read, with the largest sums and counts,
-/// and for every range of blocks.
-#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-#[test]
-fn sve2_kernels_match_plain_code() {
-    if !features().sve2 {
-        return;
-    }
-    let mut rng = Rng::new(8);
-    let flat = |value: u8| [value; AREA];
-    let extremes = [
-        (flat(0), flat(255)),
-        (flat(255), flat(0)),
-        // All coefficients in the first bin.
-        (flat(77), flat(77)),
-    ];
-    let pairs = (0..4 * ROUNDS).map(|round| pair(&mut rng, round));
-    for (round, (a, b)) in extremes.into_iter().chain(pairs).enumerate() {
-        let same_metric = |sve2: MetricFn, plain: MetricFn, size: usize| {
-            for at in [0, 1, 7, AREA - size] {
-                let (a, b) = (&a[at..][..size], &b[at..][..size]);
-                assert_eq!(sve2(a, b), plain(a, b), "{size} bytes, {round}");
-            }
-        };
-        let (sve2, plain) = (&sve2::TABLE, &PORTABLE);
-        same_metric(sve2.sse16x16, plain.sse16x16, 15 * BPS + 16);
-        same_metric(sve2.sse16x8, plain.sse16x8, 7 * BPS + 16);
-        same_metric(sve2.sse4x4, plain.sse4x4, 3 * BPS + 4);
-
-        let mut dc = [[7; 4]; 2];
-        (sve2.mean16x4)(&a[..3 * BPS + 16], &mut dc[0]);
-        (plain.mean16x4)(&a[..3 * BPS + 16], &mut dc[1]);
-        assert_eq!(dc[0], dc[1], "mean16x4 {round}");
-
-        let (a, b) = (&a[..15 * BPS + 16], &b[..15 * BPS + 16]);
-        let step = if round < 16 { 1 } else { 8 };
-        for end in (0..=DSP_SCAN.len()).step_by(step) {
-            for start in (0..=end).step_by(step) {
-                assert_eq!(
-                    (sve2.collect_histogram)(a, b, start, end),
-                    (plain.collect_histogram)(a, b, start, end),
-                    "blocks {start} to {end}, {round}"
-                );
-            }
         }
     }
 }

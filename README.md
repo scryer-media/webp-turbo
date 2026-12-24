@@ -90,7 +90,7 @@ config is lossless.
 ## Speed
 
 The kernels are chosen for the running CPU, when it is first needed: SSE2,
-SSE4.1, AVX2 and AVX-512 on x86, and NEON, the dot product extension and SVE2 on
+SSE4.1, AVX2 and AVX-512 on x86, and NEON and the dot product extension on
 AArch64. Nothing has to be enabled at compile time. Every kernel has a portable
 version, used on all other targets, and gives the same result on every CPU.
 [docs/unsafe-validation.md](docs/unsafe-validation.md) lists the kernels and what
@@ -98,8 +98,8 @@ checks them.
 
 For tests and comparisons, the environment variable `WEBP_TURBO_CPU` limits
 what is used: `portable` for no vector kernels, or the newest set to allow,
-one of `sse2`, `sse41`, `avx2`, `avx512`, `neon`, `dotprod` and `sve2`. It is
-read once for each process.
+one of `sse2`, `sse41`, `avx2`, `avx512`, `neon` and `dotprod`. Any other value
+limits nothing. It is read once for each process.
 
 `tools/webp-bench` measures this crate against libwebp on a directory of WebP
 files of your own:

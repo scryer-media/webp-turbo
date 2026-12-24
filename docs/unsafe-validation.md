@@ -26,9 +26,8 @@ rules:
 - Each `unsafe` block has a `// SAFETY:` comment stating which instruction set
   was detected and why every load and store is in bounds.
 - It loads and stores unaligned unless the comment shows the alignment.
-- One written in assembly, as the dot product and SVE2 kernels are, touches no
-  memory in the assembly, names every register it changes, and gives the same
-  result for every vector length.
+- One written in assembly, as the dot product kernels are, touches no memory in
+  the assembly and names every register it changes.
 
 Some portable kernels have two forms, one for the compiler to make vector code
 of and one for targets without vectors. `dsp::cpu::VECTORS` chooses, and the
@@ -46,9 +45,8 @@ process.
 | `sse41` | Nothing newer than SSE4.1; NEON off. POPCNT is used where the CPU has it |
 | `avx2` | Nothing newer than AVX2; NEON off. POPCNT is part of this level. BMI1, BMI2 and LZCNT are used where the CPU has all three |
 | `avx512` | Nothing newer than AVX-512 (F, BW, DQ and VL); NEON off |
-| `neon` | NEON without dot product or SVE2; every x86 set off |
-| `dotprod` | NEON and dot product without SVE2; every x86 set off |
-| `sve2` | Nothing newer than SVE2; every x86 set off |
+| `neon` | NEON without dot product; every x86 set off |
+| `dotprod` | Nothing newer than the dot product extension; every x86 set off |
 | unset, or any other value | Everything the CPU has |
 
 A cap never turns on what the CPU lacks, so a capped run needs a CPU that has
@@ -119,14 +117,15 @@ It needs no disassembler and links nothing, so with `rustup target add` it check
 any target on any host:
 
 ```sh
-cargo xtask kernels --target x86_64-unknown-linux-gnu --target aarch64-apple-darwin
+cargo xtask kernels --target x86_64-unknown-linux-gnu --target aarch64-unknown-linux-gnu
 ```
 
 What the compiler inlines may change with any edit. `--inline-threshold 100` makes
 it inline less, which shows the kernels that depend on its choice. A body that
 several sets share is therefore `#[inline(always)]` and has no set of its own.
 Kernels of a set that the target always has, such as NEON on AArch64, are not
-checked.
+checked. On `aarch64-apple-darwin`, which always has the dot product extension too,
+that leaves none.
 
 ## Naming tests
 
@@ -218,7 +217,6 @@ damaged stream has, to the portable kernel.
 | `neon.rs` | NEON | Transforms; 4x4, 16x16 and chroma prediction; squared error; spectral distortion; quantisation; what is around the trellis search (`trellis_quantize_block`); the trials of all 4x4 predictions (`transform_modes`, `quantize_modes`, `score_modes`, `sse_modes`); coefficient histogram; residual cost and last non-zero coefficient; `opaque`, an assembly template without an instruction that keeps the compiler from rewriting a constant. Miri cannot run it and does not reach it: its lane is on x86-64 and has the portable kernels only | `portable.rs`; `trellis_quantize_block` in `trellis.rs`; `get_residual_cost` and `last_non_zero` in `cost.rs` | `transforms_match_libwebp`, `forward_transforms_round_like_libwebp`, `predictions_match_libwebp`, `metrics_match_libwebp`, `quantisation_matches_libwebp`, `trellis_quantisation_matches_the_reference`, `trials_of_4x4_predictions_match_libwebp`, `residual_costs_match_libwebp`, `kernels_stay_within_the_smallest_slices` |
 | `cost.rs` | Any | `residual_cost_at`, the scalar half of the residual cost in `neon.rs` and `sse2.rs`: reads of the level costs whose places the vector half has bounded | `get_residual_cost` in the same file | `residual_costs_match_libwebp`, `kernels_stay_within_the_smallest_slices` |
 | `neon_dotprod.rs` | NEON with dot product, in assembly | `sse16x16`, `sse16x8`, `sse4x4`, `mean16x4` | `portable.rs` | `dotprod_kernels_match_plain_code`, `metrics_match_libwebp`, `kernels_stay_within_the_smallest_slices` |
-| `sve2.rs` | SVE2, in assembly | The same, with `collect_histogram` | `portable.rs` | `sve2_kernels_match_plain_code`, `metrics_match_libwebp`, `kernels_stay_within_the_smallest_slices` |
 | `sse2.rs` | SSE2 | What `neon.rs` has, with `mean16x4`, `ssim_get` and `accumulate_sse` | As for `neon.rs`; `ssim_get` and `accumulate_sse` in `ssim.rs` | As for `neon.rs` |
 | `sse41.rs` | SSE4.1 | 4x4 prediction (`intra4_preds`); spectral distortion; quantisation; `trellis_quantize_block`; `quantize_modes` and `score_modes`; coefficient histogram. `bound_modes` is the portable one compiled for SSE4.1 | `portable.rs`; `trellis_quantize_block` in `trellis.rs` | `predictions_match_libwebp`, `metrics_match_libwebp`, `quantisation_matches_libwebp`, `trellis_quantisation_matches_the_reference`, `trials_of_4x4_predictions_match_libwebp`, `kernels_stay_within_the_smallest_slices` |
 | `avx2.rs` | AVX2 | What `sse2.rs` has, but for `quantize_modes` and `collect_histogram`, which are those of `sse41.rs`; the bounds of the scores of the 4x4 modes (`bound_modes`); the other kernels that gain nothing from the width, `intra4_preds` among them, are those of `sse2.rs` and `sse41.rs` compiled for AVX2 | As for `sse2.rs` | As for `sse2.rs`, `avx2_quantises_the_full_range`, `bounds_of_4x4_modes_match_a_plain_loop` |

@@ -138,8 +138,8 @@ Hardening:
    the groups take no more memory than libwebp's.
 
 Speed:
- - Added kernels for SSE2, SSE4.1, AVX2, AVX-512, NEON, the AArch64 dot product
-   extension and SVE2, chosen for the running CPU, for decoding and encoding.
+ - Added kernels for SSE2, SSE4.1, AVX2, AVX-512, NEON and the AArch64 dot product
+   extension, chosen for the running CPU, for decoding and encoding.
    POPCNT is used with SSE4.1 and newer, and BMI1, BMI2 and LZCNT with AVX2.
  - The portable loop filters and conversion from YUV have a form that the compiler
    turns into vector instructions on the targets that have them.
