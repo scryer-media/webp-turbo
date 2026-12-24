@@ -402,6 +402,8 @@ fn palettes_match_two_steps_of_libwebp() {
 #[test]
 fn colours_are_looked_up_as_by_the_portable_kernel() {
     let mut rng = Rng(6);
+    // Miri is slow, and has only the portable kernels, four pixels at a time.
+    let longest = if cfg!(miri) { 14 } else { 70 };
     for num_colors in [1, 16, 64, 65, 128, 129, 256] {
         let colors = rng.pixels(num_colors, 0);
         let color = |index: usize| colors.get(index).copied().unwrap_or(0).to_le_bytes();
@@ -410,7 +412,7 @@ fn colours_are_looked_up_as_by_the_portable_kernel() {
             let [r, g, b, _] = color(index);
             [r, g, b, 0]
         });
-        for n in 1..70 {
+        for n in 1..longest {
             let src: Vec<u8> = (0..n).map(|_| rng.next() as u8).collect();
             let rgba: Vec<[u8; 4]> = src.iter().map(|&i| color(i.into())).collect();
             let rgb = rgba.iter().flat_map(|color| color[..3].to_vec());
@@ -523,4 +525,14 @@ fn the_portable_kernels_give_known_pixels() {
     let mut rgba = [0; 12];
     convert_bgra_to_rgba(kernels, &[PIXEL; 3], &mut rgba);
     assert_eq!(rgba[..], [0x20, 0x30, 0x40, 0x10].repeat(3));
+
+    // The same to bytes that are used as pixels.
+    let mut pixels = [0u32; 4];
+    // SAFETY: any four bytes are a `u32`, and the other way around.
+    let bytes = unsafe { pixels.align_to_mut::<u8>().1 };
+    assert!(as_pixels(&mut bytes[1..13]).is_none());
+    let out = as_pixels(&mut bytes[4..]).unwrap();
+    convert_bgra_to_rgba_pixels(kernels, &[PIXEL; 5], out);
+    assert_eq!(bytes[..4], [0; 4]);
+    assert_eq!(bytes[4..], [0x20, 0x30, 0x40, 0x10].repeat(3));
 }
