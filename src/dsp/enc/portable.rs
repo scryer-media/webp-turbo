@@ -7,9 +7,12 @@
 //
 // Changes from the original: translated to Rust; the clipping table is
 // computed instead of looked up; pointers became slices; the quantisation of
-// two blocks counts their levels.
+// two blocks counts their levels; the bounds of the scores of the 4x4 modes
+// (`bound_modes`) come from src/enc/vp8/quant.rs.
 
 //! The portable kernels of the lossy encoder.
+
+use std::hint::select_unpredictable;
 
 use super::*;
 
@@ -635,6 +638,54 @@ pub(super) fn score_modes(
             }
         }
     }
+}
+
+/// Has no branch on a mode, so that the compiler can work on several at once. It is
+/// inlined into the versions for the instruction sets where that takes more than the
+/// ones that every CPU has.
+#[inline(always)]
+pub(super) fn bound_modes(
+    nonzero: &[u8; NUM_BMODES],
+    levels: &I4Coeffs,
+    scores: &I4Scores,
+    prices: &I4Prices,
+    out: &mut I4Bounds,
+) -> usize {
+    // The scores fit: the errors are at most 16 * 255^2, the spectral ones a
+    // fraction of that, and lambda is below 600.
+    let (lambda, tlambda, modes) = (prices.lambda, prices.tlambda, prices.modes);
+    let has_dc: [i32; NUM_BMODES] = std::array::from_fn(|m| (levels[m][0] != 0).into());
+    for (rate, &nonzero) in out.min_rates.iter_mut().zip(nonzero) {
+        *rate = match prices.min_costs.get(usize::from(nonzero)) {
+            Some(&cost) => cost.into(),
+            None => 0,
+        };
+    }
+    let nonzero = nonzero.map(i32::from);
+    let mut guesses = [0; NUM_BMODES];
+    for mode in 0..NUM_BMODES {
+        // Add flatness penalty, to avoid flat area to be mispredicted
+        // by a complex mode.
+        let is_flat = nonzero[mode] - has_dc[mode] <= FLATNESS_LIMIT_I4 as i32;
+        let is_complex = i32::from(mode > 0);
+        out.penalties[mode] = i32::from(is_flat) * is_complex * FLATNESS_PENALTY as i32;
+        let rate = i32::from(prices.mode_costs[mode]) + out.penalties[mode] + out.min_rates[mode];
+        out.spectral[mode] = (tlambda * scores.disto[mode] + 128) >> 8;
+        let distortion = scores.sse[mode] + out.spectral[mode];
+        out.least[mode] = rate * lambda + distortion * RD_DISTO_MULT as i32;
+        let guess = out.least[mode] + I4_LEVEL_GUESS * nonzero[mode] * lambda;
+        let is_out = modes & (1 << mode) == 0;
+        guesses[mode] = select_unpredictable(is_out, i32::MAX, guess);
+    }
+    // Which mode is ahead cannot be predicted, so there is no branch on it.
+    let mut first = 0;
+    let mut lowest = guesses[0];
+    for (mode, &guess) in guesses.iter().enumerate().skip(1) {
+        let lower = guess < lowest;
+        first = select_unpredictable(lower, mode, first);
+        lowest = select_unpredictable(lower, guess, lowest);
+    }
+    first
 }
 
 pub(super) fn sse_modes(src: &[u8], preds: &[u8]) -> [i32; NUM_BMODES] {

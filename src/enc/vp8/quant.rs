@@ -9,9 +9,9 @@
 // blocks became indices of two blocks, or copies of the block that is kept; the
 // trellis search is a kernel, in src/dsp/enc/trellis.rs; the ten predictions of
 // a 4x4 block are tried together; the mode that seems the best one is tried
-// first, and the others are given up as soon as they cannot be better, for which
-// the least that a number of levels costs is known; modes with the same prediction are
-// tried once; the level costs are updated here, and only with rate-distortion
+// first, which a kernel finds, and the others are given up as soon as they cannot be
+// better, for which the least that a number of levels costs is known; modes with the
+// same prediction are tried once; the level costs are updated here, and only with rate-distortion
 // optimisation.
 
 //! Quantisation, trellis search and the choice of the prediction modes.
@@ -31,9 +31,10 @@ use super::types::{
 use crate::contraction::mul_add_f64;
 use crate::dsp::dec::DecDsp;
 use crate::dsp::enc::{
-    BPS, C8DC8, C8HE8, C8TM8, C8VE8, DSP_SCAN, I4Coeffs, I4DC4, I4HD4, I4HE4, I4HU4, I4LD4, I4RD4,
-    I4Scores, I4TM4, I4VE4, I4VL4, I4VR4, I16DC16, I16HE16, I16TM16, I16VE16, NUM_BMODES, NUM_CTX,
-    QFIX, Trellis, U_OFF_ENC, Vp8Matrix, Y_OFF_ENC, copy16x8, quantdiv,
+    BPS, C8DC8, C8HE8, C8TM8, C8VE8, DSP_SCAN, FLATNESS_LIMIT_I4, FLATNESS_PENALTY, I4Bounds,
+    I4Coeffs, I4DC4, I4HD4, I4HE4, I4HU4, I4LD4, I4Prices, I4RD4, I4Scores, I4TM4, I4VE4, I4VL4,
+    I4VR4, I16DC16, I16HE16, I16TM16, I16VE16, NUM_BMODES, NUM_CTX, QFIX, RD_DISTO_MULT, Trellis,
+    U_OFF_ENC, Vp8Matrix, Y_OFF_ENC, copy16x8, quantdiv,
 };
 use crate::enc::FilterType;
 
@@ -48,11 +49,7 @@ const SNS_TO_DQ: f64 = 0.9;
 // number of non-zero coeffs below which we consider the block very flat
 // (and apply a penalty to complex predictions)
 const FLATNESS_LIMIT_I16: u32 = 0; // I16 mode (special case)
-const FLATNESS_LIMIT_I4: u32 = 3; // I4 mode
 const FLATNESS_LIMIT_UV: u32 = 2; // UV mode
-const FLATNESS_PENALTY: Score = 140; // roughly ~1bit per block
-
-const RD_DISTO_MULT: Score = 256; // distortion multiplier (equivalent of lambda)
 
 fn mult_8b(a: i32, b: i32) -> Score {
     Score::from((a * b + 128) >> 8)
@@ -1012,10 +1009,8 @@ fn get_cost_mode_i4(it: &Iterator, enc: &Encoder, modes: &[u8; 16]) -> &'static 
     &FIXED_COSTS_I4[usize::from(top)][usize::from(left)]
 }
 
-/// How much the guesses at the best mode of a 4x4 block add for each level to the
-/// least that it may cost.
-const I4_LEVEL_GUESS: i32 = 256;
-/// How much of the error of a prediction such a guess expects to be left.
+/// How much of the error of a prediction a guess at the best mode of a 4x4 block
+/// expects to be left.
 const I4_ERROR_GUESS: i32 = 64;
 
 /// The lowest cost of a mode of a 4x4 block.
@@ -1137,41 +1132,23 @@ impl I4Trials {
         let (lambda, tlambda) = (dqm.lambda_i4, dqm.tlambda);
         let min_costs = &enc.proba.min_costs[TYPE_I4_AC][i4_context(it) as usize % NUM_CTX];
 
-        // Compute the RD-scores, with the least that the levels may cost. They fit:
-        // the errors are at most 16 * 255^2, the spectral ones a fraction of that,
-        // and lambda is below 600.
-        let nonzero = self.nonzero.map(i32::from);
-        let min_rates: [i32; NUM_BMODES] =
-            std::array::from_fn(|m| min_costs[usize::from(self.nonzero[m]) % 17].into());
-        let has_dc: [i32; NUM_BMODES] = std::array::from_fn(|m| (self.levels[m][0] != 0).into());
-        let mut penalties = [0; NUM_BMODES];
-        let mut spectral = [0; NUM_BMODES];
-        let mut least = [0; NUM_BMODES];
-        let mut guesses = [0; NUM_BMODES];
-        for mode in 0..NUM_BMODES {
-            // Add flatness penalty, to avoid flat area to be mispredicted
-            // by a complex mode.
-            let is_flat = nonzero[mode] - has_dc[mode] <= FLATNESS_LIMIT_I4 as i32;
-            penalties[mode] = if is_flat { FLATNESS_PENALTY as i32 } else { 0 };
-        }
-        penalties[0] = 0;
-        for mode in 0..NUM_BMODES {
-            let rate = i32::from(mode_costs[mode]) + penalties[mode] + min_rates[mode];
-            spectral[mode] = (tlambda * self.scores.disto[mode] + 128) >> 8;
-            let distortion = self.scores.sse[mode] + spectral[mode];
-            least[mode] = rate * lambda + distortion * RD_DISTO_MULT as i32;
-            guesses[mode] = least[mode] + I4_LEVEL_GUESS * nonzero[mode] * lambda;
-            let is_out = modes >> mode & 1 == 0;
-            guesses[mode] = select_unpredictable(is_out, i32::MAX, guesses[mode]);
-        }
-        // Which mode is ahead cannot be predicted, so there is no branch on it.
-        let mut first = 0;
-        let mut lowest = guesses[0];
-        for (mode, &guess) in guesses.iter().enumerate().skip(1) {
-            let lower = guess < lowest;
-            first = select_unpredictable(lower, mode, first);
-            lowest = select_unpredictable(lower, guess, lowest);
-        }
+        // Compute the RD-scores, with the least that the levels may cost.
+        let prices = I4Prices {
+            mode_costs,
+            min_costs,
+            lambda,
+            tlambda,
+            modes,
+        };
+        let mut bounds = I4Bounds::default();
+        let (nonzero, scores) = (&self.nonzero, &self.scores);
+        let first = (enc.dsp.bound_modes)(nonzero, &self.levels, scores, &prices, &mut bounds);
+        let I4Bounds {
+            penalties,
+            min_rates,
+            spectral,
+            least,
+        } = bounds;
 
         // The rest of the cost only adds to a score, so the modes that are already
         // above the best one need no more work. Starting with the mode that seems to

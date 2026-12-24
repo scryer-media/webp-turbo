@@ -22,11 +22,11 @@ use std::arch::x86::*;
 use std::arch::x86_64::*;
 
 use super::sse2::{
-    POSITION_BITS, abs_sums, any_non_zero, count_non_zero, ftransform, ftransform2, hadamard_pass,
-    histogram, horizontal_add8b, horizontal_add32b, intra4_trials, itransform_rows, load_s16,
-    load_u16, load4, load8, load16, next_blocks, quantdiv8, shuffle, store_s16, store_two_s32,
-    store_u16, store8, store16, subtract_and_square, transpose_2_4x4_16b, trellis_quantizer,
-    two_sums,
+    Counts, POSITION_BITS, abs_sums, any_non_zero, count_non_zero, ftransform, ftransform2,
+    hadamard_pass, histogram, horizontal_add8b, horizontal_add32b, intra4_trials, itransform_rows,
+    load_s16, load_u16, load4, load8, load16, next_blocks, quantdiv8, shuffle, store_s16,
+    store_two_s32, store_u16, store8, store16, subtract_and_square, transpose_2_4x4_16b,
+    trellis_quantizer, two_sums,
 };
 use super::trellis::{MAX_TWICE_LEVEL, TrellisCoeffs, positions, search};
 use super::*;
@@ -403,6 +403,18 @@ pub(super) fn intra4_preds(dst: &mut [u8], edge: &[u8]) {
 
 //------------------------------------------------------------------------------
 
+/// The portable one, compiled for this instruction set.
+#[target_feature(enable = "sse4.1")]
+fn bound_modes(
+    nonzero: &[u8; NUM_BMODES],
+    levels: &I4Coeffs,
+    scores: &I4Scores,
+    prices: &I4Prices,
+    out: &mut I4Bounds,
+) -> usize {
+    portable::bound_modes(nonzero, levels, scores, prices, out)
+}
+
 /// The kernels. They need SSE4.1, and with it SSE2.
 pub(super) const TABLE: EncDsp = EncDsp {
     pred_luma4: kernel!(intra4_preds(d: &mut [u8], e: &[u8])),
@@ -414,6 +426,7 @@ pub(super) const TABLE: EncDsp = EncDsp {
     trellis_quantize_block: kernel!(trellis_quantize_block(i: &mut [i16; 16], o: &mut [i16; 16], t: &Trellis) -> u32),
     quantize_modes: kernel!(quantize_modes(c: &mut I4Coeffs, l: &mut I4Coeffs, m: &Vp8Matrix) -> [u8; NUM_BMODES]),
     score_modes: kernel!(score_modes(s: &[u8], p: &[u8], c: &I4Coeffs, w: Option<&[u16; 16]>, o: &mut I4Scores)),
+    bound_modes: kernel!(bound_modes(n: &[u8; NUM_BMODES], l: &I4Coeffs, s: &I4Scores, p: &I4Prices, o: &mut I4Bounds) -> usize),
     collect_histogram: kernel!(collect_histogram(r: &[u8], p: &[u8], s: usize, e: usize) -> Vp8Histogram),
     ..super::sse2::TABLE
 };

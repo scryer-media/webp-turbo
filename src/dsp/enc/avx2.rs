@@ -12,7 +12,7 @@ use std::arch::x86_64::*;
 
 use super::sse2::{
     self, POSITION_BITS, horizontal_add8b, horizontal_add16b, horizontal_add32b, itransform_one,
-    load4, load7, load8, load16, shuffle, store_two_s32, store8, store16, two_sums,
+    load_u16, load4, load7, load8, load16, shuffle, store_two_s32, store8, store16, two_sums,
 };
 use super::ssim::{DistoStats, ssim_from_stats};
 use super::trellis::{MAX_TWICE_LEVEL, TrellisCoeffs, positions, search};
@@ -58,6 +58,37 @@ fn load_u32x8(src: &[u32]) -> __m256i {
     let src = &src[..8];
     // SAFETY: `src` is 8 values, 32 bytes, and the load needs no alignment.
     unsafe { _mm256_loadu_si256(src.as_ptr().cast()) }
+}
+
+/// A value for each mode: the first eight, and the other two in the low values of
+/// the second vector.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn load_modes(src: &[i32; NUM_BMODES]) -> [__m256i; 2] {
+    const { assert!(NUM_BMODES == 10) };
+    let (first, last) = src.split_at(8);
+    // SAFETY: `first` is 8 values, 32 bytes, and `last` the 2 values, 8 bytes, after
+    // them; neither load needs an alignment.
+    unsafe {
+        [
+            _mm256_loadu_si256(first.as_ptr().cast()),
+            _mm256_zextsi128_si256(_mm_loadl_epi64(last.as_ptr().cast())),
+        ]
+    }
+}
+
+/// Stores a value for each mode: the first eight, and the lower two of `last`.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn store_modes(dst: &mut [i32; NUM_BMODES], first: __m256i, last: __m128i) {
+    const { assert!(NUM_BMODES == 10) };
+    let (dst0, dst8) = dst.split_at_mut(8);
+    // SAFETY: `dst0` is 8 writable values, 32 bytes, and `dst8` the 2 values, 8 bytes,
+    // after them; neither store needs an alignment.
+    unsafe {
+        _mm256_storeu_si256(dst0.as_mut_ptr().cast(), first);
+        _mm_storel_epi64(dst8.as_mut_ptr().cast(), last);
+    }
 }
 
 /// Sixteen bytes as 16-bit values.
@@ -826,6 +857,106 @@ fn score_modes(
     }
 }
 
+/// The first eight modes in one vector, and the other two in the low values of
+/// another one.
+#[target_feature(enable = "avx2")]
+fn bound_modes(
+    nonzero: &[u8; NUM_BMODES],
+    levels: &I4Coeffs,
+    scores: &I4Scores,
+    prices: &I4Prices,
+    out: &mut I4Bounds,
+) -> usize {
+    let zero = _mm_setzero_si128();
+    // Values in groups of four, so that none waits for the seven before it.
+    let eight = |of: &dyn Fn(usize) -> i16| {
+        let low = _mm_set_epi16(0, 0, 0, 0, of(3), of(2), of(1), of(0));
+        let high = _mm_set_epi16(0, 0, 0, 0, of(7), of(6), of(5), of(4));
+        _mm_unpacklo_epi64(low, high)
+    };
+    let two = |of: &dyn Fn(usize) -> i16| _mm_set_epi16(0, 0, 0, 0, 0, 0, of(9), of(8));
+    let rate = |mode: usize| match prices.min_costs.get(usize::from(nonzero[mode])) {
+        Some(&cost) => cost as i16,
+        None => 0,
+    };
+    let dc = |mode: usize| levels[mode][0];
+    let rates = [eight(&rate), two(&rate)];
+    let dcs = [eight(&dc), two(&dc)];
+    let last_two = i32::from(u16::from_le_bytes([nonzero[8], nonzero[9]]));
+    let counts = [load8(nonzero), _mm_cvtsi32_si128(last_two)];
+    let costs = prices.mode_costs;
+    let last_two = i32::from(costs[8]) | i32::from(costs[9]) << 16;
+    let costs = [load_u16(costs), _mm_cvtsi32_si128(last_two)];
+    let (sse, disto) = (load_modes(&scores.sse), load_modes(&scores.disto));
+
+    let lambda = _mm256_set1_epi32(prices.lambda);
+    let tlambda = _mm256_set1_epi32(prices.tlambda);
+    let modes = _mm256_set1_epi32(prices.modes as i32);
+    let highest = _mm256_set1_epi32(i32::MAX);
+    // Gives the least rate, the penalty, the spectral distortion, the least score
+    // and the guess.
+    let bound = |group: usize, penalties: __m256i, bits: __m256i| {
+        let count = _mm256_cvtepu8_epi32(counts[group]);
+        let min_rate = _mm256_cvtepu16_epi32(rates[group]);
+        // The number of levels without the DC is one less if that is not zero.
+        let no_dc = _mm256_cvtepi16_epi32(_mm_cmpeq_epi16(dcs[group], zero));
+        let limit = _mm256_set1_epi32(FLATNESS_LIMIT_I4 as i32 + 2);
+        let is_flat = _mm256_cmpgt_epi32(limit, _mm256_sub_epi32(count, no_dc));
+        let penalty = _mm256_and_si256(is_flat, penalties);
+        let rate = _mm256_add_epi32(_mm256_cvtepu16_epi32(costs[group]), min_rate);
+        let rate = _mm256_add_epi32(rate, penalty);
+        // Both are below 2^15: see `I4Scores` and `I4Prices`.
+        let spectral = _mm256_madd_epi16(tlambda, disto[group]);
+        let spectral = _mm256_add_epi32(spectral, _mm256_set1_epi32(128));
+        let spectral = _mm256_srai_epi32::<8>(spectral);
+        const { assert!(RD_DISTO_MULT == 256 && I4_LEVEL_GUESS == 256) };
+        let distortion = _mm256_slli_epi32::<8>(_mm256_add_epi32(sse[group], spectral));
+        let least = _mm256_add_epi32(_mm256_mullo_epi32(rate, lambda), distortion);
+        let more = _mm256_madd_epi16(_mm256_slli_epi32::<8>(count), lambda);
+        let is_in = _mm256_cmpeq_epi32(_mm256_and_si256(modes, bits), bits);
+        let guess = _mm256_blendv_epi8(highest, _mm256_add_epi32(least, more), is_in);
+        ([min_rate, penalty, spectral, least], guess)
+    };
+    const P: i32 = FLATNESS_PENALTY as i32;
+    let (first, guess0) = bound(
+        0,
+        _mm256_setr_epi32(0, P, P, P, P, P, P, P),
+        _mm256_setr_epi32(1, 2, 4, 8, 16, 32, 64, 128),
+    );
+    // No mode has the highest bit.
+    const NONE: i32 = i32::MIN;
+    let (last, guess8) = bound(
+        1,
+        _mm256_set1_epi32(P),
+        _mm256_setr_epi32(256, 512, NONE, NONE, NONE, NONE, NONE, NONE),
+    );
+    let all = [
+        &mut out.min_rates,
+        &mut out.penalties,
+        &mut out.spectral,
+        &mut out.least,
+    ];
+    for ((out, first), last) in all.into_iter().zip(first).zip(last) {
+        store_modes(out, first, _mm256_castsi256_si128(last));
+    }
+
+    // The first one of the lowest.
+    let lowest = _mm256_min_epi32(guess0, guess8);
+    let lowest = _mm_min_epi32(
+        _mm256_castsi256_si128(lowest),
+        _mm256_extracti128_si256::<1>(lowest),
+    );
+    let lowest = _mm_min_epi32(lowest, _mm_shuffle_epi32::<{ shuffle(1, 0, 3, 2) }>(lowest));
+    let lowest = _mm_min_epi32(lowest, _mm_shuffle_epi32::<{ shuffle(2, 3, 0, 1) }>(lowest));
+    let lowest = _mm256_broadcastd_epi32(lowest);
+    let equal = |guess: __m256i| {
+        let equal = _mm256_cmpeq_epi32(guess, lowest);
+        _mm256_movemask_ps(_mm256_castsi256_ps(equal)) as u32
+    };
+    let equal = equal(guess0) | equal(guess8) << 8;
+    (equal.trailing_zeros() as usize).min(NUM_BMODES - 1)
+}
+
 #[target_feature(enable = "avx2")]
 fn sse_modes(src: &[u8], preds: &[u8]) -> [i32; NUM_BMODES] {
     let [src01, src23] = load4x4_twice(src);
@@ -932,6 +1063,7 @@ pub(super) const TABLE: EncDsp = EncDsp {
     // Level with 256 bits on wide cores and well ahead on narrow ones.
     quantize_modes: super::sse41::TABLE.quantize_modes,
     score_modes: kernel!(score_modes(s: &[u8], p: &[u8], c: &I4Coeffs, w: Option<&[u16; 16]>, o: &mut I4Scores)),
+    bound_modes: kernel!(bound_modes(n: &[u8; NUM_BMODES], l: &I4Coeffs, s: &I4Scores, p: &I4Prices, o: &mut I4Bounds) -> usize),
     sse_modes: kernel!(sse_modes(s: &[u8], p: &[u8]) -> [i32; NUM_BMODES]),
     // Likewise.
     collect_histogram: super::sse41::TABLE.collect_histogram,

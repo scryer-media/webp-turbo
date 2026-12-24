@@ -168,8 +168,45 @@ pub(crate) struct I4Scores {
     pub(crate) samples: [[[u8; 4]; 4]; NUM_BMODES],
     /// Its squared errors.
     pub(crate) sse: [i32; NUM_BMODES],
-    /// Its weighted spectral distortion.
+    /// Its weighted spectral distortion, which is below 2^15 for any two blocks
+    /// with the weights of the encoder.
     pub(crate) disto: [i32; NUM_BMODES],
+}
+
+/// How many levels besides the DC a 4x4 block may have to count as flat.
+pub(crate) const FLATNESS_LIMIT_I4: u32 = 3;
+/// What a mode that is not the simplest one costs more in a flat block.
+pub(crate) const FLATNESS_PENALTY: i64 = 140; // roughly ~1bit per block
+/// Distortion multiplier (equivalent of lambda).
+pub(crate) const RD_DISTO_MULT: i64 = 256;
+/// How much the guesses at the best mode of a 4x4 block add for each level to the
+/// least that it may cost.
+pub(crate) const I4_LEVEL_GUESS: i32 = 256;
+
+/// What the scores of the modes of a 4x4 block are made of.
+#[derive(Clone, Copy)]
+pub(crate) struct I4Prices<'a> {
+    pub(crate) mode_costs: &'a [u16; NUM_BMODES],
+    /// The least that a number of levels costs.
+    pub(crate) min_costs: &'a [u16; 17],
+    /// Both are below 2^15.
+    pub(crate) lambda: i32,
+    pub(crate) tlambda: i32,
+    /// A bit for each mode to look at.
+    pub(crate) modes: u32,
+}
+
+/// What is known of the score of each mode before its levels are priced.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct I4Bounds {
+    /// For being flat.
+    pub(crate) penalties: [i32; NUM_BMODES],
+    /// The least that the levels cost.
+    pub(crate) min_rates: [i32; NUM_BMODES],
+    /// The spectral distortion, with its weight.
+    pub(crate) spectral: [i32; NUM_BMODES],
+    /// The lowest score with these.
+    pub(crate) least: [i32; NUM_BMODES],
 }
 
 /// Summary of a coefficient histogram.
@@ -228,6 +265,10 @@ pub(crate) type QuantizeModesFn = fn(&mut I4Coeffs, &mut I4Coeffs, &Vp8Matrix) -
 /// predictions and measures the results. Without weights there is no spectral
 /// distortion, and it is 0.
 pub(crate) type ScoreModesFn = fn(&[u8], &[u8], &I4Coeffs, Option<&[u16; 16]>, &mut I4Scores);
+/// `(nonzero, levels, scores, prices, out)`: bounds the scores of the modes, given
+/// their numbers of levels; returns the mode that seems the best one.
+pub(crate) type BoundModesFn =
+    fn(&[u8; NUM_BMODES], &I4Coeffs, &I4Scores, &I4Prices, &mut I4Bounds) -> usize;
 /// `(src, preds)`: the squared errors of the predictions.
 pub(crate) type SseModesFn = fn(&[u8], &[u8]) -> [i32; NUM_BMODES];
 /// `(ref, pred, start_block, end_block)`.
@@ -268,6 +309,7 @@ pub(crate) struct EncDsp {
     pub(crate) transform_modes: TransformModesFn,
     pub(crate) quantize_modes: QuantizeModesFn,
     pub(crate) score_modes: ScoreModesFn,
+    pub(crate) bound_modes: BoundModesFn,
     pub(crate) sse_modes: SseModesFn,
     pub(crate) collect_histogram: CHistoFn,
     pub(crate) get_residual_cost: ResidualCostFn,
@@ -303,6 +345,7 @@ pub(crate) const PORTABLE: EncDsp = EncDsp {
     transform_modes: portable::transform_modes,
     quantize_modes: portable::quantize_modes,
     score_modes: portable::score_modes,
+    bound_modes: portable::bound_modes,
     sse_modes: portable::sse_modes,
     collect_histogram: portable::collect_histogram,
     get_residual_cost: cost::get_residual_cost,

@@ -569,6 +569,67 @@ fn trials_of_4x4_predictions_match_libwebp() {
     }
 }
 
+/// The bounds of the scores of the modes and the best mode are the same with every
+/// table, and those of a plain loop.
+#[test]
+fn bounds_of_4x4_modes_match_a_plain_loop() {
+    let mut rng = Rng::new(9);
+    for round in 0..16 * ROUNDS {
+        let mut below = |n: u32| rng.below(n);
+        // Few different values make modes with the same score.
+        let few = round % 4 == 0;
+        let limit = |n: u32| if few { 2 } else { n };
+        let nonzero: [u8; NUM_BMODES] = std::array::from_fn(|_| below(limit(17)) as u8);
+        let levels = std::array::from_fn(|_| {
+            let mut levels = [1; 16];
+            levels[0] = below(3) as i16 - 1;
+            levels
+        });
+        let scores = I4Scores {
+            samples: Default::default(),
+            sse: std::array::from_fn(|_| below(limit(16 * 255 * 255 + 1)) as i32),
+            disto: std::array::from_fn(|_| below(limit(10_000)) as i32),
+        };
+        let mode_costs = std::array::from_fn(|_| below(limit(3000)) as u16);
+        let min_costs = std::array::from_fn(|_| below(limit((1 << 15) + 1)) as u16);
+        let prices = I4Prices {
+            mode_costs: &mode_costs,
+            min_costs: &min_costs,
+            lambda: 1 + below(577) as i32,
+            tlambda: 1 + below(490) as i32,
+            modes: (below(1 << NUM_BMODES) | 1 << below(NUM_BMODES as u32)),
+        };
+
+        let mut expected = I4Bounds::default();
+        let mut best = (i64::MAX, 0);
+        for mode in 0..NUM_BMODES {
+            let (count, dc) = (u32::from(nonzero[mode]), levels[mode][0]);
+            let ac = i64::from(count) - i64::from(dc != 0);
+            let is_flat = mode > 0 && ac <= i64::from(FLATNESS_LIMIT_I4);
+            let penalty = if is_flat { FLATNESS_PENALTY } else { 0 };
+            let min_rate = i64::from(min_costs[count as usize]);
+            let rate = i64::from(mode_costs[mode]) + penalty + min_rate;
+            let spectral = (prices.tlambda * scores.disto[mode] + 128) >> 8;
+            let distortion = i64::from(scores.sse[mode] + spectral);
+            let least = rate * i64::from(prices.lambda) + RD_DISTO_MULT * distortion;
+            expected.penalties[mode] = penalty as i32;
+            expected.min_rates[mode] = min_rate as i32;
+            expected.spectral[mode] = spectral;
+            expected.least[mode] = least as i32;
+            let guess = least + i64::from(I4_LEVEL_GUESS * count as i32 * prices.lambda);
+            if prices.modes >> mode & 1 != 0 && guess < best.0 {
+                best = (guess, mode);
+            }
+        }
+        for (t, table) in tables().into_iter().enumerate() {
+            let mut bounds = I4Bounds::default();
+            let first = (table.bound_modes)(&nonzero, &levels, &scores, &prices, &mut bounds);
+            assert_eq!(bounds, expected, "{t} {round}");
+            assert_eq!(first, best.1, "{t} {round}");
+        }
+    }
+}
+
 /// The AVX2 quantiser takes any coefficient, where libwebp's only has to take
 /// those that a transform gives.
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
@@ -924,6 +985,30 @@ fn the_portable_kernels_agree_with_each_other() {
         (levels[..16].as_ref(), levels[16..].as_ref()),
         (&[0; 16][..], &[-10; 16][..])
     );
+
+    // Three modes with the same score, of which the first one is not looked at.
+    let scores = I4Scores {
+        samples: Default::default(),
+        sse: [9, 5, 9, 5, 9, 5, 9, 9, 9, 9],
+        disto: [0; NUM_BMODES],
+    };
+    let prices = I4Prices {
+        mode_costs: &[10; NUM_BMODES],
+        min_costs: &std::array::from_fn(|count| count as u16),
+        lambda: 2,
+        tlambda: 1,
+        modes: 0x3fd,
+    };
+    let mut bounds = I4Bounds::default();
+    let best = (dsp.bound_modes)(
+        &[4; NUM_BMODES],
+        &[[1; 16]; NUM_BMODES],
+        &scores,
+        &prices,
+        &mut bounds,
+    );
+    assert_eq!((best, bounds.penalties[..2].as_ref()), (3, &[0, 140][..]));
+    assert_eq!(bounds.least[3], (10 + 140 + 4) * 2 + 5 * 256);
 
     let mut coeffs = [0; 16];
     assert_eq!((dsp.last_non_zero)(&coeffs), -1);

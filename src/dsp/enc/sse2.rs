@@ -1491,6 +1491,25 @@ fn sse_modes(src: &[u8], preds: &[u8]) -> [i32; NUM_BMODES] {
     sse
 }
 
+/// The numbers of levels of the modes. They gather in registers: a load of all of
+/// them would have to wait for the stores of single bytes.
+#[derive(Default)]
+pub(super) struct Counts(u128);
+
+impl Counts {
+    #[inline(always)]
+    pub(super) fn push(&mut self, count: u8) {
+        self.0 = self.0 >> 8 | u128::from(count) << (8 * (NUM_BMODES - 1));
+    }
+
+    /// The counts, which must be of all modes.
+    #[inline(always)]
+    pub(super) fn get(&self) -> [u8; NUM_BMODES] {
+        let bytes = self.0.to_le_bytes();
+        std::array::from_fn(|i| bytes[i])
+    }
+}
+
 /// The other trials, made of the `do_quantize_block` and the `weighted_sums`
 /// that are in scope and compiled for the same instructions as those.
 macro_rules! intra4_trials {
@@ -1501,13 +1520,12 @@ macro_rules! intra4_trials {
             levels: &mut I4Coeffs,
             mtx: &Vp8Matrix,
         ) -> [u8; NUM_BMODES] {
-            let mut counts = [0; NUM_BMODES];
-            let blocks = coeffs.iter_mut().zip(levels);
-            for (count, (coeffs, levels)) in counts.iter_mut().zip(blocks) {
+            let mut counts = Counts::default();
+            for (coeffs, levels) in coeffs.iter_mut().zip(levels) {
                 let packed = do_quantize_block(coeffs, levels, Some(&mtx.sharpen), mtx);
-                *count = count_non_zero(packed);
+                counts.push(count_non_zero(packed));
             }
-            counts
+            counts.get()
         }
 
         $(#[$attr])*
@@ -1697,6 +1715,8 @@ pub(super) const TABLE: EncDsp = EncDsp {
     transform_modes: kernel!(transform_modes(s: &[u8], p: &[u8], o: &mut I4Coeffs)),
     quantize_modes: kernel!(quantize_modes(c: &mut I4Coeffs, l: &mut I4Coeffs, m: &Vp8Matrix) -> [u8; NUM_BMODES]),
     score_modes: kernel!(score_modes(s: &[u8], p: &[u8], c: &I4Coeffs, w: Option<&[u16; 16]>, o: &mut I4Scores)),
+    // Every x86-64 CPU has SSE2, so the compiler uses it for this one.
+    bound_modes: portable::bound_modes,
     sse_modes: kernel!(sse_modes(s: &[u8], p: &[u8]) -> [i32; NUM_BMODES]),
     collect_histogram: kernel!(collect_histogram(r: &[u8], p: &[u8], s: usize, e: usize) -> Vp8Histogram),
     get_residual_cost: kernel!(get_residual_cost(c: usize, r: &Vp8Residual) -> i32),
