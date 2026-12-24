@@ -358,9 +358,7 @@ fn avx2_quantises_the_full_range() {
     }
 }
 
-/// On slices cut to what a kernel may read, with the largest sums and counts,
-/// and for every range of blocks.
-/// With slices that end where the block does.
+/// On slices that end where the block does, with the largest sums.
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 #[test]
 fn dotprod_kernels_match_plain_code() {
@@ -391,6 +389,8 @@ fn dotprod_kernels_match_plain_code() {
     }
 }
 
+/// On slices cut to what a kernel may read, with the largest sums and counts,
+/// and for every range of blocks.
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 #[test]
 fn sve2_kernels_match_plain_code() {
