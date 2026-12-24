@@ -915,3 +915,108 @@ fn the_portable_kernels_agree_with_each_other() {
     coeffs[3] = 5;
     assert_eq!((dsp.last_non_zero)(&coeffs), 3);
 }
+
+/// The kernels that try all predictions of a block against those for one block,
+/// and what the edges of a picture and of a block's costs give. This runs
+/// without libwebp.
+#[test]
+fn the_portable_trials_and_costs_agree_with_single_kernels() {
+    const OFFSETS: [usize; NUM_BMODES] = [
+        I4DC4, I4TM4, I4VE4, I4HE4, I4RD4, I4VR4, I4LD4, I4VL4, I4HD4, I4HU4,
+    ];
+    let dsp = &PORTABLE;
+    let mut rng = Rng::new(11);
+    let (src, preds) = pair(&mut rng, 1);
+    let (m, _) = matrix(&mut rng);
+    // The buffers end where the last block does.
+    let (src, preds) = (&src[..3 * BPS + 4], &preds[..I4HU4 - I4DC4 + 3 * BPS + 4]);
+    let weights = [1; 16];
+    let mut coeffs = [[7; 16]; NUM_BMODES];
+    (dsp.transform_modes)(src, preds, &mut coeffs);
+    let transformed = coeffs;
+    let mut levels = [[7; 16]; NUM_BMODES];
+    let nonzero = (dsp.quantize_modes)(&mut coeffs, &mut levels, &m);
+    let mut scores = I4Scores::default();
+    (dsp.score_modes)(src, preds, &coeffs, Some(&weights), &mut scores);
+    let sse = (dsp.sse_modes)(src, preds);
+    for (mode, offset) in OFFSETS.into_iter().enumerate() {
+        let pred = &preds[offset - I4DC4..];
+        let (mut one, mut level) = ([0; 16], [7; 16]);
+        (dsp.ftransform)(src, pred, &mut one);
+        assert_eq!(transformed[mode], one, "{mode}");
+        let any = (dsp.quantize_block)(&mut one, &mut level, &m);
+        assert_eq!((coeffs[mode], levels[mode]), (one, level), "{mode}");
+        let count = level.iter().filter(|&&level| level != 0).count();
+        assert_eq!((usize::from(nonzero[mode]), count != 0), (count, any));
+        let mut dst = [0; 3 * BPS + 4];
+        (dsp.itransform)(pred, &one, &mut dst, false);
+        for (row, dst) in scores.samples[mode].iter().zip(dst.chunks(BPS)) {
+            assert_eq!(*row, dst[..4], "{mode}");
+        }
+        assert_eq!(scores.sse[mode], (dsp.sse4x4)(src, &dst), "{mode}");
+        let disto = (dsp.tdisto4x4)(src, &dst, &weights);
+        assert_eq!(scores.disto[mode], disto, "{mode}");
+        assert_eq!(sse[mode], (dsp.sse4x4)(src, pred), "{mode}");
+    }
+
+    // Probabilities of a half, and levels without a variable cost.
+    let probas: ProbaArray = [[[128; NUM_PROBAS]; NUM_CTX]; NUM_BANDS];
+    let level_costs: CostArray = [[[0; MAX_VARIABLE_LEVEL + 1]; NUM_CTX]; NUM_BANDS];
+    let q = i32::from(m.q[1]);
+    for first in 0..2 {
+        let costs = TrellisCosts::new(first, &probas, &level_costs);
+        for ctx0 in 0..3 {
+            let input: [i16; 16] =
+                std::array::from_fn(|_| (rng.below(8 * q as u32) as i32 - 4 * q) as i16);
+            let params = Trellis {
+                first,
+                ctx0,
+                level_costs: &level_costs,
+                costs: &costs,
+                mtx: &m,
+                lambda: q,
+            };
+            let (mut expected, mut actual) = ((input, [7; 16]), (input, [7; 16]));
+            reference_trellis(&mut expected.0, &mut expected.1, &params, &probas);
+            let count = (dsp.trellis_quantize_block)(&mut actual.0, &mut actual.1, &params);
+            assert_eq!(actual, expected, "{first} {ctx0}");
+            let levels = expected.1.iter().filter(|&&level| level != 0);
+            assert_eq!(count as usize, levels.count(), "{first} {ctx0}");
+        }
+    }
+
+    let mut coeffs = [0; 16];
+    (coeffs[0], coeffs[2]) = (3, -1);
+    let residual = |coeffs, last| Vp8Residual {
+        first: 0,
+        last,
+        coeffs,
+        coeff_type: 0,
+        prob: &probas,
+        costs: &level_costs,
+    };
+    let fixed = |level: usize| i32::from(LEVEL_FIXED_COSTS[level]);
+    let (go_on, stop) = (cost::bit_cost(true, 128), cost::bit_cost(false, 128));
+    let levels = fixed(3) + fixed(0) + fixed(1) + stop;
+    let cost = |ctx0, last| (dsp.get_residual_cost)(ctx0, &residual(&coeffs, last));
+    assert_eq!(cost(0, 2), go_on + levels);
+    assert_eq!(cost(1, 2), levels);
+    assert_eq!(cost(0, -1), stop);
+
+    // A window in the middle of a picture is a full one. One in the corner is
+    // cut, and the same picture is still the same.
+    let (a, b) = pair(&mut rng, 1);
+    let clipped = |b: &[u8], x, y| ssim::ssim_get_clipped(&a, BPS, b, BPS, x, y, 7, 7);
+    assert_eq!(clipped(&b, 3, 3), (dsp.ssim_get)(&a, BPS, &b, BPS));
+    assert_eq!((clipped(&a, 0, 0), clipped(&a, 6, 6)), (1., 1.));
+
+    // What is predicted without the row above and the column to the left.
+    let mut pred = [0; PRED_SIZE_ENC];
+    (dsp.pred_luma16)(&mut pred, None, None);
+    (dsp.pred_chroma8)(&mut pred, None, None);
+    let first = [
+        I16DC16, I16TM16, I16VE16, I16HE16, C8DC8, C8TM8, C8VE8, C8HE8,
+    ];
+    let first = first.map(|at| pred[at]);
+    assert_eq!(first, [128, 129, 127, 129, 128, 129, 127, 129]);
+}

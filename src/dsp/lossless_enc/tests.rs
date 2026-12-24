@@ -697,3 +697,60 @@ fn combined_streaks_match_plain_code() {
         }
     }
 }
+
+/// Values worked out by hand, so that this runs without libwebp.
+#[test]
+fn the_portable_searches_and_sums_give_known_values() {
+    let dsp = &portable::DSP;
+    let bits = |n: u64| n << LOG_2_PRECISION_BITS;
+    let (mut x, mut y) = ([0; 256], [0; 256]);
+    (x[3], x[9], y[3]) = (4, 4, 4);
+    // 4 * log2(4) + 8 * log2(8) - 4 * log2(4), and twice 4 * log2(4).
+    let sum = (dsp.added_slog2)(&x, &y, &y.map(fast_slog2));
+    assert_eq!(sum, bits(24 + 16));
+    let entropy = bits_entropy_unrefined(&x);
+    assert_eq!((entropy.entropy, entropy.sum), (bits(8), 8));
+    assert_eq!((entropy.nonzeros, entropy.nonzero_code), (2, 9));
+
+    let tag = 0x1234_5678;
+    let tags = [tag, tag ^ 1, tag ^ 0x100, !tag];
+    let closest = |min| portable::closest_tag(&tags, &[1, 2, 3, 4], tag, min);
+    let expected = [4 << 28 | 1, 3 << 28 | 2, 2 << 28 | 3, 4, 0];
+    assert_eq!([1, 2, 3, 4, 5].map(closest), expected);
+
+    // Values in the first ones, which are searched last, and in a whole block.
+    let mut tags = [0; 20];
+    tags[1] = tag;
+    assert_eq!(portable::find_last_tag(&tags, tag, 0), Some(1));
+    tags[10] = tag ^ 1;
+    assert_eq!(portable::find_last_tag(&tags, tag, 0), Some(1));
+    assert_eq!(portable::find_last_tag(&tags, tag, 1), Some(10));
+    assert_eq!(portable::find_last_tag(&tags, 1, 0), None);
+
+    // Five zeros, three ones and 62 twos, the last of them in another block.
+    let x: [u32; 70] = std::array::from_fn(|i| u32::from(i >= 5) + u32::from(i >= 8));
+    let expected = Streaks {
+        counts: [1, 1],
+        streaks: [[0, 5], [3, 62]],
+    };
+    assert_eq!(portable::combined_streaks(&x, &[0; 70]), expected);
+    #[cfg(any(
+        target_arch = "x86",
+        target_arch = "x86_64",
+        all(target_arch = "aarch64", target_endian = "little")
+    ))]
+    {
+        // What the vector kernels share, with plain comparisons.
+        let streaks = run_counter::streaks_of_sums(&x, &[0; 70], 0, |x, y, last| {
+            let (mut same, mut nonzero) = (0, 0);
+            for (i, (x, y)) in x.iter().zip(y).enumerate() {
+                let sum = x + y;
+                same |= u64::from(sum == *last) << i;
+                nonzero |= u64::from(sum != 0) << i;
+                *last = sum;
+            }
+            (same, nonzero)
+        });
+        assert_eq!(streaks, expected);
+    }
+}

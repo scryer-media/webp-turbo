@@ -81,6 +81,8 @@ selects by name:
   Miri; the name of its module does not count. It makes no call into
   `libwebp_oracle`, touches no file, and keeps its input to a few blocks.
 - Every other test there does not contain `portable` in its function name.
+- Every portable kernel, and every other function of `src/dsp/` that is `unsafe`
+  inside without vector instructions, is called by a test of the first kind.
 
 To run a lane's selection locally:
 
@@ -185,7 +187,7 @@ damaged stream has, to the portable kernel.
 
 | Kernel file | Instruction set | Implements | Equals | Test |
 | --- | --- | --- | --- | --- |
-| `mod.rs` | None | Zeroed buffers whose allocation can fail, and views of ARGB pixels as bytes | None; they compute nothing | Those of the directories below |
+| `mod.rs` | None | Zeroed buffers whose allocation can fail, and views of ARGB pixels as bytes | None; they compute nothing | `the_portable_buffers_and_views_hold_what_they_should`, and those of the directories below |
 | `neon.rs`, `x86.rs`, `avx2.rs`, `avx512.rs` | NEON, SSE2, AVX2, AVX-512 | The bounds-checked loads and stores of the files below | None; they compute nothing | Those of the directories below |
 
 ### `src/dsp/picture/alpha`

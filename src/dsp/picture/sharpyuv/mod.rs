@@ -300,5 +300,29 @@ mod tests {
         let mut average = [0];
         (table.average)([&[1, 2], &[3, 4]], &mut average);
         assert_eq!(average, [3]);
+
+        // The luma is 13933 for the first pixel and 100 for the second.
+        let mut rgb = [0; 6];
+        (table.subtract_gray)(&[65535, 100, 0, 100, 0, 100], &mut rgb);
+        assert_eq!(rgb, [-13934, 0, -13933, 0, -13933, 0]);
+        for (src, step) in [
+            (&[1, 2, 3][..], 1),
+            (&[1, 9, 9, 2, 9, 9, 3], 3),
+            (&[1, 9, 9, 9, 2, 9, 9, 9, 3], 4),
+        ] {
+            let mut samples = [0; 3];
+            (table.import_bytes)(src, step, &mut samples, 2);
+            assert_eq!(samples, [4, 8, 12], "step {step}");
+        }
+        // A quarter of each channel, with blue counted twice.
+        let chroma: [&[i16]; 3] = [&[4, -400], &[4, 0], &[4, 0]];
+        let mut y = [7; 3];
+        (table.luma_bytes)(&[10, 20, 300], chroma, &[1, 1, 2, 0], 2, &mut y);
+        assert_eq!(y, [14, 24, 200]);
+        // Red as it is, and red with an offset.
+        let (mut u, mut v) = ([7; 2], [7; 2]);
+        let coeffs = [&[4, 0, 0, 0], &[4, 0, 0, 1024]];
+        (table.chroma_bytes)(chroma, coeffs, 2, [&mut u, &mut v]);
+        assert_eq!((u, v), ([4, 0], [255, 0]));
     }
 }

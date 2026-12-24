@@ -81,3 +81,36 @@ pub(crate) fn argb_as_bytes_mut(argb: &mut [u32]) -> &mut [u8] {
     // nothing else reaches the memory, and any bytes make a valid `u32`.
     unsafe { std::slice::from_raw_parts_mut(argb.as_mut_ptr().cast(), size_of_val(argb)) }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_portable_buffers_and_views_hold_what_they_should() {
+        fn check<T: Zeroable + Default + PartialEq + std::fmt::Debug>() {
+            assert_eq!(zeroed::<T>(0), Some(Vec::new()));
+            // The vector grows and is freed like any other.
+            let mut buffer = zeroed::<T>(5).unwrap();
+            assert_eq!(buffer, [T::default(); 5]);
+            buffer.extend_from_within(..);
+            assert_eq!(buffer, [T::default(); 10]);
+            // More than an allocation can be.
+            assert_eq!(zeroed::<T>(usize::MAX), None);
+        }
+        check::<u8>();
+        check::<i16>();
+        check::<u16>();
+        check::<u32>();
+
+        let mut argb = [0x1122_3344, 0x5566_7788];
+        assert_eq!(
+            argb_as_bytes(&argb),
+            argb.map(u32::to_ne_bytes).as_flattened()
+        );
+        assert_eq!(argb_as_bytes(&argb)[4 + ARGB_ALPHA_OFFSET], 0x55);
+        argb_as_bytes_mut(&mut argb)[ARGB_ALPHA_OFFSET] = 0xFF;
+        assert_eq!(argb, [0xFF22_3344, 0x5566_7788]);
+        assert!(argb_as_bytes_mut(&mut []).is_empty());
+    }
+}
