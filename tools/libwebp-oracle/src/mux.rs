@@ -592,3 +592,27 @@ pub fn decode_into(file: &[u8], width: u32, has_alpha: bool, pixels: &mut [u8]) 
     };
     !out.is_null()
 }
+
+/// What libwebp reads in the headers of a file: `WebPBitstreamFeatures`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Features {
+    pub width: u32,
+    pub height: u32,
+    pub has_alpha: bool,
+    pub has_animation: bool,
+}
+
+/// `WebPGetFeatures`. `None` when libwebp refuses the file by its headers.
+pub fn features(file: &[u8]) -> Option<Features> {
+    // SAFETY: zero is a valid value for a struct of integers.
+    let mut features: sys::WebPBitstreamFeatures = unsafe { std::mem::zeroed() };
+    // SAFETY: the pointer and length describe `file`, and the out-pointer is
+    // valid.
+    let status = unsafe { sys::WebPGetFeatures(file.as_ptr(), file.len(), &mut features) };
+    (status == sys::VP8StatusCode::VP8_STATUS_OK).then_some(Features {
+        width: features.width as u32,
+        height: features.height as u32,
+        has_alpha: features.has_alpha != 0,
+        has_animation: features.has_animation != 0,
+    })
+}
