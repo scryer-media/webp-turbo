@@ -41,5 +41,12 @@ libwebp-oracle = { path = "tools/libwebp-oracle" }
 # The reference is libwebp as it is shipped, optimised. That matters for more
 # than speed: on AArch64, GCC fuses a multiplication and an addition only when
 # it optimises, which changes the last bit of libwebp's logarithms.
+# Development and test builds carry no debug information: it made a build
+# folder several times larger. A panic still gives its file and line, and a
+# backtrace its function names. For a debugger, set
+# `CARGO_PROFILE_DEV_DEBUG=true` for that build.
+[profile.dev]
+debug = false
+
 [profile.dev.package.libwebp-sys]
 opt-level = 3
