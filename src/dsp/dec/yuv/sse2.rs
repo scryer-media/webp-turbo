@@ -348,9 +348,28 @@ unsafe fn upsample_32_pixels(r1: *const u8, r2: *const u8) -> ([u8; 32], [u8; 32
     (pack(a, b, diag1, diag2), pack(c, d, diag2, diag1))
 }
 
+/// Makes the first pixel of each row, which has no chroma to its left.
+#[inline(always)]
+pub(super) fn first_pixels<F: Format>(
+    top: &mut RowPair<'_>,
+    bottom: &mut Option<RowPair<'_>>,
+    uv: ChromaRows<'_>,
+) {
+    let diag = |a: u8, b: u8| ((u32::from(a) + u32::from(b)) >> 1) + 1;
+    let near = |a: u8, diag: u32| ((u32::from(a) + diag) >> 1) as u8;
+    let u_diag = diag(uv.top_u[0], uv.cur_u[0]);
+    let v_diag = diag(uv.top_v[0], uv.cur_v[0]);
+    let (u0, v0) = (near(uv.top_u[0], u_diag), near(uv.top_v[0], v_diag));
+    F::put(top.y[0], u0, v0, top.dst);
+    if let Some(bottom) = bottom {
+        let (u0, v0) = (near(uv.cur_u[0], u_diag), near(uv.cur_v[0], v_diag));
+        F::put(bottom.y[0], u0, v0, bottom.dst);
+    }
+}
+
 /// The last block's samples, with the last one repeated up to seventeen.
 #[inline]
-fn last_block(samples: &[u8]) -> [u8; 17] {
+pub(super) fn last_block(samples: &[u8]) -> [u8; 17] {
     let last = samples.last().copied().unwrap_or(0);
     let mut block = [last; 17];
     for (out, &sample) in block.iter_mut().zip(samples) {
@@ -389,22 +408,12 @@ unsafe fn convert_rest<F: Store>(
 #[inline]
 #[target_feature(enable = "sse2")]
 pub(super) unsafe fn upsample_line_pair<F: Store>(
-    top: RowPair<'_>,
+    mut top: RowPair<'_>,
     mut bottom: Option<RowPair<'_>>,
     uv: ChromaRows<'_>,
     len: usize,
 ) {
-    // Treat the first pixel in regular way.
-    let diag = |a: u8, b: u8| ((u32::from(a) + u32::from(b)) >> 1) + 1;
-    let near = |a: u8, diag: u32| ((u32::from(a) + diag) >> 1) as u8;
-    let u_diag = diag(uv.top_u[0], uv.cur_u[0]);
-    let v_diag = diag(uv.top_v[0], uv.cur_v[0]);
-    let (u0, v0) = (near(uv.top_u[0], u_diag), near(uv.top_v[0], v_diag));
-    F::put(top.y[0], u0, v0, top.dst);
-    if let Some(bottom) = &mut bottom {
-        let (u0, v0) = (near(uv.cur_u[0], u_diag), near(uv.cur_v[0], v_diag));
-        F::put(bottom.y[0], u0, v0, bottom.dst);
-    }
+    first_pixels::<F>(&mut top, &mut bottom, uv);
 
     let (mut pos, mut uv_pos) = (1, 0);
     while pos + 32 < len {
