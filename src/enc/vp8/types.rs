@@ -80,6 +80,8 @@ pub(super) struct Proba {
     pub(super) skip_proba: u8,
     pub(super) coeffs: [ProbaArray; NUM_TYPES],
     pub(super) stats: [StatsArray; NUM_TYPES],
+    /// For how many macroblocks at least no count can become too large.
+    pub(super) stats_room: u32,
     pub(super) level_cost: [CostArray; NUM_TYPES],
     /// The least that blocks cost.
     pub(super) min_costs: [MinCosts; NUM_TYPES],
@@ -98,6 +100,7 @@ impl Proba {
             skip_proba: 0,
             coeffs: [[[[0; NUM_PROBAS]; NUM_CTX]; NUM_BANDS]; NUM_TYPES],
             stats: [[[[0; NUM_PROBAS]; NUM_CTX]; NUM_BANDS]; NUM_TYPES],
+            stats_room: 0,
             level_cost: [[[[0; MAX_VARIABLE_LEVEL + 1]; NUM_CTX]; NUM_BANDS]; NUM_TYPES],
             min_costs: [[[0; 17]; NUM_CTX + 1]; NUM_TYPES],
             trellis_costs: [TrellisCosts::EMPTY; NUM_TYPES],

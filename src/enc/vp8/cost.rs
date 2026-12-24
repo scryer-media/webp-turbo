@@ -9,7 +9,8 @@
 // statistics are not part of the residual; the level costs include the fixed cost of
 // the levels that have an entry of their own; the least that a block costs is
 // computed with them; the cost of a macroblock is only added up as far as it
-// matters.
+// matters; the statistics of a level are added at once where no count is near its
+// limit.
 
 //! Costs of levels, blocks and modes, and the recording of token statistics.
 
@@ -67,12 +68,72 @@ pub(super) fn record_stats(bit: bool, stats: &mut u32) -> bool {
     let mut p = *stats;
     // An overflow is inbound. Note we handle this at 0xfffe0000 instead of
     // 0xffff0000 to make sure p + 1 does not overflow.
-    if p >= 0xfffe_0000 {
+    if p >= STATS_LIMIT {
         p = ((p + 1) >> 1) & 0x7fff_7fff; // -> divide the stats by 2.
     }
     // record bit count (lower 16 bits) and increment total count (upper 16 bits).
     *stats = p + 0x0001_0000 + u32::from(bit);
     bit
+}
+
+/// From here on the counts of an event are halved.
+const STATS_LIMIT: u32 = 0xfffe_0000;
+/// More than how often a macroblock can count an event: once for each level.
+const MAX_MB_EVENTS: u32 = 25 * 16;
+
+impl Proba {
+    /// Returns whether the events of another macroblock can be counted without a
+    /// look at the limit. To be called once for each.
+    pub(super) fn has_stats_room(&mut self) -> bool {
+        if self.stats_room == 0 {
+            let stats = self.stats.as_flattened().as_flattened().as_flattened();
+            let most = stats.iter().fold(0, |most, &count| count.max(most));
+            self.stats_room = STATS_LIMIT.saturating_sub(most) / (MAX_MB_EVENTS << 16);
+        }
+        let has_room = self.stats_room > 0;
+        self.stats_room = self.stats_room.saturating_sub(1);
+        has_room
+    }
+}
+
+/// The largest level whose events are all in `LEVEL_STATS`.
+const MAX_STATS_LEVEL: usize = 10;
+
+/// By level, what one other than zero adds to the first counts of its context.
+type LevelStats = [[u32; 8]; MAX_STATS_LEVEL + 1];
+
+/// In the first half for a level that follows another such one or none, so that the
+/// block could have ended before it, and in the second half for one after a zero.
+static LEVEL_STATS: [LevelStats; 2] = {
+    let mut stats = [[[0; 8]; MAX_STATS_LEVEL + 1]; 2];
+    let mut level = 1;
+    while level <= MAX_STATS_LEVEL {
+        let [pattern, bits] = LEVEL_CODES[level - 1];
+        let mut counts = [0; 8];
+        counts[0] = 0x1_0001;
+        counts[1] = 0x1_0001;
+        let mut i = 0;
+        while i < 6 {
+            if pattern >> i & 1 != 0 {
+                counts[2 + i] = 0x1_0000 + (bits >> i & 1) as u32;
+            }
+            i += 1;
+        }
+        stats[0][level] = counts;
+        counts[0] = 0;
+        stats[1][level] = counts;
+        level += 1;
+    }
+    stats
+};
+
+/// Counts the events of the level `v`, which is in the table.
+#[inline(always)]
+fn add_level_stats(s: &mut [u32; NUM_PROBAS], level_stats: &LevelStats, v: usize) {
+    if let Some(counts) = s.first_chunk_mut::<8>() {
+        let (old, add) = (*counts, &level_stats[v]);
+        *counts = std::array::from_fn(|i| old[i] + add[i]);
+    }
 }
 
 fn variable_level_cost(level: usize, probas: &[u8; NUM_PROBAS]) -> i32 {
@@ -251,8 +312,52 @@ pub(super) fn get_cost_uv(it: &mut Iterator, enc: &Encoder, rd: &ModeScore, limi
 //------------------------------------------------------------------------------
 // Recording of token probabilities.
 
+/// The same as [`record_coeffs`] where no count can become too large.
+pub(super) fn record_coeffs_fast(ctx: u32, res: &Levels, stats: &mut StatsArray) -> bool {
+    // The remainder only shows that the index is within bounds.
+    let band = |n: usize| usize::from(ENC_BANDS[n]) % NUM_BANDS;
+    let mut s = &mut stats[band(res.first)][ctx as usize % NUM_CTX];
+    if res.last < 0 {
+        s[0] += 0x1_0000;
+        return false;
+    }
+    // What says that the block does not end here: nothing after a zero.
+    let (mut goes_on, mut level_stats) = (0x1_0001, &LEVEL_STATS[0]);
+    let mut n = res.first;
+    while n <= res.last as usize % 16 {
+        let v = usize::from(res.coeffs[n].unsigned_abs());
+        n += 1;
+        if v == 0 {
+            s[0] += goes_on;
+            s[1] += 0x1_0000;
+            (goes_on, level_stats) = (0, &LEVEL_STATS[1]);
+            s = &mut stats[band(n)][0];
+            continue;
+        }
+        if v <= MAX_STATS_LEVEL {
+            add_level_stats(s, level_stats, v);
+        } else {
+            s[0] += goes_on;
+            s[1] += 0x1_0001;
+            let [pattern, bits] = LEVEL_CODES[v.min(MAX_VARIABLE_LEVEL) - 1];
+            for (i, count) in s[2..].iter_mut().enumerate() {
+                if pattern >> i & 1 != 0 {
+                    *count += 0x1_0000 + u32::from(bits >> i & 1);
+                }
+            }
+        }
+        (goes_on, level_stats) = (0x1_0001, &LEVEL_STATS[0]);
+        s = &mut stats[band(n)][v.min(2)];
+    }
+    if n < 16 {
+        s[0] += 0x1_0000;
+    }
+    true
+}
+
 /// Simulates block coding, but only records statistics.
 /// Note: no need to record the fixed probas.
+#[cold]
 pub(super) fn record_coeffs(ctx: u32, res: &Levels, stats: &mut StatsArray) -> bool {
     // The remainder only shows that the index is within bounds.
     let band = |n: usize| usize::from(ENC_BANDS[n]) % NUM_BANDS;
@@ -303,6 +408,54 @@ pub(super) fn record_coeffs(ctx: u32, res: &Levels, stats: &mut StatsArray) -> b
 mod tests {
     use super::*;
     use crate::dsp::enc::{NUM_TYPES, PORTABLE};
+
+    #[test]
+    fn statistics_are_the_same_with_and_without_room() {
+        let mut state = 1u32;
+        let mut below = |limit: u32| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state % limit
+        };
+        // From the start, and across the limit, where the counts are halved.
+        for start in [0, STATS_LIMIT - ((3 * MAX_MB_EVENTS + 7) << 16)] {
+            let mut proba = Proba::new();
+            for count in proba.stats.as_flattened_mut().as_flattened_mut() {
+                *count = [start; NUM_PROBAS];
+            }
+            let mut expected = proba.stats;
+            let mut with_room = 0;
+            for round in 0..200 {
+                let has_room = proba.has_stats_room();
+                with_room += u32::from(has_room);
+                // Many levels of one macroblock have the same place.
+                for _ in 0..25 {
+                    let coeff_type = below(2) as usize;
+                    let first = usize::from(coeff_type == 0);
+                    let (density, size) = (1 + round % 8, [3, 9, 30, 4096][round as usize / 8 % 4]);
+                    let mut levels = [0i16; 16];
+                    for level in &mut levels[first..] {
+                        if below(8) < density {
+                            *level = below(size) as i16 - (size / 2) as i16;
+                        }
+                    }
+                    let block = Levels::new(&PORTABLE, first, coeff_type, &levels);
+                    let ctx = below(NUM_CTX as u32);
+                    let record = if has_room {
+                        record_coeffs_fast
+                    } else {
+                        record_coeffs
+                    };
+                    let coded = record(ctx, &block, &mut proba.stats[coeff_type]);
+                    assert_eq!(coded, record_coeffs(ctx, &block, &mut expected[coeff_type]));
+                }
+                assert!(proba.stats == expected, "round {round}");
+            }
+            assert!(with_room >= 3);
+            assert_eq!(with_room < 200, start != 0);
+        }
+    }
 
     #[test]
     fn no_block_costs_less_than_the_least() {

@@ -17,7 +17,7 @@ use std::borrow::Cow;
 use std::mem;
 
 use super::bit_writer::{BitWriter, Run};
-use super::cost::{Levels, record_coeffs};
+use super::cost::{Levels, record_coeffs, record_coeffs_fast};
 use super::filter::{adjust_filter_strength, init_filter, store_filter_stats};
 use super::iterator::Iterator;
 use super::quant::{decimate, set_segment_params};
@@ -496,6 +496,11 @@ fn record_residuals(
 ) {
     it.nz_to_bytes(enc);
     let is_i16 = enc.mb_info[it.mb].i16;
+    let record_coeffs = if enc.proba.has_stats_room() {
+        record_coeffs_fast
+    } else {
+        record_coeffs
+    };
     let stats = &mut enc.proba.stats;
     match recording {
         Some(recording) => recording.add(
