@@ -674,8 +674,8 @@ fn run_comparison(
 /// Counts the pixels that differ between the canvases of the two libraries.
 fn run_diff(paths: &[PathBuf]) -> Result<(), String> {
     println!(
-        "{:>11} {:>10} {:>8} {:>8} {:>8}",
-        "pixels", "different", "percent", "max RGB", "max A"
+        "{:>11} {:>10} {:>8} {:>8} {:>8} {:>8}",
+        "pixels", "different", "percent", "max RGB", "max A", "visible"
     );
     for path in paths {
         let file = read(path)?;
@@ -684,7 +684,7 @@ fn run_diff(paths: &[PathBuf]) -> Result<(), String> {
         let channels = if ours.has_alpha() { 4 } else { 3 };
         let mut canvas = vec![0; ours.output_buffer_size().ok_or("too large")?];
         let (mut pixels, mut different) = (0u64, 0u64);
-        let (mut max_color, mut max_alpha) = (0, 0);
+        let (mut max_color, mut max_alpha, mut max_visible) = (0, 0, 0.0f64);
         for _ in 0..ours.num_frames() {
             ours.read_frame(&mut canvas).map_err(text)?;
             let (expected, _) = theirs.next_frame().ok_or("libwebp cannot decode it")?;
@@ -692,8 +692,13 @@ fn run_diff(paths: &[PathBuf]) -> Result<(), String> {
                 pixels += 1;
                 if *a != b[..channels] {
                     different += 1;
+                    // How far apart they are on black.
+                    let alphas = (a.get(3).copied().unwrap_or(0xff), b[3]);
                     for (&a, &b) in a[..3].iter().zip(b) {
                         max_color = max_color.max(a.abs_diff(b));
+                        let a = f64::from(a) * f64::from(alphas.0) / 255.0;
+                        let b = f64::from(b) * f64::from(alphas.1) / 255.0;
+                        max_visible = max_visible.max((a - b).abs());
                     }
                     if let Some(&a) = a.get(3) {
                         max_alpha = max_alpha.max(a.abs_diff(b[3]));
@@ -702,7 +707,7 @@ fn run_diff(paths: &[PathBuf]) -> Result<(), String> {
             }
         }
         println!(
-            "{pixels:>11} {different:>10} {:>8.3} {max_color:>8} {max_alpha:>8}  {}",
+            "{pixels:>11} {different:>10} {:>8.3} {max_color:>8} {max_alpha:>8} {max_visible:>8.2}  {}",
             different as f64 * 100.0 / pixels.max(1) as f64,
             name(path)
         );
