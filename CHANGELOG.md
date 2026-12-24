@@ -227,7 +227,7 @@ Moving from image-webp:
 | image-webp | webp-turbo |
 |---|---|
 | `WebPDecoder::new(Cursor::new(file))` | `read(&file, limits)` |
-| `WebPDecoder::new(reader)` | read it to a `Vec`, then `read` |
+| `WebPDecoder::new(reader)` | `read_from(reader, limits)`, or `decode_from(reader, limits, &options)` for the pixels |
 | `dimensions()` | `width()`, `height()` |
 | `output_buffer_size()` | `output_size(&options)?.len` |
 | `read_image(&mut buf)` | `write_rgba8(&mut buf, alpha)`, or `write_pixels(&mut buf, &DecodeOptions::new(image.native_format()))` for the same layout |
@@ -236,13 +236,16 @@ Moving from image-webp:
 | `is_lossy()` | `compression()` |
 | `icc_profile()?`, `exif_metadata()?`, `xmp_metadata()?` | `icc_profile()`, `exif()`, `xmp()` |
 | `read_frame(&mut buf)` until `NoMoreFrames` | `animation(&options)?`, then `next_frame(&mut buf)?` until `None` |
+| `num_frames()`, `loop_count()` | the same, of `Animation` |
 | `loop_duration()`, `reset_animation()` | `duration_ms()`, `rewind()` |
 | `background_color_hint()`, blue first | `Animation::background()`, red first |
+| `set_background_color([r, g, b, a])` | `animation.with_background(Rgba::new(r, g, b, a))` |
 | `WebPEncoder::new(w).encode(data, w, h, color)` | `encode(Pixels::new(data, w, h, format), &EncodeOptions::lossless())`; to keep the colours of transparent pixels, `Lossless::new().with_exact(true)` |
 | `ColorType::L8`, `ColorType::La8` | `Pixels::luma8`, `Pixels::luma_alpha8` |
 | `EncoderParams { use_lossy: true, lossy_quality, .. }` | `EncodeOptions::lossy(quality)` |
 | `set_icc_profile`, `set_exif_metadata`, `set_xmp_metadata` | `EncodeOptions::with_icc_profile`, `with_exif`, `with_xmp` |
 | `DecodingError`, `EncodingError` | `DecodeError`, `EncodeError` |
+| `vp8::Vp8Decoder` | `read`, then `decode_rows` or `decode_planes`, for the planes of a WebP file |
 
 ## image-webp releases
 
