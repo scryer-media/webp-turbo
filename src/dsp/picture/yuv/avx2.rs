@@ -26,6 +26,7 @@ pub(super) static KERNELS: YuvKernels = YuvKernels {
     argb_to_uv: |argb, u, v, do_store| unsafe { argb_to_uv(argb, u, v, do_store) },
     // SAFETY: as above.
     rgba32_to_uv: |rgba, u, v| unsafe { rgba32_to_uv(rgba, u, v) },
+    convert_rows: super::portable::KERNELS.convert_rows,
 };
 
 /// The factors of R, G and B in luma. That of G is over 32767, so `madd` gets

@@ -30,6 +30,7 @@ pub(super) static KERNELS: YuvKernels = YuvKernels {
     argb_to_uv: |argb, u, v, do_store| unsafe { argb_to_uv(argb, u, v, do_store) },
     // SAFETY: as above.
     rgba32_to_uv: |rgba, u, v| unsafe { rgba32_to_uv(rgba, u, v) },
+    convert_rows: portable::KERNELS.convert_rows,
 };
 
 /// Inserts a value of the second half of `t` between every two of the first.

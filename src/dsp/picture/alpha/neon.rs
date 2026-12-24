@@ -14,7 +14,7 @@ use crate::dsp::picture::neon::*;
 
 /// Only for CPUs with NEON: `select` hands this out after checking.
 pub(super) static KERNELS: AlphaKernels = AlphaKernels {
-    // SAFETY: (all five) this table is private to `alpha` and only returned
+    // SAFETY: (all nine) this table is private to `alpha` and only returned
     // when the CPU has NEON, the one feature these functions need.
     apply_alpha_multiply: |rgba, alpha_first, width, height, stride| unsafe {
         apply_alpha_multiply(rgba, alpha_first, width, height, stride)
@@ -33,6 +33,14 @@ pub(super) static KERNELS: AlphaKernels = AlphaKernels {
     },
     // SAFETY: as above.
     extract_green: |argb, alpha| unsafe { extract_green(argb, alpha) },
+    // SAFETY: as above.
+    has_alpha_8b: |src| unsafe { has_alpha_8b(src) },
+    // SAFETY: as above.
+    has_alpha_32b: |src, length| unsafe { has_alpha_32b(src, length) },
+    // SAFETY: as above.
+    alpha_replace: |row, color| unsafe { alpha_replace(row, color) },
+    // SAFETY: as above.
+    pack_rgb24: |rgb, out| unsafe { pack_rgb24(rgb, out) },
     ..portable::KERNELS
 };
 
@@ -180,4 +188,67 @@ fn extract_green(argb: &[u32], alpha: &mut [u8]) {
         i += 16;
     }
     portable::extract_green(&argb[i..], &mut alpha[i..]);
+}
+
+/// The bits that are set in all of the 64 bytes at `at`.
+#[inline]
+#[target_feature(enable = "neon")]
+fn common_bits(src: &[u8], at: usize) -> uint8x16_t {
+    let a = vandq_u8(load_u8x16(src, at), load_u8x16(src, at + 16));
+    let b = vandq_u8(load_u8x16(src, at + 32), load_u8x16(src, at + 48));
+    vandq_u8(a, b)
+}
+
+#[target_feature(enable = "neon")]
+fn has_alpha_8b(src: &[u8]) -> bool {
+    let mut i = 0;
+    while i + 64 <= src.len() {
+        if vminvq_u8(common_bits(src, i)) != 0xFF {
+            return true;
+        }
+        i += 64;
+    }
+    portable::has_alpha_8b(&src[i..])
+}
+
+#[target_feature(enable = "neon")]
+fn has_alpha_32b(src: &[u8], length: usize) -> bool {
+    // Everything but the first byte of each pixel counts as opaque.
+    let others = vdupq_n_u32(0xFFFF_FF00);
+    let mut i = 0;
+    while i + 16 <= length && 4 * i + 64 <= src.len() {
+        let bits = vreinterpretq_u32_u8(common_bits(src, 4 * i));
+        if vminvq_u32(vorrq_u32(bits, others)) != u32::MAX {
+            return true;
+        }
+        i += 16;
+    }
+    portable::has_alpha_32b(&src[4 * i..], length - i)
+}
+
+#[target_feature(enable = "neon")]
+fn alpha_replace(row: &mut [u32], color: u32) {
+    let color_x4 = vdupq_n_u32(color);
+    let mut i = 0;
+    while i + 4 <= row.len() {
+        let argb = load_u32x4(row, i);
+        let transparent = vcltq_u32(argb, vdupq_n_u32(1 << 24));
+        store_u32x4(row, i, vbslq_u32(transparent, color_x4, argb));
+        i += 4;
+    }
+    portable::alpha_replace(&mut row[i..], color);
+}
+
+#[target_feature(enable = "neon")]
+fn pack_rgb24(rgb: &[u8], out: &mut [u32]) {
+    let width = out.len();
+    let rgb = &rgb[..3 * width];
+    let mut i = 0;
+    while i + 16 <= width {
+        let p = load_u8x16x3(rgb, 3 * i);
+        let bgra = uint8x16x4_t(p.2, p.1, p.0, vdupq_n_u8(0xFF));
+        store_argb_x16(out, i, bgra);
+        i += 16;
+    }
+    portable::pack_rgb24(&rgb[3 * i..], &mut out[i..]);
 }

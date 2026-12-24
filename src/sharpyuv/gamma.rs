@@ -86,6 +86,52 @@ static TABLES: LazyLock<Tables> = LazyLock::new(|| {
     tables
 });
 
+/// The bits of a value that [`DirectTables`] are for: 8-bit sources, with the
+/// two that the conversion adds.
+const DIRECT_BITS: u32 = 10;
+/// The bits of a linear value between two in the table.
+const STEP_BITS: u32 = (GAMMA_TO_LINEAR_BITS - LINEAR_TO_GAMMA_TAB_BITS) as u32;
+
+/// sRGB for 10-bit values, with one lookup and little arithmetic in each
+/// direction. Gives what interpolating in [`Tables`] gives.
+pub(super) struct DirectTables {
+    to_linear: [u16; 1 << DIRECT_BITS],
+    /// The value at the start of each step in the upper bits, scaled by
+    /// `1 << STEP_BITS` and with the rounding constant, and in the lower
+    /// eight the difference to the next.
+    from_linear: [u32; LINEAR_TO_GAMMA_TAB_SIZE],
+}
+
+static DIRECT_TABLES: LazyLock<DirectTables> = LazyLock::new(|| {
+    let gamma = Gamma::new(TransferFunction::Srgb, DIRECT_BITS);
+    let start = |i: usize| {
+        let value_shift = GAMMA_TO_LINEAR_BITS as u32 - DIRECT_BITS;
+        gamma.tables.linear_to_gamma[i] >> value_shift
+    };
+    DirectTables {
+        to_linear: std::array::from_fn(|v| gamma.to_linear(v as u16) as u16),
+        from_linear: std::array::from_fn(|i| {
+            let step = start(i + 1) - start(i);
+            ((start(i) << STEP_BITS) + (1 << (STEP_BITS - 1))) << 8 | step
+        }),
+    }
+});
+
+impl DirectTables {
+    /// `v` has at most 10 bits.
+    #[inline]
+    pub(super) fn to_linear(&self, v: u16) -> u16 {
+        self.to_linear[usize::from(v) % (1 << DIRECT_BITS)]
+    }
+
+    #[inline]
+    pub(super) fn from_linear(&self, v: u16) -> u16 {
+        let entry = self.from_linear[usize::from(v >> STEP_BITS)];
+        let x = u32::from(v) % (1 << STEP_BITS);
+        (((entry >> 8) + (entry & 0xFF) * x) >> STEP_BITS) as u16
+    }
+}
+
 #[inline]
 fn shift(v: u32, shift: i32) -> u32 {
     if shift >= 0 { v << shift } else { v >> -shift }
@@ -329,6 +375,13 @@ impl Gamma {
         }
     }
 
+    /// Faster tables with the same results, if there are any for this
+    /// function and bit depth.
+    pub(super) fn direct(&self) -> Option<&'static DirectTables> {
+        (self.transfer == TransferFunction::Srgb && self.bit_depth == DIRECT_BITS)
+            .then(|| &*DIRECT_TABLES)
+    }
+
     /// The light of a stored value, in 16-bit fixed point.
     #[inline]
     pub(super) fn to_linear(&self, v: u16) -> u32 {
@@ -409,6 +462,19 @@ mod tests {
     use libwebp_oracle::picture as oracle;
 
     use super::*;
+
+    #[test]
+    fn direct_tables_interpolate_the_same() {
+        let gamma = Gamma::new(TransferFunction::Srgb, DIRECT_BITS);
+        let direct = gamma.direct().unwrap();
+        for v in 0..1 << DIRECT_BITS {
+            assert_eq!(u32::from(direct.to_linear(v)), gamma.to_linear(v), "{v}");
+        }
+        for v in 0..=u16::MAX {
+            assert_eq!(direct.from_linear(v), gamma.from_linear(v.into()), "{v}");
+        }
+        assert!(Gamma::new(TransferFunction::Srgb, 12).direct().is_none());
+    }
 
     #[test]
     fn srgb_and_linear_match_libwebp() {

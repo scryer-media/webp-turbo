@@ -24,6 +24,7 @@ pub(super) static KERNELS: AlphaKernels = AlphaKernels {
         apply_alpha_multiply(rgba, alpha_first, width, height, stride)
     },
     apply_alpha_multiply_4444: portable::apply_alpha_multiply_4444,
+    pack_rgb24: portable::pack_rgb24,
     // SAFETY: as above.
     dispatch_alpha: |alpha, alpha_stride, width, height, dst, dst_stride| unsafe {
         dispatch_alpha(alpha, alpha_stride, width, height, dst, dst_stride)

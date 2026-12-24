@@ -50,25 +50,27 @@ fn encode_cow(config: &Config, mut picture: Cow<'_, Picture>) -> Result<Vec<u8>,
         vp8l::encode(config, &picture)
     } else {
         if picture.use_argb {
-            picture.to_mut().argb_to_yuva(yuv_conversion(config))?;
+            picture.to_mut().argb_to_yuva(config.yuv_conversion())?;
         }
         // This cleans up transparent areas unless `exact` is set.
-        vp8::encode(config, &picture)
+        vp8::encode_cow(config, picture)
     }
 }
 
-/// How a lossy encode with this configuration converts ARGB to YUV.
-fn yuv_conversion(config: &Config) -> YuvConversion {
-    if config.use_sharp_yuv || config.preprocessing & 4 != 0 {
-        YuvConversion::Sharp
-    } else if config.preprocessing & 2 != 0 {
-        let x = config.quality / 100.0;
-        let x2 = x * x;
-        // Slowly decreasing from max dithering at low quality (q->0)
-        // to 0.5 dithering amplitude at high quality (q->100)
-        YuvConversion::Dithered(1.0 + (0.5 - 1.0) * x2 * x2)
-    } else {
-        YuvConversion::Plain
+impl Config {
+    /// How a lossy encode with this configuration converts RGB to YUV.
+    pub(crate) fn yuv_conversion(&self) -> YuvConversion {
+        if self.use_sharp_yuv || self.preprocessing & 4 != 0 {
+            YuvConversion::Sharp
+        } else if self.preprocessing & 2 != 0 {
+            let x = self.quality / 100.0;
+            let x2 = x * x;
+            // Slowly decreasing from max dithering at low quality (q->0)
+            // to 0.5 dithering amplitude at high quality (q->100)
+            YuvConversion::Dithered(1.0 + (0.5 - 1.0) * x2 * x2)
+        } else {
+            YuvConversion::Plain
+        }
     }
 }
 

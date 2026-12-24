@@ -81,6 +81,18 @@ impl Picture {
     /// Gives transparent pixels the average luma of the others in the block.
     /// Returns whether the whole block is transparent.
     fn smoothen_block(&mut self, position: (usize, usize), size: (usize, usize)) -> bool {
+        // Most blocks are all opaque or all transparent.
+        if size == (SIZE, SIZE) {
+            let (mut any, mut all) = (0, u64::MAX);
+            for row in block(&self.a, self.a_stride, position, size) {
+                let row = row.try_into().map_or(1, u64::from_ne_bytes);
+                any |= row;
+                all &= row;
+            }
+            if any == 0 || all == u64::MAX {
+                return any == 0;
+            }
+        }
         let mut sum = 0;
         let mut count = 0;
         let alpha = block(&self.a, self.a_stride, position, size);

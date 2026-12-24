@@ -269,10 +269,11 @@ pub fn quantize2_blocks(input: &mut [i16; 32], out: &mut [i16; 32], m: &Matrix) 
 /// `VP8CollectHistogram`: the largest bin and the last bin that is not empty.
 pub fn collect_histogram(reference: &[u8], pred: &[u8], start: usize, end: usize) -> (i32, i32) {
     assert!(reference.len() >= BPS * 16 && pred.len() >= BPS * 16);
-    assert!(start <= end && end <= 16);
+    assert!(start <= end && end <= 24);
     let mut histogram = Histogram::default();
     let f = kernel!(VP8CollectHistogram);
-    // SAFETY: the first 16 blocks lie in the first 16 rows, checked above.
+    // SAFETY: the 16 luma blocks lie in the first 16 rows and the 8 chroma
+    // blocks in the first 8, checked above.
     unsafe {
         f(
             reference.as_ptr(),

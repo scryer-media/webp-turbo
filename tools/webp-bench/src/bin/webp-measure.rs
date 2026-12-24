@@ -1,42 +1,66 @@
-//! Measures what decoding costs with this crate or with libwebp: wall time,
-//! CPU time and peak memory.
+//! Measures what decoding and encoding cost with this crate or with libwebp:
+//! wall time, CPU time and peak memory.
 //!
 //! ```sh
 //! cargo run --release --locked -p webp-bench --bin webp-measure -- \
 //!     decode compare [--runs N] <files or directories>
+//! cargo run --release --locked -p webp-bench --bin webp-measure -- \
+//!     encode compare [--quality Q] [--method M] [--lossless] <files or directories>
 //! ```
 //!
-//! A process decodes with one library only, so that its peak memory is that
-//! library's. `decode compare` starts this program again for each library, and
-//! once more for each file and library to get the peak memory of every file.
+//! A process measures one library only, so that its peak memory is that
+//! library's. `compare` starts this program again for each library, and once
+//! more for each file and library to get the peak memory of every file.
 //!
 //! Decoding is in memory and on one thread, to RGB, or to RGBA when the file
 //! has alpha. The compressed file and the pixels are in memory as well, and
-//! count towards the peak. A ratio above 1 always favours this crate: it is
-//! faster, uses less CPU time, or uses less memory.
+//! count towards the peak.
+//!
+//! Every ratio is what libwebp takes divided by what this crate takes: wall
+//! time, CPU time, peak memory or bytes written. Above 1, this crate is
+//! better: faster, lighter, or its file smaller.
+//!
+//! Encoding starts from the RGB or RGBA pixels of the file, which libwebp
+//! decodes outside the measurement, and ends with the new file in memory. With
+//! `--one`, another process decodes the pixels and hands them over through a
+//! pipe, so that the peak of the process that encodes is not that of a
+//! decoder. Two numbers come out: the peak itself, which includes the pixels
+//! and the program, and how far it is above the memory resident just before
+//! encoding, which is what the encoder takes. The first is `ru_maxrss` of
+//! `getrusage`; the second subtracts the `resident_size` of the task's Mach
+//! information on macOS, or the second field of `/proc/self/statm` on Linux.
 //!
 //! `WEBP_TURBO_CPU` limits the kernels of this crate and not those of
 //! libwebp.
 
 use std::hint::black_box;
-use std::io::Cursor;
+use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::{Command, ExitCode, Stdio};
 use std::time::{Duration, Instant};
 use std::{env, fs, io};
 
-use webp_turbo::WebPDecoder;
+use libwebp_oracle::Source;
+use webp_turbo::{ColorType, EncoderConfig, WebPDecoder, WebPEncoder};
 
 const USAGE: &str = "\
 webp-measure decode --lib ours|libwebp [--runs N] <files or directories>
 webp-measure decode --lib ours|libwebp --one <file>
 webp-measure decode compare [--runs N] <files or directories>
+webp-measure encode --lib ours|libwebp [--runs N] [settings] <files or directories>
+webp-measure encode --lib ours|libwebp --one [settings] <file>
+webp-measure encode compare [--runs N] [settings] <files or directories>
 
-  --runs N  decode each file N times; the median counts for the wall time.
-            By default, as often as fits in a fifth of a second, and 5 times
-            or more
-  --one     decode a single file once, for its peak memory
-  --raw     print tab-separated numbers";
+  --runs N     decode or encode each file N times; the median counts for the
+               wall time. By default, as often as fits in a fifth of a second,
+               and 5 times or more
+  --one        decode or encode a single file once, for its peak memory
+  --raw        print tab-separated numbers
+
+  --quality Q  encoding quality, 0 to 100 (default 75)
+  --method M   encoding method, 0 to 6 (default 4)
+  --lossless   encode losslessly
+  --sharp-yuv  convert to YUV the slower, sharper way";
 
 /// The time each file gets when the number of runs is not given.
 const TIME_PER_FILE: Duration = Duration::from_millis(200);
@@ -104,6 +128,50 @@ mod usage {
         usage.utime.duration() + usage.stime.duration()
     }
 
+    /// The memory resident now, in bytes.
+    #[cfg(target_vendor = "apple")]
+    pub fn resident_memory() -> u64 {
+        /// `struct mach_task_basic_info`.
+        #[repr(C)]
+        #[derive(Default)]
+        struct TaskInfo {
+            virtual_size: u64,
+            resident_size: u64,
+            resident_size_max: u64,
+            times: [i32; 4],
+            policy: i32,
+            suspend_count: i32,
+        }
+
+        unsafe extern "C" {
+            static mach_task_self_: u32;
+            fn task_info(task: u32, flavor: u32, info: *mut TaskInfo, count: *mut u32) -> c_int;
+        }
+
+        const MACH_TASK_BASIC_INFO: u32 = 20;
+        let mut info = TaskInfo::default();
+        // In units of 32 bits.
+        let mut count = (size_of::<TaskInfo>() / 4) as u32;
+        // SAFETY: the task is this process, set up by the system before
+        // `main`, and `count` says how much of `info` may be written.
+        let status =
+            unsafe { task_info(mach_task_self_, MACH_TASK_BASIC_INFO, &mut info, &mut count) };
+        assert_eq!(status, 0, "task_info failed");
+        info.resident_size
+    }
+
+    /// The memory resident now, in bytes.
+    #[cfg(not(target_vendor = "apple"))]
+    pub fn resident_memory() -> u64 {
+        unsafe extern "C" {
+            fn getpagesize() -> c_int;
+        }
+        let statm = std::fs::read_to_string("/proc/self/statm").unwrap_or_default();
+        let pages = statm.split(' ').nth(1).and_then(|n| n.parse().ok());
+        // SAFETY: takes nothing and changes nothing.
+        pages.unwrap_or(0_u64) * unsafe { getpagesize() } as u64
+    }
+
     /// The most memory resident at once so far, in bytes.
     pub fn peak_memory() -> u64 {
         // Bytes on macOS, kilobytes elsewhere.
@@ -124,13 +192,26 @@ mod usage {
         Duration::ZERO
     }
 
+    pub fn resident_memory() -> u64 {
+        0
+    }
+
     pub fn peak_memory() -> u64 {
         0
     }
 }
 
 //------------------------------------------------------------------------------
-// Decoding
+// Decoding and encoding
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Operation {
+    #[default]
+    Decode,
+    Encode,
+    /// Writes a file's size and pixels to the standard output, for `encode --one`.
+    Pixels,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Library {
@@ -173,6 +254,12 @@ impl Header {
         }))
     }
 
+    /// The size of the pixels as RGB or RGBA.
+    fn output_size(&self) -> Result<usize, String> {
+        let bytes = if self.has_alpha { 4 } else { 3 };
+        usize::try_from(self.pixels() * bytes).map_err(|e| e.to_string())
+    }
+
     fn pixels(&self) -> u64 {
         u64::from(self.width) * u64::from(self.height)
     }
@@ -187,9 +274,7 @@ fn decode(library: Library, file: &[u8], header: Header) -> Result<Vec<u8>, Stri
             Ok(data)
         }
         Library::Libwebp => {
-            let bytes = if header.has_alpha { 4 } else { 3 };
-            let size = usize::try_from(header.pixels() * bytes).map_err(|e| e.to_string())?;
-            let mut data = vec![0; size];
+            let mut data = vec![0; header.output_size()?];
             if !libwebp_oracle::mux::decode_into(file, header.width, header.has_alpha, &mut data) {
                 return Err("libwebp cannot decode it".into());
             }
@@ -198,10 +283,117 @@ fn decode(library: Library, file: &[u8], header: Header) -> Result<Vec<u8>, Stri
     }
 }
 
-/// What decoding one image, or several, costs.
+/// The settings of an encode.
+#[derive(Clone, Copy)]
+struct Settings {
+    quality: u8,
+    method: u8,
+    lossless: bool,
+    sharp_yuv: bool,
+}
+
+impl Settings {
+    /// The command line that gives these settings.
+    fn args(&self) -> Vec<String> {
+        let mut args = vec![
+            "--quality".into(),
+            self.quality.to_string(),
+            "--method".into(),
+            self.method.to_string(),
+        ];
+        args.extend(self.lossless.then(|| "--lossless".into()));
+        args.extend(self.sharp_yuv.then(|| "--sharp-yuv".into()));
+        args
+    }
+}
+
+/// Encodes and returns the size of the file.
+fn encode(
+    library: Library,
+    pixels: &[u8],
+    header: Header,
+    settings: &Settings,
+) -> Result<u64, String> {
+    let (width, height) = (header.width, header.height);
+    match library {
+        Library::Ours => {
+            let mut file = Vec::new();
+            let mut encoder = WebPEncoder::new(&mut file);
+            encoder.set_config(EncoderConfig {
+                lossless: settings.lossless,
+                quality: settings.quality.into(),
+                method: settings.method,
+                use_sharp_yuv: settings.sharp_yuv,
+                ..EncoderConfig::default()
+            });
+            let color = if header.has_alpha {
+                ColorType::Rgba8
+            } else {
+                ColorType::Rgb8
+            };
+            encoder
+                .encode(pixels, width, height, color)
+                .map_err(|e| e.to_string())?;
+            Ok(black_box(file).len() as u64)
+        }
+        Library::Libwebp => {
+            let mut config = libwebp_oracle::config();
+            config.lossless = settings.lossless.into();
+            config.quality = settings.quality.into();
+            config.method = settings.method.into();
+            config.use_sharp_yuv = settings.sharp_yuv.into();
+            let source = if header.has_alpha {
+                Source::Rgba(pixels)
+            } else {
+                Source::Rgb(pixels)
+            };
+            // The conversion to YUV is part of encoding only when that starts
+            // from ARGB, which is how `cwebp` calls it.
+            let use_argb = settings.lossless || settings.sharp_yuv;
+            libwebp_oracle::picture::encode_in_place(&config, width, height, source, use_argb)
+                .map(|size| size as u64)
+                .map_err(|e| format!("libwebp cannot encode it: {e:?}"))
+        }
+    }
+}
+
+/// The pixels of a file, decoded by another process.
+fn pixels_from_child(path: &Path) -> Result<(Header, Vec<u8>), String> {
+    let program = env::current_exe().map_err(|e| e.to_string())?;
+    let mut child = Command::new(program)
+        .arg("pixels")
+        .arg(path)
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let mut output = child.stdout.take().ok_or("no output to read")?;
+    let mut fields = [[0; 4]; 3];
+    for field in &mut fields {
+        output.read_exact(field).map_err(|e| e.to_string())?;
+    }
+    let [width, height, has_alpha] = fields.map(u32::from_le_bytes);
+    let header = Header {
+        width,
+        height,
+        has_alpha: has_alpha != 0,
+    };
+    let mut pixels = vec![0; header.output_size()?];
+    output.read_exact(&mut pixels).map_err(|e| e.to_string())?;
+    drop(output);
+    let status = child.wait().map_err(|e| e.to_string())?;
+    if status.success() {
+        Ok((header, pixels))
+    } else {
+        Err("cannot decode the pixels".into())
+    }
+}
+
+/// What decoding or encoding one image, or several, costs.
 #[derive(Clone, Copy, Default)]
 struct Cost {
     pixels: u64,
+    /// Bytes written by an encoder.
+    size: u64,
     /// Of the median run.
     wall: Duration,
     /// Of the mean run.
@@ -211,6 +403,7 @@ struct Cost {
 impl Cost {
     fn add(&mut self, other: &Cost) {
         self.pixels += other.pixels;
+        self.size += other.size;
         self.wall += other.wall;
         self.cpu += other.cpu;
     }
@@ -226,14 +419,32 @@ impl Cost {
 }
 
 /// `None` for an animation.
-fn measure(library: Library, file: &[u8], runs: Option<usize>) -> Result<Option<Cost>, String> {
+fn measure(options: &Options, library: Library, file: &[u8]) -> Result<Option<Cost>, String> {
     let Some(header) = Header::read(file)? else {
         return Ok(None);
     };
+    let mut cost = if options.operation == Operation::Encode {
+        let pixels = decode(Library::Libwebp, file, header)?;
+        time(options.runs, || {
+            encode(library, black_box(&pixels), header, &options.settings)
+        })?
+    } else {
+        time(options.runs, || {
+            black_box(decode(library, black_box(file), header)?);
+            Ok(0)
+        })?
+    };
+    cost.pixels = header.pixels();
+    Ok(Some(cost))
+}
+
+/// Times an operation that returns the bytes it wrote. The cost lacks its
+/// pixels.
+fn time(runs: Option<usize>, operation: impl Fn() -> Result<u64, String>) -> Result<Cost, String> {
     // One run outside the measurement, for the caches and to see how long it
     // takes.
     let start = Instant::now();
-    black_box(decode(library, file, header)?);
+    let size = operation()?;
     let first = start.elapsed();
     let runs = runs.unwrap_or_else(|| {
         let fitting = TIME_PER_FILE.as_nanos() / first.as_nanos().max(1);
@@ -246,23 +457,25 @@ fn measure(library: Library, file: &[u8], runs: Option<usize>) -> Result<Option<
     let cpu_before = usage::cpu_time();
     for time in &mut times {
         let start = Instant::now();
-        black_box(decode(library, black_box(file), header)?);
+        operation()?;
         *time = start.elapsed();
     }
     let cpu = usage::cpu_time().saturating_sub(cpu_before);
     times.sort_unstable();
-    Ok(Some(Cost {
-        pixels: header.pixels(),
+    Ok(Cost {
+        pixels: 0,
+        size,
         wall: times[runs / 2],
         cpu: Duration::from_secs_f64(cpu.as_secs_f64() / runs as f64),
-    }))
+    })
 }
 
 //------------------------------------------------------------------------------
 // Commands
 
-#[derive(Default)]
 struct Options {
+    operation: Operation,
+    settings: Settings,
     compare: bool,
     library: Option<Library>,
     runs: Option<usize>,
@@ -272,10 +485,28 @@ struct Options {
 }
 
 fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
-    if args.next().as_deref() != Some("decode") {
-        return Err("the first argument has to be decode".into());
-    }
-    let mut options = Options::default();
+    let operation = match args.next().as_deref() {
+        Some("decode") => Operation::Decode,
+        Some("encode") => Operation::Encode,
+        Some("pixels") => Operation::Pixels,
+        _ => return Err("the first argument has to be decode or encode".into()),
+    };
+    let mut options = Options {
+        operation,
+        settings: Settings {
+            quality: 75,
+            method: 4,
+            lossless: false,
+            sharp_yuv: false,
+        },
+        compare: false,
+        library: None,
+        runs: None,
+        one: false,
+        raw: false,
+        paths: Vec::new(),
+    };
+    let encode = operation == Operation::Encode;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "compare" if options.paths.is_empty() => options.compare = true,
@@ -288,11 +519,26 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Options, Stri
                 let runs = runs.filter(|runs| (1..=MAX_RUNS).contains(runs));
                 options.runs = Some(runs.ok_or(format!("--runs takes 1 to {MAX_RUNS}"))?);
             }
+            "--quality" if encode => {
+                let quality = args.next().and_then(|value| value.parse().ok());
+                let quality = quality.filter(|&quality| quality <= 100);
+                options.settings.quality = quality.ok_or("--quality takes 0 to 100")?;
+            }
+            "--method" if encode => {
+                let method = args.next().and_then(|value| value.parse().ok());
+                let method = method.filter(|&method| method <= 6);
+                options.settings.method = method.ok_or("--method takes 0 to 6")?;
+            }
+            "--lossless" if encode => options.settings.lossless = true,
+            "--sharp-yuv" if encode => options.settings.sharp_yuv = true,
             "--one" => options.one = true,
             "--raw" => options.raw = true,
             _ if arg.starts_with('-') => return Err(format!("unknown option {arg}")),
             _ => options.paths.push(arg.into()),
         }
+    }
+    if operation == Operation::Pixels {
+        return Ok(options);
     }
     if options.compare == options.library.is_some() {
         return Err("give either --lib or compare".into());
@@ -350,14 +596,28 @@ fn megabytes(bytes: u64) -> f64 {
 fn run_library(options: &Options, library: Library) -> Result<bool, String> {
     if options.one {
         let path = &options.paths[0];
-        let file = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let header = Header::read(&file)?.ok_or("an animation")?;
-        black_box(decode(library, &file, header)?);
-        let peak = usage::peak_memory();
-        if options.raw {
-            println!("{peak}");
+        let increase = if options.operation == Operation::Encode {
+            // The file is not read here: its memory would still be resident
+            // after it is freed.
+            let (header, pixels) = pixels_from_child(path)?;
+            let before = usage::resident_memory();
+            encode(library, &pixels, header, &options.settings)?;
+            Some(usage::peak_memory().saturating_sub(before))
         } else {
-            println!("peak memory {:.2} MB", megabytes(peak));
+            let file = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let header = Header::read(&file)?.ok_or("an animation")?;
+            black_box(decode(library, &file, header)?);
+            None
+        };
+        let peak = usage::peak_memory();
+        match increase {
+            _ if options.raw => println!("{peak}\t{}", increase.unwrap_or(0)),
+            Some(increase) => println!(
+                "peak memory {:.2} MB, of which encoding took {:.2} MB",
+                megabytes(peak),
+                megabytes(increase)
+            ),
+            None => println!("peak memory {:.2} MB", megabytes(peak)),
         }
         return Ok(true);
     }
@@ -371,13 +631,13 @@ fn run_library(options: &Options, library: Library) -> Result<bool, String> {
         let name = path.display();
         let result = fs::read(&path)
             .map_err(|e| e.to_string())
-            .and_then(|file| measure(library, &file, options.runs));
+            .and_then(|file| measure(options, library, &file));
         match result {
             Ok(Some(cost)) => {
                 total.add(&cost);
                 if options.raw {
                     let (wall, cpu) = (cost.wall.as_nanos(), cost.cpu.as_nanos());
-                    println!("{}\t{wall}\t{cpu}\t{name}", cost.pixels);
+                    println!("{}\t{}\t{wall}\t{cpu}\t{name}", cost.pixels, cost.size);
                 } else {
                     print_cost(&cost, &name.to_string());
                 }
@@ -400,14 +660,28 @@ fn run_library(options: &Options, library: Library) -> Result<bool, String> {
 
 fn print_cost(cost: &Cost, name: &str) {
     let (speed, cpu) = (cost.megapixels_per_second(), cost.cpu_per_megapixel());
-    println!("{speed:>9.1} {cpu:>9.3}  {name}");
+    print!("{speed:>9.1} {cpu:>9.3}  {name}");
+    match cost.size {
+        0 => println!(),
+        size => println!(", {size} bytes"),
+    }
 }
 
 /// Runs this program again and gives what it prints.
-fn child(library: Library, args: &[String], paths: &[PathBuf]) -> Result<String, String> {
+fn child(
+    options: &Options,
+    library: Library,
+    args: &[String],
+    paths: &[PathBuf],
+) -> Result<String, String> {
+    let (operation, settings) = match options.operation {
+        Operation::Encode => ("encode", options.settings.args()),
+        _ => ("decode", Vec::new()),
+    };
     let program = env::current_exe().map_err(|e| e.to_string())?;
     let output = Command::new(program)
-        .args(["decode", "--raw", "--lib", library.name()])
+        .args([operation, "--raw", "--lib", library.name()])
+        .args(settings)
         .args(args)
         .args(paths)
         .output()
@@ -421,10 +695,11 @@ fn child(library: Library, args: &[String], paths: &[PathBuf]) -> Result<String,
 /// The costs a child printed, with the names of the files.
 fn parse_costs(printed: &str) -> Option<Vec<(Cost, String)>> {
     let parse = |line: &str| {
-        let mut fields = line.splitn(4, '\t');
+        let mut fields = line.splitn(5, '\t');
         let mut number = || fields.next()?.parse().ok();
         let cost = Cost {
             pixels: number()?,
+            size: number()?,
             wall: Duration::from_nanos(number()?),
             cpu: Duration::from_nanos(number()?),
         };
@@ -433,13 +708,48 @@ fn parse_costs(printed: &str) -> Option<Vec<(Cost, String)>> {
     printed.lines().map(parse).collect()
 }
 
-fn print_comparison(costs: [&Cost; 2], peaks: [u64; 2], name: &str) {
+/// Peak memory, and how much of it an encoder took.
+#[derive(Clone, Copy, Default)]
+struct Peak {
+    total: u64,
+    increase: u64,
+}
+
+fn print_comparison(costs: [&Cost; 2], peaks: [Peak; 2], name: &str) {
     let [ours, theirs] = costs.map(Cost::megapixels_per_second);
     print!("{ours:>8.1} {theirs:>8.1} {:>6.2}", ours / theirs);
     let [ours, theirs] = costs.map(Cost::cpu_per_megapixel);
     print!(" {ours:>9.3} {theirs:>9.3} {:>6.2}", theirs / ours);
-    let [ours, theirs] = peaks.map(megabytes);
-    println!(" {ours:>8.2} {theirs:>8.2} {:>6.2}  {name}", theirs / ours);
+    let print_memory = |values: [u64; 2]| {
+        let [ours, theirs] = values.map(megabytes);
+        print!(" {ours:>8.2} {theirs:>8.2} {:>6.2}", theirs / ours);
+    };
+    print_memory(peaks.map(|peak| peak.total));
+    if costs[1].size != 0 {
+        print_memory(peaks.map(|peak| peak.increase));
+        let [ours, theirs] = costs.map(|cost| cost.size);
+        print!(" {ours:>9} {:>6.3}", theirs as f64 / ours as f64);
+    }
+    println!("  {name}");
+}
+
+/// Writes the pixels of a file to the standard output.
+fn write_pixels(paths: &[PathBuf]) -> Result<bool, String> {
+    let [path] = paths else {
+        return Err("pixels takes one file".into());
+    };
+    let file = fs::read(path).map_err(|e| e.to_string())?;
+    let header = Header::read(&file)?.ok_or("an animation")?;
+    let pixels = decode(Library::Libwebp, &file, header)?;
+    let mut output = io::stdout();
+    for field in [header.width, header.height, header.has_alpha.into()] {
+        output
+            .write_all(&field.to_le_bytes())
+            .map_err(|e| e.to_string())?;
+    }
+    output.write_all(&pixels).map_err(|e| e.to_string())?;
+    output.flush().map_err(|e| e.to_string())?;
+    Ok(true)
 }
 
 /// Measures with both libraries, each in processes of its own.
@@ -463,28 +773,44 @@ fn run_comparison(options: &Options) -> Result<bool, String> {
         .runs
         .map_or(Vec::new(), |runs| vec!["--runs".into(), runs.to_string()]);
     let costs = |library| {
-        parse_costs(&child(library, &args, &stills)?)
+        parse_costs(&child(options, library, &args, &stills)?)
             .filter(|costs| costs.len() == stills.len())
             .ok_or_else(|| "cannot read the measurements".to_owned())
     };
     let ours = costs(Library::Ours)?;
     let theirs = costs(Library::Libwebp)?;
 
-    println!(
+    println!("ratio: libwebp / ours in time, memory and bytes; above 1 favours ours");
+    print!(
         "{:>8} {:>8} {:>6} {:>9} {:>9} {:>6} {:>8} {:>8} {:>6}",
         "MP/s", "libwebp", "ratio", "CPU ms/MP", "libwebp", "ratio", "peak MB", "libwebp", "ratio"
     );
+    if options.operation == Operation::Encode {
+        print!(
+            " {:>8} {:>8} {:>6} {:>9} {:>6}",
+            "taken MB", "libwebp", "ratio", "bytes", "ratio"
+        );
+    }
+    println!();
     let mut totals = [Cost::default(); 2];
-    let mut largest = [0; 2];
+    let mut largest = [Peak::default(); 2];
     for ((path, (ours, name)), (theirs, _)) in stills.iter().zip(&ours).zip(&theirs) {
-        let mut peaks = [0; 2];
+        let mut peaks = [Peak::default(); 2];
         for (library, (peak, largest)) in Library::ALL
             .into_iter()
             .zip(peaks.iter_mut().zip(&mut largest))
         {
-            let printed = child(library, &["--one".into()], std::slice::from_ref(path))?;
-            *peak = printed.trim().parse().map_err(|_| "cannot read the peak")?;
-            *largest = (*largest).max(*peak);
+            let args = ["--one".into()];
+            let printed = child(options, library, &args, std::slice::from_ref(path))?;
+            let fields = printed.trim().split_once('\t');
+            let number = |field: &str| field.parse().map_err(|_| "cannot read the peak");
+            let (total, increase) = fields.ok_or("cannot read the peak")?;
+            *peak = Peak {
+                total: number(total)?,
+                increase: number(increase)?,
+            };
+            largest.total = largest.total.max(peak.total);
+            largest.increase = largest.increase.max(peak.increase);
         }
         print_comparison([ours, theirs], peaks, name);
         totals[0].add(ours);
@@ -511,6 +837,7 @@ fn main() -> ExitCode {
         eprintln!("webp-measure: this is a debug build; its times mean nothing");
     }
     let result = match options.library {
+        _ if options.operation == Operation::Pixels => write_pixels(&options.paths),
         Some(library) => run_library(&options, library),
         None => run_comparison(&options),
     };

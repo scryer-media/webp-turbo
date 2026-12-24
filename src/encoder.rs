@@ -4,7 +4,7 @@ use std::io::{self, Write};
 use quick_error::quick_error;
 
 use crate::container::{Mux, MuxError};
-use crate::enc::picture::PixelLayout;
+use crate::enc::picture::{PixelLayout, YuvConversion};
 use crate::enc::{self, Config, InvalidConfig, Picture};
 
 /// Color type of the image.
@@ -108,6 +108,30 @@ pub(crate) fn import(
     color: ColorType,
     use_argb: bool,
 ) -> Result<Picture, EncodingError> {
+    let conversion = (!use_argb).then_some(YuvConversion::Plain);
+    import_as(data, width, height, color, conversion)
+}
+
+/// Imports an image, converted to YUV as `conversion` says or without one as
+/// ARGB. `data` has the length `color` gives it.
+fn import_as(
+    data: &[u8],
+    width: u32,
+    height: u32,
+    color: ColorType,
+    conversion: Option<YuvConversion>,
+) -> Result<Picture, EncodingError> {
+    let side = |side| usize::try_from(side).map_err(|_| EncodingError::InvalidDimensions);
+    let (width, height) = (side(width)?, side(height)?);
+    if matches!(color, ColorType::L8 | ColorType::La8)
+        && matches!(conversion, None | Some(YuvConversion::Plain))
+    {
+        let has_alpha = color == ColorType::La8;
+        let use_argb = conversion.is_none();
+        let picture = Picture::import_grey(width, height, data, has_alpha, use_argb)?;
+        return Ok(picture);
+    }
+
     let expanded: Vec<u8>;
     let (pixels, layout) = match color {
         ColorType::L8 => {
@@ -122,13 +146,15 @@ pub(crate) fn import(
         ColorType::Rgb8 => (data, PixelLayout::Rgb),
         ColorType::Rgba8 => (data, PixelLayout::Rgba),
     };
-    let side = |side| usize::try_from(side).map_err(|_| EncodingError::InvalidDimensions);
-    let (width, height) = (side(width)?, side(height)?);
     let stride = width
         .checked_mul(layout.step())
         .ok_or(EncodingError::InvalidDimensions)?;
-    let picture = Picture::import(width, height, pixels, stride, layout, use_argb)?;
-    Ok(picture)
+    Ok(match conversion {
+        Some(conversion) => {
+            Picture::import_yuva(width, height, pixels, stride, layout, conversion)?
+        }
+        None => Picture::import(width, height, pixels, stride, layout, true)?,
+    })
 }
 
 /// Encodes an image to a complete WebP file without metadata.
@@ -140,10 +166,10 @@ fn encode_with_config(
     color: ColorType,
 ) -> Result<Vec<u8>, EncodingError> {
     config.validate()?;
-    // The settings of the conversion to YUV apply to an ARGB picture. Without
-    // any, importing straight to YUV gives the same planes.
-    let use_argb = config.lossless || config.use_sharp_yuv || config.preprocessing & 6 != 0;
-    let picture = import(data, width, height, color, use_argb)?;
+    // libwebp converts from an ARGB picture when the conversion has settings.
+    // Converting the caller's pixels gives the same planes for less memory.
+    let conversion = (!config.lossless).then(|| config.yuv_conversion());
+    let picture = import_as(data, width, height, color, conversion)?;
     Ok(enc::encode_owned(config, picture)?)
 }
 
@@ -185,6 +211,92 @@ fn config_for(params: &EncoderParams) -> Config {
             exact: true,
             ..Config::default()
         }
+    }
+}
+
+/// A file of the encoder's, taken apart to be written with metadata. [`Mux`]
+/// gives the same file, but holds two more copies of the image.
+struct StillFile<'a> {
+    size: (u32, u32),
+    has_alpha: bool,
+    /// The chunks of the image, each with its header and padding.
+    chunks: &'a [u8],
+}
+
+impl<'a> StillFile<'a> {
+    /// `None` if `file` is not a complete WebP file but a bare bitstream.
+    fn parse(file: &'a [u8], size: (u32, u32)) -> Option<Self> {
+        const ALPHA_FLAG: u8 = 0x10;
+        let chunks = file.strip_prefix(b"RIFF")?.get(4..)?;
+        let chunks = chunks.strip_prefix(b"WEBP")?;
+        // The payload of the first chunk follows eight bytes of header.
+        let (has_alpha, chunks) = match chunks.get(..4)? {
+            b"VP8X" => (chunks.get(8)? & ALPHA_FLAG != 0, chunks.get(18..)?),
+            // The flag follows a signature byte and 28 bits of size.
+            b"VP8L" => (chunks.get(12)? & 0x10 != 0, chunks),
+            _ => (false, chunks),
+        };
+        Some(StillFile {
+            size,
+            has_alpha,
+            chunks,
+        })
+    }
+
+    /// Writes the file with the metadata that is not empty, which is a colour
+    /// profile, EXIF and XMP in this order.
+    fn write_with(
+        &self,
+        metadata: &[([u8; 4], &Vec<u8>); 3],
+        writer: &mut impl Write,
+    ) -> Result<(), EncodingError> {
+        let [(_, icc), (_, exif), (_, xmp)] = metadata;
+        let mut flags = 0_u32;
+        for (present, flag) in [
+            (!icc.is_empty(), 0x20),
+            (self.has_alpha, 0x10),
+            (!exif.is_empty(), 0x08),
+            (!xmp.is_empty(), 0x04),
+        ] {
+            if present {
+                flags |= flag;
+            }
+        }
+
+        let padded = |data: &[u8]| data.len() as u64 + data.len() as u64 % 2;
+        let mut size = 4 + 18 + self.chunks.len() as u64;
+        for (_, data) in metadata.iter().filter(|(_, data)| !data.is_empty()) {
+            size += 8 + padded(data);
+        }
+        // The file, and so each chunk, has to fit 32 bits with its header.
+        let size = u32::try_from(size + 8)
+            .map_err(|_| MuxError::InvalidArgument)?
+            .wrapping_sub(8);
+
+        let mut header = Vec::with_capacity(30);
+        header.extend_from_slice(b"RIFF");
+        header.extend_from_slice(&size.to_le_bytes());
+        header.extend_from_slice(b"WEBPVP8X");
+        header.extend_from_slice(&10_u32.to_le_bytes());
+        header.extend_from_slice(&flags.to_le_bytes());
+        header.extend_from_slice(&(self.size.0 - 1).to_le_bytes()[..3]);
+        header.extend_from_slice(&(self.size.1 - 1).to_le_bytes()[..3]);
+        writer.write_all(&header)?;
+
+        let write_chunk = |writer: &mut dyn Write, (fourcc, data): &([u8; 4], &Vec<u8>)| {
+            if data.is_empty() {
+                return Ok(());
+            }
+            writer.write_all(fourcc)?;
+            writer.write_all(&(data.len() as u32).to_le_bytes())?;
+            writer.write_all(data)?;
+            writer.write_all(&[0][..data.len() % 2])
+        };
+        write_chunk(writer, &metadata[0])?;
+        writer.write_all(self.chunks)?;
+        write_chunk(writer, &metadata[1])?;
+        write_chunk(writer, &metadata[2])?;
+        Ok(())
     }
 }
 
@@ -278,19 +390,23 @@ impl<W: Write> WebPEncoder<W> {
             (*b"EXIF", &self.exif_metadata),
             (*b"XMP ", &self.xmp_metadata),
         ];
-        let file = if metadata.iter().all(|(_, m)| m.is_empty()) {
-            image
-        } else {
-            let mut mux = Mux::new();
-            mux.set_image(&image[..])?;
-            for (fourcc, metadata) in metadata {
-                if !metadata.is_empty() {
-                    mux.set_chunk(fourcc, &metadata[..])?;
-                }
+        let has_metadata = metadata.iter().any(|(_, data)| !data.is_empty());
+        if let Some(still) = StillFile::parse(&image, (width, height)) {
+            if has_metadata {
+                still.write_with(&metadata, &mut self.writer)?;
+            } else {
+                self.writer.write_all(&image)?;
             }
-            mux.assemble()?
-        };
-        self.writer.write_all(&file)?;
+            return Ok(());
+        }
+        let mut mux = Mux::new();
+        mux.set_image(&image[..])?;
+        for (fourcc, metadata) in metadata {
+            if !metadata.is_empty() {
+                mux.set_chunk(fourcc, &metadata[..])?;
+            }
+        }
+        self.writer.write_all(&mux.assemble()?)?;
         Ok(())
     }
 }
@@ -397,25 +513,40 @@ mod tests {
     #[test]
     fn metadata_is_laid_out_as_libwebp_does() {
         let (icc, exif, xmp) = (&b"profile"[..], &b"exif"[..], &b"xmp data!"[..]);
+        let lossless = Config {
+            lossless: true,
+            ..Config::default()
+        };
         for alpha in [Alpha::Opaque, Alpha::Holes] {
             let data = rgba(SIZE, alpha);
-            let config = lossy(75.0);
-            let ours = encode(&data, ColorType::Rgba8, |encoder| {
-                encoder.set_config(config.clone());
-                encoder.set_xmp_metadata(xmp.to_vec());
-                encoder.set_exif_metadata(exif.to_vec());
-                encoder.set_icc_profile(icc.to_vec());
-            });
-            let theirs = oracle::assemble(&Parts {
-                image: Some(libwebp(&config, Source::Rgba(&data))),
-                chunks: vec![
-                    (*b"ICCP", icc.to_vec()),
-                    (*b"EXIF", exif.to_vec()),
-                    (*b"XMP ", xmp.to_vec()),
-                ],
-                ..Parts::default()
-            });
-            assert!(ours.unwrap() == theirs.unwrap(), "{alpha:?}");
+            for config in [lossy(75.0), lossless.clone()] {
+                // Each of the three alone, and all of them.
+                for present in [1, 2, 4, 7] {
+                    let part = |bit: u8, data: &[u8]| {
+                        let data = if present & bit != 0 { data } else { &[] };
+                        data.to_vec()
+                    };
+                    let (icc, exif, xmp) = (part(1, icc), part(2, exif), part(4, xmp));
+                    let ours = encode(&data, ColorType::Rgba8, |encoder| {
+                        encoder.set_config(config.clone());
+                        encoder.set_xmp_metadata(xmp.clone());
+                        encoder.set_exif_metadata(exif.clone());
+                        encoder.set_icc_profile(icc.clone());
+                    });
+                    let mut chunks = vec![(*b"ICCP", icc), (*b"EXIF", exif), (*b"XMP ", xmp)];
+                    chunks.retain(|(_, data)| !data.is_empty());
+                    let theirs = oracle::assemble(&Parts {
+                        image: Some(libwebp(&config, Source::Rgba(&data))),
+                        chunks,
+                        ..Parts::default()
+                    });
+                    let lossless = config.lossless;
+                    assert!(
+                        ours.unwrap() == theirs.unwrap(),
+                        "{alpha:?}, lossless {lossless}, {present}"
+                    );
+                }
+            }
         }
     }
 

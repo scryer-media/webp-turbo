@@ -16,6 +16,7 @@ pub(super) static KERNELS: YuvKernels = YuvKernels {
     argb_to_y,
     argb_to_uv,
     rgba32_to_uv,
+    convert_rows: |_, _, _, _, _, _| 0,
 };
 
 #[inline]

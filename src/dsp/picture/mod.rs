@@ -28,6 +28,41 @@ mod x86;
 #[cfg(test)]
 pub(crate) mod test_util;
 
+/// Values for which zero bytes are a valid zero.
+///
+/// # Safety
+///
+/// Every bit pattern of all zeros must be a valid value of the type, and the
+/// type must not have a size of zero.
+pub(crate) unsafe trait Zeroable: Copy {}
+// SAFETY: these are plain integers.
+unsafe impl Zeroable for u8 {}
+// SAFETY: as above.
+unsafe impl Zeroable for i16 {}
+// SAFETY: as above.
+unsafe impl Zeroable for u16 {}
+// SAFETY: as above.
+unsafe impl Zeroable for u32 {}
+
+/// A buffer of `len` zeros, or `None` if the memory is refused. A large one
+/// comes zeroed from the system, so its pages are first touched when used.
+pub(crate) fn zeroed<T: Zeroable>(len: usize) -> Option<Vec<T>> {
+    if len == 0 {
+        return Some(Vec::new());
+    }
+    let layout = std::alloc::Layout::array::<T>(len).ok()?;
+    // SAFETY: the layout has a size above zero, as neither `len` nor the size
+    // of a `Zeroable` type is zero.
+    let buffer = unsafe { std::alloc::alloc_zeroed(layout) };
+    if buffer.is_null() {
+        return None;
+    }
+    // SAFETY: the global allocator gave this memory for the layout of an array
+    // of `len` values, which is the one `Vec` frees it with, and zero bytes
+    // are valid values of the type.
+    Some(unsafe { Vec::from_raw_parts(buffer.cast(), len, len) })
+}
+
 /// Where the bytes of an `0xAARRGGBB` value are in memory: the offset of the
 /// alpha byte in the output of [`argb_as_bytes`].
 pub(crate) const ARGB_ALPHA_OFFSET: usize = if cfg!(target_endian = "little") { 3 } else { 0 };

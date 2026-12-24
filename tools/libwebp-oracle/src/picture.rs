@@ -134,6 +134,36 @@ fn init() {
     });
 }
 
+/// Encodes with `WebPEncode` and returns the size of the file, which is freed
+/// without a copy, so that only libwebp's own memory is used. The pixels are
+/// imported as ARGB if `use_argb`, and as YUV otherwise.
+pub fn encode_in_place(
+    config: &sys::WebPConfig,
+    width: u32,
+    height: u32,
+    source: Source<'_>,
+    use_argb: bool,
+) -> Result<usize, sys::WebPEncodingError> {
+    let mut picture = Picture::import(width, height, source, use_argb)
+        .ok_or(sys::WebPEncodingError::VP8_ENC_ERROR_OUT_OF_MEMORY)?;
+    // SAFETY: zero is the state `WebPMemoryWriterInit` then sets up.
+    let mut writer: sys::WebPMemoryWriter = unsafe { std::mem::zeroed() };
+    // SAFETY: `writer` outlives the encode and is cleared below.
+    unsafe { sys::WebPMemoryWriterInit(&mut writer) };
+    picture.0.writer = Some(sys::WebPMemoryWrite);
+    picture.0.custom_ptr = (&raw mut writer).cast();
+    // SAFETY: `config` and the picture are valid; the writer is installed.
+    let ok = unsafe { sys::WebPEncode(config, &mut picture.0) };
+    let result = if ok != 0 {
+        Ok(writer.size)
+    } else {
+        Err(picture.0.error_code)
+    };
+    // SAFETY: the writer was initialised above and is not used again.
+    unsafe { sys::WebPMemoryWriterClear(&mut writer) };
+    result
+}
+
 /// Calls through one of the pointers `init` sets.
 macro_rules! call {
     ($pointer:expr, $($argument:expr),* $(,)?) => {{

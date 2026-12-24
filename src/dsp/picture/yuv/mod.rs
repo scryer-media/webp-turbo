@@ -8,6 +8,7 @@ use crate::dsp::cpu::{self, CpuFeatures};
 mod avx2;
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 mod avx512;
+mod gamma;
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 mod neon;
 mod portable;
@@ -16,12 +17,22 @@ mod sse2;
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 mod sse41;
 
+pub(crate) use gamma::GammaTables;
 pub(crate) use portable::{rgb_to_u, rgb_to_v, rgb_to_y};
 
 /// Fixed-point precision of the conversion.
 pub(crate) const YUV_FIX: u32 = 16;
 /// One half in that precision.
 pub(crate) const YUV_HALF: i32 = 1 << (YUV_FIX - 1);
+
+/// The bytes of a pixel in memory. The fourth one is not used.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PixelBytes {
+    Rgb,
+    Bgr,
+    Rgbx,
+    Bgrx,
+}
 
 /// The conversion kernels for one instruction set.
 pub(crate) struct YuvKernels {
@@ -38,6 +49,18 @@ pub(crate) struct YuvKernels {
     /// Chroma of pixels that are already the sum of four, held as R, G, B, A
     /// 16-bit values. One for each byte of `u`.
     pub(crate) rgba32_to_uv: fn(rgba: &[u16], u: &mut [u8], v: &mut [u8]),
+    /// Luma of two rows of pixels and their chroma, which is averaged in
+    /// linear light. Converts as many pixels from the left as suit the
+    /// instruction set, a multiple of 16 and maybe none, and returns their
+    /// number. Each luma row is as wide as the picture.
+    pub(crate) convert_rows: fn(
+        rows: [&[u8]; 2],
+        bytes: PixelBytes,
+        gamma: &GammaTables,
+        y: [&mut [u8]; 2],
+        u: &mut [u8],
+        v: &mut [u8],
+    ) -> usize,
 }
 
 /// The kernels for the running CPU.
@@ -134,6 +157,56 @@ mod tests {
                     (table.argb_to_uv)(&argb, &mut u, &mut v, do_store);
                     assert_eq!(u, expected_u, "U, width {width}, store {do_store}");
                     assert_eq!(v, expected_v, "V, width {width}, store {do_store}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pairs_of_rows_match_single_kernels() {
+        let gamma = GammaTables::get();
+        let mut random = Random::new(4);
+        for &width in WIDTHS {
+            for (bytes, step, [r, g, b]) in [
+                (PixelBytes::Rgb, 3, [0, 1, 2]),
+                (PixelBytes::Bgr, 3, [2, 1, 0]),
+                (PixelBytes::Rgbx, 4, [0, 1, 2]),
+                (PixelBytes::Bgrx, 4, [2, 1, 0]),
+            ] {
+                let noise = [(); 2].map(|()| random.bytes(step * width));
+                let base = random.below(256) as u8;
+                let smooth = noise.clone().map(|row| {
+                    let smooth = row.into_iter().map(|v| base.saturating_add(v / 32));
+                    smooth.collect::<Vec<u8>>()
+                });
+                let extremes = noise.clone().map(|row| {
+                    let extremes = row.into_iter().map(|v| if v < 128 { 0 } else { 255 });
+                    extremes.collect::<Vec<u8>>()
+                });
+                for rows in [noise, smooth, extremes] {
+                    let mut y = [vec![0; width], vec![0; width]];
+                    let mut uv = [vec![0; width / 2], vec![0; width / 2]];
+                    let [y0, y1] = &mut y;
+                    let [u, v] = &mut uv;
+                    let [row0, row1] = &rows;
+                    let convert = select(cpu::features()).convert_rows;
+                    let done = convert([row0, row1], bytes, gamma, [y0, y1], u, v);
+                    assert!(done <= width && done % 16 == 0);
+                    for (row, y) in rows.iter().zip(&y) {
+                        for (p, &y) in row.chunks(step).zip(y).take(done) {
+                            let [r, g, b] = [r, g, b].map(|i| i32::from(p[i]));
+                            assert_eq!(y, rgb_to_y(r, g, b, YUV_HALF), "{bytes:?}");
+                        }
+                    }
+                    for i in 0..done / 2 {
+                        let [r, g, b] = [r, g, b].map(|c| {
+                            let at = 2 * i * step + c;
+                            let block = [row0[at], row0[at + step], row1[at], row1[at + step]];
+                            i32::from(gamma.sum_4(block))
+                        });
+                        assert_eq!(uv[0][i], rgb_to_u(r, g, b, YUV_HALF << 2), "{bytes:?}");
+                        assert_eq!(uv[1][i], rgb_to_v(r, g, b, YUV_HALF << 2), "{bytes:?}");
+                    }
                 }
             }
         }
