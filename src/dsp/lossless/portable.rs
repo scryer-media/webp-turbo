@@ -118,9 +118,105 @@ generate_predictor_add! {
     predictor_add8: |_left, top| average2(*top.sub(1), *top);
     predictor_add9: |_left, top| average2(*top, *top.add(1));
     predictor_add10: |left, top| average4(*left, *top.sub(1), *top, *top.add(1));
-    predictor_add11: |left, top| select(*top, *left, *top.sub(1));
-    predictor_add12: |left, top| clamped_add_subtract_full(*left, *top, *top.sub(1));
-    predictor_add13: |left, top| clamped_add_subtract_half(*left, *top, *top.sub(1));
+}
+
+/// The sum of the differences between the components of two pixels.
+#[inline(always)]
+fn distance(a: u32, b: u32) -> u16 {
+    let component = |argb: u32, shift: u32| (argb >> shift) as u8;
+    let difference = |shift| u16::from(component(a, shift).abs_diff(component(b, shift)));
+    difference(24) + difference(16) + difference(8) + difference(0)
+}
+
+/// Predicts the pixel above or the one to the left, whichever is not the closer
+/// one to the pixel above and to the left ([`select`]). How far the pixels above
+/// are from each other is worked out first, as it does not wait for the pixel to
+/// the left.
+///
+/// # Safety
+///
+/// As for [`super::PredictorAdd`].
+pub(super) unsafe fn predictor_add11(
+    input: *const u32,
+    upper: *const u32,
+    num_pixels: usize,
+    out: *mut u32,
+) {
+    const PIXELS: usize = 32;
+    let mut far = [0; PIXELS];
+    let mut start = 0;
+    // SAFETY: the caller makes `out[-1]` readable.
+    let mut left = unsafe { *out.sub(1) };
+    while start < num_pixels {
+        let count = PIXELS.min(num_pixels - start);
+        for (x, far) in far[..count].iter_mut().enumerate() {
+            // SAFETY: the caller makes `upper[-1..num_pixels]` readable, and
+            // `start + x < num_pixels`.
+            *far = unsafe { distance(*upper.add(start + x), *upper.add(start + x).sub(1)) };
+        }
+        for (x, &far) in far[..count].iter().enumerate() {
+            let x = start + x;
+            // SAFETY: the caller makes `upper[-1..num_pixels]` and
+            // `input[..num_pixels]` readable and `out[..num_pixels]` writable;
+            // `x < num_pixels`.
+            unsafe {
+                let (top, top_left) = (*upper.add(x), *upper.add(x).sub(1));
+                let prediction = if distance(left, top_left) <= far {
+                    top
+                } else {
+                    left
+                };
+                left = add_pixels(*input.add(x), prediction);
+                *out.add(x) = left;
+            }
+        }
+        start += count;
+    }
+}
+
+/// Defines a `PredictorAdd` whose prediction is computed for each component from
+/// those of the pixels to the left, above, and above and to the left. The pixel
+/// to the left is kept as components.
+macro_rules! generate_predictor_add_by_component {
+    ($($name:ident: |$left:ident, $top:ident, $top_left:ident| $prediction:expr;)*) => {$(
+        /// # Safety
+        ///
+        /// As for [`super::PredictorAdd`].
+        pub(super) unsafe fn $name(
+            input: *const u32,
+            upper: *const u32,
+            num_pixels: usize,
+            out: *mut u32,
+        ) {
+            // SAFETY: the caller makes `out[-1]` readable.
+            let mut left = unsafe { *out.sub(1) }.to_ne_bytes().map(i16::from);
+            for x in 0..num_pixels {
+                // SAFETY: the caller makes `upper[-1..num_pixels]` and
+                // `input[..num_pixels]` readable; `x < num_pixels`.
+                let [top, top_left, residual] = unsafe {
+                    [*upper.add(x), *upper.add(x).sub(1), *input.add(x)]
+                }
+                .map(u32::to_ne_bytes);
+                for i in 0..4 {
+                    let ($left, $top) = (left[i], i16::from(top[i]));
+                    let $top_left = i16::from(top_left[i]);
+                    left[i] = ($prediction.clamp(0, 0xFF) + i16::from(residual[i])) & 0xFF;
+                }
+                // SAFETY: the caller makes `out[..num_pixels]` writable.
+                unsafe { *out.add(x) = u32::from_ne_bytes(left.map(|c| c as u8)) };
+            }
+        }
+    )*};
+}
+
+generate_predictor_add_by_component! {
+    predictor_add12: |left, top, top_left| left + top - top_left;
+    predictor_add13: |left, top, top_left| {
+        let average = (left + top) >> 1;
+        let difference = average - top_left;
+        // Half of it, rounded to zero.
+        average + ((difference - (difference >> 15)) >> 1)
+    };
 }
 
 /// # Safety
