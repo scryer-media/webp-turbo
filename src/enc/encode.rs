@@ -42,11 +42,9 @@ fn encode_cow(config: &Config, mut picture: Cow<'_, Picture>) -> Result<Vec<u8>,
 
     if config.lossless {
         if !picture.use_argb {
-            picture.to_mut().yuva_to_argb()?;
+            picture = Cow::Owned(picture.yuva_as_argb()?);
         }
-        if !config.exact && picture.has_transparency() {
-            picture.to_mut().replace_transparent_pixels(0);
-        }
+        // This takes transparent pixels to be zero unless `exact` is set.
         vp8l::encode(config, &picture)
     } else {
         if picture.use_argb {
