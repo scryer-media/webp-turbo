@@ -529,19 +529,25 @@ impl Picture {
     /// `WebPPictureYUVAToARGB`: turns a YUV picture into an ARGB one. The
     /// picture is unchanged on error.
     pub(crate) fn yuva_to_argb(&mut self) -> Result<(), EncodeError> {
+        *self = self.yuva_as_argb()?;
+        Ok(())
+    }
+
+    /// The ARGB picture that [`yuva_to_argb`](Self::yuva_to_argb) turns this
+    /// one into.
+    pub(crate) fn yuva_as_argb(&self) -> Result<Picture, EncodeError> {
         self.validate()?;
         if self.use_argb {
             return Err(EncodeError::InvalidConfiguration);
         }
-        *self = Picture {
+        Ok(Picture {
             use_argb: true,
             width: self.width,
             height: self.height,
             argb: self.yuva_pixels()?,
             argb_stride: self.width,
             ..Picture::default()
-        };
-        Ok(())
+        })
     }
 
     /// The picture's pixels and their stride, converted if it is YUV.

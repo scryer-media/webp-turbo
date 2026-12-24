@@ -65,6 +65,18 @@ fn blend_10_bit(v0: u8, v1: u8, alpha: u32) -> u8 {
     ((sum * 0x101 + 1024) >> 18) as u8
 }
 
+/// The work of [`Picture::replace_transparent_pixels`], on the rows of a
+/// picture or of a part of one.
+pub(crate) fn replace_transparent_pixels<'a>(
+    rows: impl Iterator<Item = &'a mut [u32]>,
+    color: u32,
+) {
+    let alpha_replace = alpha::kernels().alpha_replace;
+    for row in rows {
+        alpha_replace(row, color & 0x00FF_FFFF);
+    }
+}
+
 impl Picture {
     /// Gives transparent pixels the average luma of the others in the block.
     /// Returns whether the whole block is transparent.
@@ -100,11 +112,8 @@ impl Picture {
     /// ARGB picture this colour, still transparent.
     pub(crate) fn replace_transparent_pixels(&mut self, color: u32) {
         if self.use_argb {
-            let alpha_replace = alpha::kernels().alpha_replace;
             let rows = self.argb.chunks_mut(self.argb_stride).take(self.height);
-            for row in rows {
-                alpha_replace(&mut row[..self.width], color & 0x00FF_FFFF);
-            }
+            replace_transparent_pixels(rows.map(|row| &mut row[..self.width]), color);
         }
     }
 
