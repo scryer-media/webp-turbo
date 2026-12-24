@@ -389,3 +389,33 @@ fn a_still_beside_a_frame_is_refused_not_written() {
     assert_eq!(mux.num_images(), 5);
     assert_eq!(mux.assemble(), Err(MuxError::InvalidArgument));
 }
+
+/// What follows the image in a frame is after the image of the file once the
+/// frame is written as a still. It is the file's when that is read, and makes
+/// it an extended one.
+#[test]
+fn a_chunk_in_a_lone_frame_is_kept_as_libwebp_keeps_it() {
+    let image = still(16, 16, 2);
+    let mut frame = vec![0; 16];
+    frame[6] = 15;
+    frame[9] = 15;
+    frame.extend_from_slice(&image[12..]);
+    frame.extend_from_slice(b"abcd\x02\0\0\0xy");
+    let mut chunks = b"WEBPVP8X\x0a\0\0\0\x02\0\0\0\x0f\0\0\x0f\0\0".to_vec();
+    chunks.extend_from_slice(b"ANIM\x06\0\0\0\0\0\0\0\0\0ANMF");
+    chunks.extend_from_slice(&(frame.len() as u32).to_le_bytes());
+    chunks.extend_from_slice(&frame);
+    let mut file = b"RIFF".to_vec();
+    file.extend_from_slice(&(chunks.len() as u32).to_le_bytes());
+    file.extend_from_slice(&chunks);
+
+    let mut written = Vec::new();
+    for _ in 0..3 {
+        let ours = Mux::read(&file).unwrap().assemble().unwrap();
+        assert!(ours == oracle::remux(&file).unwrap().unwrap());
+        written.push(ours.clone());
+        file = ours;
+    }
+    assert_eq!(written[0].len() + 18, written[1].len());
+    assert!(written[1] == written[2]);
+}

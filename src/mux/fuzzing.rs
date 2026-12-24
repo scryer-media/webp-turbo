@@ -183,7 +183,8 @@ pub fn encode_lossless(input: &[u8]) {
 }
 
 /// Reads arbitrary bytes as a container. What can be written back must read
-/// and write to the same bytes. The parts are also put into another container.
+/// and write, and from then on to the same bytes. The parts are also put into
+/// another container.
 pub fn mux_read(input: &[u8]) {
     let Ok(mut mux) = Mux::read(input) else {
         return;
@@ -208,8 +209,13 @@ pub fn mux_read(input: &[u8]) {
     let _ = copy.set_image(input);
     let _ = copy.assemble();
     if let Ok(file) = mux.assemble() {
-        let mut again = Mux::read(&file).expect("a written file reads");
-        assert_eq!(again.assemble().as_ref(), Ok(&file));
+        let write = |file: &[u8]| {
+            let mut again = Mux::read(file).expect("a written file reads");
+            again.assemble().expect("a written file can be written")
+        };
+        // The first time, a chunk in a lone frame can become one of the file.
+        let file = write(&file);
+        assert_eq!(write(&file), file);
     }
 }
 
