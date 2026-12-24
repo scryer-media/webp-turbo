@@ -29,9 +29,10 @@ ported file whose libwebp source changed between the two versions.
   its blending, and the colour of transparent pixels, which are kept as stored
   where a frame starts from an empty canvas.
 - **Encoding** with the same settings and the same input produces the bytes
-  libwebp produces, when both run on one thread. Where a platform's floating
-  point makes that impossible, the difference is named in the test that
-  allows it.
+  libwebp produces. An encode runs on the calling thread unless `thread_level`
+  is set, which lets it use a second one; the bytes are the same either way.
+  Where a platform's floating point makes a match impossible, the difference is
+  named in the test that allows it.
 - **A vector kernel** produces exactly what the portable kernel produces.
 
 ## Intentional differences
@@ -51,8 +52,7 @@ Encoding:
 
 - `EncoderConfig` refuses a `quality` that is not a number. libwebp's check lets
   it through.
-- `thread_level`, `show_compressed` and `image_hint` are accepted and have no
-  effect. Everything runs on the calling thread.
+- `show_compressed` and `image_hint` are accepted and do not change the file.
 - A file too large for the container's 32-bit sizes is an error, where libwebp
   has an assertion.
 
