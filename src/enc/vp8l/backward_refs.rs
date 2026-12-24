@@ -24,7 +24,7 @@ use super::{
 };
 use crate::{
     dsp::lossless_enc::{
-        closest_tag, find_last_tag, prefetch, prefix_encode_bits, vector_mismatch,
+        closest_tag, find_last_tag, prefetch, prefix_encode_bits, same_tags, vector_mismatch,
     },
     enc::EncodeError,
 };
@@ -738,17 +738,28 @@ impl Finder for Buckets {
         let equal = (closest >> 28) as usize;
         let nearest = closest as usize & ((1 << 28) - 1);
         let longest = LONGEST_MATCH[equal];
-        let mut found = best_length >= longest;
-        if !found
-            && equal < 4
-            && max_len > longest
-            && (argb[nearest..][..longest].iter()).eq(&argb[base_position..][..longest])
-        {
-            best_length = longest;
-            best_distance = base_position - nearest;
-            found = true;
+        if equal < 4 && max_len >= 4 {
+            // Without branches for what is hard to predict: whether there is
+            // such a match, and how long it is.
+            let pixels = |pos: usize| {
+                let [a, b, c, d] = *argb[pos..].first_chunk::<4>().unwrap_or(&[0; 4]);
+                let pair = |a: u32, b: u32| u64::from(a) | u64::from(b) << 32;
+                (pair(a, b), pair(c, d))
+            };
+            let (pixels1, pixels2) = (pixels(nearest), pixels(base_position));
+            const MASKS: [(u64, u64); 4] = [(0, 0), (!0, 0), (!0, 0xFFFF_FFFF), (!0, !0)];
+            let masks = MASKS[equal];
+            let different = (pixels1.0 ^ pixels2.0) & masks.0 | (pixels1.1 ^ pixels2.1) & masks.1;
+            if different == 0 {
+                let is_longer = longest > best_length;
+                return std::hint::select_unpredictable(
+                    is_longer,
+                    (longest, base_position - nearest),
+                    (best_length, best_distance),
+                );
+            }
         }
-        if found {
+        if best_length >= longest {
             return (best_length, best_distance);
         }
         let start = (best_length, best_distance);
@@ -757,16 +768,23 @@ impl Finder for Buckets {
         if equal == 4 && length_max > 4 {
             let mut same = [0; MAX_CANDIDATES];
             let mut number = 0;
-            for (tags, positions) in &candidates {
-                for (&other, &position) in tags.iter().zip(*positions).rev() {
-                    same[number % MAX_CANDIDATES] = position as usize;
-                    number += usize::from(other == tag && position as usize >= min_pos);
+            'candidates: for (tags, positions) in &candidates {
+                for (tags, positions) in tags.rchunks(64).zip(positions.rchunks(64)) {
+                    let mut bits = same_tags(tags, tag);
+                    while bits != 0 {
+                        let last = bits.ilog2();
+                        bits ^= 1 << last;
+                        let candidate = positions[last as usize] as usize;
+                        if candidate < min_pos {
+                            break 'candidates;
+                        }
+                        prefetch(argb, candidate);
+                        same[number] = candidate;
+                        number += 1;
+                    }
                 }
             }
             let same = &same[..number];
-            for &candidate in &same[1..] {
-                prefetch(argb, candidate);
-            }
             let mut best_argb = argb[base_position + best_length];
             for &candidate in same {
                 if argb[candidate + best_length] != best_argb {
@@ -829,21 +847,19 @@ impl Finder for Buckets {
         }
         // What the search will read for the positions that follow, first that in
         // this segment, and once that is there, that in the one before.
-        let place = |ahead: usize| {
-            let position = position.saturating_sub(ahead);
-            let place = chain.get(position)?;
-            (position >= self.current.start).then(|| unpack_place(*place))
-        };
-        if let Some((index, rank)) = place(32) {
-            for first in [index, index.saturating_sub(rank.min(64) + 1)] {
-                prefetch(&self.current.tags, first);
-                prefetch(&self.current.positions, first);
-            }
+        if position < self.current.start + 32 {
+            return;
         }
-        if let Some((index, rank)) = place(16)
-            && index != 0
-            && rank < 64
-        {
+        let Some(places) = chain[position - 32..].first_chunk::<17>() else {
+            return;
+        };
+        let (index, rank) = unpack_place(places[0]);
+        for first in [index, index.saturating_sub(rank.min(64) + 1)] {
+            prefetch(&self.current.tags, first);
+            prefetch(&self.current.positions, first);
+        }
+        let (index, rank) = unpack_place(places[16]);
+        if index != 0 && rank < 64 {
             let header = index - rank - 1;
             let len = self.current.positions[header];
             let last = (self.current.tags[header] + len) as usize;
@@ -1115,13 +1131,13 @@ fn find_matches(
                 break;
             }
             finder.reach(argb, chain, base_position);
-            // Stop if we don't have a match.
-            if best_distance == 0 {
-                break;
-            }
-            // Stop if we cannot extend the matching intervals to the left.
-            if base_position < best_distance
-                || argb[base_position - best_distance] != argb[base_position]
+            // Stop if we don't have a match, or if we cannot extend the matching
+            // intervals to the left. That is one branch, as each is hard to
+            // predict.
+            let before = argb[base_position.saturating_sub(best_distance)];
+            if (best_distance == 0)
+                | (base_position < best_distance)
+                | (before != argb[base_position])
             {
                 break;
             }

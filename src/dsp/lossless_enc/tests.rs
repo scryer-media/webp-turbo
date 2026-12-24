@@ -639,6 +639,10 @@ fn tag_searches_match_plain_code() {
             1 => u32::MAX,
             _ => first + rng.below(position - first + 2),
         };
+        let same = tags.iter().take(64).enumerate();
+        let same = same.fold(0, |bits, (i, &value)| bits | u64::from(value == tag) << i);
+        assert_eq!(same_tags(&tags, tag), same);
+        assert_eq!(portable::same_tags(&tags, tag), same);
         let expected = tags
             .iter()
             .zip(&positions)

@@ -165,29 +165,36 @@ fn closest_tag_neon(tags: &[u32], positions: &[u32], tag: u32, min_position: u32
     if len < 4 {
         return portable::closest_tag(tags, positions, tag, min_position);
     }
-    let tag = vdupq_n_u32(tag);
+    let (tags, positions) = (&tags[..len], &positions[..len]);
+    let tag_v = vdupq_n_u32(tag);
     let min_position = vdupq_n_u32(min_position);
-    let equal_bytes = vdupq_n_u32(!7);
-    let mut closest = vdupq_n_u32(0);
-    let mut i = 0;
-    loop {
-        // SAFETY: `i + 4 <= len`, the length of the shorter slice.
-        let (tags, positions) = unsafe {
-            (
-                vld1q_u32(tags.as_ptr().add(i)),
-                vld1q_u32(positions.as_ptr().add(i)),
-            )
-        };
-        let equal = vandq_u32(vclzq_u32(veorq_u32(tags, tag)), equal_bytes);
-        let value = vshlq_n_u32::<25>(equal);
-        let value = vorrq_u32(value, positions);
-        let value = vandq_u32(value, vcgeq_u32(positions, min_position));
-        closest = vmaxq_u32(closest, value);
-        if i + 4 == len {
-            break;
+    let values = |tags: &[u32; 4], positions: &[u32; 4]| {
+        // SAFETY: the caller has NEON, as the target feature says.
+        unsafe {
+            let positions = load(positions);
+            let equal = vshrq_n_u32::<3>(vclzq_u32(veorq_u32(load(tags), tag_v)));
+            let value = vsliq_n_u32::<28>(positions, equal);
+            vandq_u32(value, vcgeq_u32(positions, min_position))
         }
-        // The last block may overlap the one before.
-        i = (i + 4).min(len - 4);
+    };
+    let mut closest = vdupq_n_u32(0);
+    let tag_pairs = tags.as_chunks::<4>().0.as_chunks::<2>().0;
+    let position_pairs = positions.as_chunks::<4>().0.as_chunks::<2>().0;
+    for ([tags1, tags2], [positions1, positions2]) in tag_pairs.iter().zip(position_pairs) {
+        closest = vmaxq_u32(closest, values(tags1, positions1));
+        closest = vmaxq_u32(closest, values(tags2, positions2));
+    }
+    // What is left overlaps other blocks.
+    if !len.is_multiple_of(8) {
+        let (first, second) = (len.saturating_sub(8), len - 4);
+        for start in [first, second] {
+            if let (Some(tags), Some(positions)) = (
+                tags[start..].first_chunk::<4>(),
+                positions[start..].first_chunk::<4>(),
+            ) {
+                closest = vmaxq_u32(closest, values(tags, positions));
+            }
+        }
     }
     vmaxvq_u32(closest)
 }
@@ -216,6 +223,31 @@ fn find_last_tag_neon(tags: &[u32], tag: u32, limit: u32) -> Option<usize> {
         end -= 4;
     }
     tags[..end].iter().rposition(|&value| value ^ tag <= limit)
+}
+
+#[inline]
+pub(crate) fn same_tags(tags: &[u32], tag: u32) -> u64 {
+    // SAFETY: as for `closest_tag`.
+    unsafe { same_tags_neon(tags, tag) }
+}
+
+#[inline]
+#[target_feature(enable = "neon")]
+fn same_tags_neon(tags: &[u32], tag: u32) -> u64 {
+    const BITS: u64 = 0x8040_2010_0804_0201;
+    let (blocks, rest) = tags[..tags.len().min(64)].as_chunks::<8>();
+    let tag_v = vdupq_n_u32(tag);
+    let mut bits = portable::same_tags(rest, tag);
+    for block in blocks.iter().rev() {
+        let (halves, _) = block.as_chunks::<4>();
+        let same = vcombine_u16(
+            vmovn_u32(vceqq_u32(load(&halves[0]), tag_v)),
+            vmovn_u32(vceqq_u32(load(&halves[1]), tag_v)),
+        );
+        let same = vand_u8(vmovn_u16(same), vcreate_u8(BITS));
+        bits = bits << 8 | u64::from(vaddv_u8(same));
+    }
+    bits
 }
 
 #[inline]

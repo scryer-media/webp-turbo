@@ -346,6 +346,14 @@ pub(crate) fn find_last_tag(tags: &[u32], tag: u32, limit: u32) -> Option<usize>
     rest.iter().rposition(close)
 }
 
+/// Which of up to 64 tags are the same as a tag, from the lowest bit on.
+#[inline]
+#[allow(dead_code, reason = "the twin of the NEON and SSE2 ones")]
+pub(crate) fn same_tags(tags: &[u32], tag: u32) -> u64 {
+    let tags = tags[..tags.len().min(64)].iter().rev();
+    tags.fold(0, |bits, &value| bits << 1 | u64::from(value == tag))
+}
+
 /// Says that the value at an index is about to be read. The index may be past
 /// the end. This one does nothing.
 #[inline]

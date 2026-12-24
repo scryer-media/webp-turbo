@@ -234,7 +234,7 @@ pub(crate) fn vector_mismatch(array1: &[u32], array2: &[u32]) -> usize {
     target_endian = "little",
     target_feature = "neon"
 ))]
-pub(crate) use neon_more::{closest_tag, combined_streaks, find_last_tag, prefetch};
+pub(crate) use neon_more::{closest_tag, combined_streaks, find_last_tag, prefetch, same_tags};
 
 #[cfg(all(
     any(target_arch = "x86", target_arch = "x86_64"),
@@ -246,7 +246,7 @@ pub(crate) use avx2_more::{closest_tag, combined_streaks, find_last_tag};
     any(target_arch = "x86", target_arch = "x86_64"),
     target_feature = "sse2"
 ))]
-pub(crate) use sse2_more::prefetch;
+pub(crate) use sse2_more::{prefetch, same_tags};
 
 /// The compiler makes good vector code of the portable kernels for the others.
 #[cfg(not(any(
@@ -260,7 +260,7 @@ pub(crate) use sse2_more::prefetch;
         target_feature = "sse2"
     )
 )))]
-pub(crate) use portable::{closest_tag, combined_streaks, find_last_tag, prefetch};
+pub(crate) use portable::{closest_tag, combined_streaks, find_last_tag, prefetch, same_tags};
 
 /// The number of tags that are searched with SSE2 before a kernel is looked up:
 /// wider vectors have little to gain on so few.

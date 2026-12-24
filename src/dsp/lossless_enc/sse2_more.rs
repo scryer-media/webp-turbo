@@ -170,6 +170,41 @@ pub(super) fn find_last_tag_sse2(tags: &[u32], tag: u32, limit: u32) -> Option<u
     tags[..end].iter().rposition(|&value| value ^ tag <= limit)
 }
 
+/// As [`portable::same_tags`].
+#[cfg(target_feature = "sse2")]
+#[inline]
+pub(crate) fn same_tags(tags: &[u32], tag: u32) -> u64 {
+    // SAFETY: this function is there only in a build for CPUs that all have
+    // SSE2.
+    unsafe { same_tags_sse2(tags, tag) }
+}
+
+#[cfg(target_feature = "sse2")]
+#[inline]
+#[target_feature(enable = "sse2")]
+fn same_tags_sse2(tags: &[u32], tag: u32) -> u64 {
+    let (blocks, rest) = tags[..tags.len().min(64)].as_chunks::<8>();
+    let tag_v = _mm_set1_epi32(tag as i32);
+    let mut bits = portable::same_tags(rest, tag);
+    for block in blocks.iter().rev() {
+        // SAFETY: the block holds the 32 bytes read, and the loads need no
+        // alignment.
+        let (first, second) = unsafe {
+            (
+                _mm_loadu_si128(block.as_ptr().cast()),
+                _mm_loadu_si128(block.as_ptr().add(4).cast()),
+            )
+        };
+        let same = _mm_packs_epi32(
+            _mm_cmpeq_epi32(first, tag_v),
+            _mm_cmpeq_epi32(second, tag_v),
+        );
+        let same = _mm_movemask_epi8(_mm_packs_epi16(same, same)) as u64 & 0xFF;
+        bits = bits << 8 | same;
+    }
+    bits
+}
+
 /// The number of pixels that [`short_mismatch`] compares.
 #[cfg(all(target_feature = "sse2", not(target_feature = "avx2")))]
 pub(super) const SHORT: usize = 12;
