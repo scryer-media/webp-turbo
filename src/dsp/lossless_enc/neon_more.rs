@@ -94,20 +94,22 @@ fn collect_color_blue(
     red_to_blue: i32,
     histo: &mut [u32; 256],
 ) {
+    let rows = argb.chunks(stride).take(tile_height);
+    let rows = rows.map(|row| &row[..tile_width]);
     // SAFETY: only `init` hands this function out, and its caller promises
     // NEON.
     unsafe {
         let green_to_blue_v = vdup_n_s8(green_to_blue as i8);
         let red_to_blue_v = vdup_n_s8(red_to_blue as i8);
-        for row in argb.chunks(stride).take(tile_height) {
-            let (chunks, rest) = row[..tile_width].as_chunks::<8>();
-            for pixels in chunks {
-                let [blue, green, red] = planes(pixels);
+        collect(
+            rows,
+            tile_width * tile_height,
+            |[blue, green, red]| {
                 let blue = vsub_u8(blue, delta(green, green_to_blue_v));
-                count(vsub_u8(blue, delta(red, red_to_blue_v)), histo);
-            }
-            let width = rest.len();
-            if width > 0 {
+                vsub_u8(blue, delta(red, red_to_blue_v))
+            },
+            |rest, histo| {
+                let width = rest.len();
                 portable::collect_color_blue(
                     rest,
                     width,
@@ -117,8 +119,9 @@ fn collect_color_blue(
                     red_to_blue,
                     histo,
                 );
-            }
-        }
+            },
+            histo,
+        );
     }
 }
 
@@ -130,21 +133,22 @@ fn collect_color_red(
     green_to_red: i32,
     histo: &mut [u32; 256],
 ) {
+    let rows = argb.chunks(stride).take(tile_height);
+    let rows = rows.map(|row| &row[..tile_width]);
     // SAFETY: only `init` hands this function out, and its caller promises
     // NEON.
     unsafe {
         let green_to_red_v = vdup_n_s8(green_to_red as i8);
-        for row in argb.chunks(stride).take(tile_height) {
-            let (chunks, rest) = row[..tile_width].as_chunks::<8>();
-            for pixels in chunks {
-                let [_, green, red] = planes(pixels);
-                count(vsub_u8(red, delta(green, green_to_red_v)), histo);
-            }
-            let width = rest.len();
-            if width > 0 {
+        collect(
+            rows,
+            tile_width * tile_height,
+            |[_, green, red]| vsub_u8(red, delta(green, green_to_red_v)),
+            |rest, histo| {
+                let width = rest.len();
                 portable::collect_color_red(rest, width, width, 1, green_to_red, histo);
-            }
-        }
+            },
+            histo,
+        );
     }
 }
 
@@ -307,12 +311,59 @@ fn delta(color: uint8x8_t, multiplier: int8x8_t) -> uint8x8_t {
     vreinterpret_u8_s8(vshrn_n_s16::<5>(product))
 }
 
+/// Counts what `transform` gives for the blue, green and red of the pixels of
+/// some rows, and `transform_rest` for the last few of each row.
 #[inline]
 #[target_feature(enable = "neon")]
-fn count(values: uint8x8_t, histo: &mut [u32; 256]) {
-    for value in vget_lane_u64::<0>(vreinterpret_u64_u8(values)).to_le_bytes() {
-        histo[usize::from(value)] += 1;
+fn collect<'a>(
+    rows: impl Iterator<Item = &'a [u32]>,
+    num_pixels: usize,
+    transform: impl Fn([uint8x8_t; 3]) -> uint8x8_t,
+    transform_rest: impl Fn(&[u32], &mut [u32; 256]),
+    histo: &mut [u32; 256],
+) {
+    // Values next to each other go to separate histograms where there are
+    // enough of them: an increment of a count that was just stored has to wait
+    // for it.
+    match num_pixels {
+        ..256 => collect_in::<1>(rows, transform, transform_rest, histo),
+        256..1024 => collect_in::<2>(rows, transform, transform_rest, histo),
+        1024.. => collect_in::<4>(rows, transform, transform_rest, histo),
     }
+}
+
+#[inline]
+#[target_feature(enable = "neon")]
+fn collect_in<'a, const PARTS: usize>(
+    rows: impl Iterator<Item = &'a [u32]>,
+    transform: impl Fn([uint8x8_t; 3]) -> uint8x8_t,
+    transform_rest: impl Fn(&[u32], &mut [u32; 256]),
+    histo: &mut [u32; 256],
+) {
+    let mut parts = [[0; 256]; PARTS];
+    for row in rows {
+        let (chunks, rest) = row.as_chunks::<8>();
+        for pixels in chunks {
+            let values = to_bytes(transform(planes(pixels)));
+            for values in values.as_chunks::<PARTS>().0 {
+                for (part, &value) in parts.iter_mut().zip(values) {
+                    part[usize::from(value)] += 1;
+                }
+            }
+        }
+        if !rest.is_empty() {
+            transform_rest(rest, histo);
+        }
+    }
+    for part in &parts {
+        portable::add_vector_eq(part, histo);
+    }
+}
+
+#[inline]
+#[target_feature(enable = "neon")]
+fn to_bytes(values: uint8x8_t) -> [u8; 8] {
+    vget_lane_u64::<0>(vreinterpret_u64_u8(values)).to_le_bytes()
 }
 
 //------------------------------------------------------------------------------

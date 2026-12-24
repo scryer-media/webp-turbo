@@ -172,6 +172,76 @@ fn predict_batch(
     }
 }
 
+/// The same for transparent pixels, which take the red, green and blue of
+/// their prediction, so that only alpha has a residual.
+fn predict_transparent(
+    mode: usize,
+    x_start: usize,
+    y: usize,
+    current: &mut [u32],
+    upper: &[u32],
+    out: &mut [u32],
+) {
+    /// Predicts each pixel from the one before as changed.
+    #[inline(always)]
+    fn run(
+        x_start: usize,
+        current: &mut [u32],
+        upper: &[u32],
+        out: &mut [u32],
+        predict: impl Fn(u32, u32, u32, u32) -> u32,
+    ) {
+        let mut left = current[x_start - 1];
+        let current = &mut current[x_start..][..out.len()];
+        let upper = upper[x_start - 1..].windows(3);
+        for ((out, current), above) in out.iter_mut().zip(current).zip(upper) {
+            let pred = predict(left, above[0], above[1], above[2]);
+            *out = sub_pixels(*current, pred) & MASK_ALPHA;
+            left = pred & !MASK_ALPHA;
+            *current = left;
+        }
+    }
+
+    if x_start == 0 {
+        let pred = if y == 0 { ARGB_BLACK } else { upper[0] };
+        out[0] = sub_pixels(current[0], pred) & MASK_ALPHA;
+        current[0] = pred & !MASK_ALPHA;
+        if out.len() > 1 {
+            predict_transparent(mode, 1, y, current, upper, &mut out[1..]);
+        }
+        return;
+    }
+    macro_rules! run {
+        ($mode:literal) => {
+            run(
+                x_start,
+                current,
+                upper,
+                out,
+                |left, top_left, top, top_right| predict($mode, left, top_left, top, top_right),
+            )
+        };
+    }
+    match if y == 0 { 1 } else { mode } {
+        1 => run!(1),
+        5 => run!(5),
+        6 => run!(6),
+        7 => run!(7),
+        10 => run!(10),
+        11 => run!(11),
+        12 => run!(12),
+        13 => run!(13),
+        _ => {
+            // The pixel to the left does not count.
+            predict_batch(mode, x_start, y, current, upper, out);
+            for (pixel, out) in current[x_start..].iter_mut().zip(out) {
+                *pixel = sub_pixels(*pixel, *out) & !MASK_ALPHA;
+                *out &= MASK_ALPHA;
+            }
+        }
+    }
+}
+
 fn max_diff_between_pixels(p1: u32, p2: u32) -> u8 {
     let (p1, p2) = (p1.to_le_bytes(), p2.to_le_bytes());
     p1.iter()
@@ -362,12 +432,32 @@ fn get_residual(
     } = *params;
     let upper_row = &mut scratch.upper_row[..=width];
     let current_row = &mut scratch.current_row[..=width];
-    let source = &current_row[x_start..x_start + out.len()];
-    // Without quantization, only transparent pixels are changed.
-    if params.exact
-        || (max_quantization == 1 && source.iter().all(|&pixel| pixel & MASK_ALPHA != 0))
-    {
+    if params.exact {
         predict_batch(mode, x_start, y, current_row, upper_row, out);
+        return;
+    }
+    if max_quantization == 1 {
+        // Only transparent pixels are changed.
+        let mut start = 0;
+        while start < out.len() {
+            let x = x_start + start;
+            let source = &current_row[x..x_start + out.len()];
+            let is_opaque = source[0] & MASK_ALPHA != 0;
+            let len = source
+                .iter()
+                .take_while(|&pixel| (pixel & MASK_ALPHA != 0) == is_opaque)
+                .count();
+            let out = &mut out[start..start + len];
+            if is_opaque {
+                predict_batch(mode, x, y, current_row, upper_row, out);
+            } else {
+                predict_transparent(mode, x, y, current_row, upper_row, out);
+                if x == 0 && y != 0 {
+                    upper_row[width] = current_row[0];
+                }
+            }
+            start += len;
+        }
         return;
     }
     for (i, out) in out.iter_mut().enumerate() {
@@ -390,13 +480,7 @@ fn get_residual(
             )
         };
         let mut residual;
-        if max_quantization == 1
-            || mode == 0
-            || y == 0
-            || y == height - 1
-            || x == 0
-            || x == width - 1
-        {
+        if mode == 0 || y == 0 || y == height - 1 || x == 0 || x == width - 1 {
             residual = sub_pixels(current_row[x], pred);
         } else {
             residual = near_lossless(
@@ -518,6 +602,34 @@ impl Search {
         let context_width = max_x + have_left + usize::from(max_x < width - start_x);
         let mut residuals = [0; 1 << MAX_TRANSFORM_BITS];
         let residuals = &mut residuals[..max_x];
+        let mut update_histos = |mode: usize, residuals: &[u32]| {
+            for subsampling_index in 0..=update_up_to_index {
+                let histo = &mut self.all_argb[subsampling_index * NUM_PRED_MODES + mode];
+                for &residual in residuals {
+                    update_histo(histo, residual);
+                }
+            }
+        };
+        // Where no pixel of the tile changes, the image can stand for the rows
+        // of context.
+        let mut rows = argb[start_y * width..].chunks(width).take(max_y);
+        if params.exact
+            || (params.max_quantization == 1
+                && rows.all(|row| {
+                    let opaque = |alpha, &pixel: &u32| alpha & (pixel & MASK_ALPHA != 0);
+                    row[start_x..start_x + max_x].iter().fold(true, opaque)
+                }))
+        {
+            for y in start_y..start_y + max_y {
+                let current = &argb[y * width..];
+                let upper = if y > 0 { &argb[(y - 1) * width..] } else { &[] };
+                for mode in 0..NUM_PRED_MODES {
+                    predict_batch(mode, start_x, y, current, upper, residuals);
+                    update_histos(mode, residuals);
+                }
+            }
+            return;
+        }
         for mode in 0..NUM_PRED_MODES {
             if start_y > 0 {
                 // Read the row above the tile which will become the first
@@ -551,12 +663,7 @@ impl Search {
                 }
 
                 get_residual(params, scratch, mode, start_x, y, residuals);
-                for subsampling_index in 0..=update_up_to_index {
-                    let histo = &mut self.all_argb[subsampling_index * NUM_PRED_MODES + mode];
-                    for &residual in &*residuals {
-                        update_histo(histo, residual);
-                    }
-                }
+                update_histos(mode, residuals);
             }
         }
     }
