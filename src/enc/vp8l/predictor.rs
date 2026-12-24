@@ -10,7 +10,8 @@
 // batch kernels even when transparent pixels may be changed; costs leave out
 // what is the same for all choices, and keep what is the same for several;
 // channels that are constant around a tile are not predicted; the residuals of
-// one channel in a large tile are counted in several histograms; the cross-colour multipliers
+// one channel in a large tile are counted in several histograms; only the counts
+// that were used are reset for the smallest tiles; the cross-colour multipliers
 // are chosen from the colours of a tile and their numbers when there are few.
 
 //! Image transform methods for the lossless encoder: the choice of the spatial
@@ -25,6 +26,8 @@ use crate::{
     enc::EncodeError,
 };
 
+/// The smallest size of a transform's tiles, as a power of two.
+pub(super) const MIN_TRANSFORM_BITS: u32 = 2;
 /// The largest size of a transform's tiles, as a power of two.
 pub(super) const MAX_TRANSFORM_BITS: u32 = 9;
 
@@ -88,11 +91,18 @@ impl Accumulated {
 
     /// Adds a histogram.
     fn add(&mut self, histo: &[u32; 256]) {
-        let counts = self.counts.iter_mut().zip(&mut self.slog2);
-        for (&added, (count, slog2)) in histo.iter().zip(counts) {
-            if added != 0 {
-                *count = count.wrapping_add(added);
-                *slog2 = fast_slog2(*count);
+        let counts = self.counts.as_chunks_mut::<16>().0.iter_mut();
+        let counts = counts.zip(self.slog2.as_chunks_mut::<16>().0);
+        for (added, (counts, slog2)) in histo.as_chunks::<16>().0.iter().zip(counts) {
+            // Most counts of a small tile are zero, in long runs.
+            if added.iter().fold(0, |bits, &count| bits | count) == 0 {
+                continue;
+            }
+            for (&added, (count, slog2)) in added.iter().zip(counts.iter_mut().zip(slog2)) {
+                if added != 0 {
+                    *count = count.wrapping_add(added);
+                    *slog2 = fast_slog2(*count);
+                }
             }
         }
     }
@@ -580,7 +590,13 @@ struct Search {
     /// For the current tile of every sampling, the channels whose histograms
     /// are the same for all modes but the first.
     all_same: Vec<[bool; 4]>,
+    /// The residuals of each mode in a tile of the smallest size, and one for
+    /// the constant channels: they tell which counts to reset, as there are few.
+    small_tile: [[u32; SMALL_TILE_SIZE * SMALL_TILE_SIZE + 1]; NUM_PRED_MODES],
 }
+
+/// The size of the smallest tiles.
+const SMALL_TILE_SIZE: usize = 1 << MIN_TRANSFORM_BITS;
 
 /// Which channels have one value in all pixels a prediction of a tile may read,
 /// and so no residual but for the first mode, which predicts [`ARGB_BLACK`].
@@ -616,6 +632,24 @@ fn mode_of(pixel: u32) -> u32 {
 }
 
 impl Search {
+    /// Resets the histograms of the tiles up to a sampling, which are finished.
+    fn reset(&mut self, subsampling_index: usize, tile_size: usize) {
+        self.all_same[..=subsampling_index].fill([true; 4]);
+        let mut finished = &mut self.all_argb[..NUM_PRED_MODES * (subsampling_index + 1)];
+        if tile_size == SMALL_TILE_SIZE {
+            let (first, others) = finished.split_at_mut(NUM_PRED_MODES);
+            for (histo, residuals) in first.iter_mut().zip(&self.small_tile) {
+                for &argb in residuals {
+                    for (channel, counts) in histo.iter_mut().enumerate() {
+                        counts[channel_of(argb, channel)] = 0;
+                    }
+                }
+            }
+            finished = others;
+        }
+        finished.fill([[0; 256]; 4]);
+    }
+
     /// Find and store the best predictor for a tile at a subsampling.
     fn get_best_predictor_for_tile(
         &mut self,
@@ -696,8 +730,17 @@ impl Search {
         let mut residuals = [0; 1 << MAX_TRANSFORM_BITS];
         let residuals = &mut residuals[..max_x];
         let Search {
-            all_argb, all_same, ..
+            all_argb,
+            all_same,
+            small_tile,
+            ..
         } = self;
+        let mut keep = |mode: usize, start: usize, residuals: &[u32]| {
+            if tile_size == SMALL_TILE_SIZE {
+                small_tile[mode][start..][..residuals.len()].copy_from_slice(residuals);
+            }
+        };
+        let start_of_row = |y: usize| 1 + (y - start_y) * SMALL_TILE_SIZE;
         // The histograms of the samplings that the residuals are counted for.
         let histos = &mut all_argb[..(update_up_to_index + 1) * NUM_PRED_MODES];
         let histos = histos.as_chunks_mut::<NUM_PRED_MODES>().0;
@@ -722,6 +765,8 @@ impl Search {
             if constant != [false; 4] {
                 let first = sub_pixels(argb[start_y * width + start_x], ARGB_BLACK);
                 let count = (max_x * max_y) as u32;
+                // It is zero for the other modes.
+                keep(0, 0, &[first]);
                 for histos in &mut *histos {
                     for (mode, histo) in histos.iter_mut().enumerate() {
                         let residual = if mode == 0 { first } else { 0 };
@@ -764,6 +809,7 @@ impl Search {
                 let upper = if y > 0 { &argb[(y - 1) * width..] } else { &[] };
                 for mode in 0..NUM_PRED_MODES {
                     predict_batch(mode, start_x, y, current, upper, residuals);
+                    keep(mode, start_of_row(y), residuals);
                     for histos in &mut *histos {
                         update_histo(&mut histos[mode], varying, residuals);
                     }
@@ -805,6 +851,7 @@ impl Search {
                 }
 
                 get_residual(params, scratch, mode, start_x, y, residuals);
+                keep(mode, start_of_row(y), residuals);
                 for histos in &mut *histos {
                     update_histo(&mut histos[mode], [true; 4], residuals);
                 }
@@ -979,6 +1026,7 @@ fn get_best_predictors_and_sub_sampling(
             })
             .collect::<Result<_, _>>()?,
         all_same: vec![[true; 4]; num_samplings],
+        small_tile: [[0; SMALL_TILE_SIZE * SMALL_TILE_SIZE + 1]; NUM_PRED_MODES],
     };
     let max_tile_size = 1 << max_subsampling_index; // in tile size
     // When using the residuals of a tile for its super-tiles, you can either:
@@ -1046,8 +1094,7 @@ fn get_best_predictors_and_sub_sampling(
             subsampling_index = next;
         }
         // Reset all the histograms belonging to finished tiles.
-        search.all_argb[..NUM_PRED_MODES * (subsampling_index + 1)].fill([[0; 256]; 4]);
-        search.all_same[..=subsampling_index].fill([true; 4]);
+        search.reset(subsampling_index, 1 << min_bits);
 
         if subsampling_index == max_subsampling_index {
             // If a new max-tile is started.

@@ -37,7 +37,10 @@ use super::{
         MAX_PALETTE_SIZE, PaletteSorting, get_color_palette, palette_sort, prepare_map_to_palette,
         search_color,
     },
-    predictor::{MAX_TRANSFORM_BITS, color_space_transform, optimize_sampling, residual_image},
+    predictor::{
+        MAX_TRANSFORM_BITS, MIN_TRANSFORM_BITS, color_space_transform, optimize_sampling,
+        residual_image,
+    },
     try_vec,
 };
 use crate::dsp::lossless_enc::{
@@ -50,7 +53,6 @@ const MAX_HUFF_IMAGE_SIZE: usize = 2600;
 const MIN_HUFFMAN_BITS: u32 = 2;
 const NUM_HUFFMAN_BITS: u32 = 3;
 const MAX_HUFFMAN_BITS: u32 = MIN_HUFFMAN_BITS + (1 << NUM_HUFFMAN_BITS) - 1;
-const MIN_TRANSFORM_BITS: u32 = 2;
 const NUM_TRANSFORM_BITS: u32 = 3;
 /// Empirical value for which it becomes too computationally expensive to
 /// compute the best predictor image.
