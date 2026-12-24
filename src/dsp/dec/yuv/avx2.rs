@@ -115,7 +115,24 @@ pub(super) const fn rgb_places(c: usize) -> [i8; 16] {
     shuffle
 }
 
+/// The shuffle that puts the samples of channel `c` at their places in register
+/// `n` of the three, and zeros at the others.
+const fn rgb_places_in(n: usize, c: usize) -> [i8; 16] {
+    let mut shuffle = rgb_places(c);
+    let mut p = 0;
+    while p < 16 {
+        if (16 * n + p) % 3 != c {
+            shuffle[p] = -1;
+        }
+        p += 1;
+    }
+    shuffle
+}
+
 /// Stores 32 packed RGB pixels.
+///
+/// Nine shuffles that leave zeros are cheaper than three shuffles and six
+/// blends: `vpblendvb` is several operations on the CPUs that have it.
 ///
 /// # Safety
 ///
@@ -123,32 +140,28 @@ pub(super) const fn rgb_places(c: usize) -> [i8; 16] {
 #[inline]
 #[target_feature(enable = "avx2")]
 unsafe fn store_rgb(r: __m256i, g: __m256i, b: __m256i, dst: *mut u8) {
-    const PLACES: [[i8; 16]; 3] = [rgb_places(0), rgb_places(1), rgb_places(2)];
-    // SAFETY: each array is the sixteen bytes loaded.
-    let [r_places, g_places, b_places] = PLACES
-        .each_ref()
-        .map(|p| _mm256_broadcastsi128_si256(unsafe { _mm_loadu_si128(p.as_ptr().cast()) }));
-    let r = _mm256_shuffle_epi8(r, r_places);
-    let g = _mm256_shuffle_epi8(g, g_places);
-    let b = _mm256_shuffle_epi8(b, b_places);
-
-    // Place `p` of register `n` is for channel `(16 * n + p) % 3`, which is
-    // `(n + p) % 3`. `every[c]` has the places with `p % 3 == c`; there the
-    // register `n` takes channel `(n + c) % 3`.
-    let every_1 = _mm256_broadcastsi128_si256(_mm_setr_epi8(
-        0, -1, 0, 0, -1, 0, 0, -1, 0, 0, -1, 0, 0, -1, 0, 0,
-    ));
-    let every_2 = _mm256_broadcastsi128_si256(_mm_setr_epi8(
-        0, 0, -1, 0, 0, -1, 0, 0, -1, 0, 0, -1, 0, 0, -1, 0,
-    ));
-    let merge = |c0: __m256i, c1: __m256i, c2: __m256i| {
-        _mm256_blendv_epi8(_mm256_blendv_epi8(c0, c1, every_1), c2, every_2)
+    const fn places(n: usize) -> [[i8; 16]; 3] {
+        [
+            rgb_places_in(n, 0),
+            rgb_places_in(n, 1),
+            rgb_places_in(n, 2),
+        ]
+    }
+    const PLACES: [[[i8; 16]; 3]; 3] = [places(0), places(1), places(2)];
+    let shuffle = |v: __m256i, places: &[i8; 16]| {
+        // SAFETY: the array is the sixteen bytes loaded.
+        let places = unsafe { _mm_loadu_si128(places.as_ptr().cast()) };
+        _mm256_shuffle_epi8(v, _mm256_broadcastsi128_si256(places))
+    };
+    let merge = |[r_places, g_places, b_places]: &[[i8; 16]; 3]| {
+        let rg = _mm256_or_si256(shuffle(r, r_places), shuffle(g, g_places));
+        _mm256_or_si256(rg, shuffle(b, b_places))
     };
     // The low lanes have pixels 0 to 15, bytes 0 to 47 of the output; the high
     // ones pixels 16 to 31, bytes 48 to 95.
-    let n0 = merge(r, g, b); // bytes  0 to 15 | 48 to 63
-    let n1 = merge(g, b, r); // bytes 16 to 31 | 64 to 79
-    let n2 = merge(b, r, g); // bytes 32 to 47 | 80 to 95
+    let n0 = merge(&PLACES[0]); // bytes  0 to 15 | 48 to 63
+    let n1 = merge(&PLACES[1]); // bytes 16 to 31 | 64 to 79
+    let n2 = merge(&PLACES[2]); // bytes 32 to 47 | 80 to 95
     // SAFETY: the caller guarantees three times 32 bytes.
     unsafe {
         _mm256_storeu_si256(dst.cast(), _mm256_permute2x128_si256::<0x20>(n0, n1));

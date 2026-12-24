@@ -218,7 +218,7 @@ pub(super) unsafe fn transform_one(coeffs: &[i16; 16], dst: &mut [u8], off: usiz
 }
 
 #[target_feature(enable = "sse2")]
-unsafe fn transform_two(coeffs: &[i16; 32], dst: &mut [u8], off: usize) {
+pub(super) unsafe fn transform_two(coeffs: &[i16; 32], dst: &mut [u8], off: usize) {
     let p = coeffs.as_ptr();
     // SAFETY: row `y` loads coefficients `4 * y` to `4 * y + 3` and as many
     // from 16 on, all below 32, and `TransformTwoFn` promises four rows of
@@ -1380,7 +1380,7 @@ unsafe fn true_motion_base(dst: *const u8, y: usize) -> __m128i {
 
 #[inline]
 #[target_feature(enable = "sse2")]
-pub(super) unsafe fn tm4(buf: &mut [u8], off: usize) {
+unsafe fn tm4(buf: &mut [u8], off: usize) {
     let zero = _mm_setzero_si128();
     // SAFETY: `PredictFn` promises the row above and the byte before it, the
     // byte before each row, and four bytes in each row.
@@ -1396,7 +1396,7 @@ pub(super) unsafe fn tm4(buf: &mut [u8], off: usize) {
 
 #[inline]
 #[target_feature(enable = "sse2")]
-pub(super) unsafe fn tm8uv(buf: &mut [u8], off: usize) {
+unsafe fn tm8uv(buf: &mut [u8], off: usize) {
     let zero = _mm_setzero_si128();
     // SAFETY: as in `tm4`, for eight rows of eight bytes.
     unsafe {
