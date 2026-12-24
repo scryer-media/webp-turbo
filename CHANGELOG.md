@@ -27,6 +27,8 @@ at the commit it was taken from, `9a82a7f` (just after v0.2.5).
   them, rows with padding, and a part of an image.
 - `IncrementalDecoder` decodes a still image while its file arrives, and
   `decode_from` does so from a reader. `read_from` reads a whole file.
+- A picture can be decoded a few rows at a time (`decode_pixel_rows`), and a lossy one
+  to its planes (`decode_rows`, `decode_planes`).
 - `AnimationEncoder` encodes animations, and the `mux` module edits containers.
 - On WebAssembly, a build with `simd128` has vector kernels.
 - The `_benchmarks` feature is gone. The crate has no features, and no
@@ -108,6 +110,14 @@ Decoding:
    it is there. `read_from` reads a whole file and gives an `OwnedImage`, for the
    frames of an animation and metadata. Both hold what they read to the limit for
    memory. `ReadError` keeps the errors of the reader apart from those of the decoder.
+ - Added `Image::decode_pixel_rows`, which hands out finished rows a few at a time, so
+   that the pixels are never held as a whole. `decode_pixel_rows_from` does so from a
+   reader, without holding the file either.
+ - Added `Image::decode_rows`, which hands out rows of the YUV 4:2:0 planes and alpha
+   of a lossy image as they are in the file (`CodedRows`, `PlaneRows`), and
+   `Image::decode_planes`, which gives them whole (`PlanarPicture`), for `encode_planes`
+   too.
+ - Added `write_pixels_from`, which decodes from a reader to a buffer of the caller.
  - The blocks of a lossy macroblock are reconstructed together, and its
    vertical edges are filtered together.
  - The flags for unchanged coefficient probabilities in a lossy frame header
@@ -156,6 +166,9 @@ Memory:
    aligned to four bytes. Otherwise the decoder keeps as many pixels as the
    longest copy in the image can reach back, and at least 16 rows, instead of
    up to 1048576 pixels. Most palette images need neither.
+ - `decode_from` and `write_pixels_from` decode it in the output, too, while the file
+   is read. `IncrementalDecoder` keeps the pixels that can be copied, so that its rows
+   can be used as soon as they are finished.
  - The canvas of an animation is kept only while a later frame needs it, and
    without an alpha channel if no frame says that it has one.
  - The lossless encoder stores only the copies among its matches, sizes its

@@ -653,7 +653,7 @@ impl FrameDecoder {
         br: &mut BitReader<'_>,
         token_br: &mut BitReader<'_>,
         may_suspend: bool,
-        sink: &mut impl RowSink,
+        sink: &mut dyn RowSink,
     ) -> Result<bool, DecodeError> {
         let (dsp, mb_y) = (self.dsp, self.mb_y);
         if !self.has_modes {
@@ -701,7 +701,7 @@ impl FrameDecoder {
         }
 
         // Filter and emit the row.
-        self.buffers.finish_row(dsp, mb_y, sink);
+        self.buffers.finish_row(dsp, mb_y, sink)?;
         self.mb_y += 1;
         self.mb_x = 0;
         self.has_modes = false;
@@ -715,7 +715,7 @@ pub(super) fn parse_frame(
     headers: Headers<'_>,
     data: &[u8],
     window: &Window,
-    sink: &mut impl RowSink,
+    sink: &mut dyn RowSink,
 ) -> Result<(), DecodeError> {
     let Headers {
         params,
@@ -782,7 +782,7 @@ impl PartialFrame {
         &mut self,
         data: &ChunkData<'_>,
         is_complete: bool,
-        sink: &mut impl RowSink,
+        sink: &mut dyn RowSink,
     ) -> Result<(), DecodeError> {
         if is_complete && !self.parts.are_in(data.end()) {
             return Err(too_short());

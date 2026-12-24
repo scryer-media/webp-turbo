@@ -21,8 +21,8 @@
 //! settings.
 //!
 //! `decode` compares every way out of the decoder: `to_pixels` to RGB and RGBA
-//! with both ways of upsampling, and for an animation `to_pixels` and
-//! `next_frame`. With `--generated` it also decodes
+//! with both ways of upsampling, `decode_planes` and `decode_pixel_rows`, and for an
+//! animation `to_pixels` and `next_frame`. With `--generated` it also decodes
 //! what this crate encodes for the cases of `encode`.
 
 use std::collections::BTreeMap;
@@ -36,7 +36,9 @@ use std::{env, fs, io};
 
 use libwebp_oracle::{Source, lossy_dec, mux as oracle, sys};
 use webp_bench::{AnimConfig, Config, FilterType, pixels};
-use webp_turbo::{AlphaFilter, AnimationEncoder, Compression, DecodeOptions, Rgba, Upsampling};
+use webp_turbo::{
+    AlphaFilter, AnimationEncoder, Compression, DecodeError, DecodeOptions, Rgba, Upsampling,
+};
 
 const USAGE: &str = "\
 webp-verify encode [options] <files or directories>
@@ -2106,7 +2108,38 @@ fn check_still(report: &mut Report, name: &str, file: &[u8]) {
             }
             same_pixels(&ours, &theirs, width, channels)
         });
+        report.check("decode_planes", name, pixels, || {
+            let planes = webp_bench::read(file)?.decode_planes();
+            let ours = planes.map_err(|e| e.to_string())?;
+            let theirs = libwebp_oracle::decode_yuv(file);
+            let theirs = theirs.ok_or("decoded, but libwebp refuses it")?;
+            let uv_width = width.div_ceil(2);
+            for (plane, ours, theirs, width) in [
+                ("luma", &ours.luma, &theirs.y, width),
+                ("Cb", &ours.cb, &theirs.u, uv_width),
+                ("Cr", &ours.cr, &theirs.v, uv_width),
+            ] {
+                same_pixels(ours, theirs, width, 1).map_err(|e| format!("{plane}: {e}"))?;
+            }
+            Ok(())
+        });
     }
+    report.check("decode_pixel_rows", name, pixels, || {
+        let image = webp_bench::read(file)?;
+        let options = DecodeOptions::new(image.native_format());
+        let mut ours = Vec::new();
+        let result = image.decode_pixel_rows(&options, |rows| {
+            ours.extend_from_slice(rows.pixels());
+            Ok::<_, DecodeError>(())
+        });
+        result.map_err(|e| e.to_string())?;
+        let channels = image.native_format().bytes_per_pixel();
+        let mut theirs = vec![0; pixels * channels];
+        if !oracle::decode_into(file, width, channels == 4, &mut theirs) {
+            return Err("decoded, but libwebp refuses it".into());
+        }
+        same_pixels(&ours, &theirs, width, channels)
+    });
 }
 
 fn check_animation(report: &mut Report, name: &str, file: &[u8]) {
