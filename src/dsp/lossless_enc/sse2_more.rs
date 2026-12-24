@@ -29,6 +29,19 @@ pub(super) unsafe fn init(dsp: &mut LosslessEncDsp) {
     dsp.combined_streaks = combined_streaks;
 }
 
+/// Installs the kernel of this file that POPCNT makes faster.
+///
+/// # Safety
+///
+/// The CPU has SSE2 and POPCNT.
+pub(super) unsafe fn init_popcnt(dsp: &mut LosslessEncDsp) {
+    dsp.combined_streaks = |x, y| {
+        // SAFETY: only this function hands the closure out, and its caller
+        // promises SSE2 and POPCNT.
+        unsafe { combined_streaks_popcnt(x, y) }
+    };
+}
+
 fn get_entropy_unrefined(x: &[u32], bit_entropy: &mut BitEntropy, stats: &mut Streaks) {
     // SAFETY: only `init` hands this function out, and its caller promises
     // SSE2.
@@ -402,6 +415,15 @@ fn entropy_of_runs<const COMBINED: bool>(
 
 #[target_feature(enable = "sse2")]
 fn combined_streaks_sse2(x: &[u32], y: &[u32]) -> Streaks {
+    streaks_of_sums(x, y, _mm_setzero_si128(), |x, y, last| {
+        // SAFETY: the caller has SSE2, as the target feature says.
+        unsafe { compare_sums(x, y, last) }
+    })
+}
+
+/// The one above with an instruction to count bits.
+#[target_feature(enable = "sse2,popcnt")]
+fn combined_streaks_popcnt(x: &[u32], y: &[u32]) -> Streaks {
     streaks_of_sums(x, y, _mm_setzero_si128(), |x, y, last| {
         // SAFETY: the caller has SSE2, as the target feature says.
         unsafe { compare_sums(x, y, last) }

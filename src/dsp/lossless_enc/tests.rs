@@ -67,15 +67,27 @@ fn tables() -> Vec<LosslessEncDsp> {
         sse41: all.sse41,
         ..sse2
     };
+    let popcnt = CpuFeatures {
+        popcnt: all.popcnt,
+        ..sse41
+    };
     let avx2 = CpuFeatures {
         avx2: all.avx2,
-        ..sse41
+        ..popcnt
     };
     let avx512 = CpuFeatures {
         avx512: all.avx512,
         ..avx2
     };
-    let mut sets = vec![CpuFeatures::default(), sse2, sse41, avx2, avx512, all];
+    let mut sets = vec![
+        CpuFeatures::default(),
+        sse2,
+        sse41,
+        popcnt,
+        avx2,
+        avx512,
+        all,
+    ];
     sets.dedup();
     sets.into_iter().map(LosslessEncDsp::select).collect()
 }

@@ -68,7 +68,8 @@ struct RunCounter {
 }
 
 impl RunCounter {
-    #[inline]
+    /// Always inlined for the same reason as [`streaks_of_sums`].
+    #[inline(always)]
     fn add(&mut self, next_same: u64, next_nonzero: u64) {
         let same = self.same;
         let at = |n: u32| same >> n | next_same << (64 - n);

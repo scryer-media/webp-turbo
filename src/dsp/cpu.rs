@@ -16,7 +16,9 @@ pub(crate) struct CpuFeatures {
     pub(crate) sse2: bool,
     /// x86 SSE4.1. Implies `sse2`.
     pub(crate) sse41: bool,
-    /// x86 AVX2 and POPCNT, which every processor with AVX2 has. Implies `sse41`.
+    /// x86 POPCNT, which most processors with SSE4.1 have. Implies `sse41`.
+    pub(crate) popcnt: bool,
+    /// x86 AVX2 and POPCNT, which every processor with AVX2 has. Implies `popcnt`.
     pub(crate) avx2: bool,
     /// x86 AVX-512 with the F, BW, DQ and VL extensions, which is what a
     /// kernel working on bytes and words needs. Implies `avx2`.
@@ -66,9 +68,8 @@ impl CpuFeatures {
         {
             let sse2 = std::arch::is_x86_feature_detected!("sse2");
             let sse41 = sse2 && std::arch::is_x86_feature_detected!("sse4.1");
-            let avx2 = sse41
-                && std::arch::is_x86_feature_detected!("avx2")
-                && std::arch::is_x86_feature_detected!("popcnt");
+            let popcnt = sse41 && std::arch::is_x86_feature_detected!("popcnt");
+            let avx2 = popcnt && std::arch::is_x86_feature_detected!("avx2");
             let avx512 = avx2
                 && std::arch::is_x86_feature_detected!("avx512f")
                 && std::arch::is_x86_feature_detected!("avx512bw")
@@ -77,6 +78,7 @@ impl CpuFeatures {
             CpuFeatures {
                 sse2,
                 sse41,
+                popcnt,
                 avx2,
                 avx512,
                 ..CpuFeatures::default()
@@ -104,6 +106,7 @@ impl CpuFeatures {
         CpuFeatures {
             sse2: self.sse2 && x86(Cap::Sse2),
             sse41: self.sse41 && x86(Cap::Sse41),
+            popcnt: self.popcnt && x86(Cap::Sse41),
             avx2: self.avx2 && x86(Cap::Avx2),
             avx512: self.avx512 && x86(Cap::Avx512),
             neon: self.neon && cap >= Cap::Neon,
@@ -129,6 +132,7 @@ mod tests {
     const ALL: CpuFeatures = CpuFeatures {
         sse2: true,
         sse41: true,
+        popcnt: true,
         avx2: true,
         avx512: true,
         neon: true,
@@ -140,10 +144,18 @@ mod tests {
     fn a_cap_allows_nothing_newer_than_it_names() {
         assert_eq!(ALL.capped(Cap::Portable), CpuFeatures::default());
         assert_eq!(
+            ALL.capped(Cap::Sse2),
+            CpuFeatures {
+                sse2: true,
+                ..CpuFeatures::default()
+            }
+        );
+        assert_eq!(
             ALL.capped(Cap::Sse41),
             CpuFeatures {
                 sse2: true,
                 sse41: true,
+                popcnt: true,
                 ..CpuFeatures::default()
             }
         );

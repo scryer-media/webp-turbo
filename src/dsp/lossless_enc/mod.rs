@@ -180,8 +180,12 @@ impl LosslessEncDsp {
                 // SAFETY: the CPU has SSE4.1.
                 unsafe { sse41::init(&mut dsp) }
             }
+            if features.popcnt {
+                // SAFETY: the CPU has SSE2 and POPCNT.
+                unsafe { sse2_more::init_popcnt(&mut dsp) }
+            }
             if features.avx2 {
-                // SAFETY: the CPU has AVX2.
+                // SAFETY: the CPU has AVX2 and POPCNT.
                 unsafe {
                     avx2::init(&mut dsp);
                     avx2_more::init(&mut dsp);
