@@ -515,10 +515,13 @@ fn get_residual(
             if is_opaque {
                 predict_batch(mode, x, y, current_row, upper_row, out);
             } else {
-                predict_transparent(mode, x, y, current_row, upper_row, out);
+                // The prediction for the rightmost pixel of a row uses the
+                // leftmost one, which may be in the same run, and which is
+                // about to be changed to its own prediction.
                 if x == 0 && y != 0 {
-                    upper_row[width] = current_row[0];
+                    upper_row[width] = upper_row[0] & !MASK_ALPHA;
                 }
+                predict_transparent(mode, x, y, current_row, upper_row, out);
             }
             start += len;
         }
@@ -1570,6 +1573,52 @@ pub(super) fn color_space_transform(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_row_has_the_residuals_of_its_pixels_in_turn() {
+        let mut state = 1u32;
+        let mut random = || {
+            state = state.wrapping_mul(0x915F_77F5).wrapping_add(0x2545_F491);
+            state ^ state >> 15
+        };
+        for width in 1..12 {
+            for round in 0..20 {
+                // Rows that are transparent in part or in full, or opaque.
+                let mut row = || -> Vec<u32> {
+                    let transparent = [0, 1, 3, 4][round % 4];
+                    (0..=width)
+                        .map(|_| match random() % 4 < transparent {
+                            true => random() & !MASK_ALPHA,
+                            false => random() | 0x0100_0000,
+                        })
+                        .collect()
+                };
+                let (upper, current) = (row(), row());
+                let params = Params {
+                    width,
+                    height: 9,
+                    max_quantization: 1,
+                    exact: false,
+                    used_subtract_green: false,
+                };
+                for mode in 0..NUM_PRED_MODES {
+                    for y in [0, 4] {
+                        let [whole, stepwise] = [width, 1].map(|len| {
+                            let mut scratch = Scratch::new(width).unwrap();
+                            scratch.upper_row.copy_from_slice(&upper);
+                            scratch.current_row.copy_from_slice(&current);
+                            let mut out = vec![0; width];
+                            for (i, out) in out.chunks_mut(len).enumerate() {
+                                get_residual(&params, &mut scratch, mode, i * len, y, out);
+                            }
+                            (out, scratch.current_row)
+                        });
+                        assert_eq!(whole, stepwise, "mode {mode}, width {width}, row {y}");
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn colours_of_a_tile_count_as_its_pixels() {
