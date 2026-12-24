@@ -34,7 +34,7 @@ pub(super) unsafe fn init(dsp: &mut LosslessEncDsp) {
     dsp.collect_color_red = collect_color_red;
     dsp.add_vector = add_vector;
     dsp.add_vector_eq = add_vector_eq;
-    dsp.combined_shannon_entropy = combined_shannon_entropy;
+    dsp.added_slog2 = added_slog2;
     dsp.vector_mismatch = vector_mismatch;
     dsp.bundle_color_map = bundle_color_map;
     dsp.predictors_sub = [
@@ -118,10 +118,10 @@ fn add_vector_eq(a: &[u32], out: &mut [u32]) {
     unsafe { add_vector_eq_avx2(a, out) }
 }
 
-fn combined_shannon_entropy(x: &[u32; 256], y: &[u32; 256]) -> u64 {
+fn added_slog2(x: &[u32; 256], y: &[u32; 256], slog2_y: &[u64; 256]) -> u64 {
     // SAFETY: only `init` hands this function out, and its caller promises
     // AVX2.
-    unsafe { combined_shannon_entropy_avx2(x, y) }
+    unsafe { added_slog2_avx2(x, y, slog2_y) }
 }
 
 fn vector_mismatch(array1: &[u32], array2: &[u32]) -> usize {
@@ -359,28 +359,22 @@ fn nonzero_mask(counts: &[u32; 32]) -> u32 {
 }
 
 #[target_feature(enable = "avx2")]
-fn combined_shannon_entropy_avx2(x: &[u32; 256], y: &[u32; 256]) -> u64 {
-    let mut retval = 0u64;
-    let mut sum_x = 0u32;
-    let mut sum_xy = 0u32;
-    for (x, y) in x.as_chunks::<32>().0.iter().zip(y.as_chunks::<32>().0) {
-        let mx = nonzero_mask(x);
-        let mut my = nonzero_mask(y) | mx;
-        while my != 0 {
-            let j = my.trailing_zeros() as usize % 32;
-            if (mx >> j) & 1 != 0 {
-                sum_x = sum_x.wrapping_add(x[j]);
-                retval = retval.wrapping_add(fast_slog2(x[j]));
-            }
-            let xy = x[j].wrapping_add(y[j]);
-            sum_xy = sum_xy.wrapping_add(xy);
-            retval = retval.wrapping_add(fast_slog2(xy));
-            my &= my - 1;
+fn added_slog2_avx2(x: &[u32; 256], y: &[u32; 256], slog2_y: &[u64; 256]) -> u64 {
+    let mut sum = 0u64;
+    let y = y.as_chunks::<32>().0;
+    let slog2_y = slog2_y.as_chunks::<32>().0;
+    for ((x, y), slog2_y) in x.as_chunks::<32>().0.iter().zip(y).zip(slog2_y) {
+        let mut mask = nonzero_mask(x);
+        while mask != 0 {
+            let j = mask.trailing_zeros() as usize % 32;
+            sum = sum
+                .wrapping_add(fast_slog2(x[j]))
+                .wrapping_add(fast_slog2(x[j].wrapping_add(y[j])))
+                .wrapping_sub(slog2_y[j]);
+            mask &= mask - 1;
         }
     }
-    fast_slog2(sum_x)
-        .wrapping_add(fast_slog2(sum_xy))
-        .wrapping_sub(retval)
+    sum
 }
 
 //------------------------------------------------------------------------------

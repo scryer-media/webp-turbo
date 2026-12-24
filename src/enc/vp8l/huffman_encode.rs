@@ -28,13 +28,6 @@ pub(super) struct HuffmanTreeCode {
     pub(super) codes: Vec<u16>,
 }
 
-impl HuffmanTreeCode {
-    /// The number of symbols.
-    pub(super) fn num_symbols(&self) -> usize {
-        self.code_lengths.len()
-    }
-}
-
 /// A node of a Huffman tree.
 #[derive(Clone, Copy, Debug)]
 struct HuffmanTree {

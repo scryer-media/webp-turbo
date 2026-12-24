@@ -7,7 +7,9 @@
 // the root of this crate.
 //
 // Changes from the original: translated to Rust; the global function pointers
-// are one table chosen on first use; the kernels take slices.
+// are one table chosen on first use; the kernels take slices; the combined
+// entropy is in parts, which leaves the caller to keep what is the same for
+// several histograms.
 
 //! Encoder kernels for lossless images: the forward transforms, entropy and
 //! histogram cost estimation. Ported from libwebp's `src/dsp/lossless_enc*.c`.
@@ -20,6 +22,8 @@ use super::cpu::{self, CpuFeatures};
 mod avx2;
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 mod neon;
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+mod neon_more;
 mod portable;
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 mod sse2;
@@ -115,8 +119,10 @@ pub(crate) struct LosslessEncDsp {
     /// The number of extra bits the prefix codes of a length or distance
     /// histogram need. The histogram has a multiple of eight entries.
     pub(crate) extra_cost: fn(&[u32]) -> u32,
-    /// The entropy of the distribution X plus that of X + Y.
-    pub(crate) combined_shannon_entropy: fn(&[u32; 256], &[u32; 256]) -> u64,
+    /// What a histogram X adds to the sums of `v * log2(v)` that make up the
+    /// entropy of X and of X + Y: the sum over X of its own terms and of the
+    /// change of those of Y. The arguments are X, Y and the terms of Y.
+    pub(crate) added_slog2: fn(&[u32; 256], &[u32; 256], &[u64; 256]) -> u64,
     pub(crate) shannon_entropy: fn(&[u32]) -> u64,
     pub(crate) get_entropy_unrefined: fn(&[u32], &mut BitEntropy, &mut Streaks),
     pub(crate) get_combined_entropy_unrefined: fn(&[u32], &[u32], &mut BitEntropy, &mut Streaks),
@@ -155,7 +161,10 @@ impl LosslessEncDsp {
         #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
         if features.neon {
             // SAFETY: the CPU has NEON.
-            unsafe { neon::init(&mut dsp) }
+            unsafe {
+                neon::init(&mut dsp);
+                neon_more::init(&mut dsp);
+            }
         }
         let _ = features;
         dsp
@@ -166,6 +175,37 @@ impl LosslessEncDsp {
 pub(crate) fn dsp() -> &'static LosslessEncDsp {
     static DSP: OnceLock<LosslessEncDsp> = OnceLock::new();
     DSP.get_or_init(|| LosslessEncDsp::select(cpu::features()))
+}
+
+/// The length of the common prefix of two slices, which have the same length.
+///
+/// Most are short, so the first pixels are compared here and only what is
+/// left goes to the kernel.
+#[inline]
+pub(crate) fn vector_mismatch(array1: &[u32], array2: &[u32]) -> usize {
+    let pair = |pixels: &[u32; 2]| u64::from(pixels[0]) | u64::from(pixels[1]) << 32;
+    let pairs = array1.as_chunks().0.iter().zip(array2.as_chunks().0);
+    for (i, (pair1, pair2)) in pairs.take(2).enumerate() {
+        let diff = pair(pair1) ^ pair(pair2);
+        if diff != 0 {
+            return 2 * i + (diff.trailing_zeros() / 32) as usize;
+        }
+    }
+    let start = if array1.len() < 4 { 0 } else { 4 };
+    // Where every CPU has the best kernel, there is nothing to look up.
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon"
+    ))]
+    let kernel = neon_more::vector_mismatch;
+    #[cfg(not(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon"
+    )))]
+    let kernel = dsp().vector_mismatch;
+    start + kernel(&array1[start..], &array2[start..])
 }
 
 /// The number of tiles of `1 << sampling_bits` that cover `size`.

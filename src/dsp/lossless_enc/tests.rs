@@ -125,8 +125,14 @@ fn entropies_match_libwebp() {
         let x: [u32; 256] = rng.histogram(256).try_into().unwrap();
         let y: [u32; 256] = rng.histogram(256).try_into().unwrap();
         for dsp in tables() {
+            let slog2_y = y.map(fast_slog2);
+            let sum_x = x.iter().fold(0u32, |sum, &x| sum.wrapping_add(x));
+            let sum_xy = y.iter().fold(sum_x, |sum, &y| sum.wrapping_add(y));
             assert_eq!(
-                (dsp.combined_shannon_entropy)(&x, &y),
+                fast_slog2(sum_x)
+                    .wrapping_add(fast_slog2(sum_xy))
+                    .wrapping_sub(slog2_y.iter().sum())
+                    .wrapping_sub((dsp.added_slog2)(&x, &y, &slog2_y)),
                 oracle::combined_shannon_entropy(&x, &y)
             );
             for len in [1, 2, 14, 19, 24, 40, 256] {
@@ -248,6 +254,7 @@ fn vector_helpers_match_libwebp() {
             b[rng.below(len as u32) as usize] ^= 1 << rng.below(32);
         }
         let expected = oracle::vector_mismatch(&a, &b);
+        assert_eq!(vector_mismatch(&a, &b), expected);
         let b = rng.pixels(len);
         let sum: Vec<u32> = a.iter().zip(&b).map(|(&a, &b)| a.wrapping_add(b)).collect();
         for dsp in tables() {
@@ -316,8 +323,6 @@ fn the_portable_kernels_give_known_values() {
     histogram[9] = 4;
     let bits = |n: u64| n << LOG_2_PRECISION_BITS;
     assert_eq!((dsp.shannon_entropy)(&histogram), bits(8));
-    let combined = (dsp.combined_shannon_entropy)(&histogram, &[0; 256]);
-    assert_eq!(combined, bits(16));
     let mut entropy = (BitEntropy::default(), Streaks::default());
     (dsp.get_entropy_unrefined)(&histogram, &mut entropy.0, &mut entropy.1);
     assert_eq!(

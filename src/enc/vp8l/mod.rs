@@ -7,12 +7,10 @@
 // the root of this crate.
 //
 // Changes from the original: translated to Rust; the file is returned instead
-// of written through a callback; transparent pixels are replaced in a copy of
-// the picture.
+// of written through a callback; transparent pixels are replaced as
+// they are read, which leaves the picture as it is and needs no copy.
 
 //! The lossless encoder: libwebp's `src/enc/vp8l_enc.c`.
-
-use std::borrow::Cow;
 
 use self::bit_writer::BitWriter;
 use super::{Config, EncodeError, Picture};
@@ -26,6 +24,8 @@ mod histogram;
 mod huffman_encode;
 mod near_lossless;
 mod palette;
+#[cfg(test)]
+mod perf;
 mod predictor;
 #[cfg(test)]
 mod tests;
@@ -39,12 +39,57 @@ fn try_vec<T: Clone>(len: usize, value: T) -> Result<Vec<T>, EncodeError> {
     Ok(vec)
 }
 
-/// The rows of a picture.
-fn rows(pic: &Picture) -> impl Iterator<Item = &[u32]> {
-    pic.argb
-        .chunks(pic.argb_stride)
-        .take(pic.height)
-        .map(|row| &row[..pic.width])
+/// The pixels to code.
+#[derive(Clone, Copy)]
+struct Source<'a> {
+    width: usize,
+    height: usize,
+    argb: &'a [u32],
+    stride: usize,
+    /// Whether fully transparent pixels are taken to be zero.
+    clear_transparent: bool,
+}
+
+impl<'a> Source<'a> {
+    /// The pixels of a picture that has been checked.
+    fn new(picture: &'a Picture, clear_transparent: bool) -> Source<'a> {
+        Source {
+            width: picture.width,
+            height: picture.height,
+            argb: &picture.argb,
+            stride: picture.argb_stride,
+            clear_transparent,
+        }
+    }
+
+    /// The rows as they are in the picture.
+    fn stored_rows(self) -> impl Iterator<Item = &'a [u32]> {
+        self.argb
+            .chunks(self.stride)
+            .take(self.height)
+            .map(move |row| &row[..self.width])
+    }
+
+    /// The pixels of each row.
+    #[inline]
+    fn rows(self) -> impl Iterator<Item = impl ExactSizeIterator<Item = u32> + Clone> {
+        self.stored_rows()
+            .map(move |row| row.iter().map(move |&pixel| self.pixel(pixel)))
+    }
+
+    /// A pixel of the picture as it is coded.
+    #[inline]
+    fn pixel(&self, stored: u32) -> u32 {
+        if self.clear_transparent && stored >> 24 == 0 {
+            0
+        } else {
+            stored
+        }
+    }
+
+    fn first_pixel(&self) -> u32 {
+        self.pixel(self.argb[0])
+    }
 }
 
 /// The largest width or height of a picture.
@@ -71,51 +116,27 @@ fn check(config: &Config, picture: &Picture) -> Result<(), EncodeError> {
     Ok(())
 }
 
-/// `WebPReplaceTransparentPixels`: makes the fully transparent pixels zero.
-fn replace_transparent_pixels(picture: &Picture) -> Result<Cow<'_, Picture>, EncodeError> {
-    let is_changed = |pixel: u32| pixel != 0 && pixel >> 24 == 0;
-    if !rows(picture).flatten().any(|&pixel| is_changed(pixel)) {
-        return Ok(Cow::Borrowed(picture));
-    }
-    let mut argb = Vec::new();
-    argb.try_reserve_exact(picture.width * picture.height)
-        .map_err(|_| EncodeError::OutOfMemory)?;
-    for row in rows(picture) {
-        argb.extend(row.iter().map(|&p| if is_changed(p) { 0 } else { p }));
-    }
-    Ok(Cow::Owned(Picture {
-        use_argb: true,
-        width: picture.width,
-        height: picture.height,
-        argb,
-        argb_stride: picture.width,
-        ..Picture::default()
-    }))
-}
-
 /// `VP8LEncodeImage`: a complete WebP file for a picture with ARGB samples.
 ///
 /// Unless the configuration is exact, the colour of fully transparent pixels
 /// is not kept, as in `WebPEncode`.
 pub(crate) fn encode(config: &Config, picture: &Picture) -> Result<Vec<u8>, EncodeError> {
     check(config, picture)?;
-    let picture = if config.exact {
-        Cow::Borrowed(picture)
-    } else {
-        replace_transparent_pixels(picture)?
-    };
+    let has_alpha = Source::new(picture, false)
+        .stored_rows()
+        .any(|row| row.iter().fold(!0, |all, pixel| all & pixel) >> 24 != 0xFF);
+    let source = Source::new(picture, has_alpha && !config.exact);
 
     let mut bw = BitWriter::new();
     // Write image size.
     bw.put_bits(picture.width as u32 - 1, VP8L_IMAGE_SIZE_BITS);
     bw.put_bits(picture.height as u32 - 1, VP8L_IMAGE_SIZE_BITS);
     // Write the non-trivial Alpha flag and lossless version.
-    let has_alpha = rows(&picture).flatten().any(|&pixel| pixel >> 24 != 0xFF);
     bw.put_bits(u32::from(has_alpha), 1);
     bw.put_bits(VP8L_VERSION, VP8L_VERSION_BITS);
 
     // Encode main image stream.
-    encoder::encode_stream(config, &picture, &mut bw)?;
+    encoder::encode_stream(config, source, &mut bw)?;
     let stream = bw.finish();
 
     // Finish the RIFF chunk.
@@ -148,7 +169,7 @@ pub(crate) fn encode_stream(
 ) -> Result<(), EncodeError> {
     check(config, picture)?;
     let mut bw = BitWriter::new();
-    encoder::encode_stream(config, picture, &mut bw)?;
+    encoder::encode_stream(config, Source::new(picture, false), &mut bw)?;
     let stream = bw.finish();
     out.try_reserve(stream.len())
         .map_err(|_| EncodeError::OutOfMemory)?;
