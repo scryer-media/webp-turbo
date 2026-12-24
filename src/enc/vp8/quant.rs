@@ -10,8 +10,9 @@
 // trellis search is a kernel, in src/dsp/enc/trellis.rs; the ten predictions of
 // a 4x4 block are tried together; the mode that seems the best one is tried
 // first, which a kernel finds, and the others are given up as soon as they cannot be
-// better, for which the least that a number of levels costs is known; modes with the
-// same prediction are tried once; the level costs are updated here, and only with rate-distortion
+// better, for which the least that a number of levels costs is known; the DCs of a
+// 16x16 prediction are cleared all at once; modes with the same prediction are
+// tried once; the level costs are updated here, and only with rate-distortion
 // optimisation.
 
 //! Quantisation, trellis search and the choice of the prediction modes.
@@ -460,11 +461,13 @@ fn nonzero_bits(counts: [u8; 2]) -> u32 {
 
 /// Transforms the difference of the luma and its 16x16 prediction into `tmp`, and
 /// quantises the DCs. Returns them, and the bit that says whether they have levels.
+/// Unless there is a trellis search, the DCs are zero in `tmp` afterwards.
 #[inline(always)]
 fn transform_intra16(
     enc: &Encoder,
     src: &[u8],
     reference: &[u8],
+    has_trellis: bool,
     tmp: &mut [i16; 256],
     y_dc_levels: &mut [i16; 16],
     dqm: &SegmentInfo,
@@ -475,6 +478,14 @@ fn transform_intra16(
     }
     let mut dc_tmp = [0i16; 16];
     (enc.dsp.ftransform_wht)(tmp, &mut dc_tmp);
+    if !has_trellis {
+        // Zero-out the first coeffs, so that: a) nz is correct later, and
+        // b) finding the last non-zero coeffs is simplified. This is far from where
+        // they are quantised, since a vector load soon after it would have to wait.
+        for tmp in tmp.as_chunks_mut::<16>().0 {
+            tmp[0] = 0;
+        }
+    }
     let has_dc = (enc.dsp.quantize_block_wht)(&mut dc_tmp, y_dc_levels, &dqm.y2);
     (dc_tmp, u32::from(has_dc) << 24)
 }
@@ -514,10 +525,6 @@ fn quantize_intra16_row(
     } else {
         let blocks = pairs(tmp).iter_mut().zip(pairs(levels.as_flattened_mut()));
         for (x, (tmp, levels)) in blocks.enumerate() {
-            // Zero-out the first coeff, so that: a) nz is correct below, and
-            // b) finding the last non-zero coeffs is simplified.
-            tmp[0] = 0;
-            tmp[16] = 0;
             let pair = (enc.dsp.quantize2_blocks)(tmp, levels, &dqm.y1);
             counts.as_chunks_mut().0[x] = pair;
             nz |= nonzero_bits(pair) << (2 * x);
@@ -548,8 +555,9 @@ fn try_intra16(
     let mut dcs = [0i16; 256];
     let mut counts = [0; 16];
 
+    let dc_levels = &mut rd.y_dc_levels;
     let (dc_tmp, mut nz) =
-        transform_intra16(enc, src, reference, &mut tmp, &mut rd.y_dc_levels, dqm);
+        transform_intra16(enc, src, reference, it.do_trellis, &mut tmp, dc_levels, dqm);
     DecDsp::get().transform_wht(&dc_tmp, &mut dcs);
 
     let rows = tmp.as_chunks_mut::<64>().0.iter_mut();
@@ -589,8 +597,9 @@ fn reconstruct_intra16(it: &mut Iterator, enc: &Encoder, rd: &mut ModeScore) -> 
     let dqm = &enc.dqm[usize::from(enc.mb_info[it.mb].segment)];
     let mut tmp = [0i16; 256];
 
+    let dc_levels = &mut rd.y_dc_levels;
     let (dc_tmp, mut nz) =
-        transform_intra16(enc, src, reference, &mut tmp, &mut rd.y_dc_levels, dqm);
+        transform_intra16(enc, src, reference, it.do_trellis, &mut tmp, dc_levels, dqm);
     let rows = tmp.as_chunks_mut::<64>().0.iter_mut();
     let levels = rd.y_ac_levels.as_chunks_mut::<4>().0;
     for (y, (tmp, levels)) in rows.zip(levels).enumerate() {
