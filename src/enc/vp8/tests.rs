@@ -7,7 +7,7 @@ use crate::dsp::enc::tests::Rng;
 use crate::enc::{AlphaFiltering, Config, EncodeError, FilterType, Picture, Preset};
 
 /// The same settings as libwebp's own struct.
-fn to_libwebp(config: &Config) -> sys::WebPConfig {
+pub(super) fn to_libwebp(config: &Config) -> sys::WebPConfig {
     let mut c = libwebp_oracle::config();
     c.quality = config.quality;
     c.method = config.method.into();
@@ -72,7 +72,7 @@ fn yuv(kind: u32, width: u32, height: u32) -> Yuva {
     to_yuva(width, height, Source::Rgb(&rgb), ToYuv::Plain).unwrap()
 }
 
-fn picture(yuva: &Yuva) -> Picture {
+pub(super) fn picture(yuva: &Yuva) -> Picture {
     let width = yuva.width as usize;
     Picture {
         use_argb: false,

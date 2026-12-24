@@ -299,11 +299,11 @@ impl Iterator {
     }
 
     pub(super) fn set_intra_uv_mode(&self, enc: &mut Encoder, mode: u8) {
-        enc.mb_info[self.mb].uv_mode = mode;
+        enc.mb_info[self.mb].set_uv_mode(mode);
     }
 
     pub(super) fn set_skip(&self, enc: &mut Encoder, skip: bool) {
-        enc.mb_info[self.mb].skip = skip;
+        enc.mb_info[self.mb].set_skip(skip);
     }
 
     // Intra4x4 sub-blocks iteration

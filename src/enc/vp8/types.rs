@@ -113,11 +113,35 @@ pub(super) struct FilterHeader {
 pub(super) struct MbInfo {
     /// 16x16 prediction instead of 4x4.
     pub(super) i16: bool,
-    pub(super) uv_mode: u8,
-    pub(super) skip: bool,
+    /// The chroma prediction mode, and `SKIP` if the macroblock is skipped.
+    pub(super) uv_mode_and_skip: u8,
     pub(super) segment: u8,
     /// Quantization-susceptibility.
     pub(super) alpha: u8,
+}
+
+// There is one for each macroblock, so it is no larger than in libwebp.
+const _: () = assert!(size_of::<MbInfo>() == 4);
+
+impl MbInfo {
+    const SKIP: u8 = 1 << 7;
+
+    pub(super) fn uv_mode(self) -> u8 {
+        self.uv_mode_and_skip & !Self::SKIP
+    }
+
+    pub(super) fn set_uv_mode(&mut self, mode: u8) {
+        self.uv_mode_and_skip = (self.uv_mode_and_skip & Self::SKIP) | mode;
+    }
+
+    pub(super) fn skip(self) -> bool {
+        self.uv_mode_and_skip & Self::SKIP != 0
+    }
+
+    pub(super) fn set_skip(&mut self, skip: bool) {
+        let skip = if skip { Self::SKIP } else { 0 };
+        self.uv_mode_and_skip = self.uv_mode() | skip;
+    }
 }
 
 /// Quantisation and filtering of a segment.

@@ -5,8 +5,9 @@
 // The licence is in LICENSE-BSD-3-Clause and the patent grant in PATENTS, at
 // the root of this crate.
 //
-// Changes from the original: translated to Rust; the pages of tokens became one
-// Vec in coding order.
+// Changes from the original: translated to Rust; a page is only started
+// between two blocks, so that a block has room for all its tokens; pages are kept
+// for the next pass.
 
 //! The token buffer: the coding of the coefficients is recorded first and
 //! written once the probabilities are known.
@@ -23,14 +24,80 @@ pub(super) const CAT5: [u8; 5] = [180, 157, 141, 134, 130];
 pub(super) const CAT6: [u8; 11] = [254, 254, 243, 230, 196, 177, 153, 140, 133, 130, 129];
 
 // bit #15: bit value
-// bit #14: flags for constant proba or idx
-// bits #0..13: slot or constant proba
-const FIXED_PROBA_BIT: u16 = 1 << 14;
+// bits #0..11: slot, or FIXED_PROBA + constant proba
+const FIXED_PROBA: usize = 2048;
+const NUM_SLOTS: usize = 4096;
+
+const MIN_PAGE_SIZE: usize = 8192; // number of tokens in the first page
+/// How often the size of the next page doubles. Less than one block's room is
+/// lost at the end of a page, so large pages lose little.
+const PAGE_DOUBLINGS: usize = 2;
+// More than what one block takes: 16 coefficients of up to 20 tokens, and one
+// for the end of the block.
+const MAX_BLOCK_TOKENS: usize = 512;
+
+/// Some tokens in coding order.
+struct Page {
+    len: usize,
+    tokens: Vec<u16>,
+}
+
+impl Page {
+    /// The page after `count` others.
+    fn new(count: usize) -> Self {
+        Page {
+            len: 0,
+            tokens: vec![0; MIN_PAGE_SIZE << count.min(PAGE_DOUBLINGS)],
+        }
+    }
+
+    fn tokens(&self) -> &[u16] {
+        &self.tokens[..self.len]
+    }
+}
 
 /// Tokens in coding order.
 #[derive(Default)]
 pub(super) struct TokenBuffer {
-    tokens: Vec<u16>,
+    /// The first `used` pages hold tokens, the others are spare.
+    pages: Vec<Page>,
+    used: usize,
+}
+
+/// The tokens of one block.
+struct BlockTokens<'a> {
+    tokens: &'a mut [u16; MAX_BLOCK_TOKENS],
+    len: usize,
+}
+
+impl BlockTokens<'_> {
+    #[inline(always)]
+    fn push(&mut self, bit: bool, slot: usize) {
+        self.tokens[self.len % MAX_BLOCK_TOKENS] = u16::from(bit) << 15 | slot as u16;
+        self.len += 1;
+    }
+
+    #[inline(always)]
+    fn add(&mut self, bit: bool, proba_idx: usize, stats: &mut u32) -> bool {
+        self.push(bit, proba_idx);
+        record_stats(bit, stats)
+    }
+
+    #[inline(always)]
+    fn add_constant(&mut self, bit: bool, proba: u8) {
+        self.push(bit, FIXED_PROBA + usize::from(proba));
+    }
+}
+
+/// The probability of each slot.
+fn slot_probas(probas: &[ProbaArray; NUM_TYPES]) -> [u8; NUM_SLOTS] {
+    let probas = probas.as_flattened().as_flattened().as_flattened();
+    let mut slots = [0; NUM_SLOTS];
+    slots[..probas.len()].copy_from_slice(probas);
+    for (proba, slot) in slots[FIXED_PROBA..][..256].iter_mut().enumerate() {
+        *slot = proba as u8;
+    }
+    slots
 }
 
 fn token_id(t: usize, b: usize, ctx: usize) -> usize {
@@ -39,23 +106,58 @@ fn token_id(t: usize, b: usize, ctx: usize) -> usize {
 
 impl TokenBuffer {
     pub(super) fn clear(&mut self) {
-        self.tokens.clear();
-    }
-
-    #[inline(always)]
-    fn add(&mut self, bit: bool, proba_idx: usize, stats: &mut u32) -> bool {
-        self.tokens.push(u16::from(bit) << 15 | proba_idx as u16);
-        record_stats(bit, stats)
-    }
-
-    #[inline(always)]
-    fn add_constant(&mut self, bit: bool, proba: u8) {
-        self.tokens
-            .push(u16::from(bit) << 15 | FIXED_PROBA_BIT | u16::from(proba));
+        self.used = 0;
     }
 
     /// Records the coding of coefficients without knowing the probabilities yet.
     pub(super) fn record_coeffs(&mut self, ctx: u32, res: &Levels, stats: &mut StatsArray) -> bool {
+        let room = |page: &Page| page.tokens.len() - page.len >= MAX_BLOCK_TOKENS;
+        if self.used == 0 || !room(&self.pages[self.used - 1]) {
+            if self.used == self.pages.len() {
+                self.pages.push(Page::new(self.pages.len()));
+            }
+            self.pages[self.used].len = 0;
+            self.used += 1;
+        }
+        let page = &mut self.pages[self.used - 1];
+        let Some(tokens) = page.tokens[page.len..].first_chunk_mut() else {
+            unreachable!("a page has room for a block");
+        };
+        let mut block = BlockTokens { tokens, len: 0 };
+        let has_coeffs = block.record_coeffs(ctx, res, stats);
+        page.len += block.len;
+        has_coeffs
+    }
+
+    /// Writes the tokens with the final probabilities, and frees them.
+    pub(super) fn emit(&mut self, bw: &mut BitWriter, probas: &[ProbaArray; NUM_TYPES]) {
+        let probas = slot_probas(probas);
+        self.pages.truncate(self.used);
+        for page in self.pages.drain(..) {
+            for &token in page.tokens() {
+                let slot = usize::from(token) % NUM_SLOTS;
+                bw.put_bit(token >> 15 != 0, probas[slot]);
+            }
+        }
+        *self = TokenBuffer::default();
+    }
+
+    /// Estimates the final coded size given a set of 'probas'.
+    pub(super) fn estimate_size(&self, probas: &[ProbaArray; NUM_TYPES]) -> u64 {
+        let probas = slot_probas(probas);
+        let mut size = 0;
+        for page in &self.pages[..self.used] {
+            for &token in page.tokens() {
+                let slot = usize::from(token) % NUM_SLOTS;
+                size += bit_cost(token >> 15 != 0, probas[slot]) as u64;
+            }
+        }
+        size
+    }
+}
+
+impl BlockTokens<'_> {
+    fn record_coeffs(&mut self, ctx: u32, res: &Levels, stats: &mut StatsArray) -> bool {
         let band = |n: usize| usize::from(ENC_BANDS[n]);
         let coeff_type = res.coeff_type;
         let last = res.last;
@@ -131,34 +233,5 @@ impl TokenBuffer {
             }
         }
         true
-    }
-
-    /// Writes the tokens with the final probabilities.
-    pub(super) fn emit(&self, bw: &mut BitWriter, probas: &[ProbaArray; NUM_TYPES]) {
-        let probas = probas.as_flattened().as_flattened().as_flattened();
-        for &token in &self.tokens {
-            let bit = token >> 15 != 0;
-            if token & FIXED_PROBA_BIT != 0 {
-                bw.put_bit(bit, token as u8); // constant proba
-            } else {
-                bw.put_bit(bit, probas[usize::from(token & 0x3fff)]);
-            }
-        }
-    }
-
-    /// Estimates the final coded size given a set of 'probas'.
-    pub(super) fn estimate_size(&self, probas: &[ProbaArray; NUM_TYPES]) -> u64 {
-        let probas = probas.as_flattened().as_flattened().as_flattened();
-        let mut size = 0;
-        for &token in &self.tokens {
-            let bit = token >> 15 != 0;
-            let proba = if token & FIXED_PROBA_BIT != 0 {
-                token as u8
-            } else {
-                probas[usize::from(token & 0x3fff)]
-            };
-            size += bit_cost(bit, proba) as u64;
-        }
-        size
     }
 }

@@ -26,6 +26,8 @@ mod cost;
 mod filter;
 mod frame;
 mod iterator;
+#[cfg(test)]
+mod perf;
 mod quant;
 mod syntax;
 mod tables;

@@ -75,7 +75,7 @@ pub(super) fn code_intra_modes(enc: &mut Encoder) {
                 put_segment(bw, mb.segment, &enc.proba.segments);
             }
             if enc.proba.use_skip_proba {
-                bw.put_bit(mb.skip, enc.proba.skip_proba);
+                bw.put_bit(mb.skip(), enc.proba.skip_proba);
             }
             if bw.put_bit(mb.i16, 145) {
                 // i16x16
@@ -93,7 +93,7 @@ pub(super) fn code_intra_modes(enc: &mut Encoder) {
                     preds += preds_w;
                 }
             }
-            put_uv_mode(bw, mb.uv_mode);
+            put_uv_mode(bw, mb.uv_mode());
         }
     }
 }
