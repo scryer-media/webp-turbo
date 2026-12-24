@@ -197,4 +197,37 @@ mod tests {
             }
         }
     }
+
+    /// A few blocks of each kind, so that this can run under Miri.
+    #[test]
+    fn the_portable_kernels_agree_with_single_pixels() {
+        const WIDTH: usize = 6 * 16 + 3;
+        let kernels = &portable::KERNELS;
+        let mut random = Random::new(6);
+        let (mut frame, mut canvas) = (random.bytes(4 * WIDTH), random.bytes(4 * WIDTH));
+        let pixels = frame.as_chunks_mut::<4>().0.iter_mut();
+        for (x, (input, output)) in pixels.zip(canvas.as_chunks_mut::<4>().0).enumerate() {
+            // Blocks that are copied, left out and blended over opaque ones,
+            // and then blocks and a rest of any alpha.
+            match x / 16 {
+                0 => input[3] = 255,
+                1 => input[3] = 0,
+                2 => (input[3], output[3]) = (100, 255),
+                _ => {}
+            }
+        }
+        let expected: Vec<u8> = (frame.as_chunks().0.iter())
+            .zip(canvas.as_chunks().0)
+            .flat_map(|(&input, &output)| do_alpha_blending(input, output))
+            .collect();
+        (kernels.blend_row)(&frame, &mut canvas);
+        assert_eq!(canvas, expected);
+
+        let mut rgba = [7; 8];
+        (kernels.rgb_to_rgba)(&[1, 2, 3, 4, 5, 6], &mut rgba);
+        assert_eq!(rgba, [1, 2, 3, 255, 4, 5, 6, 255]);
+        let mut rgb = [7; 6];
+        (kernels.rgba_to_rgb)(&rgba, &mut rgb);
+        assert_eq!(rgb, [1, 2, 3, 4, 5, 6]);
+    }
 }

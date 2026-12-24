@@ -456,5 +456,11 @@ mod tests {
         let mut argb = [0x0012_3456, 0x0112_3456];
         (table.alpha_replace)(&mut argb, 7);
         assert_eq!(argb, [7, 0x0112_3456]);
+
+        let (rgb, mut packed) = ([1, 2, 3, 4, 5, 6], [0; 2]);
+        (table.pack_rgb24)(&rgb, &mut packed);
+        assert_eq!(packed, [0xFF01_0203, 0xFF04_0506]);
+        pack_rgb(&rgb[2..], &rgb[1..], &rgb, 3, &mut packed);
+        assert_eq!(packed, [0xFF03_0201, 0xFF06_0504]);
     }
 }

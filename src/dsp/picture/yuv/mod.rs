@@ -279,5 +279,15 @@ mod tests {
         let sums = [0, 0, 0, 9, 400, 400, 400, 9];
         (table.rgba32_to_uv)(&sums, &mut u, &mut v);
         assert_eq!((u, v), ([128; 2], [128; 2]));
+
+        // Four equal values add up to four times one, or close to it.
+        let gamma = GammaTables::get();
+        for value in [0, 1, 100, 254, 255] {
+            let expected = 4 * u16::from(value);
+            let sum = gamma.sum_4([value; 4]);
+            assert!(sum.abs_diff(expected) <= 4, "{value}: {sum}");
+            let sum = gamma.sum_4_weighted([value; 4], [255, 0, 1, 9], 265);
+            assert!(sum.abs_diff(expected) <= 4, "{value}: {sum}, weighted");
+        }
     }
 }
