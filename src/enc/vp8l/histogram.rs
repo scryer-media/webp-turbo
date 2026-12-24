@@ -5,12 +5,13 @@
 // The licence is in LICENSE-BSD-3-Clause and the patent grant in PATENTS, at
 // the root of this crate.
 //
-// Changes from the original: translated to Rust; a set
-// owns its histograms, and swaps them where the original moved pointers.
+// Changes from the original: translated to Rust; the histograms of the clusters
+// use the counts of the tiles until they have some of their own, where the
+// original started with a copy of all tiles.
 
 //! Histograms of the symbols of a tile, and their clustering.
 
-use std::ops::Range;
+use std::{borrow::Cow, ops::Range};
 
 use super::{
     backward_refs::{BackwardRefs, PixOrCopy},
@@ -57,10 +58,15 @@ pub(super) fn histogram_num_codes(cache_bits: u32) -> usize {
     NUM_LITERAL_CODES + NUM_LENGTH_CODES + if cache_bits > 0 { 1 << cache_bits } else { 0 }
 }
 
+/// The number of counts of a histogram.
+fn num_counts(cache_bits: u32) -> usize {
+    LITERAL_START + histogram_num_codes(cache_bits)
+}
+
 /// A simple container for histograms of data.
 #[derive(Clone, Debug)]
-pub(super) struct Histogram {
-    counts: Vec<u32>,
+pub(super) struct Histogram<'a> {
+    counts: Cow<'a, [u32]>,
     /// Index of the unique value of a population if any, `NON_TRIVIAL_SYM`
     /// otherwise.
     trivial_symbol: [u32; 5],
@@ -73,27 +79,62 @@ pub(super) struct Histogram {
     bin_id: u16,
 }
 
-impl Histogram {
+/// Counts a symbol, after a change to its distance if it has one. The counts are
+/// those of a [`Histogram`].
+#[inline]
+fn add_symbol(counts: &mut [u32], v: &PixOrCopy, distance_modifier: impl Fn(u32) -> u32) {
+    match *v {
+        PixOrCopy::Literal(argb) => {
+            counts[ALPHA_START + (argb >> 24) as usize] += 1;
+            counts[RED_START + ((argb >> 16) & 0xFF) as usize] += 1;
+            counts[LITERAL_START + ((argb >> 8) & 0xFF) as usize] += 1;
+            counts[BLUE_START + (argb & 0xFF) as usize] += 1;
+        }
+        PixOrCopy::CacheIdx(idx) => {
+            let code = NUM_LITERAL_CODES + NUM_LENGTH_CODES + usize::from(idx);
+            counts[LITERAL_START + code] += 1;
+        }
+        PixOrCopy::Copy { distance, len } => {
+            let (code, _) = prefix_encode_bits(u32::from(len));
+            counts[LITERAL_START + NUM_LITERAL_CODES + code as usize] += 1;
+            let (code, _) = prefix_encode_bits(distance_modifier(distance));
+            counts[DISTANCE_START + code as usize] += 1;
+        }
+    }
+}
+
+impl Histogram<'static> {
     /// An empty histogram.
-    pub(super) fn new(cache_bits: u32) -> Result<Histogram, EncodeError> {
-        Ok(Histogram {
-            counts: try_vec(LITERAL_START + histogram_num_codes(cache_bits), 0)?,
+    pub(super) fn new(cache_bits: u32) -> Result<Histogram<'static>, EncodeError> {
+        let counts = try_vec(num_counts(cache_bits), 0)?;
+        Ok(Histogram::from_counts(Cow::Owned(counts)))
+    }
+
+    /// The histogram of some symbols, after a change to their distances.
+    pub(super) fn create(
+        refs: &BackwardRefs,
+        cache_bits: u32,
+        distance_modifier: impl Fn(u32) -> u32,
+    ) -> Result<Histogram<'static>, EncodeError> {
+        let mut counts = try_vec(num_counts(cache_bits), 0)?;
+        for v in refs.iter() {
+            add_symbol(&mut counts, v, &distance_modifier);
+        }
+        Ok(Histogram::from_counts(Cow::Owned(counts)))
+    }
+}
+
+impl<'a> Histogram<'a> {
+    fn from_counts(counts: Cow<'a, [u32]>) -> Histogram<'a> {
+        Histogram {
+            counts,
             trivial_symbol: [NON_TRIVIAL_SYM; 5],
             bit_cost: 0,
             costs: [0; 5],
             // By default, the histogram is assumed to be used.
             is_used: [true; 5],
             bin_id: 0,
-        })
-    }
-
-    /// The histogram of some symbols.
-    pub(super) fn create(refs: &BackwardRefs, cache_bits: u32) -> Result<Histogram, EncodeError> {
-        let mut histo = Histogram::new(cache_bits)?;
-        for v in refs.iter() {
-            histo.add_single_pix_or_copy(v, |distance| distance);
         }
-        Ok(histo)
     }
 
     fn range(&self, index: usize) -> Range<usize> {
@@ -114,41 +155,7 @@ impl Histogram {
     /// One of the five populations.
     pub(super) fn population_mut(&mut self, index: usize) -> &mut [u32] {
         let range = self.range(index);
-        &mut self.counts[range]
-    }
-
-    /// Counts the components of a pixel.
-    #[inline]
-    pub(super) fn add_literal(&mut self, argb: u32) {
-        self.counts[ALPHA_START + (argb >> 24) as usize] += 1;
-        self.counts[RED_START + ((argb >> 16) & 0xFF) as usize] += 1;
-        self.counts[LITERAL_START + ((argb >> 8) & 0xFF) as usize] += 1;
-        self.counts[BLUE_START + (argb & 0xFF) as usize] += 1;
-    }
-
-    /// Counts a slot of the colour cache.
-    #[inline]
-    pub(super) fn add_cache_idx(&mut self, idx: usize) {
-        self.counts[LITERAL_START + NUM_LITERAL_CODES + NUM_LENGTH_CODES + idx] += 1;
-    }
-
-    /// Counts a symbol, after a change to its distance if it has one.
-    #[inline]
-    pub(super) fn add_single_pix_or_copy(
-        &mut self,
-        v: &PixOrCopy,
-        distance_modifier: impl Fn(u32) -> u32,
-    ) {
-        match *v {
-            PixOrCopy::Literal(argb) => self.add_literal(argb),
-            PixOrCopy::CacheIdx(idx) => self.add_cache_idx(usize::from(idx)),
-            PixOrCopy::Copy { distance, len } => {
-                let (code, _) = prefix_encode_bits(u32::from(len));
-                self.counts[LITERAL_START + NUM_LITERAL_CODES + code as usize] += 1;
-                let (code, _) = prefix_encode_bits(distance_modifier(distance));
-                self.counts[DISTANCE_START + code as usize] += 1;
-            }
-        }
+        &mut self.counts.to_mut()[range]
     }
 
     /// Whether nothing was counted. Known once the costs are.
@@ -156,23 +163,30 @@ impl Histogram {
         self.is_used == [false; 5]
     }
 
-    fn copy_from(&mut self, src: &Histogram) {
-        self.counts.copy_from_slice(&src.counts);
-        self.trivial_symbol = src.trivial_symbol;
-        self.bit_cost = src.bit_cost;
-        self.costs = src.costs;
-        self.is_used = src.is_used;
-        self.bin_id = src.bin_id;
+    /// Makes the counts, which are about to be replaced, its own.
+    fn own_counts(&mut self) -> Result<(), EncodeError> {
+        if let Cow::Borrowed(counts) = self.counts {
+            self.counts = Cow::Owned(try_vec(counts.len(), 0)?);
+        }
+        Ok(())
     }
 
-    /// Sets everything to zero, which marks the populations as not used.
-    fn zero(&mut self) {
-        self.counts.fill(0);
-        self.trivial_symbol = [0; 5];
-        self.bit_cost = 0;
-        self.costs = [0; 5];
-        self.is_used = [false; 5];
-        self.bin_id = 0;
+    /// Adds another histogram, whose counts may be reused.
+    fn merge(&mut self, mut other: Histogram<'a>) -> Result<(), EncodeError> {
+        match (&self.counts, &other.counts) {
+            (Cow::Owned(_), _) => histogram_add_eq(&other, self),
+            (Cow::Borrowed(_), Cow::Owned(_)) => {
+                histogram_add_eq(self, &mut other);
+                *self = other;
+            }
+            (Cow::Borrowed(_), Cow::Borrowed(_)) => {
+                let mut sum = other.clone();
+                sum.own_counts()?;
+                histogram_add(&other, self, &mut sum);
+                *self = sum;
+            }
+        }
+        Ok(())
     }
 
     fn compute_cost(&mut self) {
@@ -200,53 +214,6 @@ impl Histogram {
         let extra_cost = dsp().extra_cost;
         let extra = extra_cost(lengths).wrapping_add(extra_cost(self.population(DISTANCE)));
         cost + (u64::from(extra) << LOG_2_PRECISION_BITS)
-    }
-}
-
-/// Histograms, the first `size` of which are in use.
-pub(super) struct HistogramSet {
-    histograms: Vec<Histogram>,
-    size: usize,
-}
-
-impl HistogramSet {
-    fn new(size: usize, cache_bits: u32) -> Result<HistogramSet, EncodeError> {
-        let mut histograms = Vec::new();
-        histograms
-            .try_reserve_exact(size)
-            .map_err(|_| EncodeError::OutOfMemory)?;
-        for _ in 0..size {
-            histograms.push(Histogram::new(cache_bits)?);
-        }
-        Ok(HistogramSet { histograms, size })
-    }
-
-    pub(super) fn in_use(&self) -> &[Histogram] {
-        &self.histograms[..self.size]
-    }
-
-    pub(super) fn in_use_mut(&mut self) -> &mut [Histogram] {
-        &mut self.histograms[..self.size]
-    }
-
-    /// Replaces a histogram with the last one.
-    fn remove(&mut self, i: usize) {
-        self.size -= 1;
-        debug_assert!(self.size > 0);
-        self.histograms.swap(i, self.size);
-    }
-
-    /// Adds histogram `from` to histogram `to`.
-    fn merge(&mut self, from: usize, to: usize) {
-        debug_assert_ne!(from, to);
-        let (from, to) = if from < to {
-            let (head, tail) = self.histograms.split_at_mut(to);
-            (&head[from], &mut tail[0])
-        } else {
-            let (head, tail) = self.histograms.split_at_mut(from);
-            (&tail[0], &mut head[to])
-        };
-        histogram_add_eq(from, to);
     }
 }
 
@@ -338,7 +305,7 @@ fn population_cost(population: &[u32]) -> (u64, u32, bool) {
 
 /// The entropy of the sum of a population of two histograms.
 #[inline]
-fn get_combined_entropy(h1: &Histogram, h2: &Histogram, index: usize) -> u64 {
+fn get_combined_entropy(h1: &Histogram<'_>, h2: &Histogram<'_>, index: usize) -> u64 {
     let is_h1_used = h1.is_used[index];
     let is_h2_used = h2.is_used[index];
     // Both populations have only one element that is non-zero: both the zero-th
@@ -381,8 +348,8 @@ fn saturate_add(a: i64, b: i64) -> i64 {
 /// The cost of the combined histogram if it is less than the threshold.
 #[inline]
 fn get_combined_histogram_entropy(
-    a: &Histogram,
-    b: &Histogram,
+    a: &Histogram<'_>,
+    b: &Histogram<'_>,
     cost_threshold: i64,
 ) -> Option<(u64, [u64; 5])> {
     if cost_threshold <= 0 {
@@ -402,7 +369,7 @@ fn get_combined_histogram_entropy(
     Some((cost, costs))
 }
 
-fn combine_flags(h1: &Histogram, out: &mut Histogram) {
+fn combine_flags(h1: &Histogram<'_>, out: &mut Histogram<'_>) {
     for i in 0..5 {
         if h1.trivial_symbol[i] != out.trivial_symbol[i] {
             out.trivial_symbol[i] = NON_TRIVIAL_SYM;
@@ -412,7 +379,7 @@ fn combine_flags(h1: &Histogram, out: &mut Histogram) {
 }
 
 /// Adds a histogram to another.
-fn histogram_add_eq(h1: &Histogram, hout: &mut Histogram) {
+fn histogram_add_eq(h1: &Histogram<'_>, hout: &mut Histogram<'_>) {
     for i in 0..5 {
         if h1.is_used[i] {
             let is_used = hout.is_used[i];
@@ -429,7 +396,7 @@ fn histogram_add_eq(h1: &Histogram, hout: &mut Histogram) {
 }
 
 /// The sum of two histograms.
-fn histogram_add(h1: &Histogram, h2: &Histogram, hout: &mut Histogram) {
+fn histogram_add(h1: &Histogram<'_>, h2: &Histogram<'_>, hout: &mut Histogram<'_>) {
     for i in 0..5 {
         let p1 = h1.population(i);
         let p2 = h2.population(i);
@@ -454,26 +421,27 @@ fn histogram_add(h1: &Histogram, h2: &Histogram, hout: &mut Histogram) {
 /// early.
 /// Returns whether the cost is less than the threshold.
 fn histogram_add_eval(
-    a: &Histogram,
-    b: &Histogram,
-    out: &mut Histogram,
+    a: &Histogram<'_>,
+    b: &Histogram<'_>,
+    out: &mut Histogram<'_>,
     cost_threshold: i64,
-) -> bool {
+) -> Result<bool, EncodeError> {
     let sum_cost = a.bit_cost.wrapping_add(b.bit_cost) as i64;
     let threshold = saturate_add(sum_cost, cost_threshold);
     let Some((bit_cost, costs)) = get_combined_histogram_entropy(a, b, threshold) else {
-        return false;
+        return Ok(false);
     };
+    out.own_counts()?;
     histogram_add(a, b, out);
     out.update_cost(bit_cost, costs);
-    true
+    Ok(true)
 }
 
 /// Same as [`histogram_add_eval`], except that the resulting histogram is not
 /// stored. Only the cost C(a+b) - C(a) is evaluated. We omit the term C(b)
 /// which is constant over all the evaluations.
 #[inline]
-fn histogram_add_thresh(a: &Histogram, b: &Histogram, cost_threshold: i64) -> Option<i64> {
+fn histogram_add_thresh(a: &Histogram<'_>, b: &Histogram<'_>, cost_threshold: i64) -> Option<i64> {
     let threshold = saturate_add(a.bit_cost as i64, cost_threshold);
     let (cost, _) = get_combined_histogram_entropy(a, b, threshold)?;
     Some((cost as i64).wrapping_sub(a.bit_cost as i64))
@@ -492,20 +460,24 @@ fn get_bin_id_for_entropy((min, max): (u64, u64), val: u64) -> usize {
     }
 }
 
-/// Construct the histograms from backward references.
+/// Construct the histograms from backward references. The counts of each tile
+/// are next to those of the previous one.
 fn histogram_build(
     xsize: usize,
     histo_bits: u32,
     backward_refs: &BackwardRefs,
-    image_histo: &mut HistogramSet,
+    cache_bits: u32,
+    counts: &mut [u32],
 ) {
     debug_assert!(histo_bits > 0);
     let histo_xsize = sub_sample_size(xsize, histo_bits);
+    let num_counts = num_counts(cache_bits);
     let mut x = 0;
     let mut y = 0;
     for v in backward_refs.iter() {
         let ix = (y >> histo_bits) * histo_xsize + (x >> histo_bits);
-        image_histo.histograms[ix].add_single_pix_or_copy(v, |distance| distance);
+        let counts = &mut counts[ix * num_counts..][..num_counts];
+        add_symbol(counts, v, |distance| distance);
         x += v.len();
         while x >= xsize {
             x -= xsize;
@@ -514,26 +486,12 @@ fn histogram_build(
     }
 }
 
-/// Copies the histograms and computes its bit_cost.
-fn histogram_copy_and_analyze(orig_histo: &mut HistogramSet, image_histo: &mut HistogramSet) {
-    image_histo.size = 0;
-    for histo in &mut orig_histo.histograms {
-        histo.compute_cost();
-        // Skip the histogram if it is completely empty, which can happen for
-        // tiles with no information (when they are skipped because of LZ77).
-        if !histo.is_empty() {
-            image_histo.histograms[image_histo.size].copy_from(histo);
-            image_histo.size += 1;
-        }
-    }
-}
-
 /// Partition histograms to different entropy bins for three dominant (literal,
 /// red and blue) symbol costs and compute the histogram aggregate bit_cost.
-fn histogram_analyze_entropy_bin(image_histo: &mut HistogramSet, low_effort: bool) {
+fn histogram_analyze_entropy_bin(image_histo: &mut [Histogram<'_>], low_effort: bool) {
     // Analyze the dominant (literal, red and blue) entropy costs.
     let mut cost_range = [(u64::MAX, 0u64); 3];
-    for histo in image_histo.in_use() {
+    for histo in &*image_histo {
         for (index, range) in cost_range.iter_mut().enumerate() {
             range.0 = range.0.min(histo.costs[index]);
             range.1 = range.1.max(histo.costs[index]);
@@ -542,7 +500,7 @@ fn histogram_analyze_entropy_bin(image_histo: &mut HistogramSet, low_effort: boo
 
     // bin-hash histograms on three of the dominant (literal, red and blue)
     // symbol costs and store the resulting bin_id for each histogram.
-    for histo in image_histo.in_use_mut() {
+    for histo in image_histo.iter_mut() {
         let mut bin_id = get_bin_id_for_entropy(cost_range[LITERAL], histo.costs[LITERAL]);
         if !low_effort {
             for index in [RED, BLUE] {
@@ -556,46 +514,46 @@ fn histogram_analyze_entropy_bin(image_histo: &mut HistogramSet, low_effort: boo
 
 /// Merges some histograms with same bin_id together if it's advantageous.
 /// 'combine_cost_factor' has to be divided by 100.
-fn histogram_combine_entropy_bin(
-    image_histo: &mut HistogramSet,
-    cur_combo: &mut Histogram,
+fn histogram_combine_entropy_bin<'a>(
+    image_histo: &mut Vec<Histogram<'a>>,
+    cur_combo: &mut Histogram<'a>,
     combine_cost_factor: i64,
     low_effort: bool,
-) {
+) -> Result<(), EncodeError> {
     /// The number of failures after which histograms are merged anyway.
     const MAX_COMBINE_FAILURES: u16 = 32;
 
     // For each bin, the position of the histogram that accumulates all
     // histograms with the same bin_id, and the number of combine failures.
     let mut bin_info = [(None::<usize>, 0u16); BIN_SIZE];
-    let has_non_trivial = |histo: &Histogram| {
+    let has_non_trivial = |histo: &Histogram<'_>| {
         [RED, BLUE, ALPHA]
             .iter()
             .any(|&index| histo.trivial_symbol[index] == NON_TRIVIAL_SYM)
     };
 
     let mut idx = 0;
-    while idx < image_histo.size {
-        let (first, num_combine_failures) =
-            &mut bin_info[usize::from(image_histo.histograms[idx].bin_id)];
+    while idx < image_histo.len() {
+        let (first, num_combine_failures) = &mut bin_info[usize::from(image_histo[idx].bin_id)];
         let Some(first) = *first else {
             *first = Some(idx);
             idx += 1;
             continue;
         };
         if low_effort {
-            image_histo.merge(idx, first);
-            image_histo.remove(idx);
+            // The first one is before this one, so it stays where it is.
+            let histo = image_histo.swap_remove(idx);
+            image_histo[first].merge(histo)?;
             continue;
         }
         // try to merge #idx into #first (both share the same bin_id)
-        let histo = &image_histo.histograms[idx];
-        let histo_first = &image_histo.histograms[first];
+        let histo = &image_histo[idx];
+        let histo_first = &image_histo[first];
         let bit_cost_thresh = -div_round(
             (histo.bit_cost as i64).wrapping_mul(combine_cost_factor),
             100,
         );
-        if histogram_add_eval(histo_first, histo, cur_combo, bit_cost_thresh) {
+        if histogram_add_eval(histo_first, histo, cur_combo, bit_cost_thresh)? {
             // Try to merge two histograms only if the combo is a trivial one or
             // the two candidate histograms are already non-trivial.
             // For some images, 'try_combine' turns out to be false for a lot of
@@ -605,8 +563,8 @@ fn histogram_combine_entropy_bin(
                 || (has_non_trivial(histo) && has_non_trivial(histo_first));
             if try_combine || *num_combine_failures >= MAX_COMBINE_FAILURES {
                 // move the (better) merged histogram to its final slot
-                std::mem::swap(cur_combo, &mut image_histo.histograms[first]);
-                image_histo.remove(idx);
+                std::mem::swap(cur_combo, &mut image_histo[first]);
+                image_histo.swap_remove(idx);
                 continue;
             }
             *num_combine_failures += 1;
@@ -615,10 +573,11 @@ fn histogram_combine_entropy_bin(
     }
     if low_effort {
         // for low_effort case, update the final cost when everything is merged
-        for histo in image_histo.in_use_mut() {
+        for histo in image_histo.iter_mut() {
             histo.compute_cost();
         }
     }
+    Ok(())
 }
 
 /// Implement a Lehmer random number generator with a multiplicative constant
@@ -667,7 +626,13 @@ impl HistoQueue {
     /// Create a pair from indices "idx1" and "idx2" provided its cost
     /// is inferior to "threshold", a negative entropy.
     /// It returns the cost of the pair, or 0 if it superior to threshold.
-    fn push(&mut self, histograms: &[Histogram], idx1: usize, idx2: usize, threshold: i64) -> i64 {
+    fn push(
+        &mut self,
+        histograms: &[Histogram<'_>],
+        idx1: usize,
+        idx2: usize,
+        threshold: i64,
+    ) -> i64 {
         // Stop here if the queue is full.
         if self.queue.len() == self.max_size {
             return 0;
@@ -707,7 +672,7 @@ impl HistogramPair {
     /// Update the cost diff and combo of a pair of histograms. This needs to be
     /// called when the histograms have been merged with a third one.
     /// Returns whether the cost diff is less than the threshold.
-    fn update(&mut self, histograms: &[Histogram], cost_threshold: i64) -> bool {
+    fn update(&mut self, histograms: &[Histogram<'_>], cost_threshold: i64) -> bool {
         let h1 = &histograms[self.idx1];
         let h2 = &histograms[self.idx2];
         let sum_cost = h1.bit_cost.wrapping_add(h2.bit_cost) as i64;
@@ -726,8 +691,8 @@ impl HistogramPair {
 
 /// Combines histograms by continuously choosing the one with the highest cost
 /// reduction.
-fn histogram_combine_greedy(image_histo: &mut HistogramSet) {
-    let image_histo_size = image_histo.size;
+fn histogram_combine_greedy(image_histo: &mut Vec<Histogram<'_>>) -> Result<(), EncodeError> {
+    let image_histo_size = image_histo.len();
     // image_histo_size^2 for the queue size is safe: every pair is inserted at
     // most once at first, and then image_histo_size - 1 of them for the first
     // merge, image_histo_size - 2 for the second one, etc.
@@ -736,7 +701,7 @@ fn histogram_combine_greedy(image_histo: &mut HistogramSet) {
     // Initialize the queue.
     for i in 0..image_histo_size {
         for j in i + 1..image_histo_size {
-            histo_queue.push(image_histo.in_use(), i, j, 0);
+            histo_queue.push(image_histo, i, j, 0);
         }
     }
 
@@ -748,11 +713,11 @@ fn histogram_combine_greedy(image_histo: &mut HistogramSet) {
         ..
     }) = histo_queue.queue.first()
     {
-        image_histo.merge(idx2, idx1);
-        image_histo.histograms[idx1].update_cost(cost_combo, costs);
-
-        // Remove merged histogram.
-        image_histo.remove(idx2);
+        // Remove the second histogram and merge it into the first, which is
+        // before it and so stays where it is.
+        let histo = image_histo.swap_remove(idx2);
+        image_histo[idx1].merge(histo)?;
+        image_histo[idx1].update_cost(cost_combo, costs);
 
         // Remove pairs intersecting the just combined best pair.
         let mut i = 0;
@@ -761,41 +726,45 @@ fn histogram_combine_greedy(image_histo: &mut HistogramSet) {
             if p.idx1 == idx1 || p.idx2 == idx1 || p.idx1 == idx2 || p.idx2 == idx2 {
                 histo_queue.queue.swap_remove(i);
             } else {
-                p.fix(image_histo.size, idx2);
+                p.fix(image_histo.len(), idx2);
                 histo_queue.update_head(i);
                 i += 1;
             }
         }
 
         // Push new pairs formed with combined histogram to the queue.
-        for i in 0..image_histo.size {
+        for i in 0..image_histo.len() {
             if i != idx1 {
-                histo_queue.push(image_histo.in_use(), idx1, i, 0);
+                histo_queue.push(image_histo, idx1, i, 0);
             }
         }
     }
+    Ok(())
 }
 
 /// Perform histogram aggregation using a stochastic approach.
 /// Returns whether a greedy approach needs to be performed afterwards.
-fn histogram_combine_stochastic(image_histo: &mut HistogramSet, min_cluster_size: usize) -> bool {
+fn histogram_combine_stochastic(
+    image_histo: &mut Vec<Histogram<'_>>,
+    min_cluster_size: usize,
+) -> Result<bool, EncodeError> {
     /// Its size impacts the quality of the compression and the speed: the
     /// smaller the faster but the worse for the compression.
     const HISTO_QUEUE_SIZE: usize = 9;
 
     let mut seed = 1;
     let mut tries_with_no_success = 0;
-    let outer_iters = image_histo.size;
+    let outer_iters = image_histo.len();
     let num_tries_no_success = outer_iters / 2;
     let mut histo_queue = HistoQueue::new(HISTO_QUEUE_SIZE);
 
-    if image_histo.size < min_cluster_size {
-        return true;
+    if image_histo.len() < min_cluster_size {
+        return Ok(true);
     }
 
     // Collapse similar histograms in 'image_histo'.
     for _ in 0..outer_iters {
-        if image_histo.size < min_cluster_size {
+        if image_histo.len() < min_cluster_size {
             break;
         }
         tries_with_no_success += 1;
@@ -803,7 +772,7 @@ fn histogram_combine_stochastic(image_histo: &mut HistogramSet, min_cluster_size
             break;
         }
         let mut best_cost = histo_queue.queue.first().map_or(0, |pair| pair.cost_diff);
-        let size = image_histo.size as u32;
+        let size = image_histo.len() as u32;
         // size / 2 was chosen empirically. Less means faster but worse
         // compression.
         let num_tries = size / 2;
@@ -822,12 +791,8 @@ fn histogram_combine_stochastic(image_histo: &mut HistogramSet, min_cluster_size
                 }
 
                 // Calculate cost reduction on combination.
-                let curr_cost = histo_queue.push(
-                    image_histo.in_use(),
-                    idx1 as usize,
-                    idx2 as usize,
-                    best_cost,
-                );
+                let curr_cost =
+                    histo_queue.push(image_histo, idx1 as usize, idx2 as usize, best_cost);
                 if curr_cost < 0 {
                     // found a better pair?
                     best_cost = curr_cost;
@@ -850,11 +815,12 @@ fn histogram_combine_stochastic(image_histo: &mut HistogramSet, min_cluster_size
             continue;
         };
         // Merge the histograms and remove best_idx2 from the queue.
-        image_histo.merge(best_idx2, best_idx1);
-        image_histo.histograms[best_idx1].update_cost(cost_combo, costs);
-        image_histo.remove(best_idx2);
+        // The first is before the second and so stays where it is.
+        let histo = image_histo.swap_remove(best_idx2);
+        image_histo[best_idx1].merge(histo)?;
+        image_histo[best_idx1].update_cost(cost_combo, costs);
         // Parse the queue and update each pair that deals with best_idx1,
-        // best_idx2 or image_histo_size.
+        // best_idx2 or the histogram that was last.
         let mut j = 0;
         while j < histo_queue.queue.len() {
             let p = &mut histo_queue.queue[j];
@@ -870,41 +836,46 @@ fn histogram_combine_stochastic(image_histo: &mut HistogramSet, min_cluster_size
             // to best_idx1. Its cost should also be updated.
             if is_idx1_best || is_idx2_best {
                 p.fix(best_idx2, best_idx1);
-                // 'remove' swaps, so the histogram that was last is now only at
+                // The histogram that was last has moved to
                 // best_idx2; libwebp could still read it at its old index.
-                p.fix(image_histo.size, best_idx2);
+                p.fix(image_histo.len(), best_idx2);
                 // Re-evaluate the cost of an updated pair.
-                if !p.update(&image_histo.histograms, 0) {
+                if !p.update(image_histo, 0) {
                     histo_queue.queue.swap_remove(j);
                     continue;
                 }
             }
-            p.fix(image_histo.size, best_idx2);
+            p.fix(image_histo.len(), best_idx2);
             histo_queue.update_head(j);
             j += 1;
         }
         tries_with_no_success = 0;
     }
-    image_histo.size <= min_cluster_size
+    Ok(image_histo.len() <= min_cluster_size)
 }
 
 // -----------------------------------------------------------------------------
 // Histogram refinement
 
-/// Find the best 'out' histogram for each of the 'in' histograms.
+/// Finds the best 'out' histogram for each of the 'in' histograms, and returns
+/// the 'out' histograms that follow from that.
 /// At call-time, 'out' contains the histograms of the clusters.
 /// Note: we assume that the bit_cost of 'out' is already up-to-date.
-fn histogram_remap(in_histo: &HistogramSet, out: &mut HistogramSet, symbols: &mut [u32]) {
-    let out_size = out.size;
-    if out_size > 1 {
+fn histogram_remap(
+    in_histo: &[Histogram<'_>],
+    out: Vec<Histogram<'_>>,
+    symbols: &mut [u32],
+    cache_bits: u32,
+) -> Result<Vec<Histogram<'static>>, EncodeError> {
+    if out.len() > 1 {
         let mut previous = 0;
-        for (histo, symbol) in in_histo.histograms.iter().zip(&mut *symbols) {
+        for (histo, symbol) in in_histo.iter().zip(&mut *symbols) {
             // Arbitrarily set to the previous value if unused to help future
             // LZ77.
             if !histo.is_empty() {
                 let mut best_bits = i64::MAX;
                 previous = 0;
-                for (k, out_histo) in out.in_use().iter().enumerate() {
+                for (k, out_histo) in out.iter().enumerate() {
                     if let Some(cur_bits) = histogram_add_thresh(out_histo, histo, best_bits) {
                         best_bits = cur_bits;
                         previous = k as u32;
@@ -918,14 +889,20 @@ fn histogram_remap(in_histo: &HistogramSet, out: &mut HistogramSet, symbols: &mu
     }
 
     // Recompute each out based on raw and symbols.
-    for histo in &mut out.histograms {
-        histo.zero();
+    let out_size = out.len();
+    drop(out);
+    let mut out = Vec::new();
+    out.try_reserve_exact(out_size)
+        .map_err(|_| EncodeError::OutOfMemory)?;
+    for _ in 0..out_size {
+        out.push(Histogram::new(cache_bits)?);
     }
-    for (histo, &symbol) in in_histo.histograms.iter().zip(&*symbols) {
+    for (histo, &symbol) in in_histo.iter().zip(&*symbols) {
         if !histo.is_empty() {
-            histogram_add_eq(histo, &mut out.histograms[symbol as usize]);
+            histogram_add_eq(histo, &mut out[symbol as usize]);
         }
     }
+    Ok(out)
 }
 
 fn get_combine_cost_factor(histo_size: usize, quality: i32) -> i64 {
@@ -959,22 +936,33 @@ pub(super) fn get_histo_image_symbols(
     histogram_bits: u32,
     cache_bits: u32,
     histogram_symbols: &mut [u32],
-) -> Result<HistogramSet, EncodeError> {
+) -> Result<Vec<Histogram<'static>>, EncodeError> {
     let histo_xsize = sub_sample_size(xsize, histogram_bits);
     let histo_ysize = sub_sample_size(ysize, histogram_bits);
     let image_histo_raw_size = histo_xsize * histo_ysize;
-    let mut orig_histo = HistogramSet::new(image_histo_raw_size, cache_bits)?;
-    let mut image_histo = HistogramSet::new(image_histo_raw_size, cache_bits)?;
+    let num_counts = num_counts(cache_bits);
+    let mut counts = try_vec(image_histo_raw_size * num_counts, 0)?;
     // Don't attempt linear bin-partition heuristic for
     // histograms of small sizes (as bin_map will be very sparse) and
     // maximum quality q==100 (to preserve the compression gains at that level).
     let entropy_combine_num_bins = if low_effort { NUM_PARTITIONS } else { BIN_SIZE };
 
     // Construct the histograms from backward references.
-    histogram_build(xsize, histogram_bits, refs, &mut orig_histo);
-    // Copies the histograms and computes its bit_cost.
-    histogram_copy_and_analyze(&mut orig_histo, &mut image_histo);
-    let entropy_combine = image_histo.size > entropy_combine_num_bins * 2 && quality < 100;
+    histogram_build(xsize, histogram_bits, refs, cache_bits, &mut counts);
+    // Compute their bit_cost.
+    let orig_histo: Vec<_> = counts
+        .chunks_exact(num_counts)
+        .map(|counts| {
+            let mut histo = Histogram::from_counts(Cow::Borrowed(counts));
+            histo.compute_cost();
+            histo
+        })
+        .collect();
+    // Skip the histograms that are completely empty, which can happen for
+    // tiles with no information (when they are skipped because of LZ77).
+    let used = orig_histo.iter().filter(|histo| !histo.is_empty());
+    let mut image_histo: Vec<_> = used.cloned().collect();
+    let entropy_combine = image_histo.len() > entropy_combine_num_bins * 2 && quality < 100;
 
     if entropy_combine {
         let combine_cost_factor = get_combine_cost_factor(image_histo_raw_size, quality);
@@ -985,7 +973,7 @@ pub(super) fn get_histo_image_symbols(
             &mut Histogram::new(cache_bits)?,
             combine_cost_factor,
             low_effort,
-        );
+        )?;
     }
 
     // Don't combine the histograms using stochastic and greedy heuristics for
@@ -997,12 +985,11 @@ pub(super) fn get_histo_image_symbols(
             quality * quality * quality * (MAX_HISTO_GREEDY - 1),
             100 * 100 * 100,
         );
-        if histogram_combine_stochastic(&mut image_histo, threshold_size as usize) {
-            histogram_combine_greedy(&mut image_histo);
+        if histogram_combine_stochastic(&mut image_histo, threshold_size as usize)? {
+            histogram_combine_greedy(&mut image_histo)?;
         }
     }
 
     // Find the optimal map from original histograms to the final ones.
-    histogram_remap(&orig_histo, &mut image_histo, histogram_symbols);
-    Ok(image_histo)
+    histogram_remap(&orig_histo, image_histo, histogram_symbols, cache_bits)
 }

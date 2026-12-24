@@ -421,7 +421,7 @@ type HuffmanCodes = [HuffmanTreeCode; 5];
 
 /// The populations of a histogram are changed to fit their codes.
 fn get_huff_bit_lengths_and_codes(
-    histo: &mut Histogram,
+    histo: &mut Histogram<'_>,
     scratch: &mut HuffmanScratch,
 ) -> HuffmanCodes {
     std::array::from_fn(|k| create_huffman_tree(histo.population_mut(k), 15, scratch))
@@ -686,7 +686,7 @@ fn encode_image_no_huffman(
     let refs = &refs_array[0];
 
     // Build histogram image and symbols from backward references.
-    let mut histogram = Histogram::create(refs, cache_bits)?;
+    let mut histogram = Histogram::create(refs, cache_bits, |distance| distance)?;
 
     // Create Huffman bit lengths and codes for the histogram.
     let mut codes = get_huff_bit_lengths_and_codes(&mut histogram, &mut scratch.huffman);
@@ -798,7 +798,6 @@ impl Encoder<'_> {
                 // Create Huffman bit lengths and codes for each histogram
                 // image.
                 let mut huffman_codes: Vec<HuffmanCodes> = histogram_image
-                    .in_use_mut()
                     .iter_mut()
                     .map(|histo| get_huff_bit_lengths_and_codes(histo, &mut self.scratch.huffman))
                     .collect();

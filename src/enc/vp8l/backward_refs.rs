@@ -941,6 +941,11 @@ fn backward_refs_with_local_cache(argb: &[u32], cache_bits: u32, refs: &mut Back
     }
 }
 
+fn estimate_bits(refs: &BackwardRefs, cache_bits: u32) -> Result<u64, EncodeError> {
+    let histo = Histogram::create(refs, cache_bits, |distance| distance)?;
+    Ok(histo.estimate_bits())
+}
+
 #[expect(clippy::too_many_arguments, reason = "the signature is libwebp's")]
 fn get_backward_references_best(
     width: usize,
@@ -981,7 +986,7 @@ fn get_backward_references_best(
         // Start with the no color cache case.
         let mut bit_cost = 0;
         if do_no_cache {
-            bit_cost = Histogram::create(&refs[tmp], 0)?.estimate_bits();
+            bit_cost = estimate_bits(&refs[tmp], 0)?;
             if bit_cost < bit_costs_best[1] {
                 // Do not swap as the full cache analysis would have the wrong
                 // references to start with.
@@ -998,7 +1003,7 @@ fn get_backward_references_best(
         }
         // No need to re-compute bit_cost if it was computed without a cache.
         if !do_no_cache || cache_bits > 0 {
-            bit_cost = Histogram::create(&refs[tmp], cache_bits)?.estimate_bits();
+            bit_cost = estimate_bits(&refs[tmp], cache_bits)?;
         }
         if bit_cost < bit_costs_best[0] {
             refs.swap(tmp, 0);
@@ -1032,7 +1037,7 @@ fn get_backward_references_best(
                     &best[i],
                     &mut refs_tmp[0],
                 )?;
-                let bit_cost_trace = Histogram::create(&refs[tmp], cache_bits)?.estimate_bits();
+                let bit_cost_trace = estimate_bits(&refs[tmp], cache_bits)?;
                 if bit_cost_trace < bit_costs_best[i] {
                     refs.swap(tmp, i);
                 }

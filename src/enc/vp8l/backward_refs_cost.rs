@@ -54,10 +54,9 @@ fn convert_population_count_table_to_bit_estimates(population_counts: &[u32], ou
 impl CostModel {
     fn build(xsize: usize, cache_bits: u32, refs: &BackwardRefs) -> Result<CostModel, EncodeError> {
         // The distances are converted to plane codes.
-        let mut histo = Histogram::new(cache_bits)?;
-        for v in refs.iter() {
-            histo.add_single_pix_or_copy(v, |distance| distance_to_plane_code(xsize, distance));
-        }
+        let histo = Histogram::create(refs, cache_bits, |distance| {
+            distance_to_plane_code(xsize, distance)
+        })?;
         let mut model = CostModel {
             alpha: [0; NUM_LITERAL_CODES],
             red: [0; NUM_LITERAL_CODES],
