@@ -10,13 +10,17 @@
 // functions by value instead of through macros and pointers; the transform of
 // three coefficients carries 32 bits; the transform of one, that of the
 // second-order block, `dc4`, `he8uv` and the filters of all vertical edges in
-// one are new.
+// one are new; what `avx2.rs` compiles again is always inlined.
 
 //! The lossy decoder's kernels for x86 SSE2.
 //!
 //! The full transform works on 16-bit values and wraps where the portable one
 //! carries 32 bits. The two agree for coefficients within
 //! [`MAX_COEFF_16`](super::MAX_COEFF_16), and [`DecDsp`] gives it no others.
+//!
+//! What is `inline(always)` here has no instruction set of its own, so that it gets
+//! that of `avx2.rs` there. With one, the compiler would be free to compile it once
+//! and make the AVX2 kernel a jump to that.
 
 #[cfg(target_arch = "x86")]
 use std::arch::x86::*;
@@ -196,8 +200,7 @@ fn add_row(pixels: __m128i, row: __m128i) -> __m128i {
     _mm_packus_epi16(sum, sum)
 }
 
-#[inline]
-#[target_feature(enable = "sse2")]
+#[inline(always)]
 pub(super) unsafe fn transform_one(coeffs: &[i16; 16], dst: &mut [u8], off: usize) {
     let p = coeffs.as_ptr();
     // SAFETY: four times four of the sixteen coefficients are loaded, and
@@ -217,7 +220,7 @@ pub(super) unsafe fn transform_one(coeffs: &[i16; 16], dst: &mut [u8], off: usiz
     }
 }
 
-#[target_feature(enable = "sse2")]
+#[inline(always)]
 pub(super) unsafe fn transform_two(coeffs: &[i16; 32], dst: &mut [u8], off: usize) {
     let p = coeffs.as_ptr();
     // SAFETY: row `y` loads coefficients `4 * y` to `4 * y + 3` and as many
@@ -754,24 +757,21 @@ unsafe fn simple_h_edge16(p: *mut u8, stride: isize, thresh: i32) {
     }
 }
 
-#[inline]
-#[target_feature(enable = "sse2")]
+#[inline(always)]
 pub(super) unsafe fn simple_v_filter16(buf: &mut [u8], off: usize, stride: usize, thresh: i32) {
     // SAFETY: `SimpleFilterFn` promises four rows of sixteen bytes on each side
     // of `off`.
     unsafe { simple_v_edge16(buf.as_mut_ptr().add(off), stride as isize, thresh) }
 }
 
-#[inline]
-#[target_feature(enable = "sse2")]
+#[inline(always)]
 pub(super) unsafe fn simple_h_filter16(buf: &mut [u8], off: usize, stride: usize, thresh: i32) {
     // SAFETY: `SimpleFilterFn` promises four bytes before `off` and sixteen
     // rows of sixteen bytes from it.
     unsafe { simple_h_edge16(buf.as_mut_ptr().add(off), stride as isize, thresh) }
 }
 
-#[inline]
-#[target_feature(enable = "sse2")]
+#[inline(always)]
 pub(super) unsafe fn simple_v_filter16i(buf: &mut [u8], off: usize, stride: usize, thresh: i32) {
     for k in 1..4 {
         // SAFETY: the edges are at rows 4, 8 and 12 of the sixteen
@@ -786,8 +786,7 @@ pub(super) unsafe fn simple_v_filter16i(buf: &mut [u8], off: usize, stride: usiz
     }
 }
 
-#[inline]
-#[target_feature(enable = "sse2")]
+#[inline(always)]
 pub(super) unsafe fn simple_h_filter16i(buf: &mut [u8], off: usize, stride: usize, thresh: i32) {
     for k in 1..4 {
         // SAFETY: the edges are at columns 4, 8 and 12 of the sixteen
@@ -821,8 +820,7 @@ fn complex_mask(p: [__m128i; 4], q: [__m128i; 4], thresh: i32, ithresh: i32) -> 
 
 // on macroblock edges
 
-#[inline]
-#[target_feature(enable = "sse2")]
+#[inline(always)]
 pub(super) unsafe fn v_filter16(
     buf: &mut [u8],
     off: usize,
@@ -849,8 +847,7 @@ pub(super) unsafe fn v_filter16(
 ///
 /// For the eight rows from `r0` and the eight from `r8`, the four bytes before
 /// and the four from there are readable and writable.
-#[inline]
-#[target_feature(enable = "sse2")]
+#[inline(always)]
 unsafe fn h_edge(
     r0: *mut u8,
     r8: *mut u8,
@@ -873,8 +870,7 @@ unsafe fn h_edge(
     }
 }
 
-#[inline]
-#[target_feature(enable = "sse2")]
+#[inline(always)]
 pub(super) unsafe fn h_filter16(
     buf: &mut [u8],
     off: usize,
@@ -894,8 +890,7 @@ pub(super) unsafe fn h_filter16(
 
 // on three inner edges
 
-#[inline]
-#[target_feature(enable = "sse2")]
+#[inline(always)]
 pub(super) unsafe fn v_filter16i(
     buf: &mut [u8],
     off: usize,
@@ -923,8 +918,7 @@ pub(super) unsafe fn v_filter16i(
     }
 }
 
-#[inline]
-#[target_feature(enable = "sse2")]
+#[inline(always)]
 pub(super) unsafe fn h_filter16i(
     buf: &mut [u8],
     off: usize,
@@ -1018,8 +1012,7 @@ fn transpose_8x8x2(rows: [__m128i; 8]) -> [__m128i; 8] {
     ]
 }
 
-#[inline]
-#[target_feature(enable = "sse2")]
+#[inline(always)]
 pub(super) unsafe fn h_filters16(
     buf: &mut [u8],
     off: usize,
@@ -1066,8 +1059,7 @@ pub(super) unsafe fn h_filters16(
     }
 }
 
-#[inline]
-#[target_feature(enable = "sse2")]
+#[inline(always)]
 pub(super) unsafe fn h_filters8(
     u: &mut [u8],
     v: &mut [u8],
@@ -1104,8 +1096,7 @@ pub(super) unsafe fn h_filters8(
 
 // 8-pixels wide variant, for chroma filtering
 
-#[inline]
-#[target_feature(enable = "sse2")]
+#[inline(always)]
 pub(super) unsafe fn v_filter8(
     u: &mut [u8],
     v: &mut [u8],
@@ -1131,8 +1122,7 @@ pub(super) unsafe fn v_filter8(
     }
 }
 
-#[inline]
-#[target_feature(enable = "sse2")]
+#[inline(always)]
 pub(super) unsafe fn h_filter8(
     u: &mut [u8],
     v: &mut [u8],
@@ -1157,8 +1147,7 @@ pub(super) unsafe fn h_filter8(
     }
 }
 
-#[inline]
-#[target_feature(enable = "sse2")]
+#[inline(always)]
 pub(super) unsafe fn v_filter8i(
     u: &mut [u8],
     v: &mut [u8],
@@ -1183,8 +1172,7 @@ pub(super) unsafe fn v_filter8i(
     }
 }
 
-#[inline]
-#[target_feature(enable = "sse2")]
+#[inline(always)]
 pub(super) unsafe fn h_filter8i(
     u: &mut [u8],
     v: &mut [u8],

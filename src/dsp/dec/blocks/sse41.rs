@@ -9,17 +9,48 @@ use std::arch::x86_64::*;
 use super::super::BPS;
 use super::{AVG2, AVG3, DC, EDGE, Kernels, Modes, PICKS, Residual, TRUE_MOTION};
 
-pub(in super::super) const KERNELS: Kernels = Kernels {
-    luma4,
-    add_luma,
-    add_chroma,
-};
+/// The kernels at the end of this file, compiled for an instruction set.
+macro_rules! compile_for {
+    ($feature:literal) => {{
+        #[target_feature(enable = $feature)]
+        unsafe fn luma4(
+            modes: &[u8; 16],
+            coeffs: &[i16; 256],
+            residual: Residual,
+            buf: &mut [u8],
+            off: usize,
+        ) {
+            // SAFETY: the contract is the same, and both sets have SSE4.1.
+            unsafe { self::luma4(modes, coeffs, residual, buf, off) }
+        }
 
-pub(in super::super) const KERNELS_AVX2: Kernels = Kernels {
-    luma4: luma4_avx2,
-    add_luma: add_luma_avx2,
-    add_chroma: add_chroma_avx2,
-};
+        #[target_feature(enable = $feature)]
+        unsafe fn add_luma(coeffs: &[i16; 256], residual: Residual, buf: &mut [u8], off: usize) {
+            // SAFETY: as in `luma4`.
+            unsafe { self::add_luma(coeffs, residual, buf, off) }
+        }
+
+        #[target_feature(enable = $feature)]
+        unsafe fn add_chroma(
+            coeffs: &[[i16; 64]; 2],
+            residual: Residual,
+            buf: &mut [u8],
+            off: usize,
+        ) {
+            // SAFETY: as in `luma4`.
+            unsafe { self::add_chroma(coeffs, residual, buf, off) }
+        }
+
+        Kernels {
+            luma4,
+            add_luma,
+            add_chroma,
+        }
+    }};
+}
+
+pub(in super::super) const KERNELS: Kernels = compile_for!("sse4.1");
+pub(in super::super) const KERNELS_AVX2: Kernels = compile_for!("avx2");
 
 /// What a byte shuffle makes zero.
 const NONE: u8 = 0x80;
@@ -297,8 +328,11 @@ fn predict(mode: u8, around: [__m128i; 4]) -> __m128i {
     )
 }
 
-#[inline]
-#[target_feature(enable = "sse4.1")]
+// These have no instruction set of their own, and get that of the kernel in
+// `compile_for` they are part of. With one, the compiler would be free to compile
+// them once and make the AVX2 kernel a jump to that.
+
+#[inline(always)]
 unsafe fn luma4(
     modes: &[u8; 16],
     coeffs: &[i16; 256],
@@ -306,12 +340,12 @@ unsafe fn luma4(
     buf: &mut [u8],
     off: usize,
 ) {
-    let deltas = deltas::<16>(coeffs, residual);
-    // SAFETY: `Luma4Fn` promises the bytes from a row and a byte before `off` to
-    // the end of the macroblock. Everything loaded is in between: a byte and five
-    // times four bytes in the row above, and four before each of the rows. What
-    // is stored are the sixteen rows of sixteen bytes.
+    // SAFETY: the CPU has SSE4.1. `Luma4Fn` promises the bytes from a row and a
+    // byte before `off` to the end of the macroblock. Everything loaded is in
+    // between: a byte and five times four bytes in the row above, and four before
+    // each of the rows. What is stored are the sixteen rows of sixteen bytes.
     unsafe {
+        let deltas = deltas::<16>(coeffs, residual);
         let dst = buf.as_mut_ptr().add(off);
         // The row above is taken for the last row of blocks. A block waits for
         // those around it only, so the end of one row of blocks and the start of
@@ -354,17 +388,16 @@ unsafe fn luma4(
     }
 }
 
-#[inline]
-#[target_feature(enable = "sse4.1")]
+#[inline(always)]
 unsafe fn add_luma(coeffs: &[i16; 256], residual: Residual, buf: &mut [u8], off: usize) {
-    let deltas = deltas::<16>(coeffs, residual);
-    for (y, [a, b, c, d]) in deltas.as_chunks::<4>().0.iter().enumerate() {
-        let more = rows([a.more, b.more, c.more, d.more]);
-        let less = rows([a.less, b.less, c.less, d.less]);
-        for (i, (more, less)) in more.into_iter().zip(less).enumerate() {
-            // SAFETY: `AddLumaFn` promises sixteen bytes in each of the sixteen
-            // rows from `off`.
-            unsafe {
+    // SAFETY: the CPU has SSE4.1, and `AddLumaFn` promises sixteen bytes in each
+    // of the sixteen rows from `off`.
+    unsafe {
+        let deltas = deltas::<16>(coeffs, residual);
+        for (y, [a, b, c, d]) in deltas.as_chunks::<4>().0.iter().enumerate() {
+            let more = rows([a.more, b.more, c.more, d.more]);
+            let less = rows([a.less, b.less, c.less, d.less]);
+            for (i, (more, less)) in more.into_iter().zip(less).enumerate() {
                 let dst = buf.as_mut_ptr().add(off + (4 * y + i) * BPS);
                 let pixels = _mm_loadu_si128(dst.cast());
                 _mm_storeu_si128(dst.cast(), Delta { more, less }.add_to(pixels));
@@ -373,19 +406,18 @@ unsafe fn add_luma(coeffs: &[i16; 256], residual: Residual, buf: &mut [u8], off:
     }
 }
 
-#[inline]
-#[target_feature(enable = "sse4.1")]
+#[inline(always)]
 unsafe fn add_chroma(coeffs: &[[i16; 64]; 2], residual: Residual, buf: &mut [u8], off: usize) {
-    let deltas = deltas::<8>(coeffs.as_flattened(), residual);
-    let (d, _) = deltas.as_chunks::<2>();
-    // A row of blocks of both planes at a time.
-    for (y, [[a, b], [c, d]]) in [[d[0], d[2]], [d[1], d[3]]].into_iter().enumerate() {
-        let more = rows([a.more, b.more, c.more, d.more]);
-        let less = rows([a.less, b.less, c.less, d.less]);
-        for (i, (more, less)) in more.into_iter().zip(less).enumerate() {
-            // SAFETY: `AddChromaFn` promises eight bytes at `off` and sixteen
-            // after it, in each of eight rows.
-            unsafe {
+    // SAFETY: the CPU has SSE4.1, and `AddChromaFn` promises eight bytes at `off`
+    // and sixteen after it, in each of eight rows.
+    unsafe {
+        let deltas = deltas::<8>(coeffs.as_flattened(), residual);
+        let (d, _) = deltas.as_chunks::<2>();
+        // A row of blocks of both planes at a time.
+        for (y, [[a, b], [c, d]]) in [[d[0], d[2]], [d[1], d[3]]].into_iter().enumerate() {
+            let more = rows([a.more, b.more, c.more, d.more]);
+            let less = rows([a.less, b.less, c.less, d.less]);
+            for (i, (more, less)) in more.into_iter().zip(less).enumerate() {
                 let u = buf.as_mut_ptr().add(off + (4 * y + i) * BPS);
                 let v = u.add(16);
                 let pixels =
@@ -396,28 +428,4 @@ unsafe fn add_chroma(coeffs: &[[i16; 64]; 2], residual: Residual, buf: &mut [u8]
             }
         }
     }
-}
-
-#[target_feature(enable = "avx2")]
-unsafe fn luma4_avx2(
-    modes: &[u8; 16],
-    coeffs: &[i16; 256],
-    residual: Residual,
-    buf: &mut [u8],
-    off: usize,
-) {
-    // SAFETY: the contract is the same, and AVX2 includes SSE4.1.
-    unsafe { luma4(modes, coeffs, residual, buf, off) }
-}
-
-#[target_feature(enable = "avx2")]
-unsafe fn add_luma_avx2(coeffs: &[i16; 256], residual: Residual, buf: &mut [u8], off: usize) {
-    // SAFETY: as in `luma4_avx2`.
-    unsafe { add_luma(coeffs, residual, buf, off) }
-}
-
-#[target_feature(enable = "avx2")]
-unsafe fn add_chroma_avx2(coeffs: &[[i16; 64]; 2], residual: Residual, buf: &mut [u8], off: usize) {
-    // SAFETY: as in `luma4_avx2`.
-    unsafe { add_chroma(coeffs, residual, buf, off) }
 }
