@@ -1247,29 +1247,43 @@ impl TileColors {
         })
     }
 
-    /// Collects the colours of the rows of a tile.
-    fn fill<'a>(&mut self, rows: impl Iterator<Item = &'a [u32]>) {
+    /// Collects the colours of the rows of a tile, if there are clearly fewer
+    /// of them than of its `num_pixels` pixels. Returns whether that is so.
+    fn fill<'a>(&mut self, rows: impl Iterator<Item = &'a [u32]>, num_pixels: usize) -> bool {
         let mut len = 0;
-        for &pixel in rows.flatten() {
-            let color = pixel & !MASK_ALPHA;
-            let place = &mut self.places[hash_pix(color, 32 - Self::HASH_BITS)];
-            let known = *place as usize;
-            // Without a branch, as it would be hard to predict.
-            let is_known = known < len && self.colors[known] == color;
-            let index = if is_known { known } else { len };
-            let count = if is_known { self.counts[index] } else { 0 };
-            *place = index as u32;
-            self.colors[index] = color;
-            self.counts[index] = count + 1;
-            len += usize::from(!is_known);
+        let mut seen = 0;
+        for row in rows {
+            for &pixel in row {
+                let color = pixel & !MASK_ALPHA;
+                let place = &mut self.places[hash_pix(color, 32 - Self::HASH_BITS)];
+                let known = *place as usize;
+                // Without a branch, as it would be hard to predict.
+                let is_known = known < len && self.colors[known] == color;
+                let index = if is_known { known } else { len };
+                let count = if is_known { self.counts[index] } else { 0 };
+                *place = index as u32;
+                self.colors[index] = color;
+                self.counts[index] = count + 1;
+                len += usize::from(!is_known);
+            }
+            seen += row.len();
+            // If nearly all pixels of the first quarter are different, those of
+            // the rest are too.
+            if seen * 4 >= num_pixels && len * 32 > seen * 31 {
+                return false;
+            }
         }
         self.len = len;
+        if len * 4 > num_pixels * 3 {
+            return false;
+        }
         let components = self.red.iter_mut().zip(&mut self.green).zip(&mut self.blue);
         for (((red, green), blue), &color) in components.zip(&self.colors[..len]) {
             *red = i16::from((color >> 16) as i8);
             *green = i16::from((color >> 8) as i8);
             *blue = (color & 0xFF) as i16;
         }
+        true
     }
 
     /// Counts the values of a component from which multiples of others are
@@ -1503,8 +1517,8 @@ pub(super) fn color_space_transform(
             let tile_width = all_x_max - tile_x_offset;
             let tile_height = all_y_max - tile_y_offset;
             let rows = tile.chunks(width).take(tile_height);
-            colors.fill(rows.map(|row| &row[..tile_width]));
-            let few_colors = colors.len * 4 <= tile_width * tile_height * 3;
+            let rows = rows.map(|row| &row[..tile_width]);
+            let few_colors = colors.fill(rows, tile_width * tile_height);
             prev_x = ColorTile {
                 colors: few_colors.then_some(&colors),
                 argb: tile,
@@ -1560,16 +1574,21 @@ mod tests {
     #[test]
     fn colours_of_a_tile_count_as_its_pixels() {
         let (width, height, stride) = (64, 50, 70);
-        // A few colours, more of them than the table has places, and one.
+        // A few colours, more of them than the table has places, and one. Every
+        // second pixel is one of eight.
         for num_colors in [40, 1 << 20, 1] {
             let argb: Vec<u32> = (0..stride as u32 * height as u32)
-                .map(|i| (i.wrapping_mul(i / 3) % num_colors).wrapping_mul(0x9E37_79B1))
+                .map(|i| match i % 2 {
+                    0 => i / 2 % 8,
+                    _ => (i.wrapping_mul(i / 3) % num_colors).wrapping_mul(0x9E37_79B1),
+                })
                 .collect();
             let rows = argb.chunks(stride).map(|row| &row[..width]);
             let mut colors = TileColors::new(width * height).unwrap();
             // What is left of another tile does not matter.
-            colors.fill(argb.chunks(stride).map(|row| &row[stride - width..]));
-            colors.fill(rows);
+            let size = width * height;
+            colors.fill(argb.chunks(stride).map(|row| &row[stride - width..]), size);
+            assert!(colors.fill(rows, size));
             let counts = &colors.counts[..colors.len];
             assert_eq!(counts.iter().sum::<u32>() as usize, width * height);
             for (first, second) in [(0, 0), (1, -1), (-128, 127), (127, -128), (37, 90)] {
@@ -1594,5 +1613,18 @@ mod tests {
                 assert_eq!(blue, expected);
             }
         }
+    }
+
+    #[test]
+    fn only_a_tile_with_few_colours_has_them_collected() {
+        let mut colors = TileColors::new(32 * 32).unwrap();
+        let mut is_worth = |color: fn(u32) -> u32| {
+            let argb: Vec<u32> = (0..32 * 32).map(color).collect();
+            colors.fill(argb.chunks(32), argb.len())
+        };
+        assert!(is_worth(|i| i % 100));
+        assert!(!is_worth(|i| i));
+        // The first of them are the same, which is not enough.
+        assert!(!is_worth(|i| i.saturating_sub(100)));
     }
 }
