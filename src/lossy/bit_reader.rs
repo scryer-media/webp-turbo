@@ -8,8 +8,8 @@
 //
 // Changes from the original: translated to Rust; bytes come from a slice that is
 // shortened as they are read; only the variant with 56 bits at a time is here;
-// the range is held shifted to the top of its integer, and what follows it is
-// worked out from it by one multiply-add for either bit.
+// the range that follows a bit is worked out from the one before by one
+// multiply-add of 32 bits, for either bit.
 
 //! The boolean decoder (Section 7 of RFC 6386).
 
@@ -28,7 +28,7 @@ const BITS: i32 = 56;
 pub(super) struct BitReader<'a> {
     /// Current value.
     value: u64,
-    /// Current range, in [128, 255], in the high eight bits.
+    /// Current range, in [128, 255].
     range: u32,
     /// Number of valid bits left.
     bits: i32,
@@ -38,14 +38,15 @@ pub(super) struct BitReader<'a> {
     buf: &'a [u8],
 }
 
-/// The place of [`BitReader::range`] in its integer.
-const RANGE_SHIFT: u32 = 24;
+/// How far a probability is shifted, so that the high eight bits of the range
+/// times it are what is wanted.
+const PROB_SHIFT: u32 = 16;
 
 impl<'a> BitReader<'a> {
     pub(super) fn new(buf: &'a [u8]) -> Self {
         let mut br = BitReader {
             value: 0,
-            range: 255 << RANGE_SHIFT,
+            range: 255,
             bits: -8, // to load the very first 8bits
             eof: false,
             buf,
@@ -94,19 +95,21 @@ impl<'a> BitReader<'a> {
     }
 
     /// What `get_bit` compares and keeps: the split between the two halves of
-    /// the range, and the range that follows if the bit is zero, with 32 more
+    /// the range, and the range that follows if the bit is zero, with 24 more
     /// bits below it.
     ///
     /// The split is `1 + (((range - 1) * prob) >> 8)`. That is the high part of
-    /// `range * prob + (256 - prob)`, one multiply-add on the range.
+    /// `range * prob + (256 - prob)`, one multiply-add on the range. The product
+    /// has 32 bits because narrow cores take longer for one of 64, and every bit
+    /// waits for that of the bit before.
     #[inline(always)]
-    fn split(&self, prob: u8) -> (u32, u64) {
+    fn split(&self, prob: u8) -> (u32, u32) {
         // In eight bits: written as a difference of wider integers, the
         // compiler folds it into the factor of the multiplication, and the range
         // has further to go.
-        let complement = u64::from(prob.wrapping_neg()) << RANGE_SHIFT;
-        let below = u64::from(self.range) * u64::from(prob) + complement;
-        ((below >> 32) as u32, below)
+        let complement = u32::from(prob.wrapping_neg()) << PROB_SHIFT;
+        let below = self.range * (u32::from(prob) << PROB_SHIFT) + complement;
+        (below >> 24, below)
     }
 
     /// The range that follows if the bit is one, `range - split`, in the same
@@ -114,19 +117,19 @@ impl<'a> BitReader<'a> {
     /// for the split: `range - split` is the high part of
     /// `range * (256 - prob) + prob - 1`.
     #[inline(always)]
-    fn above(&self, prob: u8) -> u64 {
-        let rest = u64::from(prob.wrapping_sub(1)) << RANGE_SHIFT;
-        u64::from(self.range) * u64::from(prob.wrapping_neg()) + rest
+    fn above(&self, prob: u8) -> u32 {
+        let rest = u32::from(prob.wrapping_sub(1)) << PROB_SHIFT;
+        self.range * (u32::from(prob.wrapping_neg()) << PROB_SHIFT) + rest
     }
 
-    /// Makes the range the high part of `range`, which is in [1, 255], moved to
-    /// the top.
+    /// Makes the range the high eight bits of `range`, which are not all zero,
+    /// moved up until it is 128 or more.
     #[inline(always)]
-    fn normalize(&mut self, range: u64) {
-        // At least 24 as the high part is below 256, and at most 31.
+    fn normalize(&mut self, range: u32) {
+        // At most 7.
         let zeros = range.leading_zeros();
-        self.range = ((range >> 32) as u32) << (zeros & 31);
-        self.bits = self.bits + RANGE_SHIFT as i32 - zeros as i32;
+        self.range = (range >> 24) << (zeros & 31);
+        self.bits -= zeros as i32;
     }
 
     /// Read a bit with proba 'prob'. Speed-critical function!
@@ -184,14 +187,13 @@ impl<'a> BitReader<'a> {
         let pos = self.bits as u32;
         // Half of the range, rounded up if the bit is zero and down if not, and
         // moved by one place: the range rounded to an even number.
-        const ONE: u32 = 1 << RANGE_SHIFT;
-        let range_up = self.range.wrapping_add(ONE) & !ONE;
-        let split = range_up >> (RANGE_SHIFT + 1);
+        let range_up = (self.range + 1) & !1;
+        let split = range_up >> 1;
         // The sign counts, not the borrow: see `get_bit`.
         let bit = ((self.value >> pos) as u32).wrapping_sub(split) as i32 >= 0;
         let above = self.value.wrapping_sub(u64::from(split) << pos);
         self.value = select_unpredictable(bit, above, self.value);
-        self.range = select_unpredictable(bit, self.range & !ONE, range_up);
+        self.range = select_unpredictable(bit, self.range & !1, range_up);
         self.bits -= 1;
         select_unpredictable(bit, -v, v)
     }
@@ -286,7 +288,7 @@ mod tests {
             for prob in 1..=255_u8 {
                 let br = BitReader {
                     value: 0,
-                    range: range << RANGE_SHIFT,
+                    range,
                     bits: 0,
                     eof: false,
                     buf: &[],
@@ -302,7 +304,7 @@ mod tests {
                     let mut next = br;
                     next.normalize(wide);
                     let shift = kept.leading_zeros() - 24;
-                    assert_eq!(next.range, kept << (shift + RANGE_SHIFT));
+                    assert_eq!(next.range, kept << shift);
                     assert_eq!(next.bits, -(shift as i32));
                 }
             }
