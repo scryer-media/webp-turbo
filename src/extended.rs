@@ -1,7 +1,7 @@
 use super::lossless::LosslessDecoder;
 use crate::decoder::DecodingError;
 use byteorder_lite::ReadBytesExt;
-use std::io::{BufRead, Read};
+use std::io::{self, Read};
 
 use crate::{
     alpha_blending::blend_row,
@@ -168,88 +168,101 @@ pub(crate) fn read_3_bytes<R: Read>(reader: &mut R) -> Result<u32, DecodingError
     Ok(value)
 }
 
-#[derive(Debug)]
-pub(crate) struct AlphaChunk {
-    _preprocessing: bool,
-    /// The alpha values, `width` of them for each row.
-    pub(crate) data: Vec<u8>,
+/// Undoes the filter of an alpha plane and stores it in the alpha channel of
+/// RGBA pixels, a few rows at a time.
+struct AlphaSink<'a> {
+    filter: FilterType,
+    width: usize,
+    rgba: &'a mut [u8],
+    /// The last row, which predicts the next one.
+    previous: Vec<u8>,
 }
 
-impl AlphaChunk {
-    /// Stores the values in the alpha channel of rows of `width` RGBA pixels.
-    pub(crate) fn apply(&self, width: usize, rgba: &mut [u8]) {
-        if width == 0 || rgba.len() < 4 {
-            return;
+impl AlphaSink<'_> {
+    /// Takes the next `rows`, which are changed in place, for the pixels from
+    /// `first_row` on.
+    fn put(&mut self, first_row: usize, rows: &mut [u8]) {
+        let width = self.width;
+        if self.filter != FilterType::None {
+            let kernels = filters::kernels();
+            let mut previous = (first_row > 0).then_some(&self.previous[..]);
+            for row in rows.chunks_exact_mut(width) {
+                kernels.unfilter(self.filter, previous, row);
+                previous = Some(row);
+            }
+            if let Some(last) = rows.chunks_exact(width).next_back() {
+                self.previous.clear();
+                self.previous.extend_from_slice(last);
+            }
         }
-        let height = (rgba.len() / 4 / width).min(self.data.len() / width);
         let dispatch = alpha::kernels().dispatch_alpha;
-        dispatch(&self.data, width, width, height, &mut rgba[3..], 4 * width);
+        let rgba = &mut self.rgba[4 * width * first_row + 3..];
+        dispatch(rows, width, width, rows.len() / width, rgba, 4 * width);
     }
 }
 
-/// Turns prediction errors back into alpha values, in place.
-fn unfilter(filter: FilterType, width: usize, data: &mut [u8]) {
-    if filter == FilterType::None || width == 0 {
-        return;
-    }
-    let kernels = filters::kernels();
-    let mut prev: Option<&[u8]> = None;
-    for row in data.chunks_exact_mut(width) {
-        kernels.unfilter(filter, prev, row);
-        prev = Some(row);
-    }
-}
-
-pub(crate) fn read_alpha_chunk<R: BufRead>(
-    reader: &mut R,
-    width: u16,
-    height: u16,
-) -> Result<AlphaChunk, DecodingError> {
-    let info_byte = reader.read_u8()?;
+/// Decodes an ALPH chunk into the alpha channel of `width` by `height` RGBA
+/// pixels. The other channels are left alone. The first rows can have been
+/// written when a later error is found.
+pub(crate) fn decode_alpha_chunk(
+    data: &[u8],
+    width: u32,
+    height: u32,
+    rgba: &mut [u8],
+) -> Result<(), DecodingError> {
+    let (&info_byte, data) = data
+        .split_first()
+        .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))?;
 
     let preprocessing = (info_byte & 0b00110000) >> 4;
     let filtering = (info_byte & 0b00001100) >> 2;
     let compression = info_byte & 0b00000011;
 
-    let preprocessing = match preprocessing {
-        0 => false,
-        1 => true,
-        _ => return Err(DecodingError::InvalidAlphaPreprocessing),
-    };
-
+    if preprocessing > 1 {
+        return Err(DecodingError::InvalidAlphaPreprocessing);
+    }
     let filter = match filtering {
         1 => FilterType::Horizontal,
         2 => FilterType::Vertical,
         3 => FilterType::Gradient,
         _ => FilterType::None,
     };
+    if compression > 1 {
+        return Err(DecodingError::InvalidCompressionMethod);
+    }
 
-    let lossless_compression = match compression {
-        0 => false,
-        1 => true,
-        _ => return Err(DecodingError::InvalidCompressionMethod),
+    let num_pixels = width as usize * height as usize;
+    if num_pixels == 0 {
+        return Ok(());
+    }
+    if rgba.len() / 4 < num_pixels {
+        return Err(DecodingError::ImageTooLarge);
+    }
+    let width = width as usize;
+    let mut sink = AlphaSink {
+        filter,
+        width,
+        rgba,
+        previous: Vec::new(),
     };
-
-    let (width, height) = (usize::from(width), usize::from(height));
-    let mut data = if lossless_compression {
-        let mut decoder = LosslessDecoder::new(reader);
-
-        let mut data = vec![0; width * height];
-        decoder.decode_alpha(width as u32, height as u32, &mut data)?;
-        data
+    if compression == 1 {
+        LosslessDecoder::new(data).decode_alpha(width as u32, height, &mut |first_row, rows| {
+            sink.put(first_row, rows);
+        })
     } else {
-        let mut framedata = vec![0; width * height];
-        reader.read_exact(&mut framedata)?;
-        framedata
-    };
-    unfilter(filter, width, &mut data);
-
-    let chunk = AlphaChunk {
-        _preprocessing: preprocessing,
-        data,
-    };
-
-    Ok(chunk)
+        let data = data
+            .get(..num_pixels)
+            .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))?;
+        // The filter is undone in a copy of a few rows.
+        const ROWS: usize = 16;
+        let mut rows = Vec::with_capacity(width * ROWS.min(height as usize));
+        for (i, filtered) in data.chunks(width * ROWS).enumerate() {
+            rows.clear();
+            rows.extend_from_slice(filtered);
+            sink.put(i * ROWS, &mut rows);
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -277,42 +290,45 @@ mod tests {
 
     #[test]
     fn raw_alpha_is_unfiltered() {
-        let data: Vec<u8> = (0..35 * 9).map(|i: u32| (i * i * 37 >> 3) as u8).collect();
+        let data: Vec<u8> = (0..35 * 90).map(|i: u32| (i * i * 37 >> 3) as u8).collect();
         for filter in 0..4 {
-            for width in [1_u16, 5, 35] {
-                let height = (data.len() / usize::from(width)) as u16;
+            for width in [1, 5, 35] {
+                let height = data.len() / width;
                 let mut file = vec![filter << 2];
                 file.extend_from_slice(&data);
-                let chunk = read_alpha_chunk(&mut &file[..], width, height).unwrap();
-                let expected = unfilter_reference(filter, width.into(), &data);
-                assert_eq!(chunk.data, expected, "filter {filter}, width {width}");
+                let mut rgba = vec![200; 4 * data.len()];
+                decode_alpha_chunk(&file, width as u32, height as u32, &mut rgba).unwrap();
+                let expected = unfilter_reference(filter, width, &data);
+                for (i, (pixel, &alpha)) in rgba.chunks_exact(4).zip(&expected).enumerate() {
+                    let expected = [200, 200, 200, alpha];
+                    assert_eq!(pixel, expected, "filter {filter}, width {width}, pixel {i}");
+                }
+
+                // Neither a short chunk nor a short buffer will do.
+                let (width, height) = (width as u32, height as u32);
+                let short = &file[..file.len() - 1];
+                assert!(decode_alpha_chunk(short, width, height, &mut rgba).is_err());
+                let len = rgba.len() - 4;
+                assert!(decode_alpha_chunk(&file, width, height, &mut rgba[..len]).is_err());
             }
         }
     }
 
     #[test]
-    fn alpha_is_applied_to_the_fourth_channel() {
-        let chunk = AlphaChunk {
-            _preprocessing: false,
-            data: (1..=35 * 3).collect(),
-        };
-        let mut rgba = vec![200; 35 * 3 * 4];
-        chunk.apply(35, &mut rgba);
-        for (pixel, &alpha) in rgba.chunks_exact(4).zip(&chunk.data) {
-            assert_eq!(pixel, [200, 200, 200, alpha]);
+    fn a_bad_alpha_header_is_an_error() {
+        let mut rgba = [200; 4];
+        for info in [2, 3, 2 << 4, 3 << 4] {
+            assert!(decode_alpha_chunk(&[info, 1], 1, 1, &mut rgba).is_err());
         }
-        // Buffers that do not match are filled as far as they go.
-        chunk.apply(35, &mut rgba[..35 * 4 + 7]);
-        chunk.apply(0, &mut rgba);
-        chunk.apply(200, &mut rgba);
+        assert!(decode_alpha_chunk(&[], 1, 1, &mut rgba).is_err());
+        assert_eq!(rgba, [200; 4]);
     }
 
     #[test]
     fn an_empty_alpha_plane_is_not_a_panic() {
         let file = [3 << 2, 1, 2, 3];
         for (width, height) in [(0, 3), (3, 0)] {
-            let chunk = read_alpha_chunk(&mut &file[..], width, height).unwrap();
-            assert!(chunk.data.is_empty());
+            decode_alpha_chunk(&file, width, height, &mut []).unwrap();
         }
     }
 
