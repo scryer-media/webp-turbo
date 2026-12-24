@@ -6,8 +6,9 @@
 // Increase recursion limit for the `quick_error!` macro.
 #![recursion_limit = "256"]
 
+pub use decode::{Crop, Crop as CropRect, DecodeLimits};
 pub use decoder::{
-    CropRect, DecodingError, IncrementalDecoder, IncrementalStatus, LoopCount, OutputFormat,
+    DecodingError, IncrementalDecoder, IncrementalStatus, LoopCount, OutputFormat,
     UpsamplingMethod, WebPDecodeOptions, WebPDecoder,
 };
 pub use enc::{
@@ -15,6 +16,7 @@ pub use enc::{
     Preset,
 };
 pub use encoder::{ColorType, EncoderParams, EncodingError, WebPEncoder};
+pub use error::{DecodeError, FourCc, LosslessError, Malformed, Unsupported, Vp8Error};
 pub use pixel::Rgba;
 // The module itself keeps its internal animation encoder under the names of
 // the public one.
@@ -24,10 +26,12 @@ mod alpha_blending;
 #[path = "mux/mod.rs"]
 mod container;
 mod contraction;
+mod decode;
 mod decoder;
 mod dsp;
 mod enc;
 mod encoder;
+mod error;
 mod extended;
 mod lossless;
 mod lossy;

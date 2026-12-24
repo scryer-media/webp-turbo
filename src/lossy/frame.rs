@@ -17,6 +17,8 @@ use crate::dsp::dec::blocks::Residual;
 use crate::dsp::dec::{BPS, DecDsp};
 
 use crate::decoder::format::Window;
+use crate::decoder::memory::{filled, zeros};
+use crate::error::DecodeError;
 
 use super::common::MAX_SEGMENTS;
 use super::io::{RowSink, Rows};
@@ -86,13 +88,13 @@ struct Cache {
 
 impl Cache {
     /// `size` is the width and height of a macroblock in this plane.
-    fn new(mb_w: usize, size: usize, rows_before: usize) -> Cache {
+    fn new(mb_w: usize, size: usize, rows_before: usize) -> Result<Cache, DecodeError> {
         let stride = size * mb_w;
-        Cache {
-            data: vec![0; (rows_before + size) * stride],
+        Ok(Cache {
+            data: zeros((rows_before + size) * stride)?,
             stride,
             start: rows_before * stride,
-        }
+        })
     }
 
     /// Copies a block from the work area.
@@ -286,7 +288,7 @@ impl FrameBuffers {
         window: &Window,
         mb_w: usize,
         mb_h: usize,
-    ) -> FrameBuffers {
+    ) -> Result<FrameBuffers, DecodeError> {
         let filter_type = filter_hdr.filter_type();
         let extra_rows = filter_extra_rows(filter_type);
         // The kernels are given four rows above an edge, even those that use
@@ -295,24 +297,24 @@ impl FrameBuffers {
             FilterType::Off => 0,
             FilterType::Simple | FilterType::Complex => extra_rows.max(4),
         };
-        FrameBuffers {
+        Ok(FrameBuffers {
             limits: Limits::new(filter_type, window, mb_w, mb_h),
             filter_type,
             fstrengths: precompute_filter_strengths(segment_hdr, filter_hdr),
-            f_info: vec![FInfo::default(); mb_w],
-            yuv_t: vec![
+            f_info: filled(FInfo::default(), mb_w)?,
+            yuv_t: filled(
                 TopSamples {
                     y: [0; 16],
                     u: [0; 8],
                     v: [0; 8],
-                };
-                mb_w
-            ],
+                },
+                mb_w,
+            )?,
             yuv_b: [0; YUV_SIZE],
-            cache_y: Cache::new(mb_w, 16, y_rows_before),
-            cache_u: Cache::new(mb_w, 8, extra_rows / 2),
-            cache_v: Cache::new(mb_w, 8, extra_rows / 2),
-        }
+            cache_y: Cache::new(mb_w, 16, y_rows_before)?,
+            cache_u: Cache::new(mb_w, 8, extra_rows / 2)?,
+            cache_v: Cache::new(mb_w, 8, extra_rows / 2)?,
+        })
     }
 
     /// The first row of macroblocks that is not needed.

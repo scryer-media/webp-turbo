@@ -1,0 +1,375 @@
+//! Why a picture was not decoded.
+
+use std::fmt;
+
+use crate::decode::{Crop, DecodeLimits};
+
+/// A four-character code: the kind of a chunk.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct FourCc(pub [u8; 4]);
+
+impl fmt::Display for FourCc {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0.escape_ascii())
+    }
+}
+
+impl fmt::Debug for FourCc {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "\"{self}\"")
+    }
+}
+
+/// Why a file was not decoded.
+///
+/// `TooLarge` and `TooMuchMemory` are the caller's [limits](DecodeLimits).
+/// `NotWebP`, `Truncated`, `Malformed` and `Unsupported` are about the file, and
+/// the rest about the call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum DecodeError {
+    /// The bytes do not begin with the header of a WebP file.
+    NotWebP,
+    /// The file ends early. With the rest of it, it might decode.
+    Truncated {
+        /// The chunk that ends too early; `None` if it is between two of them.
+        within: Option<FourCc>,
+    },
+    /// The file breaks a rule of its format.
+    Malformed(Malformed),
+    /// The file, or what was asked of it, is outside what this crate does.
+    Unsupported(Unsupported),
+    /// The picture is larger than the caller allows. Nothing was decoded.
+    TooLarge {
+        /// The declared width.
+        width: u32,
+        /// The declared height.
+        height: u32,
+        /// What the caller allows.
+        limits: DecodeLimits,
+    },
+    /// Decoding takes more memory than the caller allows.
+    TooMuchMemory {
+        /// The bytes it takes, at least. It can take more than that: lossless
+        /// data is refused at the first allocation that goes over the limit.
+        needed: u64,
+        /// What the caller allows.
+        limits: DecodeLimits,
+    },
+    /// An allocation failed.
+    OutOfMemory,
+    /// The output buffer is too small.
+    BufferLength {
+        /// The bytes the output needs, at least.
+        expected: usize,
+        /// The bytes the buffer holds.
+        actual: usize,
+    },
+    /// The rows are closer together than they are long.
+    Stride {
+        /// The bytes in a row.
+        expected: usize,
+        /// The stride given.
+        actual: usize,
+    },
+    /// The part to decode is empty, or not inside the picture.
+    Crop {
+        /// The part asked for.
+        crop: Crop,
+        /// The width of the picture.
+        width: u32,
+        /// The height of the picture.
+        height: u32,
+    },
+    /// An incremental decoder was given data by both of its methods.
+    InputMode,
+    /// An incremental decoder that has failed was used again.
+    Failed,
+}
+
+/// The rule that a malformed file breaks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Malformed {
+    /// The size in the header of the file is not one that a file can have.
+    FileSize,
+    /// The size of a chunk is not one that its kind can have, or goes past the
+    /// end of what it is in.
+    ChunkSize(FourCc),
+    /// A chunk that has to be there is missing.
+    MissingChunk(FourCc),
+    /// There is no image in the file, or in a frame.
+    MissingImage,
+    /// A chunk is where it cannot be.
+    MisplacedChunk(FourCc),
+    /// The canvas has more pixels than the format allows.
+    CanvasSize,
+    /// A frame goes over the edge of the canvas.
+    FrameOutsideCanvas,
+    /// The image is not of the size that the file declares.
+    ImageSize,
+    /// The width or height is zero.
+    ZeroSize,
+    /// The alpha channel has an unknown coding, or is too short.
+    Alpha,
+    /// Lossy data is not valid.
+    Vp8(Vp8Error),
+    /// Lossless data, which alpha can be too, is not valid.
+    Lossless(LosslessError),
+}
+
+/// What is wrong with lossy data.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Vp8Error {
+    /// It does not have the signature of a key frame.
+    Signature,
+    /// VP8 has no such profile.
+    Profile,
+    /// VP8 has no such colour space.
+    ColorSpace,
+    /// It is shorter than its header says.
+    TooShort,
+    /// The header ends early.
+    Header,
+    /// The data of the macroblocks ends early.
+    Data,
+}
+
+/// What is wrong with lossless data.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum LosslessError {
+    /// It does not begin with the signature.
+    Signature,
+    /// The format has no such version.
+    Version,
+    /// The size of the colour cache is not one it can have.
+    ColorCache,
+    /// A Huffman code is not complete, or has too many symbols.
+    HuffmanCode,
+    /// A transform is there twice.
+    Transform,
+    /// It ends early, or refers to what is not there.
+    Data,
+}
+
+/// What this crate does not do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Unsupported {
+    /// Lossy data that is not a key frame.
+    InterFrame,
+    /// Lossy data that says it is not to be shown.
+    HiddenFrame,
+    /// Decoding an animation while it arrives.
+    IncrementalAnimation,
+    /// Decoding a part of an animation.
+    CropOfAnimation,
+    /// Rows of an animation that are further apart than they are long.
+    StrideOfAnimation,
+    /// Decoding an animation to pixels whose first byte is alpha.
+    AlphaFirstAnimation,
+    /// The frames of a file that is not an animation.
+    NotAnimated,
+}
+
+impl From<Malformed> for DecodeError {
+    fn from(error: Malformed) -> Self {
+        Self::Malformed(error)
+    }
+}
+
+impl From<Vp8Error> for DecodeError {
+    fn from(error: Vp8Error) -> Self {
+        Self::Malformed(Malformed::Vp8(error))
+    }
+}
+
+impl From<LosslessError> for DecodeError {
+    fn from(error: LosslessError) -> Self {
+        Self::Malformed(Malformed::Lossless(error))
+    }
+}
+
+impl From<Unsupported> for DecodeError {
+    fn from(error: Unsupported) -> Self {
+        Self::Unsupported(error)
+    }
+}
+
+impl fmt::Display for DecodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotWebP => f.write_str("not a WebP file"),
+            Self::Truncated { within: None } => f.write_str("WebP file is cut short"),
+            Self::Truncated { within: Some(kind) } => {
+                write!(f, "WebP chunk '{kind}' is cut short")
+            }
+            Self::Malformed(error) => write!(f, "malformed WebP: {error}"),
+            Self::Unsupported(error) => write!(f, "unsupported WebP: {error}"),
+            Self::TooLarge {
+                width,
+                height,
+                limits,
+            } => {
+                let pixels = limits.max_pixels();
+                write!(
+                    f,
+                    "WebP picture of {width}x{height} exceeds the limit of {pixels} pixels"
+                )?;
+                let sides = [
+                    ("width", limits.max_width()),
+                    ("height", limits.max_height()),
+                ];
+                for (side, most) in sides {
+                    if most != u32::MAX {
+                        write!(f, ", {side} {most}")?;
+                    }
+                }
+                Ok(())
+            }
+            Self::TooMuchMemory { needed, limits } => {
+                let most = limits.max_memory();
+                write!(
+                    f,
+                    "decoding the WebP picture takes {needed} bytes or more, over the limit of {most}"
+                )
+            }
+            Self::OutOfMemory => f.write_str("out of memory while decoding WebP"),
+            Self::BufferLength { expected, actual } => write!(
+                f,
+                "WebP output buffer holds {actual} bytes, the picture needs {expected}"
+            ),
+            Self::Stride { expected, actual } => {
+                write!(f, "stride of {actual} bytes for rows of {expected}")
+            }
+            Self::Crop {
+                crop,
+                width,
+                height,
+            } => write!(
+                f,
+                "crop of {}x{} at {},{} is empty or not inside the WebP picture of {width}x{height}",
+                crop.width, crop.height, crop.left, crop.top
+            ),
+            Self::InputMode => {
+                f.write_str("an incremental decoder takes its data by push or by update, not both")
+            }
+            Self::Failed => f.write_str("the incremental decoder has failed before"),
+        }
+    }
+}
+
+/// The message holds that of the [`Malformed`] or [`Unsupported`] inside, so
+/// `source` gives nothing.
+impl std::error::Error for DecodeError {}
+
+impl std::error::Error for Malformed {}
+impl std::error::Error for Vp8Error {}
+impl std::error::Error for LosslessError {}
+impl std::error::Error for Unsupported {}
+
+impl fmt::Display for Malformed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::FileSize => f.write_str("the file size is not valid"),
+            Self::ChunkSize(kind) => write!(f, "the size of a '{kind}' chunk is not valid"),
+            Self::MissingChunk(kind) => write!(f, "no '{kind}' chunk"),
+            Self::MissingImage => f.write_str("no image"),
+            Self::MisplacedChunk(kind) => write!(f, "a '{kind}' chunk is out of place"),
+            Self::CanvasSize => f.write_str("the canvas has too many pixels"),
+            Self::FrameOutsideCanvas => f.write_str("a frame is not inside the canvas"),
+            Self::ImageSize => f.write_str("an image is not of the size declared"),
+            Self::ZeroSize => f.write_str("the width or height is zero"),
+            Self::Alpha => f.write_str("the alpha channel is not valid"),
+            Self::Vp8(error) => write!(f, "lossy data: {error}"),
+            Self::Lossless(error) => write!(f, "lossless data: {error}"),
+        }
+    }
+}
+
+impl fmt::Display for Vp8Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Signature => "no signature",
+            Self::Profile => "unknown profile",
+            Self::ColorSpace => "unknown colour space",
+            Self::TooShort => "shorter than its header says",
+            Self::Header => "the header ends early",
+            Self::Data => "the macroblocks end early",
+        })
+    }
+}
+
+impl fmt::Display for LosslessError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Signature => "no signature",
+            Self::Version => "unknown version",
+            Self::ColorCache => "the size of the colour cache is not valid",
+            Self::HuffmanCode => "a Huffman code is not valid",
+            Self::Transform => "a transform is there twice",
+            Self::Data => "the pixels are not valid",
+        })
+    }
+}
+
+impl fmt::Display for Unsupported {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::InterFrame => "lossy data that is not a key frame",
+            Self::HiddenFrame => "lossy data that is not to be shown",
+            Self::IncrementalAnimation => "incremental decoding of an animation",
+            Self::CropOfAnimation => "a part of an animation",
+            Self::StrideOfAnimation => "padding between the rows of an animation",
+            Self::AlphaFirstAnimation => "an animation with alpha before the colours",
+            Self::NotAnimated => "the frames of a still image",
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn messages_have_the_numbers() {
+        let limits = DecodeLimits::new(100).with_max_width(20);
+        let cases = [
+            (
+                DecodeError::Truncated {
+                    within: Some(FourCc(*b"VP8 ")),
+                },
+                "WebP chunk 'VP8 ' is cut short",
+            ),
+            (
+                LosslessError::Version.into(),
+                "malformed WebP: lossless data: unknown version",
+            ),
+            (
+                Malformed::MissingChunk(FourCc(*b"\0ab\n")).into(),
+                "malformed WebP: no '\\x00ab\\n' chunk",
+            ),
+            (
+                DecodeError::TooLarge {
+                    width: 30,
+                    height: 40,
+                    limits,
+                },
+                "WebP picture of 30x40 exceeds the limit of 100 pixels, width 20",
+            ),
+            (
+                DecodeError::Crop {
+                    crop: Crop::new(1, 2, 3, 4),
+                    width: 3,
+                    height: 9,
+                },
+                "crop of 3x4 at 1,2 is empty or not inside the WebP picture of 3x9",
+            ),
+        ];
+        for (error, message) in cases {
+            assert_eq!(error.to_string(), message);
+        }
+    }
+}

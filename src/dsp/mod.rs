@@ -9,6 +9,7 @@
 
 #![allow(unsafe_code)]
 
+pub(crate) mod alloc;
 pub(crate) mod anim;
 pub(crate) mod cpu;
 pub(crate) mod dec;

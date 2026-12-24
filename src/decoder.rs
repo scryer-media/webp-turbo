@@ -6,16 +6,18 @@ use std::num::NonZeroU16;
 use std::ops::Range;
 
 use crate::Rgba;
+use crate::decode::{Crop, DecodeLimits};
 use crate::dsp::dec::yuv::{PixelFormat, PixelLayout};
 use crate::dsp::picture::alpha;
+use crate::error::{DecodeError, FourCc, LosslessError, Malformed, Vp8Error};
 use crate::extended::{self, WebPExtendedInfo, decode_alpha_chunk};
 
 use super::lossless::LosslessDecoder;
 use super::lossy::{decode_pixels, decode_pixels_into};
 use format::{Output, Window};
-use memory::Budget;
+use memory::{Budget, copied, set_len, zeros};
 
-pub use format::{CropRect, OutputFormat};
+pub use format::OutputFormat;
 pub use incremental::{IncrementalDecoder, IncrementalStatus};
 
 pub(crate) mod format;
@@ -174,6 +176,45 @@ quick_error! {
         /// No more frames in image
         NoMoreFrames {
             display("No more frames")
+        }
+    }
+}
+
+impl From<DecodeError> for DecodingError {
+    fn from(error: DecodeError) -> Self {
+        let error = match error {
+            DecodeError::Malformed(error) => error,
+            DecodeError::TooMuchMemory { .. } | DecodeError::OutOfMemory => {
+                return Self::MemoryLimitExceeded;
+            }
+            DecodeError::TooLarge { .. } | DecodeError::BufferLength { .. } => {
+                return Self::ImageTooLarge;
+            }
+            DecodeError::Truncated { .. } => {
+                return Self::IoError(io::ErrorKind::UnexpectedEof.into());
+            }
+            DecodeError::Unsupported(what) => return Self::UnsupportedFeature(what.to_string()),
+            _ => return Self::InvalidParameter(error.to_string()),
+        };
+        match error {
+            Malformed::FileSize | Malformed::ChunkSize(_) => Self::InvalidChunkSize,
+            Malformed::MissingChunk(_) | Malformed::MissingImage => Self::ChunkMissing,
+            Malformed::MisplacedChunk(FourCc(kind)) => Self::ChunkHeaderInvalid(kind),
+            Malformed::CanvasSize => Self::ImageTooLarge,
+            Malformed::FrameOutsideCanvas => Self::FrameOutsideImage,
+            Malformed::ImageSize | Malformed::ZeroSize => Self::InconsistentImageSizes,
+            Malformed::Alpha => Self::InvalidCompressionMethod,
+            Malformed::Vp8(Vp8Error::Signature) => Self::Vp8MagicInvalid([0; 3]),
+            Malformed::Vp8(Vp8Error::ColorSpace) => Self::ColorSpaceInvalid(1),
+            Malformed::Vp8(Vp8Error::TooShort) => {
+                Self::IoError(io::ErrorKind::UnexpectedEof.into())
+            }
+            Malformed::Vp8(_) | Malformed::Lossless(LosslessError::Data) => Self::BitStreamError,
+            Malformed::Lossless(LosslessError::Signature) => Self::LosslessSignatureInvalid(0),
+            Malformed::Lossless(LosslessError::Version) => Self::VersionNumberInvalid(1),
+            Malformed::Lossless(LosslessError::ColorCache) => Self::InvalidColorCacheBits(0),
+            Malformed::Lossless(LosslessError::HuffmanCode) => Self::HuffmanError,
+            Malformed::Lossless(LosslessError::Transform) => Self::TransformError,
         }
     }
 }
@@ -408,7 +449,7 @@ pub struct WebPDecodeOptions {
     /// The part of the image to decode.
     ///
     /// Defaults to `None`, which is all of it. See [`WebPDecoder::set_crop`].
-    pub crop: Option<CropRect>,
+    pub crop: Option<Crop>,
 }
 
 impl Default for WebPDecodeOptions {
@@ -987,19 +1028,19 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
     /// # Ok(())
     /// # }
     /// ```
-    pub fn set_crop(&mut self, crop: Option<CropRect>) -> Result<(), DecodingError> {
+    pub fn set_crop(&mut self, crop: Option<Crop>) -> Result<(), DecodingError> {
         self.window = self.window_of(crop)?;
         self.webp_decode_options.crop = crop;
         Ok(())
     }
 
-    fn window_of(&self, crop: Option<CropRect>) -> Result<Window, DecodingError> {
+    fn window_of(&self, crop: Option<Crop>) -> Result<Window, DecodingError> {
         if self.is_animated() && crop.is_some() {
             return Err(DecodingError::UnsupportedFeature(
                 "Decoding a part of an animation".to_owned(),
             ));
         }
-        Window::new(crop, self.width, self.height, self.is_lossy)
+        Ok(Window::new(crop, self.width, self.height, self.is_lossy)?)
     }
 
     /// Returns the (width, height) in pixels of what is written: that of the
@@ -1118,11 +1159,15 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
     /// It depends on [`output_format`](Self::output_format) and
     /// [`output_dimensions`](Self::output_dimensions).
     pub fn output_buffer_size(&self) -> Option<usize> {
-        self.output().len()
+        self.output().len().ok()
     }
 
     fn output(&self) -> Output {
         Output::new(self.output_format().layout(), self.window)
+    }
+
+    fn limits(&self) -> DecodeLimits {
+        DecodeLimits::new(u64::MAX).with_max_memory(self.memory_limit as u64)
     }
 
     /// What the memory limit leaves for decoding the data in `range`, beside
@@ -1149,7 +1194,7 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
         } else {
             memory::copied_chunk(len)
         };
-        memory::budget(self.memory_limit, held + copy, least)
+        Ok(memory::budget(self.limits(), held + copy, least)?)
     }
 
     /// [`Self::budget_for`] the ALPH chunk whose data is in `range`, if there is
@@ -1524,7 +1569,7 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
             let held = held as u64 + separate_len;
             let decoding = held + if has_canvas { canvas_len } else { 0 };
             memory::budget(
-                self.memory_limit,
+                self.limits(),
                 held + if needs_canvas { canvas_len } else { 0 },
                 0,
             )?;
@@ -1571,7 +1616,7 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
                 }
                 let frame = match &mut separate {
                     Some(frame) => {
-                        set_len(frame, frame_len);
+                        set_len(frame, frame_len)?;
                         &mut frame[..]
                     }
                     None => &mut buf[..frame_len],
@@ -1625,15 +1670,16 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
                 .then_some(background_color);
             let canvas_len = self.width as usize * self.height as usize * canvas_bytes_per_pixel;
             if is_canvas && canvas_len == buf.len() && animation.canvas.is_none() {
-                animation.canvas = Some(buf.to_vec());
+                animation.canvas = Some(copied(buf)?);
             } else {
-                let canvas = animation.canvas.get_or_insert_with(|| {
-                    let mut canvas = vec![0; canvas_len];
+                if animation.canvas.is_none() {
+                    let mut canvas = zeros(canvas_len)?;
                     if background_color != [0; 4] {
                         extended::fill(&mut canvas, canvas_bytes_per_pixel, background_color);
                     }
-                    canvas
-                });
+                    animation.canvas = Some(canvas);
+                }
+                let canvas = animation.canvas.get_or_insert_default();
                 let frame = separate.as_deref().unwrap_or_else(|| &buf[..frame_len]);
                 extended::composite_frame(
                     canvas,
@@ -1718,7 +1764,7 @@ fn read_frame_with_alpha<R: BufRead + Seek>(
     r: &mut R,
     color_size: u64,
     alpha: Range<u64>,
-    mut decode: impl FnMut(&[u8], FramePart) -> Result<(), DecodingError>,
+    mut decode: impl FnMut(&[u8], FramePart) -> Result<(), DecodeError>,
 ) -> Result<(), DecodingError> {
     with_data(r, color_size, |data| decode(data, FramePart::Color))?;
     with_range(r, alpha, |data| decode(data, FramePart::Alpha))
@@ -1729,7 +1775,7 @@ fn read_frame_with_alpha<R: BufRead + Seek>(
 fn with_range<R: BufRead + Seek, T>(
     r: &mut R,
     range: Range<u64>,
-    decode: impl FnOnce(&[u8]) -> Result<T, DecodingError>,
+    decode: impl FnOnce(&[u8]) -> Result<T, DecodeError>,
 ) -> Result<T, DecodingError> {
     r.seek(io::SeekFrom::Start(range.start))?;
     with_data(r, range.end - range.start, decode)
@@ -1743,30 +1789,19 @@ fn with_range<R: BufRead + Seek, T>(
 fn with_data<R: BufRead, T>(
     r: &mut R,
     len: u64,
-    decode: impl FnOnce(&[u8]) -> Result<T, DecodingError>,
+    decode: impl FnOnce(&[u8]) -> Result<T, DecodeError>,
 ) -> Result<T, DecodingError> {
     // An error here comes again when reading, unless it is worth a retry.
     if let Ok(buffered) = r.fill_buf()
         && let Ok(len) = usize::try_from(len)
         && let Some(data) = buffered.get(..len)
     {
-        return decode(data);
+        return Ok(decode(data)?);
     }
     // The length is not to be trusted, so the buffer grows with what is read.
     let mut data = Vec::new();
     r.take(len).read_to_end(&mut data)?;
-    decode(&data)
-}
-
-/// Sets the length of a buffer whose contents do not matter.
-pub(crate) fn set_len(buf: &mut Vec<u8>, len: usize) {
-    if buf.capacity() < len {
-        // Frees the old one first. Zeros come cheaper from the allocator.
-        *buf = Vec::new();
-        *buf = vec![0; len];
-    } else {
-        buf.resize(len, 0);
-    }
+    Ok(decode(&data)?)
 }
 
 pub(crate) fn read_fourcc<R: BufRead>(mut r: R) -> Result<WebPRiffChunk, DecodingError> {

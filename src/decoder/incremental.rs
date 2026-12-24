@@ -4,9 +4,8 @@ use std::io;
 
 use super::format::{Output, Window};
 use super::memory::{self, Budget};
-use super::{
-    DecodingError, MAX_CHUNK_PAYLOAD, OutputFormat, VP8X_CHUNK_SIZE, WebPDecodeOptions, set_len,
-};
+use super::{DecodingError, MAX_CHUNK_PAYLOAD, OutputFormat, VP8X_CHUNK_SIZE, WebPDecodeOptions};
+use crate::decode::DecodeLimits;
 use crate::extended::{self, AlphaDecoder};
 use crate::lossless::{ChunkData, LosslessImage};
 use crate::lossy::{self, LossyImage};
@@ -455,7 +454,9 @@ impl IncrementalDecoder {
                     return Err(DecodingError::MemoryLimitExceeded);
                 }
                 let new = least.max(2 * capacity).min(left);
-                self.input.reserve_exact(new - self.input.len());
+                self.input
+                    .try_reserve_exact(new - self.input.len())
+                    .map_err(|_| DecodingError::MemoryLimitExceeded)?;
             }
         }
         self.input.extend_from_slice(data);
@@ -685,7 +686,9 @@ impl IncrementalDecoder {
             if new > left.saturating_sub(alpha.capacity()) {
                 return Err(DecodingError::MemoryLimitExceeded);
             }
-            alpha.reserve_exact(new - alpha.len());
+            alpha
+                .try_reserve_exact(new - alpha.len())
+                .map_err(|_| DecodingError::MemoryLimitExceeded)?;
         }
         alpha.extend_from_slice(bytes);
         self.first_byte += bytes.len();
@@ -725,7 +728,7 @@ impl IncrementalDecoder {
             }
         };
         let (width, height) = self.size.ok_or(DecodingError::InconsistentImageSizes)?;
-        let output_len = output.len().ok_or(DecodingError::ImageTooLarge)?;
+        let output_len = output.len()?;
 
         // What is left for decoding.
         let (rows, window) = (output.window.bottom() as u32, output.window);
@@ -746,7 +749,11 @@ impl IncrementalDecoder {
         let mut budget = if limit == usize::MAX {
             Budget::UNLIMITED
         } else {
-            memory::budget(limit, held, least)?
+            memory::budget(
+                DecodeLimits::new(u64::MAX).with_max_memory(limit as u64),
+                held,
+                least,
+            )?
         };
         let before = budget.left();
 
@@ -788,7 +795,7 @@ impl IncrementalDecoder {
         };
         // From here on, what decoding takes.
         chunk.memory = (before - budget.left()).saturating_add(alpha_len);
-        set_len(&mut self.pixels, output_len);
+        memory::set_len(&mut self.pixels, output_len)?;
         Ok(Stage::Image(chunk, image))
     }
 

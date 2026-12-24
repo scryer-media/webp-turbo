@@ -12,7 +12,9 @@
 
 use crate::decoder::UpsamplingMethod;
 use crate::decoder::format::Window;
+use crate::decoder::memory::zeros;
 use crate::dsp::dec::yuv::{ChromaRows, PixelFormat, RowPair, YuvDsp};
+use crate::error::DecodeError;
 
 /// Finished rows of samples. The strides are multiples of the width of a
 /// macroblock, and `top` is even.
@@ -101,9 +103,13 @@ pub(super) struct PixelSink<'a> {
 
 impl PixelWriter {
     /// The first row and column of `window` are even.
-    pub(super) fn new(window: Window, format: PixelFormat, method: UpsamplingMethod) -> Self {
+    pub(super) fn new(
+        window: Window,
+        format: PixelFormat,
+        method: UpsamplingMethod,
+    ) -> Result<Self, DecodeError> {
         let Window { width, height, .. } = window;
-        PixelWriter {
+        Ok(PixelWriter {
             dsp: YuvDsp::get(),
             format,
             method,
@@ -112,12 +118,12 @@ impl PixelWriter {
             height,
             stride: width * format.bytes(),
             tmp: Unfinished {
-                y: vec![0; width],
-                u: vec![0; width.div_ceil(2)],
-                v: vec![0; width.div_ceil(2)],
+                y: zeros(width)?,
+                u: zeros(width.div_ceil(2))?,
+                v: zeros(width.div_ceil(2))?,
             },
             num_final: 0,
-        }
+        })
     }
 
     /// How many rows of the window have their colors.

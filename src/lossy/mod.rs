@@ -3,7 +3,9 @@ use std::io::Read;
 use std::marker::PhantomData;
 
 use crate::decoder::format::{Output, Window};
-use crate::decoder::{DecodingError, UpsamplingMethod, set_len};
+use crate::decoder::memory::set_len;
+use crate::decoder::{DecodingError, UpsamplingMethod};
+use crate::error::{DecodeError, Malformed, Vp8Error};
 use crate::lossless::ChunkData;
 
 #[cfg(test)]
@@ -100,9 +102,9 @@ pub(crate) fn decode_pixels(
     output: &Output,
     method: UpsamplingMethod,
     buf: &mut Vec<u8>,
-) -> Result<(), DecodingError> {
+) -> Result<(), DecodeError> {
     let headers = get_headers_for(data, data.len(), width, height)?;
-    set_len(buf, output.len().ok_or(DecodingError::ImageTooLarge)?);
+    set_len(buf, output.len()?)?;
     decode_rows(headers, data, output, method, buf)
 }
 
@@ -119,7 +121,7 @@ pub(crate) fn decode_pixels_into(
     output: &Output,
     method: UpsamplingMethod,
     buf: &mut [u8],
-) -> Result<(), DecodingError> {
+) -> Result<(), DecodeError> {
     let headers = get_headers_for(data, data.len(), width, height)?;
     decode_rows(headers, data, output, method, buf)
 }
@@ -129,14 +131,14 @@ fn get_headers_for(
     len: usize,
     width: u32,
     height: u32,
-) -> Result<vp8::Headers<'_>, DecodingError> {
+) -> Result<vp8::Headers<'_>, DecodeError> {
     let headers = vp8::get_headers(data, len)?;
     if (
         u32::from(headers.params.width),
         u32::from(headers.params.height),
     ) != (width, height)
     {
-        return Err(DecodingError::InconsistentImageSizes);
+        return Err(Malformed::ImageSize.into());
     }
     Ok(headers)
 }
@@ -147,11 +149,12 @@ fn decode_rows(
     output: &Output,
     method: UpsamplingMethod,
     buf: &mut [u8],
-) -> Result<(), DecodingError> {
-    if Some(buf.len()) != output.len() {
-        return Err(DecodingError::ImageTooLarge);
+) -> Result<(), DecodeError> {
+    let (expected, actual) = (output.len()?, buf.len());
+    if actual != expected {
+        return Err(DecodeError::BufferLength { expected, actual });
     }
-    let mut writer = io::PixelWriter::new(output.window, output.layout.format, method);
+    let mut writer = io::PixelWriter::new(output.window, output.layout.format, method)?;
     let mut sink = io::PixelSink {
         writer: &mut writer,
         dst: buf,
@@ -160,7 +163,7 @@ fn decode_rows(
 }
 
 /// The width and height of the frame that starts with `data`.
-pub(crate) fn frame_size(data: &[u8]) -> Result<(u32, u32), DecodingError> {
+pub(crate) fn frame_size(data: &[u8]) -> Result<(u32, u32), DecodeError> {
     let (width, height, _) = vp8::get_size(data)?;
     Ok((width.into(), height.into()))
 }
@@ -184,14 +187,16 @@ impl LossyImage {
         height: u32,
         output: &Output,
         method: UpsamplingMethod,
-    ) -> Result<Option<Self>, DecodingError> {
+    ) -> Result<Option<Self>, DecodeError> {
         let headers = match get_headers_for(data, len, width, height) {
-            Err(DecodingError::IoError(_)) if data.len() < len => return Ok(None),
+            Err(DecodeError::Malformed(Malformed::Vp8(Vp8Error::TooShort))) if data.len() < len => {
+                return Ok(None);
+            }
             result => result?,
         };
         Ok(Some(Self {
-            frame: vp8::PartialFrame::new(headers, &output.window),
-            writer: io::PixelWriter::new(output.window, output.layout.format, method),
+            frame: vp8::PartialFrame::new(headers, &output.window)?,
+            writer: io::PixelWriter::new(output.window, output.layout.format, method)?,
         }))
     }
 
@@ -203,7 +208,7 @@ impl LossyImage {
         data: &ChunkData<'_>,
         is_complete: bool,
         pixels: &mut [u8],
-    ) -> Result<(), DecodingError> {
+    ) -> Result<(), DecodeError> {
         let mut sink = io::PixelSink {
             writer: &mut self.writer,
             dst: pixels,

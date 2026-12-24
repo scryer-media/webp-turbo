@@ -167,6 +167,12 @@ its F, BW, DQ and VL extensions.
 The `mod.rs` of each directory builds the table of kernels for the detected
 CPU. Its `unsafe` calls the kernels it has selected, after the length checks.
 
+### `src/dsp`
+
+| File | Instruction set | Implements | Equals | Test |
+| --- | --- | --- | --- | --- |
+| `alloc.rs` | None | Zeros straight from the allocator, or nothing if it has no memory (`zeroed`) | `vec![0; len]` | `portable_zeros_are_zero`, `portable_too_many_zeros_are_refused` |
+
 ### `src/dsp/anim`
 
 | Kernel file | Instruction set | Implements | Equals | Test |

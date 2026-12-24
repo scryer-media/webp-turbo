@@ -1,8 +1,9 @@
 //! What a decoded image looks like: the layout of its pixels, and which part of
 //! the image it is.
 
-use crate::decoder::DecodingError;
+use crate::decode::Crop;
 use crate::dsp::dec::yuv::{PixelFormat, PixelLayout};
+use crate::error::DecodeError;
 
 /// The order of the bytes of a decoded pixel.
 ///
@@ -69,38 +70,6 @@ impl OutputFormat {
     }
 }
 
-/// The part of an image to decode.
-///
-/// It has to be inside the image and must not be empty. As in libwebp, `left`
-/// and `top` are rounded down to even numbers for a lossy image, whose colors
-/// are stored for two by two pixels. The size stays the same.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub struct CropRect {
-    /// The first column.
-    pub left: u32,
-    /// The first row.
-    pub top: u32,
-    /// The number of columns.
-    pub width: u32,
-    /// The number of rows.
-    pub height: u32,
-}
-
-impl CropRect {
-    /// A rectangle of `width` by `height` pixels, the first of which is `left`
-    /// pixels from the left of the image and `top` from its top.
-    #[must_use]
-    pub const fn new(left: u32, top: u32, width: u32, height: u32) -> Self {
-        Self {
-            left,
-            top,
-            width,
-            height,
-        }
-    }
-}
-
 /// A part of an image that is known to be inside it and not empty.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Window {
@@ -123,11 +92,11 @@ impl Window {
 
     /// `crop` in an image of `width` by `height`, or all of it.
     pub(crate) fn new(
-        crop: Option<CropRect>,
+        crop: Option<Crop>,
         width: u32,
         height: u32,
         is_lossy: bool,
-    ) -> Result<Self, DecodingError> {
+    ) -> Result<Self, DecodeError> {
         let Some(crop) = crop else {
             return Ok(Self::full(width, height));
         };
@@ -137,9 +106,11 @@ impl Window {
             len > 0 && start.checked_add(len).is_some_and(|end| end <= size)
         };
         if !fits(left, crop.width, width) || !fits(top, crop.height, height) {
-            return Err(DecodingError::InvalidParameter(
-                "The part to decode is empty or not inside the image".to_owned(),
-            ));
+            return Err(DecodeError::Crop {
+                crop,
+                width,
+                height,
+            });
         }
         Ok(Self {
             left: left as usize,
@@ -185,11 +156,12 @@ impl Output {
         self.window.width * self.layout.bytes()
     }
 
-    /// The number of bytes, if a `usize` can hold it.
-    pub(crate) fn len(&self) -> Option<usize> {
-        self.window
-            .width
-            .checked_mul(self.window.height)?
-            .checked_mul(self.layout.bytes())
+    /// The number of bytes. Fails if a `usize` cannot hold it.
+    pub(crate) fn len(&self) -> Result<usize, DecodeError> {
+        let Window { width, height, .. } = self.window;
+        width
+            .checked_mul(height)
+            .and_then(|pixels| pixels.checked_mul(self.layout.bytes()))
+            .ok_or(DecodeError::OutOfMemory)
     }
 }

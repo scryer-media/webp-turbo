@@ -3,8 +3,9 @@ use crate::Rgba;
 use crate::decoder::DecodingError;
 use crate::decoder::format::Output;
 use crate::decoder::memory::Budget;
+use crate::error::{DecodeError, Malformed};
 use byteorder_lite::ReadBytesExt;
-use std::io::{self, Read};
+use std::io::Read;
 
 use crate::{
     dsp::anim,
@@ -285,17 +286,15 @@ impl AlphaDecoder {
         height: u32,
         output: Output,
         mut memory: Budget,
-    ) -> Result<Self, DecodingError> {
-        let (&info_byte, data) = data
-            .split_first()
-            .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))?;
+    ) -> Result<Self, DecodeError> {
+        let (&info_byte, data) = data.split_first().ok_or(Malformed::Alpha)?;
 
         let preprocessing = (info_byte & 0b00110000) >> 4;
         let filtering = (info_byte & 0b00001100) >> 2;
         let compression = info_byte & 0b00000011;
 
         if preprocessing > 1 {
-            return Err(DecodingError::InvalidAlphaPreprocessing);
+            return Err(Malformed::Alpha.into());
         }
         let filter = match filtering {
             1 => FilterType::Horizontal,
@@ -304,7 +303,7 @@ impl AlphaDecoder {
             _ => FilterType::None,
         };
         if compression > 1 {
-            return Err(DecodingError::InvalidCompressionMethod);
+            return Err(Malformed::Alpha.into());
         }
 
         let mut previous = Vec::new();
@@ -319,7 +318,7 @@ impl AlphaDecoder {
             AlphaSource::Compressed(Box::new(image))
         } else {
             if data.len() < width as usize * height as usize {
-                return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
+                return Err(Malformed::Alpha.into());
             }
             let mut rows = Vec::new();
             memory.reserve(&mut rows, width as usize * RAW_ROWS.min(bottom))?;
@@ -342,7 +341,7 @@ impl AlphaDecoder {
         data: &[u8],
         num_rows: usize,
         pixels: &mut [u8],
-    ) -> Result<(), DecodingError> {
+    ) -> Result<(), DecodeError> {
         self.decode(data, self.output.window.top + num_rows, pixels)
     }
 
@@ -359,7 +358,7 @@ impl AlphaDecoder {
         data: &[u8],
         stop_row: usize,
         pixels: &mut [u8],
-    ) -> Result<(), DecodingError> {
+    ) -> Result<(), DecodeError> {
         let data = data.get(1..).unwrap_or_default();
         let width = self.width;
         let mut sink = AlphaSink {
@@ -400,9 +399,10 @@ pub(crate) fn decode_alpha_chunk(
     output: Output,
     pixels: &mut [u8],
     memory: Budget,
-) -> Result<(), DecodingError> {
-    if output.len().is_none_or(|len| pixels.len() < len) {
-        return Err(DecodingError::ImageTooLarge);
+) -> Result<(), DecodeError> {
+    let (expected, actual) = (output.len()?, pixels.len());
+    if actual < expected {
+        return Err(DecodeError::BufferLength { expected, actual });
     }
     if width == 0 || height == 0 {
         return Ok(());
@@ -425,7 +425,7 @@ mod tests {
         width: u32,
         height: u32,
         rgba: &mut [u8],
-    ) -> Result<(), DecodingError> {
+    ) -> Result<(), DecodeError> {
         let output = Output::new(PixelLayout::RGBA, Window::full(width, height));
         decode_alpha_chunk(data, width, height, output, rgba, Budget::UNLIMITED)
     }

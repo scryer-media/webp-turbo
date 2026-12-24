@@ -130,6 +130,13 @@ Encoding, which still writes the files libwebp writes:
  - RGBA import, dithering and the averaging of chroma by alpha work on several
    pixels at a time. Translucent pixels are converted in long runs.
 
+Errors:
+ - Added `DecodeError`, with `Malformed`, `Unsupported`, `Vp8Error` and
+   `LosslessError`: values that can be compared and copied, with the sizes and
+   limits they are about. The decoder works with them inside.
+ - The decoder fails with an error when the system has no memory for an image,
+   where it ended the process.
+
 Memory:
  - A lossless image with alpha is decoded in the caller's buffer if that is
    aligned to four bytes. Otherwise the decoder keeps as many pixels as the

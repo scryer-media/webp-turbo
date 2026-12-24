@@ -14,13 +14,13 @@
 
 //! The main loop: frame header, residuals and the walk over macroblocks.
 
-use std::io;
 use std::ops::Range;
 
-use crate::decoder::DecodingError;
 use crate::decoder::format::Window;
+use crate::decoder::memory::{copied, filled};
 use crate::dsp::dec::DecDsp;
 use crate::dsp::dec::scalar::ScalarWork;
+use crate::error::{DecodeError, Malformed, Unsupported, Vp8Error};
 use crate::lossless::ChunkData;
 
 use super::bit_reader::{BitReader, ReaderState};
@@ -122,8 +122,8 @@ impl Partitions {
 }
 
 /// The data is shorter than it says.
-fn truncated() -> DecodingError {
-    DecodingError::IoError(io::ErrorKind::UnexpectedEof.into())
+fn too_short() -> DecodeError {
+    Vp8Error::TooShort.into()
 }
 
 // Paragraph 9.3
@@ -185,11 +185,11 @@ fn parse_partitions(
     data: &[u8],
     start: usize,
     len: usize,
-) -> Result<Partitions, DecodingError> {
+) -> Result<Partitions, DecodeError> {
     let num_minus_one = (1_usize << br.get_value(2)) - 1;
     let sizes = data
         .get(start..start + 3 * num_minus_one)
-        .ok_or_else(truncated)?;
+        .ok_or_else(too_short)?;
     let mut ranges = [const { 0..0 }; MAX_NUM_PARTITIONS];
     let mut start = start + sizes.len();
     for (range, sz) in ranges.iter_mut().zip(sizes.chunks_exact(3)) {
@@ -203,43 +203,39 @@ fn parse_partitions(
         num_minus_one,
     };
     if !parts.are_in(len) {
-        return Err(truncated());
+        return Err(too_short());
     }
     Ok(parts)
 }
 
 /// Reads what is in front of the first partition. Gives the width, the height
 /// and where the partition is.
-pub(super) fn get_size(data: &[u8]) -> Result<(u16, u16, Range<usize>), DecodingError> {
+pub(super) fn get_size(data: &[u8]) -> Result<(u16, u16, Range<usize>), DecodeError> {
     // Paragraph 9.1
-    let (tag, buf) = data.split_first_chunk::<3>().ok_or_else(truncated)?;
+    let (tag, buf) = data.split_first_chunk::<3>().ok_or_else(too_short)?;
     let bits = u32::from_le_bytes([tag[0], tag[1], tag[2], 0]);
     if bits & 1 != 0 {
-        return Err(DecodingError::UnsupportedFeature(
-            "Non-keyframe frames".to_owned(),
-        ));
+        return Err(Unsupported::InterFrame.into());
     }
     let profile = ((bits >> 1) & 7) as u8;
     if profile > 3 {
-        return Err(DecodingError::BitStreamError);
+        return Err(Vp8Error::Profile.into());
     }
     if (bits >> 4) & 1 == 0 {
-        return Err(DecodingError::UnsupportedFeature(
-            "Frames that are not displayable".to_owned(),
-        ));
+        return Err(Unsupported::HiddenFrame.into());
     }
     let partition_length = (bits >> 5) as usize;
 
     // Paragraph 9.2
-    let (signature, buf) = buf.split_first_chunk::<3>().ok_or_else(truncated)?;
+    let (signature, buf) = buf.split_first_chunk::<3>().ok_or_else(too_short)?;
     if *signature != [0x9d, 0x01, 0x2a] {
-        return Err(DecodingError::Vp8MagicInvalid(*signature));
+        return Err(Vp8Error::Signature.into());
     }
-    let (size, buf) = buf.split_first_chunk::<4>().ok_or_else(truncated)?;
+    let (size, buf) = buf.split_first_chunk::<4>().ok_or_else(too_short)?;
     let width = u16::from_le_bytes([size[0], size[1]]) & 0x3fff;
     let height = u16::from_le_bytes([size[2], size[3]]) & 0x3fff;
     if width == 0 || height == 0 {
-        return Err(DecodingError::InconsistentImageSizes);
+        return Err(Malformed::ZeroSize.into());
     }
 
     let start = data.len() - buf.len();
@@ -250,27 +246,27 @@ pub(super) fn get_size(data: &[u8]) -> Result<(u16, u16, Range<usize>), Decoding
 ///
 /// Fails as if the frame was cut off if `data` ends before the first partition,
 /// or the sizes of the others.
-pub(super) fn get_headers(data: &[u8], len: usize) -> Result<Headers<'_>, DecodingError> {
+pub(super) fn get_headers(data: &[u8], len: usize) -> Result<Headers<'_>, DecodeError> {
     let (width, height, first) = get_size(data)?;
     let first_end = first.end;
 
     // Check if we have all the partition #0 available, and initialize br
     // to read this partition (and this partition only).
-    let mut br = BitReader::new(data.get(first).ok_or_else(truncated)?);
+    let mut br = BitReader::new(data.get(first).ok_or_else(too_short)?);
 
     let colorspace = br.get();
     let clamp_type = br.get();
     if colorspace {
-        return Err(DecodingError::ColorSpaceInvalid(1));
+        return Err(Vp8Error::ColorSpace.into());
     }
     let segment_hdr = parse_segment_header(&mut br);
     if br.eof() {
-        return Err(DecodingError::BitStreamError);
+        return Err(Vp8Error::Header.into());
     }
     // Filter specs
     let filter_hdr = parse_filter_header(&mut br);
     if br.eof() {
-        return Err(DecodingError::BitStreamError);
+        return Err(Vp8Error::Header.into());
     }
     let parts = parse_partitions(&mut br, data, first_end, len)?;
 
@@ -281,7 +277,7 @@ pub(super) fn get_headers(data: &[u8], len: usize) -> Result<Headers<'_>, Decodi
 
     let proba = parse_proba(&mut br);
     if br.eof() {
-        return Err(DecodingError::BitStreamError);
+        return Err(Vp8Error::Header.into());
     }
 
     Ok(Headers {
@@ -610,30 +606,30 @@ pub(super) struct FrameDecoder {
 impl FrameDecoder {
     /// Everything allocated here is a few rows of macroblocks. No row below
     /// `window` will be decoded, except those that change what is in it.
-    pub(super) fn new(params: Params, window: &Window) -> Self {
+    pub(super) fn new(params: Params, window: &Window) -> Result<Self, DecodeError> {
         let mb_w = usize::from(params.width).div_ceil(16);
         let mb_h = usize::from(params.height).div_ceil(16);
         let segments = &params.segment_hdr;
-        Self {
+        Ok(Self {
             dsp: DecDsp::get(),
             context: IntraContext {
                 segments: segments.update_map.then_some(segments.probas),
-                intra_t: vec![[B_DC_PRED; 4]; mb_w],
+                intra_t: filled([B_DC_PRED; 4], mb_w)?,
                 intra_l: [B_DC_PRED; 4],
             },
-            mb_info: vec![Mb::default(); mb_w],
-            mb_data: vec![MbData::EMPTY; mb_w],
+            mb_info: filled(Mb::default(), mb_w)?,
+            mb_data: filled(MbData::EMPTY, mb_w)?,
             coeffs: Coeffs {
                 y: [0; 256],
                 uv: [[0; 64]; 2],
             },
-            buffers: FrameBuffers::new(segments, &params.filter_hdr, window, mb_w, mb_h),
+            buffers: FrameBuffers::new(segments, &params.filter_hdr, window, mb_w, mb_h)?,
             params,
             mb_y: 0,
             mb_x: 0,
             has_modes: false,
             left: Mb::default(),
-        }
+        })
     }
 
     /// Whether there are no more rows to decode.
@@ -659,7 +655,7 @@ impl FrameDecoder {
         token_br: &mut BitReader<'_>,
         may_suspend: bool,
         sink: &mut impl RowSink,
-    ) -> Result<bool, DecodingError> {
+    ) -> Result<bool, DecodeError> {
         let (dsp, mb_y) = (self.dsp, self.mb_y);
         if !self.has_modes {
             // Parse bitstream for this row.
@@ -671,7 +667,7 @@ impl FrameDecoder {
                 mb_data: &mut self.mb_data,
             };
             if !dsp.run_scalar(modes) {
-                return Err(DecodingError::BitStreamError);
+                return Err(Vp8Error::Data.into());
             }
             self.has_modes = true;
             self.left = Mb::default();
@@ -698,7 +694,7 @@ impl FrameDecoder {
                 return Ok(true);
             }
             if token_br.eof() {
-                return Err(DecodingError::BitStreamError);
+                return Err(Vp8Error::Data.into());
             }
             self.buffers.store_filter_info(mb_x, block, skip);
             self.buffers
@@ -721,7 +717,7 @@ pub(super) fn parse_frame(
     data: &[u8],
     window: &Window,
     sink: &mut impl RowSink,
-) -> Result<(), DecodingError> {
+) -> Result<(), DecodeError> {
     let Headers {
         params,
         mut br,
@@ -732,7 +728,7 @@ pub(super) fn parse_frame(
         *reader = BitReader::new(&data[range.clone()]);
     }
     // Partition 0 and the token partitions are read in turn.
-    let mut decoder = FrameDecoder::new(params, window);
+    let mut decoder = FrameDecoder::new(params, window)?;
     while !decoder.is_done() {
         let token_br = &mut readers[parts.of_row(decoder.mb_y)];
         decoder.decode_row(&mut br, token_br, false, sink)?;
@@ -755,17 +751,17 @@ pub(super) struct PartialFrame {
 }
 
 impl PartialFrame {
-    pub(super) fn new(headers: Headers<'_>, window: &Window) -> Self {
+    pub(super) fn new(headers: Headers<'_>, window: &Window) -> Result<Self, DecodeError> {
         let Headers { params, br, parts } = headers;
         let states = std::array::from_fn(|i| (parts.ranges[i].start, None));
-        Self {
-            decoder: FrameDecoder::new(params, window),
-            first: br.unread().to_vec(),
+        Ok(Self {
+            decoder: FrameDecoder::new(params, window)?,
+            first: copied(br.unread())?,
             first_start: 0,
             first_state: br.state(),
             parts,
             states,
-        }
+        })
     }
 
     /// The memory that is taken by a copy of data.
@@ -788,9 +784,9 @@ impl PartialFrame {
         data: &ChunkData<'_>,
         is_complete: bool,
         sink: &mut impl RowSink,
-    ) -> Result<(), DecodingError> {
+    ) -> Result<(), DecodeError> {
         if is_complete && !self.parts.are_in(data.end()) {
-            return Err(truncated());
+            return Err(too_short());
         }
         while !self.decoder.is_done() {
             let part = self.parts.of_row(self.decoder.mb_y);

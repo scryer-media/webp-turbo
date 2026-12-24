@@ -1,4 +1,4 @@
-use crate::decoder::DecodingError;
+use crate::error::{DecodeError, Vp8Error};
 
 #[must_use]
 #[repr(transparent)]
@@ -73,14 +73,14 @@ impl ArithmeticDecoder {
         }
     }
 
-    pub(crate) fn init(&mut self, mut buf: Vec<[u8; 4]>, len: usize) -> Result<(), DecodingError> {
+    pub(crate) fn init(&mut self, mut buf: Vec<[u8; 4]>, len: usize) -> Result<(), DecodeError> {
         let mut final_bytes = [0; 3];
         let final_bytes_remaining = if len == 4 * buf.len() {
             0
         } else {
             // Pop the last chunk (which is partial), then get length.
             let Some(last_chunk) = buf.pop() else {
-                return Err(DecodingError::NotEnoughInitData);
+                return Err(Vp8Error::TooShort.into());
             };
             let len_rounded_down = 4 * buf.len();
             let num_bytes_popped = len - len_rounded_down;
@@ -127,7 +127,7 @@ impl ArithmeticDecoder {
         &self,
         acc: BitResultAccumulator,
         value_if_not_past_eof: T,
-    ) -> Result<T, DecodingError> {
+    ) -> Result<T, DecodeError> {
         // The accumulator does not store any state because doing so is
         // too computationally expensive. Passing it around is a bit of
         // formality (that is optimized out) to ensure we call `check` .
@@ -135,7 +135,7 @@ impl ArithmeticDecoder {
         let BitResultAccumulator = acc;
 
         if self.is_past_eof() {
-            Err(DecodingError::BitStreamError)
+            Err(Vp8Error::Data.into())
         } else {
             Ok(value_if_not_past_eof)
         }
