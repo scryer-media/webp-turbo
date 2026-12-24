@@ -107,6 +107,8 @@ Encoding, which still writes the files libwebp writes:
    and predictions that are the same are tried once.
  - The lossless encoder rejects candidates for a match earlier, and chooses how
    to look for them by the content of the image.
+ - The lossless encoder chooses its transforms faster where many pixels are the
+   same as the one to the left or above.
  - The portable lossy encoder and RGB to YUV kernels, which run where a CPU
    has no kernels of its own, work on many blocks at once and without
    branches.

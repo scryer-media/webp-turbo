@@ -150,11 +150,11 @@ fn analyze_entropy(
     let rows_above = pic.rows().take(1).chain(pic.rows());
     for (y, (curr_row, prev_row)) in pic.rows().zip(rows_above).enumerate() {
         for (pix, above) in curr_row.zip(prev_row) {
-            let pix_diff = sub_pixels(pix, pix_prev);
-            pix_prev = pix;
-            if pix_diff == 0 || (y > 0 && pix == above) {
+            let left = std::mem::replace(&mut pix_prev, pix);
+            if pix == left || (y > 0 && pix == above) {
                 continue;
             }
+            let pix_diff = sub_pixels(pix, left);
             add_single(
                 pix,
                 &mut histo,
