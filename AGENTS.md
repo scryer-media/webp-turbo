@@ -131,8 +131,11 @@ not suppress a failure in one of those lanes.
 - Any code change bumps the crate version, `Cargo.lock` and `CHANGELOG.md` in
   the same change. The bump is what `cargo semver-checks` says it is: the
   release workflow runs it against the published version and refuses a patch
-  bump that carries a breaking change. A new public enum is
-  `#[non_exhaustive]`.
+  bump that carries a breaking change.
+- A public enum whose set of variants may grow is `#[non_exhaustive]`: errors,
+  pixel formats, presets and encoder options. One whose set is closed by
+  nature, such as straight or premultiplied alpha, is left exhaustive so that a
+  `match` on it is checked, and its doc comment says why it cannot grow.
 - Use `cargo nextest run --no-fail-fast` for native test sweeps. Install
   `cargo-nextest` 0.9.143 as in CI. Run doctests separately with
   `cargo test --doc`.
