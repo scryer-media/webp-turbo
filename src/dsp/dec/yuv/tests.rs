@@ -20,7 +20,22 @@ fn tables() -> Vec<(&'static str, YuvDsp)> {
         tables.push(("sse2", YuvDsp::for_features(sse2)));
     }
     if all.sse41 {
-        tables.push(("sse41", YuvDsp::for_features(all)));
+        let sse41 = CpuFeatures {
+            avx2: false,
+            avx512: false,
+            ..all
+        };
+        tables.push(("sse41", YuvDsp::for_features(sse41)));
+    }
+    if all.avx2 {
+        let avx2 = CpuFeatures {
+            avx512: false,
+            ..all
+        };
+        tables.push(("avx2", YuvDsp::for_features(avx2)));
+    }
+    if all.avx512 {
+        tables.push(("avx512", YuvDsp::for_features(all)));
     }
     tables
 }

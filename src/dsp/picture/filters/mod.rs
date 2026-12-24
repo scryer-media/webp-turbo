@@ -5,6 +5,8 @@ use std::sync::OnceLock;
 
 use crate::dsp::cpu::{self, CpuFeatures};
 
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+mod avx2;
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 mod neon;
 mod portable;
@@ -108,7 +110,9 @@ fn select(features: CpuFeatures) -> &'static FilterKernels {
         return &neon::KERNELS;
     }
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    if features.sse2 {
+    if features.avx2 {
+        return &avx2::KERNELS;
+    } else if features.sse2 {
         return &sse2::KERNELS;
     }
     let _ = features;
@@ -122,6 +126,17 @@ mod tests {
     use super::*;
     use crate::dsp::picture::test_util::{Random, WIDTHS};
 
+    /// The portable table, the one for this CPU, and those for the older
+    /// instruction sets it also has.
+    fn tables() -> [&'static FilterKernels; 3] {
+        let all = cpu::features();
+        let sse2 = CpuFeatures {
+            sse2: all.sse2,
+            ..CpuFeatures::default()
+        };
+        [&portable::KERNELS, select(all), select(sse2)]
+    }
+
     #[test]
     fn filters_match_libwebp_and_can_be_undone() {
         let mut random = Random::new(1);
@@ -134,7 +149,7 @@ mod tests {
                         continue;
                     }
                     let expected = oracle::filter(filter as usize, &data, width, height, stride);
-                    for table in [&portable::KERNELS, select(cpu::features())] {
+                    for table in tables() {
                         let mut out = vec![0; stride * height];
                         table.filter(filter, &data, width, height, stride, &mut out);
                         assert_eq!(out, expected, "{filter:?} {width}x{height}+{padding}");
@@ -182,7 +197,7 @@ mod tests {
                     .collect();
                 let filter = FilterType::Gradient;
                 let expected = oracle::unfilter(filter as usize, Some(&prev), &row);
-                for table in [&portable::KERNELS, select(cpu::features())] {
+                for table in tables() {
                     let mut row = row.clone();
                     table.unfilter(filter, Some(&prev), &mut row);
                     assert_eq!(row, expected, "width {width}, round {round}");

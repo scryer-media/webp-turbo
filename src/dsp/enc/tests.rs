@@ -58,13 +58,18 @@ fn pair(rng: &mut Rng, round: u32) -> ([u8; AREA], [u8; AREA]) {
 }
 
 /// The tables to compare: the portable one, the one this CPU gets, and any that
-/// the CPU could use but that a better one replaces.
+/// the CPU could use but that a better one replaces, SSE2 before SSE4.1.
 fn tables() -> Vec<EncDsp> {
     #[allow(unused_mut)]
     let mut tables = vec![PORTABLE, *dsp()];
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    if features().sse2 {
-        tables.push(sse2::TABLE);
+    {
+        if features().sse2 {
+            tables.push(sse2::TABLE);
+        }
+        if features().sse41 {
+            tables.push(sse41::TABLE);
+        }
     }
     tables
 }
@@ -178,7 +183,7 @@ fn metrics_match_libwebp() {
             let mut dc = [0; 4];
             (table.mean16x4)(&a, &mut dc);
             assert_eq!(dc, oracle::mean16x4(&a), "mean16x4 {t} {round}");
-            for (start, end) in [(0, 16), (3, 9), (5, 5)] {
+            for (start, end) in [(0, 16), (16, 24), (3, 9), (5, 5)] {
                 let h = (table.collect_histogram)(&a, &b, start, end);
                 assert_eq!(
                     (h.max_value, h.last_non_zero),
@@ -260,6 +265,31 @@ fn quantisation_matches_libwebp() {
                 assert_eq!(a, b, "quantize_block {t} {round} {wht}");
             }
         }
+    }
+}
+
+/// The AVX2 quantiser takes any coefficient, where libwebp's only has to take
+/// those that a transform gives.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[test]
+fn avx2_quantises_the_full_range() {
+    if !features().avx2 {
+        return;
+    }
+    let mut rng = Rng::new(7);
+    for round in 0..16 * ROUNDS {
+        let (m, _) = matrix(&mut rng);
+        let input: [i16; 16] = std::array::from_fn(|_| match rng.below(8) {
+            0 => i16::MIN,
+            1 => i16::MAX,
+            2 => 0,
+            _ => rng.next() as i16,
+        });
+        let mut a = (input, [0i16; 16]);
+        let mut b = (input, [0i16; 16]);
+        let nz = (avx2::TABLE.quantize_block)(&mut a.0, &mut a.1, &m);
+        assert_eq!(nz, (PORTABLE.quantize_block)(&mut b.0, &mut b.1, &m));
+        assert_eq!(a, b, "{round} {input:?}");
     }
 }
 

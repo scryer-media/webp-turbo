@@ -44,8 +44,9 @@ fn load_eight_pixels(src: &[u8], at: usize) -> __m128i {
     _mm_unpacklo_epi8(load_u8x8(src, at), _mm_setzero_si128())
 }
 
+#[inline]
 #[target_feature(enable = "sse2")]
-fn import_row_expand(wrk: &mut Rescaler, src: &[u8]) {
+pub(super) fn import_row_expand(wrk: &mut Rescaler, src: &[u8]) {
     let x_add = wrk.x_add;
     let mut accum = x_add;
     // The products are of signed 16-bit values.

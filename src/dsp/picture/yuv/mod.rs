@@ -4,6 +4,10 @@ use std::sync::OnceLock;
 
 use crate::dsp::cpu::{self, CpuFeatures};
 
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+mod avx2;
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+mod avx512;
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 mod neon;
 mod portable;
@@ -49,6 +53,12 @@ fn select(features: CpuFeatures) -> &'static YuvKernels {
     }
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
+        if features.avx512 {
+            return &avx512::KERNELS;
+        }
+        if features.avx2 {
+            return &avx2::KERNELS;
+        }
         if features.sse41 {
             return &sse41::KERNELS;
         }
@@ -75,6 +85,16 @@ mod tests {
             select(CpuFeatures {
                 sse41: false,
                 avx2: false,
+                avx512: false,
+                ..features
+            }),
+            select(CpuFeatures {
+                avx2: false,
+                avx512: false,
+                ..features
+            }),
+            select(CpuFeatures {
+                avx512: false,
                 ..features
             }),
             select(features),

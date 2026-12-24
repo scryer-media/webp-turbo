@@ -72,8 +72,9 @@ fn update_rgb(reference: &[i16], src: &[i16], dst: &mut [i16]) {
     portable::update_rgb(&reference[i..], &src[i..], &mut dst[i..]);
 }
 
+#[inline]
 #[target_feature(enable = "sse2")]
-fn filter_row_16(a: &[i16], b: &[i16], best_y: &[u16], out: &mut [u16], bit_depth: u32) {
+pub(super) fn filter_row_16(a: &[i16], b: &[i16], best_y: &[u16], out: &mut [u16], bit_depth: u32) {
     let len = out.len() / 2;
     let k_cst8 = _mm_set1_epi16(8);
     let max = _mm_set1_epi16(((1 << bit_depth) - 1) as i16);
@@ -121,8 +122,9 @@ fn load_s16_to_s32(src: &[i16], at: usize) -> __m128i {
     _mm_srai_epi32::<16>(_mm_unpacklo_epi16(v, v))
 }
 
+#[inline]
 #[target_feature(enable = "sse2")]
-fn filter_row_32(a: &[i16], b: &[i16], best_y: &[u16], out: &mut [u16], bit_depth: u32) {
+pub(super) fn filter_row_32(a: &[i16], b: &[i16], best_y: &[u16], out: &mut [u16], bit_depth: u32) {
     let len = out.len() / 2;
     let k_cst8 = _mm_set1_epi32(8);
     let max = _mm_set1_epi16(((1 << bit_depth) - 1) as i16);

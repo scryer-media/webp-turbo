@@ -4,6 +4,8 @@ use std::sync::OnceLock;
 
 use crate::dsp::cpu::{self, CpuFeatures};
 
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+mod avx2;
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 mod neon;
 mod portable;
@@ -37,8 +39,13 @@ fn select(features: CpuFeatures) -> &'static SharpYuvKernels {
         return &neon::KERNELS;
     }
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    if features.sse2 {
-        return &sse2::KERNELS;
+    {
+        if features.avx2 {
+            return &avx2::KERNELS;
+        }
+        if features.sse2 {
+            return &sse2::KERNELS;
+        }
     }
     let _ = features;
     &portable::KERNELS
@@ -50,6 +57,19 @@ mod tests {
 
     use super::*;
     use crate::dsp::picture::test_util::{Random, WIDTHS};
+
+    /// Every table the CPU can run, the portable one included.
+    fn tables() -> [&'static SharpYuvKernels; 3] {
+        let features = cpu::features();
+        [
+            &portable::KERNELS,
+            select(CpuFeatures {
+                avx2: false,
+                ..features
+            }),
+            select(features),
+        ]
+    }
 
     fn samples(random: &mut Random, len: usize, bit_depth: u32) -> Vec<u16> {
         let max = (1 << bit_depth) - 1;
@@ -78,7 +98,7 @@ mod tests {
                 let src = samples(&mut random, width, bit_depth);
                 let dst = samples(&mut random, width, bit_depth);
                 let expected = oracle::sharp_yuv_update_y(&reference, &src, &dst, bit_depth);
-                for table in [&portable::KERNELS, select(cpu::features())] {
+                for table in tables() {
                     let mut out = dst.clone();
                     let diff = (table.update_y)(&reference, &src, &mut out, bit_depth);
                     assert_eq!((out, diff), expected, "{bit_depth} bits, width {width}");
@@ -90,7 +110,7 @@ mod tests {
                 let src = differences(&mut random, width, bit_depth - 1);
                 let dst = differences(&mut random, width, bit_depth - 1);
                 let expected = oracle::sharp_yuv_update_rgb(&reference, &src, &dst);
-                for table in [&portable::KERNELS, select(cpu::features())] {
+                for table in tables() {
                     let mut out = dst.clone();
                     (table.update_rgb)(&reference, &src, &mut out);
                     assert_eq!(out, expected, "{bit_depth} bits, width {width}");
@@ -100,7 +120,7 @@ mod tests {
                 let b = differences(&mut random, width + 1, bit_depth);
                 let best_y = samples(&mut random, 2 * width, bit_depth);
                 let expected = oracle::sharp_yuv_filter_row(&a, &b, &best_y, bit_depth);
-                for table in [&portable::KERNELS, select(cpu::features())] {
+                for table in tables() {
                     let mut out = vec![0; 2 * width];
                     (table.filter_row)(&a, &b, &best_y, &mut out, bit_depth);
                     assert_eq!(out, expected, "{bit_depth} bits, width {width}");

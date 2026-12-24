@@ -73,7 +73,15 @@ fn vector_tables() -> Vec<Table> {
         tables.push(("sse2", DecDsp::for_features(sse2)));
     }
     if all.sse41 {
-        tables.push(("sse41", DecDsp::for_features(all)));
+        let sse41 = CpuFeatures {
+            avx2: false,
+            avx512: false,
+            ..all
+        };
+        tables.push(("sse41", DecDsp::for_features(sse41)));
+    }
+    if all.avx2 {
+        tables.push(("avx2", DecDsp::for_features(all)));
     }
     tables
 }

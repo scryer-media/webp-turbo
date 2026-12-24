@@ -7,7 +7,8 @@
 //
 // Changes from the original: translated to Rust; pointers became slices;
 // rows of 4x4 blocks are loaded 4 bytes at a time, so that nothing is read past
-// a block.
+// a block; the texture distortion of a macroblock takes four blocks at a time;
+// the histogram transforms blocks in pairs and counts on four sets of counters.
 
 //! The lossy encoder's kernels for x86 SSE4.1. What is not here comes from
 //! SSE2.
@@ -18,8 +19,8 @@ use std::arch::x86::*;
 use std::arch::x86_64::*;
 
 use super::sse2::{
-    any_non_zero, ftransform, hadamard_pass, horizontal_add32b, load_s16, load_u16, load4,
-    quantdiv8, store_s16, transpose_2_4x4_16b,
+    Counters, abs_sums, any_non_zero, ftransform, ftransform2, hadamard_pass, horizontal_add32b,
+    load_s16, load_u16, load4, load16, next_blocks, quantdiv8, store_s16, transpose_2_4x4_16b,
 };
 use super::*;
 
@@ -34,10 +35,17 @@ fn collect_histogram(
     end_block: usize,
 ) -> Vp8Histogram {
     let max_coeff_thresh = _mm_set1_epi16(MAX_COEFF_THRESH as i16);
-    let mut distribution = [0i32; MAX_COEFF_THRESH + 1];
-    for &scan in &DSP_SCAN[start_block..end_block] {
-        let mut out = [0i16; 16];
-        ftransform(&reference[scan..], &pred[scan..], &mut out);
+    let mut counters = Counters::new();
+    let mut blocks = &DSP_SCAN[start_block..end_block];
+    while let Some((scan, two)) = next_blocks(&mut blocks) {
+        let mut out = [0i16; 32];
+        let out = if two {
+            ftransform2(&reference[scan..], &pred[scan..], &mut out);
+            &mut out[..]
+        } else {
+            ftransform(&reference[scan..], &pred[scan..], &mut out);
+            &mut out[..16]
+        };
 
         // Convert coefficients to bin (within out[]).
         for out in out.as_chunks_mut::<8>().0 {
@@ -46,13 +54,9 @@ fn collect_histogram(
             // bin = min(v, MAX_COEFF_THRESH)
             store_s16(out, _mm_min_epi16(v, max_coeff_thresh));
         }
-
-        // Convert coefficients to bin.
-        for &k in &out {
-            distribution[k as usize] += 1;
-        }
+        counters.add(out);
     }
-    set_histogram_data(&distribution)
+    counters.histogram()
 }
 
 //------------------------------------------------------------------------------
@@ -63,17 +67,12 @@ fn collect_histogram(
 
 // Hadamard transform
 // Returns the difference of the weighted sums of the absolute value of
-// transformed coefficients.
+// transformed coefficients, in four parts.
+// The rows hold four pixels of one picture, then four of the other.
 // w[] contains a row-major 4 by 4 symmetric matrix.
 #[inline]
 #[target_feature(enable = "sse4.1")]
-fn ttransform(in_a: &[u8], in_b: &[u8], w: &[u16; 16]) -> i32 {
-    // Load and combine inputs (we'll do two transforms in parallel).
-    let row = |y: usize| {
-        let in_ab = _mm_unpacklo_epi32(load4(&in_a[y * BPS..]), load4(&in_b[y * BPS..]));
-        _mm_cvtepu8_epi16(in_ab)
-    };
-    let tmp = [row(0), row(1), row(2), row(3)];
+fn ttransform(rows: [__m128i; 4], w: &[u16; 16]) -> __m128i {
     // a00 a01 a02 a03   b00 b01 b02 b03
     // a10 a11 a12 a13   b10 b11 b12 b13
     // a20 a21 a22 a23   b20 b21 b22 b23
@@ -81,14 +80,14 @@ fn ttransform(in_a: &[u8], in_b: &[u8], w: &[u16; 16]) -> i32 {
 
     // Vertical pass first to avoid a transpose (vertical and horizontal passes
     // are commutative because w/WEIGHT_Y is symmetric) and subsequent transpose.
-    let tmp = transpose_2_4x4_16b(hadamard_pass(tmp));
+    let tmp = transpose_2_4x4_16b(hadamard_pass(rows));
 
     // Horizontal pass and difference of weighted sums.
     let w_0 = load_u16(w);
     let w_8 = load_u16(&w[8..]);
     let b = hadamard_pass(tmp);
 
-    // Separate the transforms of in_a and in_b.
+    // Separate the transforms of the two pictures.
     let a_b0 = _mm_abs_epi16(_mm_unpacklo_epi64(b[0], b[1]));
     let a_b2 = _mm_abs_epi16(_mm_unpacklo_epi64(b[2], b[3]));
     let b_b0 = _mm_abs_epi16(_mm_unpackhi_epi64(b[0], b[1]));
@@ -99,24 +98,47 @@ fn ttransform(in_a: &[u8], in_b: &[u8], w: &[u16; 16]) -> i32 {
     let b_sum = _mm_add_epi32(_mm_madd_epi16(b_b0, w_0), _mm_madd_epi16(b_b2, w_8));
 
     // difference of weighted sums
-    horizontal_add32b(_mm_sub_epi32(a_sum, b_sum))
+    _mm_sub_epi32(a_sum, b_sum)
 }
 
 #[inline]
 #[target_feature(enable = "sse4.1")]
-fn disto4x4(a: &[u8], b: &[u8], w: &[u16; 16]) -> i32 {
-    ttransform(a, b, w).abs() >> 5
+pub(super) fn disto4x4(a: &[u8], b: &[u8], w: &[u16; 16]) -> i32 {
+    // Load and combine inputs (we'll do two transforms in parallel).
+    let row = |y: usize| {
+        let in_ab = _mm_unpacklo_epi32(load4(&a[y * BPS..]), load4(&b[y * BPS..]));
+        _mm_cvtepu8_epi16(in_ab)
+    };
+    let diff = ttransform([row(0), row(1), row(2), row(3)], w);
+    horizontal_add32b(diff).abs() >> 5
 }
 
+// The sum of the distortions of 16 blocks, four at a time.
 #[target_feature(enable = "sse4.1")]
 fn disto16x16(a: &[u8], b: &[u8], w: &[u16; 16]) -> i32 {
-    let mut d = 0;
-    for y in (0..16 * BPS).step_by(4 * BPS) {
-        for x in (0..16).step_by(4) {
-            d += disto4x4(&a[x + y..], &b[x + y..], w);
+    let (a, b) = (&a[..15 * BPS + 16], &b[..15 * BPS + 16]);
+    let zero = _mm_setzero_si128();
+    let mut sum = zero;
+    for y in 0..4 {
+        // The rows of blocks 0 and 1, then those of blocks 2 and 3, each block
+        // of `a` followed by the one of `b`.
+        let mut low = [zero; 4];
+        let mut high = [zero; 4];
+        for i in 0..4 {
+            let at = (4 * y + i) * BPS;
+            let (a, b) = (load16(&a[at..]), load16(&b[at..]));
+            low[i] = _mm_unpacklo_epi32(a, b);
+            high[i] = _mm_unpackhi_epi32(a, b);
         }
+        let first = |in_ab: __m128i| _mm_unpacklo_epi8(in_ab, zero);
+        let second = |in_ab: __m128i| _mm_unpackhi_epi8(in_ab, zero);
+        let d0 = ttransform(low.map(|v| first(v)), w);
+        let d1 = ttransform(low.map(|v| second(v)), w);
+        let d2 = ttransform(high.map(|v| first(v)), w);
+        let d3 = ttransform(high.map(|v| second(v)), w);
+        sum = _mm_add_epi32(sum, abs_sums(d0, d1, d2, d3));
     }
-    d
+    horizontal_add32b(sum)
 }
 
 //------------------------------------------------------------------------------

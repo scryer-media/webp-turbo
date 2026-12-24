@@ -9,7 +9,10 @@
 // Changes from the original: translated to Rust; pointers became slices;
 // rows of 4x4 blocks are loaded 4 bytes at a time, so that nothing is read past
 // a block; the 4x4 predictions that have no vector code are the portable ones;
-// squared errors are accumulated 16 bytes a step.
+// squared errors are accumulated 16 bytes a step; the texture distortion of a
+// macroblock takes four blocks at a time; the histogram transforms blocks in
+// pairs and counts on four sets of counters; the residual cost computes the
+// place of each cost with vectors.
 
 //! The lossy encoder's kernels for x86 SSE2.
 
@@ -18,7 +21,7 @@ use std::arch::x86::*;
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
 
-use super::cost::residual_cost_from_levels;
+use super::cost::{bit_cost, level_cost};
 use super::ssim::{DistoStats, ssim_from_stats};
 use super::*;
 
@@ -33,7 +36,7 @@ pub(super) const fn shuffle(z: i32, y: i32, x: i32, w: i32) -> i32 {
 
 #[inline]
 #[target_feature(enable = "sse2")]
-fn load16(src: &[u8]) -> __m128i {
+pub(super) fn load16(src: &[u8]) -> __m128i {
     let src = &src[..16];
     // SAFETY: `src` is 16 bytes and the load needs no alignment.
     unsafe { _mm_loadu_si128(src.as_ptr().cast()) }
@@ -41,7 +44,7 @@ fn load16(src: &[u8]) -> __m128i {
 
 #[inline]
 #[target_feature(enable = "sse2")]
-fn load8(src: &[u8]) -> __m128i {
+pub(super) fn load8(src: &[u8]) -> __m128i {
     let src = &src[..8];
     // SAFETY: `src` is 8 bytes and the load needs no alignment.
     unsafe { _mm_loadl_epi64(src.as_ptr().cast()) }
@@ -56,7 +59,7 @@ pub(super) fn load4(src: &[u8]) -> __m128i {
 
 #[inline]
 #[target_feature(enable = "sse2")]
-fn store16(dst: &mut [u8], v: __m128i) {
+pub(super) fn store16(dst: &mut [u8], v: __m128i) {
     let dst = &mut dst[..16];
     // SAFETY: `dst` is 16 writable bytes and the store needs no alignment.
     unsafe { _mm_storeu_si128(dst.as_mut_ptr().cast(), v) }
@@ -64,7 +67,7 @@ fn store16(dst: &mut [u8], v: __m128i) {
 
 #[inline]
 #[target_feature(enable = "sse2")]
-fn store8(dst: &mut [u8], v: __m128i) {
+pub(super) fn store8(dst: &mut [u8], v: __m128i) {
     let dst = &mut dst[..8];
     // SAFETY: `dst` is 8 writable bytes and the store needs no alignment.
     unsafe { _mm_storel_epi64(dst.as_mut_ptr().cast(), v) }
@@ -184,13 +187,13 @@ pub(super) fn transpose_2_4x4_16b(v: [__m128i; 4]) -> [__m128i; 4] {
 //   variable and the multiplication of that variable by the associated
 //   constant:
 //      (x * K) >> 16 = (x * (k + (1 << 16))) >> 16 = ((x * k ) >> 16) + x
-const K1: i16 = 20091;
-const K2: i16 = -30068;
+pub(super) const K1: i16 = 20091;
+pub(super) const K2: i16 = -30068;
 
 // Does one inverse transform.
 #[inline]
 #[target_feature(enable = "sse2")]
-fn itransform_one(reference: &[u8], input: &[i16], dst: &mut [u8]) {
+pub(super) fn itransform_one(reference: &[u8], input: &[i16], dst: &mut [u8]) {
     let k1k2 = _mm_set_epi16(K2, K2, K2, K2, K1, K1, K1, K1);
     let k2k1 = _mm_set_epi16(K1, K1, K1, K1, K2, K2, K2, K2);
     let zero = _mm_setzero_si128();
@@ -451,6 +454,7 @@ fn ftransform_pass2(v01: __m128i, v32: __m128i, out: &mut [i16]) {
     store_s16(&mut out[8..], _mm_unpacklo_epi64(d2, f3));
 }
 
+#[inline]
 #[target_feature(enable = "sse2")]
 pub(super) fn ftransform(src: &[u8], reference: &[u8], out: &mut [i16]) {
     let zero = _mm_setzero_si128();
@@ -472,8 +476,9 @@ pub(super) fn ftransform(src: &[u8], reference: &[u8], out: &mut [i16]) {
     ftransform_pass2(v01, v32, out);
 }
 
+#[inline]
 #[target_feature(enable = "sse2")]
-fn ftransform2(src: &[u8], reference: &[u8], out: &mut [i16]) {
+pub(super) fn ftransform2(src: &[u8], reference: &[u8], out: &mut [i16]) {
     let zero = _mm_setzero_si128();
     // Load src and ref, convert to 16b and compute the difference.
     // -> 00 01 02 03  00' 01' 02' 03'
@@ -521,8 +526,9 @@ fn ftransform_wht_row(input: &[i16]) -> __m128i {
     _mm_madd_epi16(d, mult)
 }
 
+#[inline]
 #[target_feature(enable = "sse2")]
-fn ftransform_wht(input: &[i16; 256], out: &mut [i16; 16]) {
+pub(super) fn ftransform_wht(input: &[i16; 256], out: &mut [i16; 16]) {
     // Input is 12b signed.
     // Rows are 14b signed.
     let row0 = ftransform_wht_row(input);
@@ -558,6 +564,51 @@ fn abs16(v: __m128i) -> __m128i {
     _mm_max_epi16(v, _mm_sub_epi16(_mm_setzero_si128(), v))
 }
 
+/// Counts coefficients by bin. Most of them fall in one bin, so they take turns
+/// on four sets of counters, and an addition seldom waits for the one before.
+pub(super) struct Counters([[i32; MAX_COEFF_THRESH + 1]; 4]);
+
+impl Counters {
+    pub(super) fn new() -> Self {
+        Counters([[0; MAX_COEFF_THRESH + 1]; 4])
+    }
+
+    /// `bins` holds values up to `MAX_COEFF_THRESH`, a multiple of four of them.
+    #[inline(always)]
+    pub(super) fn add(&mut self, bins: &[i16]) {
+        for bins in bins.as_chunks::<4>().0 {
+            for (&k, counters) in bins.iter().zip(&mut self.0) {
+                // The remainder only shows that the index is within bounds.
+                counters[k as usize % (MAX_COEFF_THRESH + 1)] += 1;
+            }
+        }
+    }
+
+    pub(super) fn histogram(self) -> Vp8Histogram {
+        let [mut sum, others @ ..] = self.0;
+        for other in &others {
+            for (sum, &n) in sum.iter_mut().zip(other) {
+                *sum += n;
+            }
+        }
+        set_histogram_data(&sum)
+    }
+}
+
+/// Takes the first block off `blocks`, or the first two if the second one is to
+/// the right of the first. Gives the offset of the first and whether there are
+/// two.
+#[inline(always)]
+pub(super) fn next_blocks(blocks: &mut &[usize]) -> Option<(usize, bool)> {
+    let (&scan, rest) = blocks.split_first()?;
+    *blocks = rest;
+    let two = rest.first() == Some(&(scan + 4));
+    if two {
+        *blocks = &rest[1..];
+    }
+    Some((scan, two))
+}
+
 #[target_feature(enable = "sse2")]
 fn collect_histogram(
     reference: &[u8],
@@ -566,10 +617,17 @@ fn collect_histogram(
     end_block: usize,
 ) -> Vp8Histogram {
     let max_coeff_thresh = _mm_set1_epi16(MAX_COEFF_THRESH as i16);
-    let mut distribution = [0i32; MAX_COEFF_THRESH + 1];
-    for &scan in &DSP_SCAN[start_block..end_block] {
-        let mut out = [0i16; 16];
-        ftransform(&reference[scan..], &pred[scan..], &mut out);
+    let mut counters = Counters::new();
+    let mut blocks = &DSP_SCAN[start_block..end_block];
+    while let Some((scan, two)) = next_blocks(&mut blocks) {
+        let mut out = [0i16; 32];
+        let out = if two {
+            ftransform2(&reference[scan..], &pred[scan..], &mut out);
+            &mut out[..]
+        } else {
+            ftransform(&reference[scan..], &pred[scan..], &mut out);
+            &mut out[..16]
+        };
 
         // Convert coefficients to bin (within out[]).
         for out in out.as_chunks_mut::<8>().0 {
@@ -578,13 +636,9 @@ fn collect_histogram(
             // bin = min(v, MAX_COEFF_THRESH)
             store_s16(out, _mm_min_epi16(v, max_coeff_thresh));
         }
-
-        // Convert coefficients to bin.
-        for &k in &out {
-            distribution[k as usize] += 1;
-        }
+        counters.add(out);
     }
-    set_histogram_data(&distribution)
+    counters.histogram()
 }
 
 //------------------------------------------------------------------------------
@@ -808,8 +862,9 @@ fn tm4(dst: &mut [u8], edge: &[u8]) {
 }
 
 // luma 4x4 prediction
+#[inline]
 #[target_feature(enable = "sse2")]
-fn intra4_preds(dst: &mut [u8], edge: &[u8]) {
+pub(super) fn intra4_preds(dst: &mut [u8], edge: &[u8]) {
     portable::dc4(&mut dst[I4DC4..], edge);
     tm4(&mut dst[I4TM4..], edge);
     ve4(&mut dst[I4VE4..], edge);
@@ -823,8 +878,9 @@ fn intra4_preds(dst: &mut [u8], edge: &[u8]) {
 }
 
 // Chroma 8x8 prediction (paragraph 12.2)
+#[inline]
 #[target_feature(enable = "sse2")]
-fn intra_chroma_preds(dst: &mut [u8], left: Option<&[u8]>, top: Option<&[u8]>) {
+pub(super) fn intra_chroma_preds(dst: &mut [u8], left: Option<&[u8]>, top: Option<&[u8]>) {
     // U block, then V block
     for (x, left_at) in [(0, 0), (8, 16)] {
         let dst = &mut dst[x..];
@@ -838,8 +894,9 @@ fn intra_chroma_preds(dst: &mut [u8], left: Option<&[u8]>, top: Option<&[u8]>) {
 }
 
 // luma 16x16 prediction (paragraph 12.3)
+#[inline]
 #[target_feature(enable = "sse2")]
-fn intra16_preds(dst: &mut [u8], left: Option<&[u8]>, top: Option<&[u8]>) {
+pub(super) fn intra16_preds(dst: &mut [u8], left: Option<&[u8]>, top: Option<&[u8]>) {
     dc_mode::<16>(&mut dst[I16DC16..], left, top);
     vertical_pred::<16>(&mut dst[I16VE16..], top);
     horizontal_pred::<16>(&mut dst[I16HE16..], left);
@@ -901,8 +958,9 @@ fn sse8x8(a: &[u8], b: &[u8]) -> i32 {
     horizontal_add32b(sum)
 }
 
+#[inline]
 #[target_feature(enable = "sse2")]
-fn sse4x4(a: &[u8], b: &[u8]) -> i32 {
+pub(super) fn sse4x4(a: &[u8], b: &[u8]) -> i32 {
     let zero = _mm_setzero_si128();
     let mut sum = zero;
     for y in [0, 2] {
@@ -958,20 +1016,26 @@ pub(super) fn hadamard_pass(tmp: [__m128i; 4]) -> [__m128i; 4] {
     ]
 }
 
+/// The sum of the values of each register, without its sign and shifted right by
+/// 5.
+#[inline]
+#[target_feature(enable = "sse2")]
+pub(super) fn abs_sums(d0: __m128i, d1: __m128i, d2: __m128i, d3: __m128i) -> __m128i {
+    let d01 = _mm_add_epi32(_mm_unpacklo_epi32(d0, d1), _mm_unpackhi_epi32(d0, d1));
+    let d23 = _mm_add_epi32(_mm_unpacklo_epi32(d2, d3), _mm_unpackhi_epi32(d2, d3));
+    let sums = _mm_add_epi32(_mm_unpacklo_epi64(d01, d23), _mm_unpackhi_epi64(d01, d23));
+    let sign = _mm_srai_epi32::<31>(sums);
+    _mm_srai_epi32::<5>(_mm_sub_epi32(_mm_xor_si128(sums, sign), sign))
+}
+
 // Hadamard transform
 // Returns the difference of the weighted sums of the absolute value of
-// transformed coefficients.
+// transformed coefficients, in four parts.
+// The rows hold four pixels of one picture, then four of the other.
 // w[] contains a row-major 4 by 4 symmetric matrix.
 #[inline]
 #[target_feature(enable = "sse2")]
-fn ttransform(in_a: &[u8], in_b: &[u8], w: &[u16; 16]) -> i32 {
-    let zero = _mm_setzero_si128();
-    // Load and combine inputs (we'll do two transforms in parallel).
-    let row = |y: usize| {
-        let in_ab = _mm_unpacklo_epi32(load4(&in_a[y * BPS..]), load4(&in_b[y * BPS..]));
-        _mm_unpacklo_epi8(in_ab, zero)
-    };
-    let tmp = [row(0), row(1), row(2), row(3)];
+fn ttransform(rows: [__m128i; 4], w: &[u16; 16]) -> __m128i {
     // a00 a01 a02 a03   b00 b01 b02 b03
     // a10 a11 a12 a13   b10 b11 b12 b13
     // a20 a21 a22 a23   b20 b21 b22 b23
@@ -979,14 +1043,14 @@ fn ttransform(in_a: &[u8], in_b: &[u8], w: &[u16; 16]) -> i32 {
 
     // Vertical pass first to avoid a transpose (vertical and horizontal passes
     // are commutative because w/WEIGHT_Y is symmetric) and subsequent transpose.
-    let tmp = transpose_2_4x4_16b(hadamard_pass(tmp));
+    let tmp = transpose_2_4x4_16b(hadamard_pass(rows));
 
     // Horizontal pass and difference of weighted sums.
     let w_0 = load_u16(w);
     let w_8 = load_u16(&w[8..]);
     let b = hadamard_pass(tmp);
 
-    // Separate the transforms of in_a and in_b.
+    // Separate the transforms of the two pictures.
     let a_b0 = abs16(_mm_unpacklo_epi64(b[0], b[1]));
     let a_b2 = abs16(_mm_unpacklo_epi64(b[2], b[3]));
     let b_b0 = abs16(_mm_unpackhi_epi64(b[0], b[1]));
@@ -997,24 +1061,47 @@ fn ttransform(in_a: &[u8], in_b: &[u8], w: &[u16; 16]) -> i32 {
     let b_sum = _mm_add_epi32(_mm_madd_epi16(b_b0, w_0), _mm_madd_epi16(b_b2, w_8));
 
     // difference of weighted sums
-    horizontal_add32b(_mm_sub_epi32(a_sum, b_sum))
+    _mm_sub_epi32(a_sum, b_sum)
 }
 
 #[inline]
 #[target_feature(enable = "sse2")]
 fn disto4x4(a: &[u8], b: &[u8], w: &[u16; 16]) -> i32 {
-    ttransform(a, b, w).abs() >> 5
+    // Load and combine inputs (we'll do two transforms in parallel).
+    let row = |y: usize| {
+        let in_ab = _mm_unpacklo_epi32(load4(&a[y * BPS..]), load4(&b[y * BPS..]));
+        _mm_unpacklo_epi8(in_ab, _mm_setzero_si128())
+    };
+    let diff = ttransform([row(0), row(1), row(2), row(3)], w);
+    horizontal_add32b(diff).abs() >> 5
 }
 
+// The sum of the distortions of 16 blocks, four at a time.
 #[target_feature(enable = "sse2")]
 fn disto16x16(a: &[u8], b: &[u8], w: &[u16; 16]) -> i32 {
-    let mut d = 0;
-    for y in (0..16 * BPS).step_by(4 * BPS) {
-        for x in (0..16).step_by(4) {
-            d += disto4x4(&a[x + y..], &b[x + y..], w);
+    let (a, b) = (&a[..15 * BPS + 16], &b[..15 * BPS + 16]);
+    let zero = _mm_setzero_si128();
+    let mut sum = zero;
+    for y in 0..4 {
+        // The rows of blocks 0 and 1, then those of blocks 2 and 3, each block
+        // of `a` followed by the one of `b`.
+        let mut low = [zero; 4];
+        let mut high = [zero; 4];
+        for i in 0..4 {
+            let at = (4 * y + i) * BPS;
+            let (a, b) = (load16(&a[at..]), load16(&b[at..]));
+            low[i] = _mm_unpacklo_epi32(a, b);
+            high[i] = _mm_unpackhi_epi32(a, b);
         }
+        let first = |in_ab: __m128i| _mm_unpacklo_epi8(in_ab, zero);
+        let second = |in_ab: __m128i| _mm_unpackhi_epi8(in_ab, zero);
+        let d0 = ttransform(low.map(|v| first(v)), w);
+        let d1 = ttransform(low.map(|v| second(v)), w);
+        let d2 = ttransform(high.map(|v| first(v)), w);
+        let d3 = ttransform(high.map(|v| second(v)), w);
+        sum = _mm_add_epi32(sum, abs_sums(d0, d1, d2, d3));
     }
-    d
+    horizontal_add32b(sum)
 }
 
 //------------------------------------------------------------------------------
@@ -1125,8 +1212,9 @@ fn quantize2_blocks(input: &mut [i16; 32], out: &mut [i16; 32], mtx: &Vp8Matrix)
 //------------------------------------------------------------------------------
 // Cost of coefficients
 
+#[inline]
 #[target_feature(enable = "sse2")]
-fn last_non_zero(coeffs: &[i16; 16]) -> i32 {
+pub(super) fn last_non_zero(coeffs: &[i16; 16]) -> i32 {
     // Use SSE2 to compare 16 values with a single instruction.
     let m0 = _mm_packs_epi16(load_s16(coeffs), load_s16(&coeffs[8..]));
     let m1 = _mm_cmpeq_epi8(m0, _mm_setzero_si128());
@@ -1138,22 +1226,95 @@ fn last_non_zero(coeffs: &[i16; 16]) -> i32 {
     31 - mask.leading_zeros() as i32
 }
 
+const TABLE_SIZE: usize = MAX_VARIABLE_LEVEL + 1;
+const NUM_COSTS: usize = NUM_BANDS * NUM_CTX * TABLE_SIZE;
+
+/// Where the costs of the band of each coefficient start in a `CostArray` seen
+/// as one row of `NUM_COSTS`.
+const BAND_START: [u16; 16] = {
+    let mut start = [0; 16];
+    let mut n = 0;
+    while n < 16 {
+        start[n] = ENC_BANDS[n] as u16 * (NUM_CTX * TABLE_SIZE) as u16;
+        n += 1;
+    }
+    start
+};
+
+#[inline]
 #[target_feature(enable = "sse2")]
-fn get_residual_cost(ctx0: usize, res: &Vp8Residual) -> i32 {
-    // precompute clamped levels and contexts, packed to 8b.
-    let e0 = abs16(load_s16(res.coeffs)); // abs(v), 16b
-    let e1 = abs16(load_s16(&res.coeffs[8..]));
-    let f = _mm_packs_epi16(e0, e1);
-    let g = _mm_min_epu8(f, _mm_set1_epi8(2)); // context = 0,1,2
-    let h = _mm_min_epu8(f, _mm_set1_epi8(MAX_VARIABLE_LEVEL as i8)); // clamp_level in [0..67]
-    let mut ctxs = [0u8; 16];
-    let mut levels = [0u8; 16];
-    let mut abs_levels = [0i16; 16];
-    store16(&mut ctxs, g);
-    store16(&mut levels, h);
-    store_s16(&mut abs_levels, e0);
-    store_s16(&mut abs_levels[8..], e1);
-    residual_cost_from_levels(ctx0, res, &ctxs, &levels, &abs_levels)
+pub(super) fn get_residual_cost(ctx0: usize, res: &Vp8Residual) -> i32 {
+    const { assert!(NUM_COSTS == 7 * 3 * 68 + 2 * 68 + 67 + 1) };
+    const { assert!(LEVEL_FIXED_COSTS.len() == MAX_LEVEL as usize + 1) };
+    const { assert!(LEVEL_FIXED_COSTS.len().is_power_of_two()) };
+
+    let first = res.first;
+    // should be prob[ENC_BANDS[n]], but it's equivalent for n=0 or 1
+    let p0 = res.prob[first][ctx0][0];
+    if res.last < 0 {
+        return bit_cost(false, p0);
+    }
+    let last = res.last as usize;
+
+    // Levels do not exceed MAX_LEVEL. The mask makes sure of it, and also that
+    // they are positive: the absolute value of -32768 is not. This matters to
+    // the signed comparisons below, and to the unchecked reads.
+    let mask = _mm_set1_epi16(MAX_LEVEL as i16);
+    let e0 = _mm_and_si128(abs16(load_s16(res.coeffs)), mask);
+    let e1 = _mm_and_si128(abs16(load_s16(&res.coeffs[8..])), mask);
+
+    // The context of a coefficient is the previous level, clamped to [0..2].
+    // The clamped levels and contexts give the index of the cost at once.
+    let two = _mm_set1_epi16(2);
+    let (c0, c1) = (_mm_min_epi16(e0, two), _mm_min_epi16(e1, two));
+    let ctx0to7 = _mm_slli_si128::<2>(c0);
+    let ctx8to15 = _mm_or_si128(_mm_slli_si128::<2>(c1), _mm_srli_si128::<14>(c0));
+    let index = |e: __m128i, ctx: __m128i, n: usize| {
+        let level = _mm_min_epi16(e, _mm_set1_epi16(MAX_VARIABLE_LEVEL as i16));
+        let level = _mm_add_epi16(level, load_u16(&BAND_START[n..]));
+        _mm_add_epi16(
+            level,
+            _mm_mullo_epi16(ctx, _mm_set1_epi16(TABLE_SIZE as i16)),
+        )
+    };
+    let mut indices = [0i16; 16];
+    let mut levels = [0i16; 16];
+    store_s16(&mut indices, index(e0, ctx0to7, 0));
+    store_s16(&mut indices[8..], index(e1, ctx8to15, 8));
+    store_s16(&mut levels, e0);
+    store_s16(&mut levels[8..], e1);
+
+    // bit_cost(1, p0) is already incorporated in the tables, but only if ctx != 0
+    // (as required by the syntax). For ctx0 == 0, we need to add it here or it'll
+    // be missing.
+    let mut cost = if ctx0 == 0 { bit_cost(true, p0) } else { 0 };
+    // The context of the first coefficient is not in the block.
+    let table = &res.costs[usize::from(ENC_BANDS[first])][ctx0];
+    cost += level_cost(table, levels[first] as usize);
+
+    let costs = res.costs.as_flattened().as_flattened();
+    let costs: &[u16; NUM_COSTS] = costs.first_chunk().unwrap_or_else(|| unreachable!());
+    for (&index, &level) in indices[..=last]
+        .iter()
+        .zip(&levels[..=last])
+        .skip(first + 1)
+    {
+        // SAFETY: an index is at least 0 and at most 204 * 7 for the band,
+        // 68 * 2 for the context and 67 for the level, which is the last of the
+        // `NUM_COSTS` costs. A level was masked with `MAX_LEVEL`, the last index
+        // of `LEVEL_FIXED_COSTS`, which has a power of two values.
+        unsafe {
+            cost += i32::from(*costs.get_unchecked(index as usize));
+            cost += i32::from(*LEVEL_FIXED_COSTS.get_unchecked(level as usize));
+        }
+    }
+
+    if last < 15 {
+        let ctx = usize::from(res.coeffs[last].unsigned_abs().min(2));
+        let band = usize::from(ENC_BANDS[last + 1]);
+        cost += bit_cost(false, res.prob[band][ctx][0]);
+    }
+    cost
 }
 
 //------------------------------------------------------------------------------
@@ -1172,7 +1333,7 @@ fn accumulate_sse(src1: &[u8], src2: &[u8]) -> u32 {
 
 #[inline]
 #[target_feature(enable = "sse2")]
-fn horizontal_add16b(m: __m128i) -> u32 {
+pub(super) fn horizontal_add16b(m: __m128i) -> u32 {
     let mut tmp = [0i16; 8];
     store_s16(&mut tmp, _mm_add_epi16(m, _mm_srli_si128::<8>(m)));
     tmp[..4].iter().map(|&v| u32::from(v as u16)).sum()
@@ -1182,7 +1343,7 @@ fn horizontal_add16b(m: __m128i) -> u32 {
 /// exist.
 #[inline]
 #[target_feature(enable = "sse2")]
-fn load7(src: &[u8]) -> __m128i {
+pub(super) fn load7(src: &[u8]) -> __m128i {
     if src.len() >= 8 {
         return load8(src);
     }

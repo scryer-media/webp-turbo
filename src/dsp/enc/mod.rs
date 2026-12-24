@@ -32,6 +32,8 @@ macro_rules! kernel {
     }};
 }
 
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+mod avx2;
 pub(crate) mod cost;
 mod cost_tables;
 pub(crate) mod filter;
@@ -257,7 +259,9 @@ pub(crate) fn dsp() -> &'static EncDsp {
             return neon::TABLE;
         }
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        if features.sse41 {
+        if features.avx2 {
+            return avx2::TABLE;
+        } else if features.sse41 {
             return sse41::TABLE;
         } else if features.sse2 {
             return sse2::TABLE;

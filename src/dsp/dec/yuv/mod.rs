@@ -32,6 +32,10 @@ mod portable;
 mod neon;
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+mod avx2;
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+mod avx512;
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 mod sse2;
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 mod sse41;
@@ -137,6 +141,12 @@ impl YuvDsp {
             }
             if features.sse41 {
                 sse41::init(&mut dsp);
+            }
+            if features.avx2 {
+                avx2::init(&mut dsp);
+            }
+            if features.avx512 {
+                avx512::init(&mut dsp);
             }
         }
         let _ = features;

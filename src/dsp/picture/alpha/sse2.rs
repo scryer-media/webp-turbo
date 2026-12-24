@@ -336,8 +336,9 @@ fn mult_argb_row(row: &mut [u32], inverse: bool) {
     portable::mult_argb_row(&mut row[i..], inverse);
 }
 
+#[inline]
 #[target_feature(enable = "sse2")]
-fn mult_row(row: &mut [u8], alpha: &[u8], inverse: bool) {
+pub(super) fn mult_row(row: &mut [u8], alpha: &[u8], inverse: bool) {
     let width = row.len();
     let alpha = &alpha[..width];
     let mut i = 0;
