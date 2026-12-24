@@ -1190,6 +1190,68 @@ fn intra16_preds(dst: &mut [u8], left: Option<&[u8]>, top: Option<&[u8]>) {
     true_motion(&mut dst[I16TM16..], left, top);
 }
 
+/// The rows of a prediction of U and, to the right of it, V.
+#[inline]
+#[target_feature(enable = "neon")]
+fn fill_uv(dst: &mut [u8], row: impl Fn(usize) -> uint8x16_t) {
+    let dst = &mut dst[..7 * BPS + 16];
+    for y in 0..8 {
+        store16(&mut dst[BPS * y..], row(y));
+    }
+}
+
+#[target_feature(enable = "neon")]
+fn intra_chroma_preds(dst: &mut [u8], left: Option<&[u8]>, top: Option<&[u8]>) {
+    // The samples of U and V, the first eight and the others, and those at the
+    // top left.
+    let left = left.map(|left| {
+        let left: &[u8] = &left[..25];
+        (
+            vcombine_u8(load8(&left[1..]), load8(&left[17..])),
+            [left[0], left[16]],
+        )
+    });
+    let top = top.map(|top| load16(top));
+    let both = |[u, v]: [u8; 2]| vcombine_u8(vdup_n_u8(u), vdup_n_u8(v));
+
+    // DC
+    let sums = |v| [vaddlv_u8(vget_low_u8(v)), vaddlv_u8(vget_high_u8(v))];
+    let dc = match (left.map(|(left, _)| sums(left)), top.map(sums)) {
+        (Some(left), Some(top)) => [0, 1].map(|i| (left[i] + top[i] + 8) >> 4),
+        (Some(sums), None) | (None, Some(sums)) => sums.map(|sum| (sum + 4) >> 3),
+        (None, None) => [0x80; 2],
+    };
+    let dc = both(dc.map(|dc| dc as u8));
+    fill_uv(&mut dst[C8DC8..], |_| dc);
+
+    // Vertical
+    let above = top.unwrap_or(vdupq_n_u8(127));
+    fill_uv(&mut dst[C8VE8..], |_| above);
+
+    // Horizontal, and true motion: see `true_motion` for the edges.
+    let Some((left, corners)) = left else {
+        let above = top.unwrap_or(vdupq_n_u8(129));
+        fill_uv(&mut dst[C8HE8..], |_| vdupq_n_u8(129));
+        return fill_uv(&mut dst[C8TM8..], |_| above);
+    };
+    const FIRST_ROW: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 8, 8, 8, 8, 8, 8, 8, 8];
+    let first_row = load16(&FIRST_ROW);
+    let before = |y: usize| vqtbl1q_u8(left, vaddq_u8(first_row, vdupq_n_u8(y as u8)));
+    fill_uv(&mut dst[C8HE8..], before);
+    let Some(top) = top else {
+        return fill_uv(&mut dst[C8TM8..], before);
+    };
+    let corners = both(corners);
+    let u = vreinterpretq_s16_u16(vsubl_u8(vget_low_u8(top), vget_low_u8(corners)));
+    let v = vreinterpretq_s16_u16(vsubl_high_u8(top, corners));
+    fill_uv(&mut dst[C8TM8..], |y| {
+        let before = before(y);
+        let u = vreinterpretq_s16_u16(vaddw_u8(vreinterpretq_u16_s16(u), vget_low_u8(before)));
+        let v = vreinterpretq_s16_u16(vaddw_high_u8(vreinterpretq_u16_s16(v), before));
+        vqmovun_high_s16(vqmovun_s16(u), v)
+    });
+}
+
 //------------------------------------------------------------------------------
 // Cost of coefficients
 
@@ -1292,6 +1354,7 @@ pub(super) const TABLE: EncDsp = EncDsp {
     ftransform_wht: kernel!(ftransform_wht(i: &[i16; 256], o: &mut [i16; 16])),
     pred_luma4: kernel!(intra4_preds(d: &mut [u8], e: &[u8])),
     pred_luma16: kernel!(intra16_preds(d: &mut [u8], l: Option<&[u8]>, t: Option<&[u8]>)),
+    pred_chroma8: kernel!(intra_chroma_preds(d: &mut [u8], l: Option<&[u8]>, t: Option<&[u8]>)),
     sse16x16: kernel!(sse16x16(a: &[u8], b: &[u8]) -> i32),
     sse16x8: kernel!(sse16x8(a: &[u8], b: &[u8]) -> i32),
     sse8x8: kernel!(sse8x8(a: &[u8], b: &[u8]) -> i32),
