@@ -454,18 +454,6 @@ pub(crate) fn _mm_mul_epu32(a: __m128i, b: __m128i) -> __m128i {
     u64x2_extmul_low_u32x4(even(a), even(b))
 }
 
-#[inline(always)]
-fn absolute_differences(a: __m128i, b: __m128i) -> __m128i {
-    v128_or(u8x16_sub_sat(a, b), u8x16_sub_sat(b, a))
-}
-
-/// The sums of the absolute differences of every four bytes. SSE has no such
-/// instruction.
-#[inline(always)]
-pub(crate) fn pixel_distances(a: __m128i, b: __m128i) -> __m128i {
-    u32x4_extadd_pairwise_u16x8(u16x8_extadd_pairwise_u8x16(absolute_differences(a, b)))
-}
-
 /// The sums of the absolute differences of the bytes of each half.
 #[inline(always)]
 pub(crate) fn _mm_sad_epu8(a: __m128i, b: __m128i) -> __m128i {
@@ -490,4 +478,22 @@ pub(crate) fn _mm_sign_epi16(a: __m128i, b: __m128i) -> __m128i {
     let negative = i16x8_shr(b, 15);
     let a = i16x8_sub(v128_xor(a, negative), negative);
     v128_andnot(a, i16x8_eq(b, i16x8_splat(0)))
+}
+
+//------------------------------------------------------------------------------
+// What SSE has no instruction for
+//
+// Kernels use these in place of several of the functions above.
+
+/// The sums of the absolute differences of every four bytes.
+#[inline(always)]
+pub(crate) fn pixel_distances(a: __m128i, b: __m128i) -> __m128i {
+    let differences = v128_or(u8x16_sub_sat(a, b), u8x16_sub_sat(b, a));
+    u32x4_extadd_pairwise_u16x8(u16x8_extadd_pairwise_u8x16(differences))
+}
+
+/// The products of the lower and of the upper four lanes.
+#[inline(always)]
+pub(crate) fn products_epu16(a: __m128i, b: __m128i) -> [__m128i; 2] {
+    [u32x4_extmul_low_u16x8(a, b), u32x4_extmul_high_u16x8(a, b)]
 }

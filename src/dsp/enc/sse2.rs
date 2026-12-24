@@ -1254,10 +1254,17 @@ pub(super) fn quantdiv8(coeff: __m128i, mtx: &Vp8Matrix, offset: usize) -> __m12
     let iq = load_u16(&mtx.iq[offset..]);
     // doing calculations with 32b precision (QFIX=17)
     // out = (coeff * iQ)
-    let coeff_iq_h = _mm_mulhi_epu16(coeff, iq);
-    let coeff_iq_l = _mm_mullo_epi16(coeff, iq);
-    let out_00 = _mm_unpacklo_epi16(coeff_iq_l, coeff_iq_h);
-    let out_04 = _mm_unpackhi_epi16(coeff_iq_l, coeff_iq_h);
+    #[cfg(target_arch = "wasm32")]
+    let [out_00, out_04] = products_epu16(coeff, iq);
+    #[cfg(not(target_arch = "wasm32"))]
+    let [out_00, out_04] = {
+        let coeff_iq_h = _mm_mulhi_epu16(coeff, iq);
+        let coeff_iq_l = _mm_mullo_epi16(coeff, iq);
+        [
+            _mm_unpacklo_epi16(coeff_iq_l, coeff_iq_h),
+            _mm_unpackhi_epi16(coeff_iq_l, coeff_iq_h),
+        ]
+    };
     // out = (coeff * iQ + B)
     let out_00 = _mm_add_epi32(out_00, load_u32(&mtx.bias[offset..]));
     let out_04 = _mm_add_epi32(out_04, load_u32(&mtx.bias[offset + 4..]));
