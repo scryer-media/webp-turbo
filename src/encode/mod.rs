@@ -344,7 +344,7 @@ impl<'a> StillFile<'a> {
             file.extend_from_slice(fourcc);
             file.extend_from_slice(&(data.len() as u32).to_le_bytes());
             file.extend_from_slice(data);
-            if data.len() % 2 != 0 {
+            if !data.len().is_multiple_of(2) {
                 file.push(0);
             }
         };

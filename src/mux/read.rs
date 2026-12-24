@@ -279,7 +279,7 @@ impl<'a> Mux<'a> {
     }
 
     /// Canvas width and height: `WebPMuxGetCanvasSize`.
-    #[cfg(test)]
+    #[cfg(all(test, not(target_family = "wasm")))]
     pub(crate) fn canvas_size(&self) -> Result<(u32, u32), MuxError> {
         self.canvas_info().map(|(width, height, _)| (width, height))
     }

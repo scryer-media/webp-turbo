@@ -115,7 +115,7 @@ fn coding(lossless: bool) -> Coding {
 
 fn encoded(width: u32, height: u32, lossless: bool, opaque: bool) -> Vec<u8> {
     let options = EncodeOptions::new(coding(lossless));
-    encode_rgba8(&pixels(width, height, 0, opaque), width, height, &options).unwrap()
+    encode_rgba8(pixels(width, height, 0, opaque), width, height, &options).unwrap()
 }
 
 fn animated(width: u32, height: u32, lossless: bool, opaque: bool) -> Vec<u8> {
