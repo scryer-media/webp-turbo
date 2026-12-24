@@ -627,8 +627,17 @@ fn store_image_to_bit_mask(
         match v {
             PixOrCopy::Literal(pixel) => {
                 let [blue, green, red, alpha] = pixel.to_le_bytes();
-                for (code, component) in codes.iter().zip([green, red, blue, alpha]) {
-                    write_huffman_code(bw, code, usize::from(component));
+                // Two codes of up to 15 bits at once.
+                let code = |i: usize, component: u8| {
+                    let index = usize::from(component);
+                    let depth = u32::from(codes[i].code_lengths[index]);
+                    (u32::from(codes[i].codes[index]), depth)
+                };
+                for (first, second) in [
+                    (code(0, green), code(1, red)),
+                    (code(2, blue), code(3, alpha)),
+                ] {
+                    bw.put_bits(first.0 | second.0 << first.1, first.1 + second.1);
                 }
             }
             PixOrCopy::CacheIdx(code) => {
