@@ -1,2 +1,270 @@
+// Ported from libwebp 1.6.0 (4fa2191): src/dsp/lossless_enc.c,
+// src/dsp/lossless.h, src/dsp/lossless_common.h
+//
+// Copyright 2015 Google Inc. All Rights Reserved.
+// SPDX-License-Identifier: BSD-3-Clause
+// The licence is in LICENSE-BSD-3-Clause and the patent grant in PATENTS, at
+// the root of this crate.
+//
+// Changes from the original: translated to Rust; the global function pointers
+// are one table chosen on first use; the kernels take slices.
+
 //! Encoder kernels for lossless images: the forward transforms, entropy and
 //! histogram cost estimation. Ported from libwebp's `src/dsp/lossless_enc*.c`.
+
+use std::sync::OnceLock;
+
+use super::cpu::{self, CpuFeatures};
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+mod avx2;
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+mod neon;
+mod portable;
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+mod sse2;
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+mod sse41;
+mod tables;
+#[cfg(test)]
+mod tests;
+
+pub(crate) use portable::{bits_entropy_unrefined, predict};
+
+/// An opaque black pixel.
+pub(crate) const ARGB_BLACK: u32 = 0xFF00_0000;
+
+/// The number of fractional bits of logarithms and entropies.
+pub(crate) const LOG_2_PRECISION_BITS: u32 = 23;
+
+/// A `nonzero_code` that says a histogram has no or several symbols.
+pub(crate) const NON_TRIVIAL_SYM: u32 = 0xFFFF;
+
+const LOG_LOOKUP_IDX_MAX: u32 = 256;
+const PREFIX_LOOKUP_IDX_MAX: u32 = 512;
+
+/// The multipliers of the cross-colour transform for one tile, each a signed
+/// 3.5-bit fixed-point number.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Multipliers {
+    pub(crate) green_to_red: u8,
+    pub(crate) green_to_blue: u8,
+    pub(crate) red_to_blue: u8,
+}
+
+/// Counts of runs of equal values in a histogram.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Streaks {
+    /// Runs longer than three, of zeros and of other values.
+    pub(crate) counts: [i32; 2],
+    /// Values in runs of up to three and in longer ones, for zeros and for
+    /// other values.
+    pub(crate) streaks: [[i32; 2]; 2],
+}
+
+/// The entropy of a histogram and what is needed to refine it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BitEntropy {
+    pub(crate) entropy: u64,
+    /// The sum of the population.
+    pub(crate) sum: u32,
+    /// The number of values that are not zero.
+    pub(crate) nonzeros: i32,
+    pub(crate) max_val: u32,
+    /// The index of the last value that is not zero.
+    pub(crate) nonzero_code: u32,
+}
+
+impl Default for BitEntropy {
+    fn default() -> BitEntropy {
+        BitEntropy {
+            entropy: 0,
+            sum: 0,
+            nonzeros: 0,
+            max_val: 0,
+            nonzero_code: NON_TRIVIAL_SYM,
+        }
+    }
+}
+
+/// Subtracts one of the 14 predictions from a run of pixels.
+///
+/// The first slice is the current row from one pixel before the run to its
+/// end; the second is the row above from one pixel before the run to one pixel
+/// past it. The predictors 0 and 1 do not read the row above, which may then
+/// be empty. The run is as long as the output.
+pub(crate) type PredictorSub = fn(&[u32], &[u32], &mut [u32]);
+
+/// Adds to a histogram the blue values that a pair of multipliers would give
+/// a tile. The arguments are the pixels, their stride, the tile's width and
+/// height, green to blue, red to blue, and the histogram.
+pub(crate) type CollectColorBlue = fn(&[u32], usize, usize, usize, i32, i32, &mut [u32; 256]);
+
+/// Adds to a histogram the red values that a multiplier would give a tile.
+pub(crate) type CollectColorRed = fn(&[u32], usize, usize, usize, i32, &mut [u32; 256]);
+
+/// The kernels, one implementation of each.
+#[derive(Clone, Copy)]
+pub(crate) struct LosslessEncDsp {
+    /// Subtracts green from red and blue in every pixel.
+    pub(crate) subtract_green: fn(&mut [u32]),
+    /// Applies the cross-colour transform.
+    pub(crate) transform_color: fn(&Multipliers, &mut [u32]),
+    pub(crate) collect_color_blue: CollectColorBlue,
+    pub(crate) collect_color_red: CollectColorRed,
+    /// The number of extra bits the prefix codes of a length or distance
+    /// histogram need. The histogram has a multiple of eight entries.
+    pub(crate) extra_cost: fn(&[u32]) -> u32,
+    /// The entropy of the distribution X plus that of X + Y.
+    pub(crate) combined_shannon_entropy: fn(&[u32; 256], &[u32; 256]) -> u64,
+    pub(crate) shannon_entropy: fn(&[u32]) -> u64,
+    pub(crate) get_entropy_unrefined: fn(&[u32], &mut BitEntropy, &mut Streaks),
+    pub(crate) get_combined_entropy_unrefined: fn(&[u32], &[u32], &mut BitEntropy, &mut Streaks),
+    /// The sum of two histograms.
+    pub(crate) add_vector: fn(&[u32], &[u32], &mut [u32]),
+    /// Adds a histogram to another.
+    pub(crate) add_vector_eq: fn(&[u32], &mut [u32]),
+    /// The length of the common prefix of two slices of the same length.
+    pub(crate) vector_mismatch: fn(&[u32], &[u32]) -> usize,
+    /// Packs `1 << xbits` palette indices into each output pixel.
+    pub(crate) bundle_color_map: fn(&[u8], u32, &mut [u32]),
+    /// The predictors 0 to 13, and two sentinels.
+    pub(crate) predictors_sub: [PredictorSub; 16],
+}
+
+impl LosslessEncDsp {
+    /// The fastest kernels for these features, which the running CPU has.
+    fn select(features: CpuFeatures) -> LosslessEncDsp {
+        #[allow(unused_mut)]
+        let mut dsp = portable::DSP;
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        {
+            if features.sse2 {
+                // SAFETY: the CPU has SSE2.
+                unsafe { sse2::init(&mut dsp) }
+            }
+            if features.sse41 {
+                // SAFETY: the CPU has SSE4.1.
+                unsafe { sse41::init(&mut dsp) }
+            }
+            if features.avx2 {
+                // SAFETY: the CPU has AVX2.
+                unsafe { avx2::init(&mut dsp) }
+            }
+        }
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        if features.neon {
+            // SAFETY: the CPU has NEON.
+            unsafe { neon::init(&mut dsp) }
+        }
+        let _ = features;
+        dsp
+    }
+}
+
+/// The kernels for the running CPU.
+pub(crate) fn dsp() -> &'static LosslessEncDsp {
+    static DSP: OnceLock<LosslessEncDsp> = OnceLock::new();
+    DSP.get_or_init(|| LosslessEncDsp::select(cpu::features()))
+}
+
+/// The number of tiles of `1 << sampling_bits` that cover `size`.
+#[inline]
+pub(crate) fn sub_sample_size(size: usize, sampling_bits: u32) -> usize {
+    (size + (1 << sampling_bits) - 1) >> sampling_bits
+}
+
+/// The number of bits a near-lossless quality may shave off, 0 to 5.
+#[inline]
+pub(crate) fn near_lossless_bits(near_lossless_quality: u8) -> u32 {
+    5 - u32::from(near_lossless_quality.min(100)) / 20
+}
+
+/// The position of the highest bit set. `n` is not zero.
+#[inline]
+pub(crate) fn bits_log2_floor(n: u32) -> u32 {
+    31 ^ n.leading_zeros()
+}
+
+/// `log2(v)` in fixed point.
+#[inline]
+pub(crate) fn fast_log2(v: u32) -> u32 {
+    if v < LOG_LOOKUP_IDX_MAX {
+        tables::LOG2_TABLE[v as usize]
+    } else {
+        portable::fast_log2_slow(v)
+    }
+}
+
+/// `v * log2(v)` in fixed point.
+#[inline]
+pub(crate) fn fast_slog2(v: u32) -> u64 {
+    if v < LOG_LOOKUP_IDX_MAX {
+        tables::SLOG2_TABLE[v as usize]
+    } else {
+        portable::fast_slog2_slow(v)
+    }
+}
+
+/// `v / (1 << shift)`, rounded.
+#[inline]
+pub(crate) fn right_shift_round(v: u64, shift: u32) -> u64 {
+    v.wrapping_add((1 << shift) >> 1) >> shift
+}
+
+/// `a / b`, rounded.
+#[inline]
+pub(crate) fn div_round(a: i64, b: i64) -> i64 {
+    if (a < 0) == (b < 0) {
+        a.wrapping_add(b / 2) / b
+    } else {
+        a.wrapping_sub(b / 2) / b
+    }
+}
+
+/// The prefix code of a length or distance and its number of extra bits.
+#[inline]
+pub(crate) fn prefix_encode_bits(distance: u32) -> (u32, u32) {
+    if distance < PREFIX_LOOKUP_IDX_MAX {
+        let (code, extra_bits) = tables::PREFIX_ENCODE_CODE[distance as usize];
+        (u32::from(code), u32::from(extra_bits))
+    } else {
+        let distance = distance - 1;
+        let highest_bit = bits_log2_floor(distance);
+        let second_highest_bit = (distance >> (highest_bit - 1)) & 1;
+        (2 * highest_bit + second_highest_bit, highest_bit - 1)
+    }
+}
+
+/// The prefix code of a length or distance, its number of extra bits, and
+/// their value.
+#[inline]
+pub(crate) fn prefix_encode(distance: u32) -> (u32, u32, u32) {
+    let (code, extra_bits) = prefix_encode_bits(distance);
+    let value = if distance < PREFIX_LOOKUP_IDX_MAX {
+        u32::from(tables::PREFIX_ENCODE_EXTRA_BITS_VALUE[distance as usize])
+    } else {
+        (distance - 1) & ((1 << extra_bits) - 1)
+    };
+    (code, extra_bits, value)
+}
+
+/// The sum of two pixels, each component modulo 256.
+#[inline]
+pub(crate) fn add_pixels(a: u32, b: u32) -> u32 {
+    let alpha_and_green = (a & 0xFF00_FF00).wrapping_add(b & 0xFF00_FF00);
+    let red_and_blue = (a & 0x00FF_00FF).wrapping_add(b & 0x00FF_00FF);
+    (alpha_and_green & 0xFF00_FF00) | (red_and_blue & 0x00FF_00FF)
+}
+
+/// The difference of two pixels, each component modulo 256.
+#[inline]
+pub(crate) fn sub_pixels(a: u32, b: u32) -> u32 {
+    let alpha_and_green = 0x00FF_00FFu32
+        .wrapping_add(a & 0xFF00_FF00)
+        .wrapping_sub(b & 0xFF00_FF00);
+    let red_and_blue = 0xFF00_FF00u32
+        .wrapping_add(a & 0x00FF_00FF)
+        .wrapping_sub(b & 0x00FF_00FF);
+    (alpha_and_green & 0xFF00_FF00) | (red_and_blue & 0x00FF_00FF)
+}
