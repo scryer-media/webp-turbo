@@ -4,7 +4,7 @@ use libwebp_oracle::{Source, ToYuv, Yuva, sys, to_yuva};
 
 use super::{encode, encode_with};
 use crate::dsp::enc::tests::Rng;
-use crate::enc::{Config, EncodeError, FilterType, Picture, Preset};
+use crate::enc::{AlphaFiltering, Config, EncodeError, FilterType, Picture, Preset};
 
 /// The same settings as libwebp's own struct.
 fn to_libwebp(config: &Config) -> sys::WebPConfig {
@@ -28,6 +28,13 @@ fn to_libwebp(config: &Config) -> sys::WebPConfig {
     c.exact = config.exact.into();
     c.qmin = config.qmin.into();
     c.qmax = config.qmax.into();
+    c.alpha_compression = config.alpha_compression.into();
+    c.alpha_filtering = match config.alpha_filtering {
+        AlphaFiltering::None => 0,
+        AlphaFiltering::Fast => 1,
+        AlphaFiltering::Best => 2,
+    };
+    c.alpha_quality = config.alpha_quality.into();
     c
 }
 
@@ -315,6 +322,42 @@ fn transparent_pictures() {
             let payload = chunk(&expected, b"ALPH").to_vec();
             let actual = encode_with(&config, &picture(&yuva), |_, _| Ok(payload)).unwrap();
             assert!(actual == expected, "{width}x{height}, exact: {exact}");
+        }
+    }
+}
+
+/// The whole file, with this crate's own `ALPH` payload.
+// Compressed alpha joins this once the lossless encoder is in.
+#[test]
+fn transparent_pictures_with_uncompressed_alpha() {
+    for (width, height) in [(1, 1), (37, 29), (64, 48)] {
+        let mut yuva = yuv(MIXED, width, height);
+        let alpha = (0..height).flat_map(|y| (0..width).map(move |x| (x, y)));
+        yuva.a = Some(
+            alpha
+                .map(|(x, y)| {
+                    if (x / 9 + y / 7) % 3 == 0 {
+                        0
+                    } else {
+                        (x * 5 + y * 3) as u8
+                    }
+                })
+                .collect(),
+        );
+        for alpha_filtering in [
+            AlphaFiltering::None,
+            AlphaFiltering::Fast,
+            AlphaFiltering::Best,
+        ] {
+            for alpha_quality in [100, 60] {
+                let config = Config {
+                    alpha_compression: false,
+                    alpha_filtering,
+                    alpha_quality,
+                    ..config(60., 4)
+                };
+                check(&config, &yuva);
+            }
         }
     }
 }
