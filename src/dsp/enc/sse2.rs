@@ -16,7 +16,8 @@
 // the source of a 4x4 block is loaded and transformed once for its ten
 // predictions; what is around the trellis search is new; the quantisation of two
 // blocks counts their levels; bounds are checked once for a block; what `avx2.rs`
-// compiles again is always inlined.
+// compiles again is always inlined; the quantiser multiplies in a way of its own
+// on WebAssembly.
 
 //! The lossy encoder's kernels for x86 SSE2.
 

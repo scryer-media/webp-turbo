@@ -11,7 +11,8 @@
 // calls are here; predictors 5 to 7, 10 and 13 keep the left pixel in a
 // register, inverted; predictor 11 looks ahead; predictors 12 and 13 work on
 // bytes; the conversion to RGBA does four pixels at a time, not eight;
-// predictors 6, 7 and 11 to 13 for several rows are new.
+// predictors 6, 7 and 11 to 13 for several rows are new; predictor 11 measures
+// distances in a way of its own on WebAssembly.
 
 //! SSE2 kernels. Each does blocks of pixels and leaves the rest of the row to
 //! the portable version.

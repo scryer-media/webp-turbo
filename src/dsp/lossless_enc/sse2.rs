@@ -121,9 +121,10 @@ fn added_slog2(x: &[u32; 256], y: &[u32; 256], slog2_y: &[u64; 256]) -> u64 {
     unsafe { added_slog2_sse2(x, y, slog2_y) }
 }
 
-fn vector_mismatch(array1: &[u32], array2: &[u32]) -> usize {
-    // SAFETY: only `init` hands this function out, and its caller promises
-    // SSE2.
+#[inline]
+pub(super) fn vector_mismatch(array1: &[u32], array2: &[u32]) -> usize {
+    // SAFETY: either `init` handed this function out, and its caller promises
+    // SSE2, or it is called directly, in a build for WebAssembly's vectors.
     unsafe { vector_mismatch_sse2(array1, array2) }
 }
 

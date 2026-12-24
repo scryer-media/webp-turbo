@@ -497,3 +497,9 @@ pub(crate) fn pixel_distances(a: __m128i, b: __m128i) -> __m128i {
 pub(crate) fn products_epu16(a: __m128i, b: __m128i) -> [__m128i; 2] {
     [u32x4_extmul_low_u16x8(a, b), u32x4_extmul_high_u16x8(a, b)]
 }
+
+/// The highest bits of the lanes.
+#[inline(always)]
+pub(crate) fn movemask_epi16(a: __m128i) -> u64 {
+    i16x8_bitmask(a).into()
+}

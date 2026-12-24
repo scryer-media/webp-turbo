@@ -30,7 +30,8 @@ pub(super) unsafe fn init(dsp: &mut LosslessEncDsp) {
 ///
 /// # Safety
 ///
-/// The CPU has SSE2 and POPCNT, or is a WebAssembly engine, which has both.
+/// The CPU has SSE2 and POPCNT.
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) unsafe fn init_popcnt(dsp: &mut LosslessEncDsp) {
     dsp.combined_streaks = |x, y| {
         // SAFETY: only this function hands the closure out, and its caller
@@ -56,9 +57,9 @@ fn get_combined_entropy_unrefined(
     unsafe { entropy_of_runs::<true>(x, y, bit_entropy, stats) }
 }
 
-fn combined_streaks(x: &[u32], y: &[u32]) -> Streaks {
-    // SAFETY: only `init` hands this function out, and its caller promises
-    // SSE2.
+#[inline]
+pub(crate) fn combined_streaks(x: &[u32], y: &[u32]) -> Streaks {
+    // SAFETY: as for `closest_tag`.
     unsafe { combined_streaks_sse2(x, y) }
 }
 
@@ -74,14 +75,14 @@ pub(crate) fn prefetch(values: &[u32], index: usize) {
 }
 
 #[inline]
-pub(super) fn closest_tag(tags: &[u32], positions: &[u32], tag: u32, min_position: u32) -> u32 {
+pub(crate) fn closest_tag(tags: &[u32], positions: &[u32], tag: u32, min_position: u32) -> u32 {
     // SAFETY: either `init` handed this function out, and its caller promises
     // SSE2, or it is called directly, in a build for CPUs that all have SSE2.
     unsafe { closest_tag_sse2(tags, positions, tag, min_position) }
 }
 
 #[inline]
-pub(super) fn find_last_tag(tags: &[u32], tag: u32, limit: u32) -> Option<usize> {
+pub(crate) fn find_last_tag(tags: &[u32], tag: u32, limit: u32) -> Option<usize> {
     // SAFETY: as for `closest_tag`.
     unsafe { find_last_tag_sse2(tags, tag, limit) }
 }
@@ -181,15 +182,15 @@ pub(super) fn find_last_tag_sse2(tags: &[u32], tag: u32, limit: u32) -> Option<u
 }
 
 /// As [`portable::same_tags`].
-#[cfg(target_feature = "sse2")]
+#[cfg(any(target_feature = "sse2", target_arch = "wasm32"))]
 #[inline]
 pub(crate) fn same_tags(tags: &[u32], tag: u32) -> u64 {
     // SAFETY: this function is there only in a build for CPUs that all have
-    // SSE2.
+    // SSE2, or for WebAssembly's vectors.
     unsafe { same_tags_sse2(tags, tag) }
 }
 
-#[cfg(target_feature = "sse2")]
+#[cfg(any(target_feature = "sse2", target_arch = "wasm32"))]
 #[inline]
 #[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn same_tags_sse2(tags: &[u32], tag: u32) -> u64 {
@@ -209,6 +210,9 @@ fn same_tags_sse2(tags: &[u32], tag: u32) -> u64 {
             _mm_cmpeq_epi32(first, tag_v),
             _mm_cmpeq_epi32(second, tag_v),
         );
+        #[cfg(target_arch = "wasm32")]
+        let same = movemask_epi16(same);
+        #[cfg(not(target_arch = "wasm32"))]
         let same = _mm_movemask_epi8(_mm_packs_epi16(same, same)) as u64 & 0xFF;
         bits = bits << 8 | same;
     }
@@ -410,6 +414,7 @@ fn entropy_of_runs<const COMBINED: bool>(
     runs.finish(bit_entropy, stats);
 }
 
+#[cfg_attr(target_arch = "wasm32", inline(always))]
 #[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn combined_streaks_sse2(x: &[u32], y: &[u32]) -> Streaks {
     streaks_of_sums(x, y, _mm_setzero_si128(), |x, y, last| {
@@ -419,7 +424,8 @@ fn combined_streaks_sse2(x: &[u32], y: &[u32]) -> Streaks {
 }
 
 /// The one above with an instruction to count bits.
-#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2,popcnt"))]
+#[cfg(not(target_arch = "wasm32"))]
+#[target_feature(enable = "sse2,popcnt")]
 fn combined_streaks_popcnt(x: &[u32], y: &[u32]) -> Streaks {
     streaks_of_sums(x, y, _mm_setzero_si128(), |x, y, last| {
         // SAFETY: the caller has SSE2, as the target feature says.

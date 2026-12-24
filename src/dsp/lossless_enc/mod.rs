@@ -225,7 +225,6 @@ impl LosslessEncDsp {
             unsafe {
                 sse2::init(&mut dsp);
                 sse2_more::init(&mut dsp);
-                sse2_more::init_popcnt(&mut dsp);
                 sse41::init(&mut dsp);
             }
         }
@@ -286,6 +285,12 @@ pub(crate) use avx2_more::{closest_tag, combined_streaks, find_last_tag};
 ))]
 pub(crate) use sse2_more::{prefetch, same_tags};
 
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+pub(crate) use {
+    portable::prefetch,
+    sse2_more::{closest_tag, combined_streaks, find_last_tag, same_tags},
+};
+
 /// The compiler makes good vector code of the portable kernels for the others.
 #[cfg(not(any(
     all(
@@ -296,7 +301,8 @@ pub(crate) use sse2_more::{prefetch, same_tags};
     all(
         any(target_arch = "x86", target_arch = "x86_64"),
         target_feature = "sse2"
-    )
+    ),
+    all(target_arch = "wasm32", target_feature = "simd128")
 )))]
 pub(crate) use portable::{closest_tag, combined_streaks, find_last_tag, prefetch, same_tags};
 
@@ -367,6 +373,9 @@ use neon_more::vector_mismatch as rest_mismatch;
 ))]
 use avx2::vector_mismatch as rest_mismatch;
 
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+use sse2::vector_mismatch as rest_mismatch;
+
 /// The same with some more pixels compared before the kernel is looked up.
 #[cfg(all(
     any(target_arch = "x86", target_arch = "x86_64"),
@@ -389,7 +398,8 @@ fn rest_mismatch(array1: &[u32], array2: &[u32]) -> usize {
     all(
         any(target_arch = "x86", target_arch = "x86_64"),
         target_feature = "sse2"
-    )
+    ),
+    all(target_arch = "wasm32", target_feature = "simd128")
 )))]
 fn rest_mismatch(array1: &[u32], array2: &[u32]) -> usize {
     (dsp().vector_mismatch)(array1, array2)
@@ -444,7 +454,8 @@ pub(crate) const HAS_FAST_STREAKS: bool = cfg!(any(
     all(
         any(target_arch = "x86", target_arch = "x86_64"),
         target_feature = "sse2"
-    )
+    ),
+    all(target_arch = "wasm32", target_feature = "simd128")
 ));
 
 /// `v * log2(v)` in fixed point, less up to `v / 2^14`.

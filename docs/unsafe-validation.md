@@ -64,6 +64,8 @@ them, `portable` included:
   `combined_streaks` are selected like any other kernel.
 - In an x86 build for AVX2, `closest_tag`, `find_last_tag`, `combined_streaks` and
   the match length are the AVX2 ones.
+- In a WebAssembly build with `simd128`, `closest_tag`, `find_last_tag`, `same_tags`,
+  `combined_streaks` and the match length are those for `simd128`.
 
 ## WebAssembly
 
