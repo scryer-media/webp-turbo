@@ -293,12 +293,12 @@ fn encode(
                 .map_err(|e| describe(&e))?;
             let (frames, end) = for_each_canvas(&mut decoder, |canvas, start| {
                 let coding = encoding.config.coding();
-                let start = u32::try_from(start).map_err(text)?;
+                let start = u64::try_from(start).map_err(text)?;
                 watch
                     .time(|| encoder.add_frame(pixels(canvas, width, height, 4), start, coding))
                     .map_err(|e| describe(&e))
             })?;
-            let end = u32::try_from(end).map_err(text)?;
+            let end = u64::try_from(end).map_err(text)?;
             let encoded = watch.time(|| encoder.finish(Some(end)));
             (frames, encoded.map_err(|e| describe(&e))?)
         }

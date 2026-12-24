@@ -220,7 +220,7 @@ pub(super) struct Frame {
     pub(super) y: u32,
     pub(super) width: u32,
     pub(super) height: u32,
-    pub(super) duration_ms: u32,
+    pub(super) duration_ms: u64,
     pub(super) blend: bool,
     pub(super) dispose: bool,
     pub(super) alpha: Option<Chunk>,
@@ -442,7 +442,7 @@ fn parse_animation(bytes: Bytes<'_>, position: u64, canvas: &Canvas) -> Result<F
     while let Some(frame) = find_frame(&bytes, next, &mut extras)? {
         frames.use_alpha |= frame.uses_alpha;
         frames.num_frames += 1;
-        frames.duration_ms += u64::from(frame.duration_ms);
+        frames.duration_ms += frame.duration_ms;
         // Only a lossy image has an ALPH chunk.
         match frame.image {
             Ok(image) if image.kind == VP8L => has_lossless = true,
@@ -553,7 +553,7 @@ fn parse_frame(bytes: &Bytes<'_>, start: u64, end: u64) -> Option<Frame> {
     frame.y = u24(fields, 3) * 2;
     frame.width = u24(fields, 6) + 1;
     frame.height = u24(fields, 9) + 1;
-    frame.duration_ms = u24(fields, 12);
+    frame.duration_ms = u24(fields, 12).into();
     frame.blend = fields[15] & 0b10 == 0;
     frame.dispose = fields[15] & 0b01 != 0;
 

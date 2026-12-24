@@ -178,8 +178,10 @@ fn what_cannot_be_written_is_named() {
         let frame = MuxFrame::new(&image, 10).with_offset(x, y);
         assert_eq!(push(frame), Err(MuxError::Offset { x, y }));
     }
-    let frame = MuxFrame::new(&image, 1 << 24);
-    assert_eq!(push(frame), Err(MuxError::Duration(1 << 24)));
+    for duration_ms in [1 << 24, 1 << 32, u64::MAX] {
+        let frame = MuxFrame::new(&image, duration_ms);
+        assert_eq!(push(frame), Err(MuxError::Duration { duration_ms }));
+    }
     push(MuxFrame::new(&image, 10)).unwrap();
     push(MuxFrame::new(&image, 10).with_offset(2, 0)).unwrap();
 

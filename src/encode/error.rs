@@ -84,9 +84,9 @@ pub enum EncodeError {
     /// or more after it.
     Timestamp {
         /// When the last picture is shown, in milliseconds.
-        previous: u32,
-        /// The time given.
-        given: u32,
+        previous_ms: u64,
+        /// The time given, in milliseconds.
+        timestamp_ms: u64,
     },
     /// An animation was finished without a picture.
     NoFrames,
@@ -209,12 +209,13 @@ impl fmt::Display for EncodeError {
                 "picture of {}x{} pixels for a canvas of {}x{}",
                 actual.0, actual.1, expected.0, expected.1
             ),
-            Self::Timestamp { previous, given } => {
-                write!(
-                    f,
-                    "a picture at {given} ms cannot follow one at {previous} ms"
-                )
-            }
+            Self::Timestamp {
+                previous_ms,
+                timestamp_ms,
+            } => write!(
+                f,
+                "a picture at {timestamp_ms} ms cannot follow one at {previous_ms} ms"
+            ),
             Self::NoFrames => f.write_str("the animation has no pictures"),
             Self::FirstPartitionTooLarge => {
                 f.write_str("the first partition of the lossy data is over 512 KiB")

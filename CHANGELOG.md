@@ -110,7 +110,8 @@ Decoding:
    `Upsampling`, and a stride: rows can be written into a larger buffer, whose
    padding is left alone.
  - Added `Animation`, from `Image::animation`: each frame is written as a whole
-   canvas, with its number, time and duration (`FrameInfo`).
+   canvas, with its number, time and duration (`FrameInfo`). Times are in milliseconds,
+   as `u64`, wherever they are given or taken.
  - Added `IncrementalDecoder` and `Progress`: a still image is decoded while its
    file arrives, in pieces (`push`) or in a buffer that grows (`update`), and the
    rows that are finished can be used at once. It takes the limits and options of

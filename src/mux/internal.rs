@@ -38,7 +38,7 @@ pub(super) const MAX_IMAGE_AREA: u64 = 1 << 32;
 #[allow(dead_code)]
 pub(super) const MAX_LOOP_COUNT: u32 = 1 << 16;
 /// A frame's duration must be below this.
-pub(super) const MAX_DURATION: u32 = 1 << 24;
+pub(crate) const MAX_DURATION: u32 = 1 << 24;
 /// A frame's offsets must be below this.
 pub(super) const MAX_POSITION_OFFSET: u32 = 1 << 24;
 /// The largest chunk payload: leaves room for the header and the padding in

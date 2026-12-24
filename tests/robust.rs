@@ -154,7 +154,7 @@ enum Decoded {
         size: (u32, u32),
         has_alpha: bool,
         /// How long each is shown, and the canvas.
-        frames: Vec<(u32, Vec<u8>)>,
+        frames: Vec<(u64, Vec<u8>)>,
         /// The error that came after the last frame.
         error: Option<String>,
         /// Whether decoding went on to the last frame.
@@ -356,7 +356,7 @@ fn theirs(file: &[u8]) -> Result<Decoded, String> {
     while frames.len() < limit
         && let Some((canvas, time)) = decoder.next_frame()
     {
-        frames.push((time.wrapping_sub(last_time) as u32, canvas.to_vec()));
+        frames.push((time.wrapping_sub(last_time) as u32 as u64, canvas.to_vec()));
         last_time = time;
     }
     let whole = frames.len() < limit;
@@ -808,9 +808,9 @@ fn animation(lossless: bool, mixed: bool, alpha: bool, count: usize) -> Vec<u8> 
             }
         }
         let frame = Pixels::new(frame, width as u32, height as u32, PixelFormat::Rgba8);
-        encoder.add_frame(frame, n as u32 * 70, coding).unwrap();
+        encoder.add_frame(frame, n as u64 * 70, coding).unwrap();
     }
-    encoder.finish(Some(count as u32 * 70)).unwrap()
+    encoder.finish(Some(count as u64 * 70)).unwrap()
 }
 
 fn lossy_seeds() -> Vec<Seed> {

@@ -8,7 +8,8 @@ use super::error::EncodeError;
 use super::pixels::Pixels;
 use super::settings::Coding;
 use crate::container::{
-    AnimEncodeError, AnimEncoder, AnimEncoderOptions, MAX_CANVAS_SIZE, MuxError, encode_still,
+    AnimEncodeError, AnimEncoder, AnimEncoderOptions, MAX_CANVAS_SIZE, MAX_DURATION, MuxError,
+    encode_still,
 };
 use crate::decode::LoopCount;
 use crate::enc::{self, Config, Picture};
@@ -134,7 +135,7 @@ impl Default for AnimationOptions<'_> {
 /// let mut encoder = AnimationEncoder::new(16, 16, &AnimationOptions::new())?;
 /// for (index, grey) in [0, 100, 200].into_iter().enumerate() {
 ///     let pixels = Pixels::luma8(vec![grey; 16 * 16], 16, 16);
-///     encoder.add_frame(pixels, index as u32 * 40, Lossy::new(75.0))?;
+///     encoder.add_frame(pixels, index as u64 * 40, Lossy::new(75.0))?;
 /// }
 /// let file = encoder.finish(Some(120))?;
 /// # assert!(webp_turbo::read(&file, 256).unwrap().is_animated());
@@ -144,8 +145,8 @@ pub struct AnimationEncoder {
     encoder: AnimEncoder<StillEncoder>,
     size: (u32, u32),
     threads: u16,
-    /// The time of the last picture.
-    previous: u32,
+    /// The times of the first and of the last picture.
+    times_ms: Option<(u64, u64)>,
 }
 
 impl fmt::Debug for AnimationEncoder {
@@ -194,7 +195,7 @@ impl AnimationEncoder {
             encoder,
             size: (width, height),
             threads: options.threads,
-            previous: 0,
+            times_ms: None,
         })
     }
 
@@ -218,7 +219,7 @@ impl AnimationEncoder {
     pub fn add_frame(
         &mut self,
         pixels: Pixels<'_>,
-        timestamp_ms: u32,
+        timestamp_ms: u64,
         coding: impl Into<Coding>,
     ) -> Result<(), EncodeError> {
         let actual = pixels.size();
@@ -228,17 +229,34 @@ impl AnimationEncoder {
                 actual,
             });
         }
+        let time = self.time_in_encoder(timestamp_ms)?;
         let config = coding.into().config(self.threads)?;
         let picture = pixels.import(None)?;
-        let result = self.encoder.add(picture, timestamp_ms, Some(&config));
-        result.map_err(|error| self.error(error, timestamp_ms))?;
-        self.previous = timestamp_ms;
+        let result = self.encoder.add(picture, time, Some(&config));
+        result.map_err(|error| public_error(error, self.size))?;
+        let (first, _) = self.times_ms.unwrap_or((timestamp_ms, timestamp_ms));
+        self.times_ms = Some((first, timestamp_ms));
         Ok(())
+    }
+
+    /// The time since the first picture. The encoder takes the difference to the one
+    /// before, for which the lower 32 bits are enough.
+    fn time_in_encoder(&self, timestamp_ms: u64) -> Result<u32, EncodeError> {
+        let Some((first, previous_ms)) = self.times_ms else {
+            return Ok(0);
+        };
+        match timestamp_ms.checked_sub(previous_ms) {
+            Some(duration) if duration < MAX_DURATION.into() => Ok((timestamp_ms - first) as u32),
+            _ => Err(EncodeError::Timestamp {
+                previous_ms,
+                timestamp_ms,
+            }),
+        }
     }
 
     /// Writes the file.
     ///
-    /// The last picture is shown until `end_ms`, or without it for the average time
+    /// The last picture is shown until `end_timestamp_ms`, or without it for the average time
     /// of the others. An animation that comes to one frame is written as a still
     /// image when it can be.
     ///
@@ -246,39 +264,33 @@ impl AnimationEncoder {
     ///
     /// [`EncodeError::NoFrames`] without a picture, [`EncodeError::Timestamp`] when
     /// the end is before the last picture, and [`EncodeError::FileTooLarge`].
-    pub fn finish(mut self, end_ms: Option<u32>) -> Result<Vec<u8>, EncodeError> {
-        if let Some(end) = end_ms {
-            let result = self.encoder.end(end);
-            result.map_err(|error| self.error(error, end))?;
+    pub fn finish(mut self, end_timestamp_ms: Option<u64>) -> Result<Vec<u8>, EncodeError> {
+        let size = self.size;
+        if let Some(end) = end_timestamp_ms {
+            let time = self.time_in_encoder(end)?;
+            let result = self.encoder.end(time);
+            result.map_err(|error| public_error(error, size))?;
         }
-        let (size, previous) = (self.size, self.previous);
         let result = self.encoder.assemble();
-        result.map_err(|error| public_error(error, size, previous, previous))
-    }
-
-    fn error(&self, error: AnimEncodeError, given: u32) -> EncodeError {
-        public_error(error, self.size, self.previous, given)
+        result.map_err(|error| public_error(error, size))
     }
 }
 
-fn public_error(
-    error: AnimEncodeError,
-    (width, height): (u32, u32),
-    previous: u32,
-    given: u32,
-) -> EncodeError {
+fn public_error(error: AnimEncodeError, (width, height): (u32, u32)) -> EncodeError {
     match error {
         // What changed on a large canvas is larger than a frame can be.
         AnimEncodeError::Encode(enc::EncodeError::BadDimension) | AnimEncodeError::BadCanvas => {
             EncodeError::Dimensions { width, height }
         }
         AnimEncodeError::Encode(error) => error.into(),
-        AnimEncodeError::BadTimestamp => EncodeError::Timestamp { previous, given },
         AnimEncodeError::NoFrames => EncodeError::NoFrames,
         AnimEncodeError::Mux(MuxError::OutOfMemory) => EncodeError::OutOfMemory,
         // The parts of the file are the encoder's own, so that only their size can
         // be refused.
         AnimEncodeError::Mux(_) => EncodeError::FileTooLarge,
-        AnimEncodeError::BadPicture | AnimEncodeError::Decode => EncodeError::Internal,
+        // Times are checked before the encoder gets them.
+        AnimEncodeError::BadTimestamp | AnimEncodeError::BadPicture | AnimEncodeError::Decode => {
+            EncodeError::Internal
+        }
     }
 }

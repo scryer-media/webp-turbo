@@ -70,7 +70,7 @@ An animation gives its frames one after the other, each as a whole canvas:
 ```rust
 use webp_turbo::{DecodeError, DecodeOptions, Image, PixelFormat};
 
-fn play(image: &Image<'_>, mut show: impl FnMut(&[u8], u32)) -> Result<(), DecodeError> {
+fn play(image: &Image<'_>, mut show: impl FnMut(&[u8], u64)) -> Result<(), DecodeError> {
     let mut animation = image.animation(&DecodeOptions::new(PixelFormat::Rgba8))?;
     let mut canvas = vec![0; animation.output_size().len];
     while let Some(frame) = animation.next_frame(&mut canvas)? {

@@ -62,7 +62,10 @@ pub enum MuxError {
         y: u32,
     },
     /// A frame is to be shown for 2^24 milliseconds or more.
-    Duration(u32),
+    Duration {
+        /// The time given, in milliseconds.
+        duration_ms: u64,
+    },
     /// A side of the canvas is zero or over 2^24, it has 2^32 pixels or more, or it
     /// is not of the size of a still image.
     CanvasSize {
@@ -108,7 +111,9 @@ impl fmt::Display for MuxError {
                     "a frame cannot be at {x},{y}: both must be even and below 2^24"
                 )
             }
-            Self::Duration(ms) => write!(f, "a frame cannot be shown for {ms} ms"),
+            Self::Duration { duration_ms } => {
+                write!(f, "a frame cannot be shown for {duration_ms} ms")
+            }
             Self::CanvasSize { width, height } => {
                 write!(f, "the canvas cannot be {width}x{height} pixels")
             }
@@ -141,7 +146,9 @@ impl std::error::Error for MuxError {}
 #[derive(Clone, PartialEq, Eq)]
 #[must_use]
 pub struct MuxFrame<'a> {
+    /// Its duration is 0, whatever `duration_ms` is.
     frame: Frame<'a>,
+    duration_ms: u64,
 }
 
 impl<'a> MuxFrame<'a> {
@@ -150,13 +157,13 @@ impl<'a> MuxFrame<'a> {
     ///
     /// `image` is a still WebP file, or the payload of a `VP8 ` or `VP8L` chunk. The
     /// metadata of a file is left out. It is looked at when the frame is added.
-    pub fn new(image: impl Into<Cow<'a, [u8]>>, duration_ms: u32) -> Self {
+    pub fn new(image: impl Into<Cow<'a, [u8]>>, duration_ms: u64) -> Self {
         Self {
             frame: Frame {
                 bitstream: image.into(),
-                duration: duration_ms,
                 ..Frame::default()
             },
+            duration_ms,
         }
     }
 
@@ -200,8 +207,8 @@ impl<'a> MuxFrame<'a> {
 
     /// How long it is shown, in milliseconds.
     #[must_use]
-    pub const fn duration_ms(&self) -> u32 {
-        self.frame.duration
+    pub const fn duration_ms(&self) -> u64 {
+        self.duration_ms
     }
 
     /// How its pixels meet what is on the canvas.
@@ -405,7 +412,10 @@ impl<'a> Mux<'a> {
     /// [`MuxError::NoSuchFrame`].
     pub fn frame(&self, index: u32) -> Result<MuxFrame<'static>, MuxError> {
         match self.parts.frame(index as usize) {
-            Ok(frame) => Ok(MuxFrame { frame }),
+            Ok(mut frame) => Ok(MuxFrame {
+                duration_ms: std::mem::take(&mut frame.duration).into(),
+                frame,
+            }),
             Err(super::MuxError::NotFound) => Err(self.no_such_frame(index)),
             // The alpha and the image together are over 4 GiB.
             Err(_) => Err(MuxError::FileTooLarge),
@@ -421,7 +431,10 @@ impl<'a> Mux<'a> {
     /// what is wrong with the frame. That it is on the canvas is checked when the
     /// file is written.
     pub fn push_frame(&mut self, frame: MuxFrame<'a>) -> Result<(), MuxError> {
-        let MuxFrame { frame } = frame;
+        let MuxFrame {
+            mut frame,
+            duration_ms,
+        } = frame;
         let is_still = |image: &MuxImage<'_>| image.header.is_none();
         if self.parts.images.first().is_some_and(is_still) {
             return Err(MuxError::StillImage);
@@ -430,9 +443,10 @@ impl<'a> Mux<'a> {
         if (x | y) % 2 != 0 || x >= MAX_POSITION_OFFSET || y >= MAX_POSITION_OFFSET {
             return Err(MuxError::Offset { x, y });
         }
-        if frame.duration >= MAX_DURATION {
-            return Err(MuxError::Duration(frame.duration));
-        }
+        frame.duration = match u32::try_from(duration_ms) {
+            Ok(duration) if duration < MAX_DURATION => duration,
+            _ => return Err(MuxError::Duration { duration_ms }),
+        };
         let push = self.parts.push_frame(frame);
         push.map_err(|_| MuxError::InvalidImage)
     }

@@ -1413,10 +1413,16 @@ impl Movie {
             for picture in &self.pictures {
                 let config = picture.config.clone().unwrap_or_default();
                 encoder
-                    .add_frame(picture.image.pixels(), picture.timestamp, config.coding())
+                    .add_frame(
+                        picture.image.pixels(),
+                        picture.timestamp.into(),
+                        config.coding(),
+                    )
                     .map_err(|e| e.to_string())?;
             }
-            encoder.finish(self.end).map_err(|e| e.to_string())
+            encoder
+                .finish(self.end.map(u64::from))
+                .map_err(|e| e.to_string())
         })
     }
 
@@ -2189,7 +2195,7 @@ fn check_animation(report: &mut Report, name: &str, file: &[u8]) {
                 time += shown.ok_or("no more frames")?.duration_ms;
                 let (width, _) = theirs.dimensions();
                 let (canvas, end) = theirs.next_frame().ok_or("libwebp has no more frames")?;
-                if end as u32 != time {
+                if end as u64 != time {
                     return Err(format!("ends at {time} ms, libwebp {end} ms"));
                 }
                 compare(&buffer, canvas, width, has_alpha)

@@ -172,7 +172,7 @@ fn check_animation(
                 }
             };
             assert_eq!((frame.index, frame.timestamp_ms), (index, time), "{name}");
-            time += u64::from(frame.duration_ms);
+            time += frame.duration_ms;
             if index == 0 && background == Rgba::TRANSPARENT {
                 assert!(first.as_deref() == Ok(&canvas[..len]), "{name}");
             }

@@ -94,7 +94,7 @@ pub struct FrameInfo {
     ///
     /// Many files have 0 or 10 here and do not mean it. Browsers show such a frame
     /// for 100 milliseconds.
-    pub duration_ms: u32,
+    pub duration_ms: u64,
 }
 
 impl fmt::Debug for Animation<'_> {
@@ -585,7 +585,7 @@ impl<'a> Animation<'a> {
         });
         state.position = frame.end;
         state.next_frame += 1;
-        state.timestamp_ms += u64::from(frame.duration_ms);
+        state.timestamp_ms += frame.duration_ms;
         Ok(Some(info))
     }
 }

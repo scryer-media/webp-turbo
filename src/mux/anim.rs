@@ -17,7 +17,8 @@
 // turns in one; what changed is looked for by row, several pixels at a time;
 // errors are values where the original formats a string, and there are no
 // warnings to print; assembling consumes the encoder; cached frames are in a
-// queue.
+// queue; the time of all pictures is a sum, which has room for more than 2^32
+// milliseconds.
 
 //! Encoding an animation from full-canvas pictures.
 
@@ -244,7 +245,8 @@ pub(crate) struct AnimEncoder<E> {
     keyframe: Option<usize>,
     count_since_key_frame: u32,
 
-    first_timestamp: u32,
+    /// From the first picture to the last one, in milliseconds.
+    total_time: u64,
     prev_timestamp: u32,
     /// Whether the previous frame can still become a key frame.
     prev_candidate_undecided: bool,
@@ -298,7 +300,7 @@ where
             best_delta: DELTA_INFINITY,
             keyframe: None,
             count_since_key_frame: 0,
-            first_timestamp: 0,
+            total_time: 0,
             prev_timestamp: 0,
             prev_candidate_undecided: false,
             is_first_frame: true,
@@ -323,7 +325,7 @@ where
         timestamp: u32,
         config: Option<&Config>,
     ) -> Result<(), AnimEncodeError> {
-        self.advance(timestamp)?;
+        let duration = self.advance(timestamp)?;
 
         if (picture.width, picture.height) != (self.prev_canvas.width, self.prev_canvas.height) {
             return Err(AnimEncodeError::BadPicture);
@@ -355,6 +357,7 @@ where
         self.cleared_canvas = None;
         result?;
         self.flush_frames()?;
+        self.total_time += u64::from(duration);
         self.prev_timestamp = timestamp;
         Ok(())
     }
@@ -381,8 +384,7 @@ where
             return Err(AnimEncodeError::NoFrames);
         }
         if !self.got_end && self.in_frame_count > 1 && !self.encoded_frames.is_empty() {
-            let delta_time = f64::from(self.prev_timestamp.wrapping_sub(self.first_timestamp));
-            let average = (delta_time / (self.in_frame_count - 1) as f64) as u32;
+            let average = (self.total_time as f64 / (self.in_frame_count - 1) as f64) as u32;
             self.increase_previous_duration(average);
         }
         self.flush_count = self.encoded_frames.len();
@@ -402,11 +404,10 @@ where
     }
 
     /// Extends the previous frame to `timestamp`: the part of
-    /// `WebPAnimEncoderAdd` before the frame itself.
-    fn advance(&mut self, timestamp: u32) -> Result<(), AnimEncodeError> {
+    /// `WebPAnimEncoderAdd` before the frame itself. Gives the time in between.
+    fn advance(&mut self, timestamp: u32) -> Result<u32, AnimEncodeError> {
         if self.is_first_frame {
-            self.first_timestamp = timestamp;
-            return Ok(());
+            return Ok(0);
         }
         // Wrapping around is fine.
         let duration = timestamp.wrapping_sub(self.prev_timestamp);
@@ -418,7 +419,7 @@ where
         if self.encoded_frames.len() == self.size {
             self.flush_frames()?;
         }
-        Ok(())
+        Ok(duration)
     }
 
     /// `EncodeCandidate`: encodes the pixels of a rectangle of the canvas.

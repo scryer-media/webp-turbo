@@ -125,7 +125,7 @@ fn animated(width: u32, height: u32, lossless: bool, opaque: bool) -> Vec<u8> {
         let data = pixels(width, height, step, opaque);
         let frame = Pixels::new(data, width, height, PixelFormat::Rgba8);
         encoder
-            .add_frame(frame, step * 40, coding(lossless))
+            .add_frame(frame, u64::from(step) * 40, coding(lossless))
             .unwrap();
     }
     encoder.finish(Some(120)).unwrap()
@@ -408,7 +408,9 @@ fn a_limit_covers_the_bytes_of_an_animation() {
             })
             .collect();
         let pixels = Pixels::new(&pixels, 200, 120, PixelFormat::Rgba8);
-        encoder.add_frame(pixels, n * 100, Lossless::new()).unwrap();
+        encoder
+            .add_frame(pixels, u64::from(n) * 100, Lossless::new())
+            .unwrap();
     }
     let file = encoder.finish(None).unwrap();
     assert!(file.len() > 200_000);

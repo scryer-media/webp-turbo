@@ -650,7 +650,7 @@ fn animations_give_the_file_of_libwebp() {
                 let bgra = frame.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0], p[3]]);
                 let bgra: Vec<u8> = bgra.collect();
                 let pixels = pixels(&bgra, PixelFormat::Bgra8);
-                let time = 100 + 40 * index as u32;
+                let time = 100 + 40 * index as u64;
                 encoder.add_frame(pixels, time, codings[index]).unwrap();
             }
             let file = encoder.finish(Some(230)).unwrap();
@@ -691,10 +691,13 @@ fn an_animation_goes_on_after_an_error() {
                 actual: (4, 3),
             };
             assert_eq!(error, Err(expected));
-            for given in [99, 100 + (1 << 24)] {
-                let error = encoder.add_frame(frame(1), given, Lossless::new());
-                let previous = 100;
-                assert_eq!(error, Err(EncodeError::Timestamp { previous, given }));
+            for timestamp_ms in [99, 100 + (1 << 24), 120 + (1 << 32)] {
+                let error = encoder.add_frame(frame(1), timestamp_ms, Lossless::new());
+                let expected = EncodeError::Timestamp {
+                    previous_ms: 100,
+                    timestamp_ms,
+                };
+                assert_eq!(error, Err(expected));
             }
             let short = Pixels::luma8(&data[..12], SIZE.0, SIZE.1);
             let error = encoder.add_frame(short, 120, Lossless::new());
@@ -707,9 +710,12 @@ fn an_animation_goes_on_after_an_error() {
 
     let mut encoder = new();
     encoder.add_frame(frame(9), 50, Lossless::new()).unwrap();
-    let (previous, given) = (50, 49);
-    let error = EncodeError::Timestamp { previous, given };
-    assert_eq!(encoder.finish(Some(given)), Err(error));
+    let (previous_ms, timestamp_ms) = (50, 49);
+    let error = EncodeError::Timestamp {
+        previous_ms,
+        timestamp_ms,
+    };
+    assert_eq!(encoder.finish(Some(timestamp_ms)), Err(error));
 
     // What changes on a large canvas has to fit a frame.
     let mut wide = AnimationEncoder::new(20_000, 1, &options).unwrap();
@@ -717,6 +723,36 @@ fn an_animation_goes_on_after_an_error() {
     let error = wide.add_frame(pixels, 0, Lossless::new());
     let (width, height) = (20_000, 1);
     assert_eq!(error, Err(EncodeError::Dimensions { width, height }));
+}
+
+/// Only the time between two pictures is in the file, so that times past 2^32 give the same
+/// one. The sum of them can be over it, too.
+#[test]
+fn an_animation_can_start_late_and_last_long() {
+    const STEP: u64 = (1 << 24) - 1;
+    let encode = |start: u64, count: u64, step: u64, end: Option<u64>| {
+        let options = AnimationOptions::new();
+        let mut encoder = AnimationEncoder::new(2, 2, &options).unwrap();
+        for n in 0..count {
+            let pixels = Pixels::luma8(vec![n as u8; 4], 2, 2);
+            encoder
+                .add_frame(pixels, start + n * step, Lossless::new())
+                .unwrap();
+        }
+        encoder.finish(end.map(|end| start + end)).unwrap()
+    };
+    for end in [None, Some(130)] {
+        let file = encode(0, 3, 40, end);
+        for start in [1, u64::from(u32::MAX) - 60, 1 << 40, u64::MAX - 130] {
+            assert!(encode(start, 3, 40, end) == file, "{start}");
+        }
+    }
+    // The last picture lasts as long as the others.
+    let file = encode(7, 300, STEP, None);
+    let image = crate::read(&file, 4).unwrap();
+    let options = crate::DecodeOptions::new(PixelFormat::Rgba8);
+    let animation = image.animation(&options).unwrap();
+    assert_eq!(animation.duration_ms(), 300 * STEP);
 }
 
 /// Encodes rows that are pushed `chunk` at a time.
