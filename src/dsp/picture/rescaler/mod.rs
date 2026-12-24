@@ -16,6 +16,8 @@ use std::{mem, sync::OnceLock};
 
 use crate::dsp::cpu::{self, CpuFeatures};
 
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+mod avx2;
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 mod neon;
 mod portable;
@@ -83,8 +85,13 @@ fn select(features: CpuFeatures) -> &'static RescalerKernels {
         return &neon::KERNELS;
     }
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    if features.sse2 {
-        return &sse2::KERNELS;
+    {
+        if features.avx2 {
+            return &avx2::KERNELS;
+        }
+        if features.sse2 {
+            return &sse2::KERNELS;
+        }
     }
     let _ = features;
     &portable::KERNELS
@@ -283,6 +290,19 @@ mod tests {
     use super::*;
     use crate::dsp::picture::test_util::Random;
 
+    /// Every table the CPU can run, the portable one included.
+    fn tables() -> [&'static RescalerKernels; 3] {
+        let features = cpu::features();
+        [
+            &portable::KERNELS,
+            select(CpuFeatures {
+                avx2: false,
+                ..features
+            }),
+            select(features),
+        ]
+    }
+
     fn rescale(
         kernels: &RescalerKernels,
         src: &[u8],
@@ -321,6 +341,9 @@ mod tests {
             (31, 2),
             (64, 33),
             (130, 9),
+            // Wide enough that each output sample is the sum of a long run, of
+            // up to 1000, which some kernels treat apart.
+            (1000, 3),
         ];
         let mut random = Random::new(1);
         for num_channels in [1, 4] {
@@ -328,13 +351,55 @@ mod tests {
                 let src = random.bytes(src_size.0 * src_size.1 * num_channels);
                 for &dst_size in SIZES {
                     let expected = oracle::rescale(&src, src_size, dst_size, num_channels);
-                    for table in [&portable::KERNELS, select(cpu::features())] {
+                    for table in tables() {
                         let out = rescale(table, &src, src_size, dst_size, num_channels);
                         assert!(
                             out == expected,
                             "{src_size:?} to {dst_size:?}, {num_channels} channels"
                         );
                     }
+                }
+            }
+        }
+    }
+
+    /// The AVX2 kernels promise the portable result for any values in the work
+    /// rows and any scale, not only those that a rescaling leads to.
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[test]
+    fn avx2_exports_any_values() {
+        let features = cpu::features();
+        if !features.avx2 {
+            return;
+        }
+        let mut random = Random::new(2);
+        for width in (1..=70).chain([95, 96, 97, 130]) {
+            // One height grows and the other shrinks.
+            for heights in [(5, 9), (9, 5)] {
+                for y_accum in [0, -1, -3] {
+                    let mut wrk = Rescaler::new((width, heights.0), (width, heights.1), 1).unwrap();
+                    wrk.y_accum = y_accum;
+                    wrk.fy_scale = random.next() as u32;
+                    wrk.fxy_scale = random.next() as u32;
+                    // Often small enough that the result is not clipped.
+                    let shift = random.below(32);
+                    for v in wrk.irow.iter_mut().chain(&mut wrk.frow) {
+                        *v = random.next() as u32 >> shift;
+                    }
+                    let run = |table: &RescalerKernels, wrk: &mut Rescaler| {
+                        let mut dst = vec![0; width];
+                        if wrk.y_expand {
+                            (table.export_row_expand)(wrk, &mut dst);
+                        } else {
+                            (table.export_row_shrink)(wrk, &mut dst);
+                        }
+                        (dst, wrk.irow.clone())
+                    };
+                    let (irow, frow) = (wrk.irow.clone(), wrk.frow.clone());
+                    let expected = run(&portable::KERNELS, &mut wrk);
+                    (wrk.irow, wrk.frow) = (irow, frow);
+                    let out = run(select(features), &mut wrk);
+                    assert_eq!(out, expected, "width {width}, {heights:?}, {y_accum}");
                 }
             }
         }
