@@ -138,7 +138,23 @@ impl Image {
             .collect()
     }
 
+    /// Compares the files, on one thread and with threads. Methods below 5
+    /// leave nothing to a second thread, so only small images try them.
     fn check(&self, config: &Config) {
+        if config.method < 5 && self.argb.len() > 300 {
+            self.check_as_is(config);
+            return;
+        }
+        let [single, threaded] = [false, true].map(|thread_level| {
+            self.check_as_is(&Config {
+                thread_level,
+                ..config.clone()
+            })
+        });
+        assert!(single == threaded, "threads change it, with {config:?}");
+    }
+
+    fn check_as_is(&self, config: &Config) -> Vec<u8> {
         let ours = encode(config, &self.picture()).unwrap();
         let source = self.rgba();
         let reference = libwebp_oracle::encode(
@@ -159,6 +175,7 @@ impl Image {
                 reference.len(),
             );
         }
+        ours
     }
 }
 
@@ -264,7 +281,7 @@ fn transparent_colours_match_libwebp_with_a_palette() {
 }
 
 #[test]
-fn hints_threads_and_memory_do_not_change_the_match() {
+fn hints_and_memory_do_not_change_the_match() {
     for content in CONTENTS {
         let image = Image::new(content, 45, 33);
         for (method, quality) in [(4, 75.0), (5, 90.0), (6, 100.0)] {
@@ -279,12 +296,23 @@ fn hints_threads_and_memory_do_not_change_the_match() {
                     ..lossless(method, quality)
                 });
             }
-            for (thread_level, low_memory) in [(true, false), (false, true)] {
-                image.check(&Config {
-                    thread_level,
-                    low_memory,
-                    ..lossless(method, quality)
-                });
+            image.check(&Config {
+                low_memory: true,
+                ..lossless(method, quality)
+            });
+        }
+    }
+}
+
+/// The configurations that two threads share out: every transform, without and
+/// with a palette, and the two of method 5.
+#[test]
+fn thread_halves_match_libwebp() {
+    for content in CONTENTS {
+        for (width, height) in [(2, 1), (5, 5), (90, 61)] {
+            let image = Image::new(content, width, height);
+            for method in [5, 6] {
+                image.check(&lossless(method, 100.0));
             }
         }
     }

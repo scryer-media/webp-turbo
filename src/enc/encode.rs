@@ -11,7 +11,7 @@
 
 //! Encoding a picture in either form with any configuration.
 
-use std::borrow::Cow;
+use std::{borrow::Cow, thread};
 
 use super::picture::YuvConversion;
 use super::{Config, EncodeError, Picture, vp8, vp8l};
@@ -55,6 +55,31 @@ fn encode_cow(config: &Config, mut picture: Cow<'_, Picture>) -> Result<Vec<u8>,
     }
 }
 
+/// Whether an encode may use a second thread. WebAssembly has none to give.
+pub(super) fn uses_threads(config: &Config) -> bool {
+    config.thread_level && !cfg!(target_family = "wasm")
+}
+
+/// Runs `side` on a second thread and `main` on this one, and returns when
+/// both have ended: libwebp's `Launch`, `Execute` and `Sync` of its workers.
+///
+/// An error of `main` comes before one of `side`. A thread that cannot be
+/// started is out of memory, as in libwebp, and so is one that panicked.
+pub(super) fn in_parallel<S: Send, M>(
+    side: impl FnOnce() -> Result<S, EncodeError> + Send,
+    main: impl FnOnce() -> Result<M, EncodeError>,
+) -> Result<(S, M), EncodeError> {
+    thread::scope(|scope| {
+        let side = thread::Builder::new()
+            .spawn_scoped(scope, side)
+            .map_err(|_| EncodeError::OutOfMemory)?;
+        let main = main();
+        let side = side.join().unwrap_or(Err(EncodeError::OutOfMemory));
+        let main = main?;
+        Ok((side?, main))
+    })
+}
+
 impl Config {
     /// How a lossy encode with this configuration converts RGB to YUV.
     pub(crate) fn yuv_conversion(&self) -> YuvConversion {
@@ -92,8 +117,32 @@ mod tests {
     }
 
     /// Encodes the pixels as `cwebp` would without conversion settings, and
-    /// again from ARGB, where those settings apply.
+    /// again from ARGB, where those settings apply. Both on one thread and
+    /// with threads, in this crate and in libwebp. Lossless methods below 5
+    /// leave nothing to a second thread, so only small images try them.
     fn check(config: &Config, size: (u32, u32), pixels: &[u8], layout: PixelLayout, name: &str) {
+        if config.lossless && config.method < 5 && size.0 * size.1 > 300 {
+            check_as_is(config, size, pixels, layout, name);
+            return;
+        }
+        let [single, threaded] = [false, true].map(|thread_level| {
+            let config = Config {
+                thread_level,
+                ..config.clone()
+            };
+            let name = format!("{name}, threads {thread_level}");
+            check_as_is(&config, size, pixels, layout, &name)
+        });
+        assert!(single == threaded, "{name} {size:?}: threads change it");
+    }
+
+    fn check_as_is(
+        config: &Config,
+        size: (u32, u32),
+        pixels: &[u8],
+        layout: PixelLayout,
+        name: &str,
+    ) -> [Vec<u8>; 2] {
         let (width, height) = size;
         let (w, h) = (width as usize, height as usize);
         let name = format!("{name} {width}x{height} {layout:?}");
@@ -109,7 +158,8 @@ mod tests {
         };
         let expected = libwebp_oracle::encode(&theirs, width, height, source).unwrap();
         let picture = import(config.lossless);
-        assert_same(&encode(config, &picture).unwrap(), &expected, &name);
+        let from_import = encode(config, &picture).unwrap();
+        assert_same(&from_import, &expected, &name);
 
         let picture = import(true);
         let expected = encode_argb(&theirs, width, height, &picture.argb).unwrap();
@@ -119,6 +169,7 @@ mod tests {
         assert_eq!(picture, before, "{name}: the picture changed");
         let owned = encode_owned(config, picture).unwrap();
         assert_same(&owned, &expected, &format!("{name} from owned ARGB"));
+        [from_import, owned]
     }
 
     /// Every size, opaque, as RGB and as RGBA.
@@ -228,7 +279,7 @@ mod tests {
             |c| (c.partitions, c.low_memory) = (3, true),
             |c| c.emulate_jpeg_size = true,
             // Accepted, and without effect on the file.
-            |c| (c.thread_level, c.show_compressed) = (true, true),
+            |c| c.show_compressed = true,
         ];
         for (index, edit) in edits.iter().enumerate() {
             let mut config = Config::default();
@@ -364,6 +415,25 @@ mod tests {
         short.argb.pop();
         let error = Err(EncodeError::InvalidConfiguration);
         assert_eq!(encode(&lossy, &short), error);
+    }
+
+    #[test]
+    fn parallel_work_runs_on_two_threads_and_keeps_errors() {
+        let here = thread::current().id();
+        let id = || Ok(thread::current().id());
+        let (side, main) = in_parallel(id, id).unwrap();
+        assert_eq!(main, here);
+        assert_ne!(side, here);
+
+        let ok = || Ok(());
+        let too_big = || Err::<(), _>(EncodeError::FileTooBig);
+        let overflow = || Err::<(), _>(EncodeError::PartitionOverflow);
+        assert_eq!(in_parallel(too_big, ok), Err(EncodeError::FileTooBig));
+        assert_eq!(in_parallel(ok, too_big), Err(EncodeError::FileTooBig));
+        let error = Err(EncodeError::PartitionOverflow);
+        assert_eq!(in_parallel(too_big, overflow), error);
+        let panicking = || -> Result<(), EncodeError> { panic!("on purpose") };
+        assert_eq!(in_parallel(panicking, ok), Err(EncodeError::OutOfMemory));
     }
 
     #[test]

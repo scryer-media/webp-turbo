@@ -158,8 +158,15 @@ pub struct Config {
     /// Adjust the compression so that the file is about the size of a JPEG of
     /// the same quality. Default: false. Lossy only.
     pub emulate_jpeg_size: bool,
-    /// Accepted and ignored: everything runs on the calling thread. It does
-    /// not change the file.
+    /// Use a second thread where there is work for one, for less elapsed time
+    /// and more memory. The file is the same. Default: false, which starts no
+    /// thread.
+    ///
+    /// A lossy encode analyses the picture in two parts, and then compresses
+    /// the alpha plane next to the colours. A lossless encode shares out the
+    /// combinations of transforms it tries, of which there are several only
+    /// with `method` 6 at quality 100, and with `method` 5 from quality 75
+    /// for some images of few colours. Has no effect on WebAssembly.
     pub thread_level: bool,
     /// Use less memory and more time. Default: false. Lossy only.
     pub low_memory: bool,

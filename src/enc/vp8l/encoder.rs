@@ -5,14 +5,17 @@
 // The licence is in LICENSE-BSD-3-Clause and the patent grant in PATENTS, at
 // the root of this crate.
 //
-// Changes from the original: translated to Rust; there are no worker threads,
-// no progress reports and no statistics; a palette is applied through a
+// Changes from the original: translated to Rust; there are no progress reports
+// and no statistics; a palette is applied through a
 // lookup of the sorted colours when no perfect hash is found first.
 
 //! Chooses the transforms of a lossless image and codes it.
 
 use super::{
-    super::{Config, EncodeError},
+    super::{
+        Config, EncodeError,
+        encode::{in_parallel, uses_threads},
+    },
     Source,
     backward_refs::{
         BackwardRefs, HashChain, LZ77_BOX, LZ77_RLE, LZ77_STANDARD, MAX_COLOR_CACHE_BITS,
@@ -1233,8 +1236,21 @@ pub(super) fn encode_stream(
 ) -> Result<(), EncodeError> {
     // Analyze image (entropy, num_palettes etc)
     let analysis = encoder_analyze(config, pic);
-    // libwebp gives half of the configurations to a second thread if it may
-    // use one, and keeps its result only if that is smaller. The first of the
-    // smallest results is kept here too, so the output is the same.
-    encode_configs(config, pic, &analysis, &analysis.crunch_configs, bw)
+    let configs = &analysis.crunch_configs[..];
+    if !uses_threads(config) || configs.len() < 2 {
+        return encode_configs(config, pic, &analysis, configs, bw);
+    }
+    // The second thread takes the later half of the configurations, without
+    // the one in the middle.
+    let (main, side) = configs.split_at(configs.len().div_ceil(2));
+    let mut bw_side = bw.clone();
+    let (bw_side, ()) = in_parallel(
+        || encode_configs(config, pic, &analysis, side, &mut bw_side).map(|()| bw_side),
+        || encode_configs(config, pic, &analysis, main, bw),
+    )?;
+    // Of results of the same size the first is kept, as on one thread.
+    if bw_side.num_bytes() < bw.num_bytes() {
+        *bw = bw_side;
+    }
+    Ok(())
 }

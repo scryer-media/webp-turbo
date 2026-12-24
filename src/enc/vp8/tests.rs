@@ -1,5 +1,7 @@
 //! Compares whole files with libwebp's.
 
+use std::thread;
+
 use libwebp_oracle::{Source, ToYuv, Yuva, to_yuva};
 
 use super::{encode, encode_with};
@@ -58,9 +60,20 @@ pub(super) fn picture(yuva: &Yuva) -> Picture {
     }
 }
 
-/// Encodes with both and compares the files.
+/// Encodes with both, on one thread and with threads, and compares the files.
 #[track_caller]
 fn check(config: &Config, yuva: &Yuva) {
+    let [single, threaded] = [false, true].map(|thread_level| Config {
+        thread_level,
+        ..config.clone()
+    });
+    let single = check_as_is(&single, yuva);
+    let threaded = check_as_is(&threaded, yuva);
+    assert!(single == threaded, "threads change it, with {config:?}");
+}
+
+#[track_caller]
+fn check_as_is(config: &Config, yuva: &Yuva) -> Vec<u8> {
     let expected = libwebp_oracle::encode(
         &to_libwebp(config),
         yuva.width,
@@ -79,6 +92,7 @@ fn check(config: &Config, yuva: &Yuva) {
             expected.len(),
         );
     }
+    actual
 }
 
 fn config(quality: f32, method: u8) -> Config {
@@ -329,6 +343,40 @@ fn transparent_pictures_with_own_alpha() {
                 check(&config, &yuva);
             }
         }
+    }
+}
+
+/// Around the number of rows from which two threads analyse them.
+#[test]
+fn thread_split_of_few_rows() {
+    for rows in 1..=7 {
+        for method in [1, 4] {
+            for height in [16 * rows - 15, 16 * rows] {
+                check(&config(75., method), &yuv(MIXED, 90, height));
+            }
+        }
+    }
+}
+
+#[test]
+fn alpha_has_a_thread_only_when_asked() {
+    let mut yuva = yuv(MIXED, 40, 40);
+    yuva.a = Some(vec![9; 1600]);
+    for thread_level in [false, true] {
+        let config = Config {
+            thread_level,
+            ..config(75., 4)
+        };
+        let here = thread::current().id();
+        let encode = |error| {
+            encode_with(&config, &picture(&yuva), move |_, _| {
+                assert_eq!(thread::current().id() != here, thread_level);
+                error
+            })
+        };
+        assert!(encode(Ok(vec![0; 1601])).is_ok());
+        let error = Err(EncodeError::OutOfMemory);
+        assert_eq!(encode(error.clone()), error);
     }
 }
 

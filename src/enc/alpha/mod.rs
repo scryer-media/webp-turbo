@@ -6,8 +6,8 @@
 // the root of this crate.
 //
 // Changes from the original: translated to Rust; the
-// result is a buffer rather than part of the encoder, the job runs on the
-// calling thread, and the statistics are not collected.
+// result is a buffer rather than part of the encoder, the caller chooses the
+// thread, and the statistics are not collected.
 
 //! Encoding the alpha plane of a lossy image, ported from libwebp's
 //! `src/enc/alpha_enc.c` and the level quantisation in `src/utils/`.
