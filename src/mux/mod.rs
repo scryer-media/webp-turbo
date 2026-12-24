@@ -18,6 +18,8 @@ mod tests;
 
 #[cfg(test)]
 pub(crate) use anim::AnimEncodeError;
+#[cfg(fuzzing)]
+pub(crate) use anim::encode_still;
 #[cfg(any(test, fuzzing))]
 pub(crate) use anim::{AnimEncoder, AnimEncoderOptions};
 pub(crate) use edit::Mux;
@@ -30,16 +32,17 @@ pub mod api {
     //! file apart again. [`AnimEncoder`] encodes pictures into an animation,
     //! and chooses for each the smallest of several ways to store it.
 
+    use std::borrow::Cow;
     use std::fmt;
 
     use super::anim;
     pub use super::anim::{AnimEncodeError, AnimEncoderOptions};
     pub use super::edit::Mux;
     pub use super::internal::{AnimParams, Blend, Dispose, Features, Frame, MuxError};
-    use crate::enc::{self, Config, EncodeError, Picture};
+    use crate::enc::{Config, EncodeError, Picture};
     use crate::encoder::{ColorType, EncodingError, import};
 
-    type StillEncoder = fn(&Config, &Picture) -> Result<Vec<u8>, EncodeError>;
+    type StillEncoder = fn(&Config, Cow<'_, Picture>) -> Result<Vec<u8>, EncodeError>;
 
     /// Encodes an animation from pictures the size of its canvas: libwebp's
     /// `WebPAnimEncoder`.
@@ -86,7 +89,7 @@ pub mod api {
                 side(width)?,
                 side(height)?,
                 options,
-                enc::encode as StillEncoder,
+                anim::encode_still as StillEncoder,
             )?;
             Ok(AnimEncoder {
                 encoder,

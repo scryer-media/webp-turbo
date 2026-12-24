@@ -729,16 +729,18 @@ impl Encoder<'_> {
 
     /// Codes the image itself, with the best of the ways to do it. A
     /// `cache_bits` that is not zero has been set during the palette analysis.
+    /// The pixels and what was found in them are gone after the last
+    /// configuration, as soon as they are symbols.
     fn encode_image_internal(
         &mut self,
         bw: &mut BitWriter,
         cache_bits: u32,
+        is_last_config: bool,
     ) -> Result<(), EncodeError> {
         let (width, height) = (self.current_width, self.pic.height);
         let (quality, low_effort) = (self.quality(), self.low_effort());
         let histogram_bits_in = self.analysis.histo_bits;
         let sub_configs = &self.analysis.sub_configs;
-        let argb = &self.argb[..];
         let histogram_image_xysize =
             sub_sample_size(width, histogram_bits_in) * sub_sample_size(height, histogram_bits_in);
         let mut histogram_argb = try_vec(histogram_image_xysize, 0)?;
@@ -746,7 +748,7 @@ impl Encoder<'_> {
         let mut hash_chain_histogram = HashChain::new(histogram_image_xysize)?;
 
         self.hash_chain
-            .fill(quality, argb, width, height, low_effort)?;
+            .fill(quality, &self.argb, width, height, low_effort)?;
 
         let cache_bits_init = if cache_bits == 0 {
             MAX_COLOR_CACHE_BITS
@@ -762,11 +764,11 @@ impl Encoder<'_> {
         };
         let mut bw_size_best = usize::MAX;
 
-        for sub_config in sub_configs {
+        for (idx, sub_config) in sub_configs.iter().enumerate() {
             let cache_bits_best = get_backward_references(
                 width,
                 height,
-                argb,
+                &self.argb,
                 quality,
                 low_effort,
                 sub_config.lz77,
@@ -775,6 +777,12 @@ impl Encoder<'_> {
                 &self.hash_chain,
                 &mut self.refs,
             )?;
+            if is_last_config && idx + 1 == sub_configs.len() {
+                self.argb = Vec::new();
+                self.hash_chain = HashChain::new(0)?;
+                let unused = if sub_config.do_no_cache { 2 } else { 1 };
+                self.refs[unused..].fill_with(|| BackwardRefs::new(histogram_image_xysize));
+            }
 
             // Speed-up: no need to study the no-cache case if it was already
             // studied.
@@ -1029,6 +1037,7 @@ impl Encoder<'_> {
         &mut self,
         bw: &mut BitWriter,
         crunch_config: &CrunchConfig,
+        is_last: bool,
     ) -> Result<(), EncodeError> {
         let entropy_idx = crunch_config.entropy_idx;
         let use_palette = matches!(
@@ -1091,7 +1100,7 @@ impl Encoder<'_> {
         bw.put_bits(1 - TRANSFORM_PRESENT, 1); // No more transforms.
 
         // Encode and write the transformed image.
-        self.encode_image_internal(bw, cache_bits)
+        self.encode_image_internal(bw, cache_bits, is_last)
     }
 }
 
@@ -1201,7 +1210,7 @@ fn encode_configs(
         if idx > 0 {
             bw.reset(bw_init);
         }
-        enc.encode_config(bw, crunch_config)?;
+        enc.encode_config(bw, crunch_config, idx + 1 == crunch_configs.len())?;
         // If we are better than what we already have.
         if bw.num_bytes() < best_size {
             best_size = bw.num_bytes();

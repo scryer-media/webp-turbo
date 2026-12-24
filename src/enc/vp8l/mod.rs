@@ -7,13 +7,14 @@
 // the root of this crate.
 //
 // Changes from the original: translated to Rust; the file is returned instead
-// of written through a callback; transparent pixels are replaced as
-// they are read, which leaves the picture as it is and needs no copy.
+// of written through a callback, and its headers are completed in place;
+// transparent pixels are replaced as they are read, which leaves the picture
+// as it is and needs no copy.
 
 //! The lossless encoder: libwebp's `src/enc/vp8l_enc.c`.
 
 use self::bit_writer::BitWriter;
-use super::{Config, EncodeError, Picture};
+use super::{Config, EncodeError, ImageHint, Picture};
 
 mod backward_refs;
 mod backward_refs_cost;
@@ -98,6 +99,9 @@ const VP8L_IMAGE_SIZE_BITS: u32 = 14;
 const VP8L_VERSION_BITS: u32 = 3;
 const VP8L_VERSION: u32 = 0;
 const VP8L_MAGIC_BYTE: u8 = 0x2F;
+/// Where the VP8L chunk of a file starts, after the headers of the file and of
+/// the chunk.
+const CHUNK_START: usize = 20;
 
 /// Refuses a picture that cannot be coded or that lacks ARGB samples.
 fn check(config: &Config, picture: &Picture) -> Result<(), EncodeError> {
@@ -127,7 +131,20 @@ pub(crate) fn encode(config: &Config, picture: &Picture) -> Result<Vec<u8>, Enco
         .any(|row| row.iter().fold(!0, |all, pixel| all & pixel) >> 24 != 0xFF);
     let source = Source::new(picture, has_alpha && !config.exact);
 
-    let mut bw = BitWriter::new();
+    // The size expected of photographs is 16 bits per pixel, and 8 of graphics.
+    // Memory that is not written to takes no space.
+    let pixels = picture.width * picture.height;
+    let expected = match config.image_hint {
+        ImageHint::Graph => pixels,
+        _ => 2 * pixels,
+    };
+    let mut file = Vec::new();
+    file.try_reserve_exact(CHUNK_START + expected)
+        .map_err(|_| EncodeError::OutOfMemory)?;
+    // The sizes are filled in once they are known.
+    file.extend_from_slice(b"RIFF\0\0\0\0WEBPVP8L\0\0\0\0");
+    file.push(VP8L_MAGIC_BYTE);
+    let mut bw = BitWriter::append_to(file, 0)?;
     // Write image size.
     bw.put_bits(picture.width as u32 - 1, VP8L_IMAGE_SIZE_BITS);
     bw.put_bits(picture.height as u32 - 1, VP8L_IMAGE_SIZE_BITS);
@@ -137,23 +154,17 @@ pub(crate) fn encode(config: &Config, picture: &Picture) -> Result<Vec<u8>, Enco
 
     // Encode main image stream.
     encoder::encode_stream(config, source, &mut bw)?;
-    let stream = bw.finish();
+    let mut file = bw.finish();
 
     // Finish the RIFF chunk.
-    let vp8l_size = 1 + stream.len();
-    let pad = vp8l_size & 1;
-    let riff_size = 4 + 8 + vp8l_size + pad;
-    let riff_size_field = u32::try_from(riff_size).map_err(|_| EncodeError::FileTooBig)?;
-    let mut file = Vec::new();
-    file.try_reserve_exact(8 + riff_size)
-        .map_err(|_| EncodeError::OutOfMemory)?;
-    file.extend_from_slice(b"RIFF");
-    file.extend_from_slice(&riff_size_field.to_le_bytes());
-    file.extend_from_slice(b"WEBPVP8L");
-    file.extend_from_slice(&(vp8l_size as u32).to_le_bytes());
-    file.push(VP8L_MAGIC_BYTE);
-    file.extend_from_slice(&stream);
-    file.extend_from_slice(&[0][..pad]);
+    let vp8l_size = file.len() - CHUNK_START;
+    if vp8l_size & 1 != 0 {
+        file.push(0);
+    }
+    let riff_size = u32::try_from(file.len() - 8).map_err(|_| EncodeError::FileTooBig)?;
+    file[4..8].copy_from_slice(&riff_size.to_le_bytes());
+    file[CHUNK_START - 4..CHUNK_START].copy_from_slice(&(vp8l_size as u32).to_le_bytes());
+    file.shrink_to_fit();
     Ok(file)
 }
 
@@ -161,18 +172,18 @@ pub(crate) fn encode(config: &Config, picture: &Picture) -> Result<Vec<u8>, Enco
 /// without its header: the transforms and the entropy-coded image only.
 ///
 /// The bits are appended to `out`, which is byte-aligned on entry and on
-/// return. The colour of transparent pixels is not replaced beforehand.
+/// return, and is lost on error. The colour of transparent pixels is not
+/// replaced beforehand.
 pub(crate) fn encode_stream(
     config: &Config,
     picture: &Picture,
     out: &mut Vec<u8>,
 ) -> Result<(), EncodeError> {
     check(config, picture)?;
-    let mut bw = BitWriter::new();
+    // One bit per pixel, as is expected of an alpha plane.
+    let expected = (picture.width * picture.height) >> 3;
+    let mut bw = BitWriter::append_to(std::mem::take(out), expected)?;
     encoder::encode_stream(config, Source::new(picture, false), &mut bw)?;
-    let stream = bw.finish();
-    out.try_reserve(stream.len())
-        .map_err(|_| EncodeError::OutOfMemory)?;
-    out.extend_from_slice(&stream);
+    *out = bw.finish();
     Ok(())
 }

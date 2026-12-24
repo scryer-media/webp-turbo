@@ -6,9 +6,12 @@
 // the root of this crate.
 //
 // Changes from the original: translated to Rust; the output is a
-// `Vec`, filled 32 bits at a time on every target.
+// `Vec`, filled 32 bits at a time on every target, and may follow bytes that
+// are already there.
 
 //! Writes the bits of a lossless image, the lowest first.
+
+use crate::enc::EncodeError;
 
 /// The bits written so far. An allocation that fails sets [`Self::error`]
 /// and drops the output.
@@ -31,8 +34,19 @@ pub(super) struct Mark {
 }
 
 impl BitWriter {
+    /// An empty output, with no memory of its own yet.
     pub(super) fn new() -> BitWriter {
         BitWriter::default()
+    }
+
+    /// Appends to `buf`, which first gets room for `expected` more bytes.
+    pub(super) fn append_to(mut buf: Vec<u8>, expected: usize) -> Result<BitWriter, EncodeError> {
+        buf.try_reserve_exact(expected)
+            .map_err(|_| EncodeError::OutOfMemory)?;
+        Ok(BitWriter {
+            buf,
+            ..BitWriter::default()
+        })
     }
 
     /// Appends the low `n_bits` of `bits`. There are at most 32, and the bits
@@ -49,9 +63,8 @@ impl BitWriter {
     }
 
     fn flush(&mut self) {
-        if self.buf.try_reserve(4).is_err() {
-            self.buf = Vec::new();
-            self.error = true;
+        if self.buf.capacity() - self.buf.len() < 4 {
+            self.grow();
         }
         if !self.error {
             self.buf
@@ -59,6 +72,19 @@ impl BitWriter {
         }
         self.bits >>= 32;
         self.used -= 32;
+    }
+
+    /// Makes room for more output, half as much again as there is.
+    #[cold]
+    #[inline(never)]
+    fn grow(&mut self) {
+        /// The least that is added.
+        const MIN_EXTRA_SIZE: usize = 32768;
+        let extra = (self.buf.len() / 2).max(MIN_EXTRA_SIZE);
+        if self.buf.try_reserve_exact(extra).is_err() {
+            self.buf = Vec::new();
+            self.error = true;
+        }
     }
 
     /// The size of the output if it ended here, the last byte included.
@@ -114,5 +140,19 @@ mod tests {
         bw.put_bits(0, 0);
         assert_eq!(bw.num_bytes(), 5);
         assert_eq!(bw.finish(), [0xFD, 0xFF, 0xFF, 0xFF, 0x07]);
+    }
+
+    #[test]
+    fn output_follows_what_is_there_and_grows() {
+        let mut bw = BitWriter::append_to(vec![9, 8], 4).unwrap();
+        for i in 0..20_000 {
+            bw.put_bits(i, 32);
+        }
+        let expected = (0..20_000u32).flat_map(u32::to_le_bytes);
+        assert!(
+            bw.finish()
+                .into_iter()
+                .eq([9, 8].into_iter().chain(expected))
+        );
     }
 }
