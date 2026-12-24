@@ -48,6 +48,12 @@ process.
 A cap never turns on what the CPU lacks, so a capped run needs a CPU that has
 the named instructions to mean anything.
 
+A few kernels of the lossless encoder are chosen when the crate is compiled, not
+when it runs: the match length, the match tags, the run counter and the streak
+costs in `dsp::lossless_enc`. They use what the build target always has, which
+is NEON on AArch64, SSE2 on x86-64, and AVX2 in a build made for it. A cap does
+not reach them, `portable` included.
+
 ## What checks what
 
 | Lane | Scope | Platforms | What it shows |

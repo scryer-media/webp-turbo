@@ -48,6 +48,8 @@ Settings:
  - Added variants to `EncodingError`: `InvalidConfig`, `Unsupported`,
    `OutOfMemory`, `Partition0Overflow`, `PartitionOverflow`, `FileTooBig` and
    `Container`.
+ - An encode runs on the calling thread. With `EncoderConfig::thread_level` it
+   may use a second one, as libwebp does, and writes the same file.
 
 Alpha:
  - Lossy images with transparency are written with an alpha plane, compressed
