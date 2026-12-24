@@ -400,7 +400,7 @@ fn the_longest_codes_are_read_up_to_the_end_of_the_data() {
     }
 }
 
-/// Images large enough for tables of green and red together, whole and cut near
+/// Images large enough for tables that give several channels, whole and cut near
 /// the end and elsewhere.
 #[test]
 fn large_images_are_read_like_libwebp() {
@@ -439,6 +439,28 @@ fn large_images_are_read_like_libwebp() {
         w.put_noise(12 * (width * height) as usize);
         let what = format!("codes of every length, alpha {alpha}");
         assert!(check(&w.bytes(), width, height, &what));
+    }
+
+    // Codes of 3 bits for green and red, so that all, most or few pixels fit
+    // whole in such a table.
+    for blue in [3, 6, 7, 8] {
+        for alpha in [false, true] {
+            let mut w = BitWriter::header(width, height);
+            w.put(0, 3).put_code(&[3; 8]).put_code(&[3; 8]);
+            // Half of the pixels have a short code for blue.
+            let mut lengths = vec![1];
+            lengths.resize(1 + (1 << (blue - 1)), blue);
+            w.put_code(&lengths);
+            if alpha {
+                w.put_code(&[2; 4]);
+            } else {
+                w.put_simple_code(&[200]);
+            }
+            w.put_simple_code(&[0]);
+            w.put_noise(16 * (width * height) as usize);
+            let what = format!("blue codes of {blue} bits, alpha {alpha}");
+            assert!(check(&w.bytes(), width, height, &what));
+        }
     }
 }
 

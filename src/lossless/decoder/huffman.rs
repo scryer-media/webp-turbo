@@ -13,7 +13,7 @@
 // is allocated is counted; a
 // code is checked from the number of codes of each length, and its table filled
 // in one pass that doubles the part done with each length; reading with a
-// `Lookahead` and `PairTable` are new.
+// `Lookahead` and `PixelTable` are new.
 
 //! Huffman codes, decoded through two-level lookup tables.
 
@@ -457,53 +457,74 @@ pub(super) enum PackedSymbol {
     NonLiteral(usize),
 }
 
-/// Log2 of the size of a [`PairTable`]. A [`Lookahead`] has this many bits left
+/// Log2 of the size of a [`PixelTable`]. A [`Lookahead`] has this many bits left
 /// after a pixel.
-const PAIR_TABLE_BITS: u32 = 11;
-const PAIR_TABLE_SIZE: usize = 1 << PAIR_TABLE_BITS;
+const PIXEL_TABLE_BITS: u32 = 12;
+const PIXEL_TABLE_SIZE: usize = 1 << PIXEL_TABLE_BITS;
+/// How many of 16 literals have to be whole pixels for a table with blue. A
+/// wrong guess that a pixel is in it costs more than a second lookup.
+const MIN_WHOLE: usize = 12;
 
-/// The green and red symbols of a pixel by the next bits.
+/// The start of a pixel by the next bits: its green and red, and its blue too
+/// if that is worth it.
 #[derive(Clone, Debug)]
-pub(super) struct PairTable([PairEntry; PAIR_TABLE_SIZE]);
+pub(super) struct PixelTable {
+    entries: [PixelEntry; PIXEL_TABLE_SIZE],
+    has_blue: bool,
+}
 
-/// The number of bits in the low byte. With nothing in the high byte, a pixel's
-/// green and red in their places; otherwise a green symbol that is not a
-/// literal, or nothing if the bits are too few.
+/// The number of bits it takes in the low six bits, and what it is in the next
+/// two. The rest is the color of a pixel, or a green symbol that is not a
+/// literal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct PairEntry(u32);
+pub(super) struct PixelEntry(u32);
 
-impl PairEntry {
-    const NON_LITERAL: u32 = 1 << 24;
-    const UNKNOWN: Self = Self(1 << 25);
+impl PixelEntry {
+    /// Green and red. Entries with neither bit have blue as well.
+    const PAIR: u32 = 1 << 6;
+    const NON_LITERAL: u32 = 1 << 7;
+    /// The bits are too few.
+    const UNKNOWN: Self = Self(Self::PAIR | Self::NON_LITERAL);
 
     #[inline(always)]
     pub(super) fn bits(self) -> u32 {
-        self.0 & 0xff
+        self.0 & 63
     }
 
     #[inline(always)]
-    pub(super) fn is_pair(self) -> bool {
-        self.0 < Self::NON_LITERAL
+    pub(super) fn has_blue(self) -> bool {
+        self.0 & (Self::PAIR | Self::NON_LITERAL) == 0
     }
 
-    /// The pixel without its blue and alpha.
+    /// Whether there is a color.
+    #[inline(always)]
+    pub(super) fn is_literal(self) -> bool {
+        self.0 & Self::NON_LITERAL == 0
+    }
+
+    /// The pixel without its alpha, and with no blue unless that is known.
     #[inline(always)]
     pub(super) fn pixel(self) -> u32 {
-        self.0 & 0x00ff_ff00
+        self.0 >> 8
     }
 
-    /// The green symbol of an entry that [is not a pair](Self::is_pair), if
-    /// known.
+    /// The green symbol of an entry that [is not a literal](Self::is_literal),
+    /// if known.
     #[inline(always)]
     pub(super) fn non_literal(self) -> Option<usize> {
-        (self != Self::UNKNOWN).then_some(((self.0 >> 8) & 0xffff) as usize)
+        (self != Self::UNKNOWN).then_some((self.0 >> 8) as usize)
     }
 }
 
-impl PairTable {
-    /// A table from those that start at `green` and `red`, if it has an answer
-    /// for most bits.
-    fn new(tables: &HuffmanTables, green: u32, red: u32) -> Option<Box<Self>> {
+impl PixelTable {
+    /// A table from those that start at `green`, `red` and `blue`, if it has an
+    /// answer for most bits. It can have blue only if `opaque`: alpha takes no
+    /// bits.
+    fn new(
+        tables: &HuffmanTables,
+        [green, red, blue]: [u32; 3],
+        opaque: bool,
+    ) -> Option<Box<Self>> {
         // The symbol the low bits of `bits` start with.
         let symbol = |table: u32, bits: usize| {
             let root = table as usize + (bits & HUFFMAN_TABLE_MASK as usize);
@@ -516,31 +537,60 @@ impl PairTable {
             let code = tables.get(root + code.value() + rest);
             (code.bits() + HUFFMAN_TABLE_BITS, code.value() as u32)
         };
-        let mut table = Box::new(Self([PairEntry::UNKNOWN; PAIR_TABLE_SIZE]));
+        let mut table = Box::new(Self {
+            entries: [PixelEntry::UNKNOWN; PIXEL_TABLE_SIZE],
+            has_blue: false,
+        });
         let mut num_known = 0;
-        for (bits, entry) in table.0.iter_mut().enumerate() {
+        let mut num_literals = 0;
+        let mut num_whole = 0;
+        for (bits, entry) in table.entries.iter_mut().enumerate() {
             let (green_bits, green) = symbol(green, bits);
-            if green_bits > PAIR_TABLE_BITS {
+            if green_bits > PIXEL_TABLE_BITS {
                 continue;
             }
             if green >= NUM_LITERAL_CODES as u32 {
-                *entry = PairEntry(PairEntry::NON_LITERAL | (green << 8) | green_bits);
-            } else {
-                let (red_bits, red) = symbol(red, bits >> green_bits);
-                if green_bits + red_bits > PAIR_TABLE_BITS {
-                    continue;
-                }
-                *entry = PairEntry((red << 16) | (green << 8) | (green_bits + red_bits));
+                *entry = PixelEntry((green << 8) | PixelEntry::NON_LITERAL | green_bits);
+                num_known += 1;
+                continue;
             }
+            let (red_bits, red) = symbol(red, bits >> green_bits);
+            let pair_bits = green_bits + red_bits;
+            if pair_bits > PIXEL_TABLE_BITS {
+                continue;
+            }
+            *entry = PixelEntry((red << 24) | (green << 16) | PixelEntry::PAIR | pair_bits);
             num_known += 1;
+            num_literals += 1;
+            let (blue_bits, _) = symbol(blue, bits >> pair_bits);
+            num_whole += usize::from(pair_bits + blue_bits <= PIXEL_TABLE_BITS);
         }
-        (num_known >= PAIR_TABLE_SIZE * 3 / 4).then_some(table)
+        if num_known < PIXEL_TABLE_SIZE * 3 / 4 {
+            return None;
+        }
+        if opaque && num_whole * 16 >= num_literals * MIN_WHOLE {
+            table.has_blue = true;
+            for (bits, entry) in table.entries.iter_mut().enumerate() {
+                if entry.is_literal() {
+                    let (blue_bits, blue) = symbol(blue, bits >> entry.bits());
+                    if entry.bits() + blue_bits <= PIXEL_TABLE_BITS {
+                        *entry = PixelEntry((entry.0 - PixelEntry::PAIR + blue_bits) | (blue << 8));
+                    }
+                }
+            }
+        }
+        Some(table)
+    }
+
+    /// Whether most entries have blue. Otherwise none has.
+    pub(super) fn has_blue(&self) -> bool {
+        self.has_blue
     }
 
     /// The entry for the next bits, `bits`.
     #[inline(always)]
-    pub(super) fn get(&self, bits: u64) -> PairEntry {
-        self.0[bits as usize % PAIR_TABLE_SIZE]
+    pub(super) fn get(&self, bits: u64) -> PixelEntry {
+        self.entries[bits as usize % PIXEL_TABLE_SIZE]
     }
 }
 
@@ -559,8 +609,8 @@ pub(super) struct HTreeGroup {
     /// With `is_trivial_literal`, the pixel without its green; with
     /// `is_trivial_code`, the pixel.
     pub(super) literal_arb: u32,
-    /// Green and red together, where that is worth its size.
-    pub(super) pair_table: Option<Box<PairTable>>,
+    /// Several channels together, where that is worth its size.
+    pub(super) pixel_table: Option<Box<PixelTable>>,
     packed_table: [HuffmanCode32; HUFFMAN_PACKED_TABLE_SIZE],
 }
 
@@ -571,7 +621,7 @@ impl HTreeGroup {
         is_trivial_code: false,
         use_packed_table: false,
         literal_arb: 0,
-        pair_table: None,
+        pixel_table: None,
         packed_table: [HuffmanCode32 { bits: 0, value: 0 }; HUFFMAN_PACKED_TABLE_SIZE],
     };
 
@@ -595,19 +645,20 @@ impl HTreeGroup {
         }
     }
 
-    /// Builds the table that gives green and red in one step, unless another
+    /// Builds the table that gives several channels in one step, unless another
     /// way is as fast or most pixels would not be in it.
-    pub(super) fn build_pair_table(
+    pub(super) fn build_pixel_table(
         &mut self,
         tables: &HuffmanTables,
         memory: &mut Budget,
     ) -> Result<(), DecodingError> {
         if !self.is_trivial_code && !self.use_packed_table {
-            let [green, red, ..] = self.htrees;
-            memory.take::<PairTable>(1)?;
-            self.pair_table = PairTable::new(tables, green, red);
-            if self.pair_table.is_none() {
-                memory.give_back::<PairTable>(1);
+            let [green, red, blue, alpha, _] = self.htrees;
+            let opaque = tables.get(alpha as usize).bits() == 0;
+            memory.take::<PixelTable>(1)?;
+            self.pixel_table = PixelTable::new(tables, [green, red, blue], opaque);
+            if self.pixel_table.is_none() {
+                memory.give_back::<PixelTable>(1);
             }
         }
         Ok(())

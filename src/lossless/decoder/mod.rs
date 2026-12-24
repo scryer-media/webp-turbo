@@ -13,8 +13,8 @@
 // the RGBA output goes; the loop over
 // them is split into runs of literals and what ends them; all but the end of the
 // data is read with a `Lookahead`, a tile's row at a time, where a table gives
-// green and red together; pixels wait for the colour cache only after a copy;
-// what is allocated is counted.
+// green and red together, or the whole colour; pixels wait for the colour cache
+// only after a copy; what is allocated is counted.
 
 //! Decoding of lossless WebP images
 //!
@@ -37,8 +37,8 @@ use bit_reader::{BitReader, Lookahead};
 use color_cache::{Cache, ColorCache, MAX_CACHE_BITS, NoCache};
 use huffman::{
     ALPHA, BLUE, CodeReader, DIST, GREEN, HTreeGroup, HUFFMAN_CODES_PER_META_CODE,
-    HUFFMAN_PACKED_BITS, HuffmanTables, LengthsTable, NUM_LITERAL_CODES, PackedSymbol, PairTable,
-    RED, RootTable, root_entry,
+    HUFFMAN_PACKED_BITS, HuffmanTables, LengthsTable, NUM_LITERAL_CODES, PackedSymbol, PixelEntry,
+    PixelTable, RED, RootTable, root_entry,
 };
 
 /// Rows transformed and output at a time.
@@ -72,10 +72,10 @@ const IMAGE_SIZE_BITS: u32 = 14;
 const VERSION_BITS: u32 = 3;
 const MAX_DIMENSION: u32 = 1 << IMAGE_SIZE_BITS;
 
-/// No image gets more tables of green and red together.
-const MAX_PAIR_TABLES: usize = 8;
+/// No image gets more tables that give several channels.
+const MAX_PIXEL_TABLES: usize = 8;
 /// How many pixels make up for the time to build one.
-const MIN_PIXELS_PER_PAIR_TABLE: usize = 1 << 14;
+const MIN_PIXELS_PER_PIXEL_TABLE: usize = 1 << 14;
 
 /// Row (high four bits) and column (8 minus the low four) distance of the
 /// pixel each short distance code stands for.
@@ -636,11 +636,11 @@ fn read_metadata(
     // With a colour cache, most pixels are in that and have no red to read.
     let num_groups = hdr.htree_groups.len();
     if hdr.color_cache.is_none()
-        && num_groups <= MAX_PAIR_TABLES
-        && xsize * ysize >= num_groups * MIN_PIXELS_PER_PAIR_TABLE
+        && num_groups <= MAX_PIXEL_TABLES
+        && xsize * ysize >= num_groups * MIN_PIXELS_PER_PIXEL_TABLE
     {
         for group in &mut hdr.htree_groups {
-            group.build_pair_table(&hdr.huffman_tables, memory)?;
+            group.build_pixel_table(&hdr.huffman_tables, memory)?;
         }
     }
     Ok(hdr)
@@ -999,11 +999,11 @@ impl Pixel for u32 {
         let alpha = codes.alpha[0];
         let opaque = alpha.bits() == 0;
         let only_alpha = (alpha.value() as u32) << 24;
-        // An image with a colour cache has no pair tables.
-        if let Some(pairs) = &group.pair_table {
-            let first = Pairs { codes, pairs };
-            return if group.is_trivial_literal {
-                let literals = Green(first, group.literal_arb);
+        // An image with a colour cache has no pixel tables.
+        if let Some(table) = &group.pixel_table {
+            let first = Pairs { codes, table };
+            return if opaque && (table.has_blue() || group.is_trivial_literal) {
+                let literals = Whole(first, only_alpha);
                 run.decode_with(&mut NoCache, group, tables, ahead, literals)
             } else if opaque {
                 let literals = Opaque(first, codes, only_alpha);
@@ -1099,7 +1099,7 @@ trait Literals<P> {
     /// Reads a pixel, or gives a green symbol that is not a literal back as an
     /// error.
     ///
-    /// There are 11 bits or more, and `ahead` can be refilled twice. There have
+    /// There are 12 bits or more, and `ahead` can be refilled twice. There have
     /// to be as many bits left after a literal; for another symbol there can
     /// have been one refill, and only that symbol read since.
     fn read(&self, ahead: &mut Lookahead<'_>) -> Result<P, usize>;
@@ -1298,7 +1298,7 @@ impl First for Codes<'_> {
 #[derive(Clone, Copy)]
 struct Pairs<'a> {
     codes: Codes<'a>,
-    pairs: &'a PairTable,
+    table: &'a PixelTable,
 }
 
 impl First for Pairs<'_> {
@@ -1309,18 +1309,53 @@ impl First for Pairs<'_> {
 
     #[inline(always)]
     fn green_and_red(&self, ahead: &mut Lookahead<'_>) -> Result<u32, usize> {
-        let entry = self.pairs.get(ahead.bits());
-        if entry.is_pair() {
+        let entry = self.table.get(ahead.bits());
+        if entry.is_literal() {
             ahead.refill();
             ahead.skip_bits(entry.bits());
             return Ok(entry.pixel());
         }
+        self.other(entry, ahead)
+    }
+}
+
+impl Pairs<'_> {
+    /// Reads what an entry that is not a literal stands for.
+    #[inline(always)]
+    fn other(&self, entry: PixelEntry, ahead: &mut Lookahead<'_>) -> Result<u32, usize> {
         if let Some(code) = entry.non_literal() {
             ahead.refill();
             ahead.skip_bits(entry.bits());
             return Err(code);
         }
-        self.codes.green_and_red(ahead)
+        let pixel = self.codes.green_and_red(ahead)?;
+        ahead.refill();
+        Ok(pixel)
+    }
+}
+
+/// Pixels where alpha takes no bits, with that alpha in its place, from one
+/// entry if they are short enough.
+struct Whole<'a>(Pairs<'a>, u32);
+
+impl Literals<u32> for Whole<'_> {
+    #[inline(always)]
+    fn read(&self, ahead: &mut Lookahead<'_>) -> Result<u32, usize> {
+        let Self(pairs, alpha) = self;
+        let entry = pairs.table.get(ahead.bits());
+        if entry.has_blue() {
+            ahead.refill();
+            ahead.skip_bits(entry.bits());
+            return Ok(entry.pixel() | alpha);
+        }
+        let pixel = if entry.is_literal() {
+            ahead.refill();
+            ahead.skip_bits(entry.bits());
+            entry.pixel()
+        } else {
+            pairs.other(entry, ahead)?
+        };
+        Ok(pixel | pairs.codes.read_blue(ahead) | alpha)
     }
 }
 
@@ -1394,9 +1429,9 @@ impl Pixel for u8 {
         ahead: &mut Lookahead<'_>,
     ) -> Result<usize, DecodingError> {
         let codes = Codes::new(group, tables).ok_or(DecodingError::HuffmanError)?;
-        match &group.pair_table {
-            Some(pairs) => {
-                let literals = OnlyGreen(Pairs { codes, pairs });
+        match &group.pixel_table {
+            Some(table) => {
+                let literals = OnlyGreen(Pairs { codes, table });
                 run.decode_with(&mut NoCache, group, tables, ahead, literals)
             }
             None => run.decode_with(&mut NoCache, group, tables, ahead, OnlyGreen(codes)),
