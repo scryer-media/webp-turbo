@@ -104,11 +104,20 @@ fn portable_table() -> DecDsp {
     DecDsp::for_features(CpuFeatures::default())
 }
 
+/// The tables this CPU can run, with both kinds of portable loop filters.
+fn all_tables() -> Vec<Table> {
+    let mut tables = vec![
+        ("portable", DecDsp::portable(true)),
+        ("portable without vectors", DecDsp::portable(false)),
+    ];
+    tables.extend(vector_tables());
+    tables
+}
+
 /// Runs `check` with every table, and the closure that computes what it should
 /// give: libwebp's kernels for all of them.
 fn for_all_tables(check: impl Fn(&str, &DecDsp)) {
-    check("portable", &portable_table());
-    for (name, dsp) in vector_tables() {
+    for (name, dsp) in all_tables() {
         check(name, &dsp);
     }
 }
@@ -416,7 +425,7 @@ fn kernels_stay_within_the_smallest_buffers() {
         (height - 1) * BPS + width
     }
     let portable = portable_table();
-    for (name, dsp) in vector_tables() {
+    for (name, dsp) in all_tables() {
         let mut numbers = Numbers(0x5eed_0006);
         for round in 0..ROUNDS {
             let area = numbers.pixels::<AREA>();
@@ -511,6 +520,38 @@ fn filters_of_all_vertical_edges_match_those_of_each() {
             portable.h_filter8i(a, b, 4, BPS, thresh, ithresh, hev);
             assert_eq!(ours, expected, "{name} chroma, round {round}");
         }
+    }
+}
+
+/// The two kinds of portable loop filters, without libwebp.
+#[test]
+fn both_kinds_of_portable_filters_agree() {
+    let tables = [true, false].map(DecDsp::portable);
+    let mut numbers = Numbers(0x5eed_0009);
+    for round in 0..if cfg!(miri) { 12 } else { ROUNDS } {
+        let area = numbers.pixels::<AREA>();
+        let thresh = numbers.below(194) as i32;
+        let ithresh = numbers.below(64) as i32;
+        let hev = numbers.below(3) as i32;
+        let [vectors, places] = tables.map(|dsp| {
+            let mut areas = [area; 8];
+            let [a, b, c, d, u, v, e, f] = &mut areas;
+            dsp.v_filter16(a, OFF, BPS, thresh, ithresh, hev);
+            dsp.h_filter16(b, OFF, BPS, thresh, ithresh, hev);
+            dsp.v_filter16i(c, OFF, BPS, thresh, ithresh, hev);
+            dsp.h_filter16i(d, OFF, BPS, thresh, ithresh, hev);
+            v[OFF..].reverse();
+            dsp.h_filter8(u, v, OFF, BPS, thresh, ithresh, hev);
+            dsp.h_filter8i(u, v, OFF, BPS, thresh, ithresh, hev);
+            dsp.v_filter8(u, v, OFF, BPS, thresh, ithresh, hev);
+            dsp.v_filter8i(u, v, OFF, BPS, thresh, ithresh, hev);
+            dsp.simple_v_filter16(e, OFF, BPS, thresh);
+            dsp.simple_v_filter16i(e, OFF, BPS, thresh);
+            dsp.simple_h_filter16(f, OFF, BPS, thresh);
+            dsp.simple_h_filter16i(f, OFF, BPS, thresh);
+            areas
+        });
+        assert_eq!(vectors, places, "round {round}");
     }
 }
 

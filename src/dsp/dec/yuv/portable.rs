@@ -7,38 +7,35 @@
 // the root of this crate.
 //
 // Changes from the original: translated to Rust; the output format is a type
-// parameter instead of a macro argument, and is RGB, RGBA or BGRA only.
+// parameter instead of a macro argument, and is RGB, RGBA or BGRA only; pairs
+// of pixels are upsampled sixteen at a time, in numbers of 16 bits.
 
 //! The upsampler and the sampler in plain Rust.
 
 use super::{ChromaRows, RowPair, YUV_FIX2};
 
-const YUV_MASK2: i32 = (256 << YUV_FIX2) - 1;
-
 /// `_mm_mulhi_epu16` on `v << 8`.
 #[inline(always)]
-const fn mult_hi(v: u8, coeff: i32) -> i32 {
-    (v as i32 * coeff) >> 8
+const fn mult_hi(v: u8, coeff: u16) -> u16 {
+    ((v as u32 * coeff as u32) >> 8) as u16
 }
 
+/// Drops the fraction and clips to 255. What is below zero is already zero.
 #[inline(always)]
-const fn clip8(v: i32) -> u8 {
-    if v & !YUV_MASK2 == 0 {
-        (v >> YUV_FIX2) as u8
-    } else if v < 0 {
-        0
-    } else {
-        255
-    }
+const fn clip8(v: u16) -> u8 {
+    let v = v >> YUV_FIX2;
+    if v < 256 { v as u8 } else { 255 }
 }
 
+/// All of it fits in sixteen bits without a sign if what is subtracted comes
+/// last, so that a vector of the compiler's holds more pixels.
 #[inline(always)]
 const fn yuv_to_rgb(y: u8, u: u8, v: u8) -> [u8; 3] {
     let y = mult_hi(y, 19077);
     [
-        clip8(y + mult_hi(v, 26149) - 14234),
-        clip8(y - mult_hi(u, 6419) - mult_hi(v, 13320) + 8708),
-        clip8(y + mult_hi(u, 33050) - 17685),
+        clip8((y + mult_hi(v, 26149)).saturating_sub(14234)),
+        clip8((y + 8708).saturating_sub(mult_hi(u, 6419) + mult_hi(v, 13320))),
+        clip8((y + mult_hi(u, 33050)).saturating_sub(17685)),
     ]
 }
 
@@ -84,15 +81,12 @@ impl Format for Bgra {
     }
 }
 
-/// U and V stashed into 32 bits, 16 bits each.
+/// Converts a row of pixels, each with its own chroma.
 #[inline(always)]
-fn load_uv(u: u8, v: u8) -> u32 {
-    u32::from(u) | (u32::from(v) << 16)
-}
-
-#[inline(always)]
-fn put_uv<F: Format>(y: u8, uv: u32, dst: &mut [u8]) {
-    F::put(y, uv as u8, (uv >> 16) as u8, dst);
+fn convert<F: Format>(y: &[u8], u: &[u8], v: &[u8], dst: &mut [u8]) {
+    for (((&y, &u), &v), dst) in y.iter().zip(u).zip(v).zip(dst.chunks_exact_mut(F::STEP)) {
+        F::put(y, u, v, dst);
+    }
 }
 
 /// Given samples laid out in a square as
@@ -114,64 +108,84 @@ pub(super) fn upsample_line_pair<F: Format>(
     uv: ChromaRows<'_>,
     len: usize,
 ) {
-    let top_uv = uv.top_u.iter().zip(uv.top_v);
-    let cur_uv = uv.cur_u.iter().zip(uv.cur_v);
-    match bottom {
-        Some(bottom) => {
-            upsample_line::<F>(top, top_uv.clone(), cur_uv.clone(), len);
-            upsample_line::<F>(bottom, cur_uv, top_uv, len);
-        }
-        None => upsample_line::<F>(top, top_uv, cur_uv, len),
+    if len == 0 {
+        return;
+    }
+    let half = len.div_ceil(2);
+    let top_uv = [&uv.top_u[..half], &uv.top_v[..half]];
+    let cur_uv = [&uv.cur_u[..half], &uv.cur_v[..half]];
+    upsample_line::<F>(top, top_uv, cur_uv, len);
+    if let Some(bottom) = bottom {
+        upsample_line::<F>(bottom, cur_uv, top_uv, len);
     }
 }
 
-/// Makes one row of pixels from the chroma row `near` it and the one on its
-/// `far` side. libwebp's loop makes both rows of a pair at once; the formulas
-/// are symmetric, so each row can be made alone.
+/// So many pairs of pixels are made at a time.
+const PAIRS: usize = 16;
+
+/// Makes one row of pixels from the U and V of the chroma row `near` it and of
+/// the one on its `far` side. libwebp's loop makes both rows of a pair at once;
+/// the formulas are symmetric, so each row can be made alone.
 #[inline(always)]
-fn upsample_line<'a, F: Format>(
-    row: RowPair<'_>,
-    near: impl Iterator<Item = (&'a u8, &'a u8)>,
-    far: impl Iterator<Item = (&'a u8, &'a u8)>,
-    len: usize,
-) {
-    let mut chroma = near
-        .zip(far)
-        .map(|((&nu, &nv), (&fu, &fv))| (load_uv(nu, nv), load_uv(fu, fv)));
-    let Some((mut left_near, mut left_far)) = chroma.next() else {
-        return;
+fn upsample_line<F: Format>(row: RowPair<'_>, near: [&[u8]; 2], far: [&[u8]; 2], len: usize) {
+    let edge = |x: usize| {
+        let sample = |i: usize| (3 * u16::from(near[i][x]) + u16::from(far[i][x]) + 2) >> 2;
+        [sample(0) as u8, sample(1) as u8]
     };
-    let Some((&first_y, y)) = row.y[..len].split_first() else {
-        return;
-    };
+    let (first_y, y) = row.y[..len].split_at(1);
     let (first_dst, dst) = row.dst[..len * F::STEP].split_at_mut(F::STEP);
-    put_uv::<F>(
-        first_y,
-        (3 * left_near + left_far + 0x0002_0002) >> 2,
-        first_dst,
-    );
+    let [u, v] = edge(0);
+    F::put(first_y[0], u, v, first_dst);
 
-    let mut y = y.chunks_exact(2);
-    let mut dst = dst.chunks_exact_mut(2 * F::STEP);
-    for ((y, dst), (near, far)) in (&mut y).zip(&mut dst).zip(chroma) {
-        // Invariant values of the first and second diagonals.
-        let avg = left_near + near + left_far + far + 0x0008_0008;
-        let diag_12 = (avg + 2 * (near + left_far)) >> 3;
-        let diag_03 = (avg + 2 * (left_near + far)) >> 3;
-        let (dst0, dst1) = dst.split_at_mut(F::STEP);
-        put_uv::<F>(y[0], (diag_12 + left_near) >> 1, dst0);
-        put_uv::<F>(y[1], (diag_03 + near) >> 1, dst1);
-        left_near = near;
-        left_far = far;
+    // Between two samples each.
+    let pairs = (len - 1) / 2;
+    let (y, last_y) = y.split_at(2 * pairs);
+    let (dst, last_dst) = dst.split_at_mut(2 * pairs * F::STEP);
+    let mut parts = y.chunks_exact(2 * PAIRS);
+    let mut dst_parts = dst.chunks_exact_mut(2 * PAIRS * F::STEP);
+    let mut x = 0;
+    for (y, dst) in (&mut parts).zip(&mut dst_parts) {
+        // The compiler takes advantage of the length, which it knows here.
+        upsample_pairs::<F>(y, near, far, x, PAIRS, dst);
+        x += PAIRS;
     }
+    let dst = dst_parts.into_remainder();
+    upsample_pairs::<F>(parts.remainder(), near, far, x, pairs - x, dst);
 
-    if let &[last_y] = y.remainder() {
-        put_uv::<F>(
-            last_y,
-            (3 * left_near + left_far + 0x0002_0002) >> 2,
-            dst.into_remainder(),
-        );
+    if let &[last_y] = last_y {
+        let [u, v] = edge(pairs);
+        F::put(last_y, u, v, last_dst);
     }
+}
+
+/// Makes up to [`PAIRS`] pairs of pixels, the first between the samples `x` and
+/// `x + 1`.
+#[inline(always)]
+fn upsample_pairs<F: Format>(
+    y: &[u8],
+    near: [&[u8]; 2],
+    far: [&[u8]; 2],
+    x: usize,
+    pairs: usize,
+    dst: &mut [u8],
+) {
+    let mut uv = [[0; 2 * PAIRS]; 2];
+    for ((uv, near), far) in uv.iter_mut().zip(near).zip(far) {
+        let (near, far) = (&near[x..][..pairs + 1], &far[x..][..pairs + 1]);
+        let near = near[..pairs].iter().zip(&near[1..]);
+        let far = far[..pairs].iter().zip(&far[1..]);
+        for ((out, near), far) in uv.as_chunks_mut::<2>().0.iter_mut().zip(near).zip(far) {
+            let (n0, n1) = (u16::from(*near.0), u16::from(*near.1));
+            let (f0, f1) = (u16::from(*far.0), u16::from(*far.1));
+            // What the two diagonals have in common.
+            let sum = n0 + n1 + f0 + f1 + 8;
+            let diag_12 = (sum + 2 * (n1 + f0)) >> 3;
+            let diag_03 = (sum + 2 * (n0 + f1)) >> 3;
+            *out = [((diag_12 + n0) >> 1) as u8, ((diag_03 + n1) >> 1) as u8];
+        }
+    }
+    let [u, v] = &uv;
+    convert::<F>(y, u, v, dst);
 }
 
 /// Converts a row, repeating each chroma sample twice.

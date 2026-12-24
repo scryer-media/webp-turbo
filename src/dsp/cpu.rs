@@ -31,6 +31,20 @@ pub(crate) struct CpuFeatures {
     pub(crate) sve2: bool,
 }
 
+/// Whether the compiler has vector instructions for plain Rust. Where it does
+/// not, a portable kernel that does the same for every pixel loses to one that
+/// takes each pixel's shortest way.
+pub(crate) const VECTORS: bool = cfg!(any(
+    target_feature = "sse2",
+    target_feature = "neon",
+    target_feature = "simd128",
+    target_feature = "altivec",
+    target_feature = "vector",
+    target_feature = "lsx",
+    target_feature = "msa",
+    target_feature = "v",
+));
+
 /// The newest instruction set `WEBP_TURBO_CPU` allows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Cap {

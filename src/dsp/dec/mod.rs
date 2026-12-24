@@ -106,7 +106,7 @@ type PredictFn = unsafe fn(&mut [u8], usize);
 /// filter of the left edge has four bytes before the offset and sixteen rows
 /// of sixteen bytes from it. A filter of the inner edges has sixteen rows of
 /// sixteen bytes from the offset. A row's bytes need only be inside the
-/// buffer; those the filter does not change are not written.
+/// buffer; those the filter does not change keep their values.
 type SimpleFilterFn = unsafe fn(&mut [u8], usize, usize, i32);
 
 /// Filters a luma edge with the complex filter, given a stride, the edge
@@ -278,10 +278,9 @@ impl DecDsp {
         DSP.get_or_init(|| DecDsp::for_features(cpu::features()))
     }
 
-    /// The fastest kernels for a CPU with `features`, which the running CPU
-    /// must have.
-    fn for_features(features: CpuFeatures) -> DecDsp {
-        #[allow(unused_mut)]
+    /// The portable kernels, with the loop filters made for `vectors` or those
+    /// made for targets without.
+    fn portable(vectors: bool) -> DecDsp {
         let mut dsp = DecDsp {
             transform_one: portable::transform_one,
             transform_two: portable::transform_two,
@@ -336,6 +335,17 @@ impl DecDsp {
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             bmi2: false,
         };
+        if vectors {
+            portable::filters::init(&mut dsp);
+        }
+        dsp
+    }
+
+    /// The fastest kernels for a CPU with `features`, which the running CPU
+    /// must have.
+    fn for_features(features: CpuFeatures) -> DecDsp {
+        #[allow(unused_mut)]
+        let mut dsp = DecDsp::portable(cpu::VECTORS);
         #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
         if features.neon {
             neon::init(&mut dsp);

@@ -7,7 +7,7 @@
 //
 // Changes from the original: translated to Rust; the clipping tables are
 // replaced by clamps; pixels are reached through bounds-checked slices; the
-// dithering kernel is left out.
+// dithering kernel is left out; there is a second form of the loop filters.
 
 //! The lossy decoder's kernels in plain Rust.
 //!
@@ -16,6 +16,8 @@
 //! rows are [`BPS`] bytes apart; loop filters are given their stride.
 
 use super::BPS;
+
+pub(super) mod filters;
 
 /// From the pixel above and to the left of a block to the block's first pixel.
 const CORNER: usize = BPS + 1;
@@ -463,7 +465,8 @@ pub(super) fn dc8uv_no_top_left(buf: &mut [u8], off: usize) {
 }
 
 //------------------------------------------------------------------------------
-// Edge filtering functions
+// Edge filtering functions, for targets without vectors. The others have those
+// in `filters`.
 
 /// Clips to [-128, 127].
 #[inline(always)]
