@@ -183,20 +183,30 @@ pub fn encode_lossless(input: &[u8]) {
 }
 
 /// Reads arbitrary bytes as a container. What can be written back must read
-/// and write to the same bytes.
+/// and write to the same bytes. The parts are also put into another container.
 pub fn mux_read(input: &[u8]) {
     let Ok(mut mux) = Mux::read(input) else {
         return;
     };
+    let mut copy = Mux::new();
     let _ = mux.canvas_size();
     let _ = mux.features();
-    let _ = mux.animation_params();
+    if let Ok(params) = mux.animation_params() {
+        copy.set_animation_params(params);
+    }
     for index in 0..mux.num_images() {
-        let _ = mux.frame(index);
+        if let Ok(frame) = mux.frame(index) {
+            let _ = copy.push_frame(frame);
+        }
     }
     for fourcc in [*b"ICCP", *b"EXIF", *b"XMP ", *b"VP8X", *b"ANIM"] {
-        let _ = mux.chunk(fourcc);
+        if let Ok(data) = mux.chunk(fourcc) {
+            let _ = copy.set_chunk(fourcc, data);
+        }
     }
+    let _ = copy.assemble();
+    let _ = copy.set_image(input);
+    let _ = copy.assemble();
     if let Ok(file) = mux.assemble() {
         let mut again = Mux::read(&file).expect("a written file reads");
         assert_eq!(again.assemble().as_ref(), Ok(&file));

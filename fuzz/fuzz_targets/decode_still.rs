@@ -1,17 +1,47 @@
 #![no_main]
 
+use std::io::{BufRead, BufReader, Cursor, Seek};
+
 use libfuzzer_sys::fuzz_target;
-use std::io::Cursor;
+use webp_turbo::vp8::Vp8Decoder;
+use webp_turbo::{UpsamplingMethod, WebPDecodeOptions, WebPDecoder};
+
+/// Images with more pixels are not decoded: they only take the fuzzer's time.
+const MAX_PIXELS: usize = 1 << 20;
+
+fn decode<R: BufRead + Seek>(mut decoder: WebPDecoder<R>) {
+    let _ = decoder.icc_profile();
+    let _ = decoder.exif_metadata();
+    let _ = decoder.xmp_metadata();
+    let (width, height) = decoder.dimensions();
+    if width as usize * height as usize <= MAX_PIXELS {
+        let mut pixels = vec![0; decoder.output_buffer_size().expect("a small image")];
+        let _ = decoder.read_image(&mut pixels);
+    }
+}
 
 fuzz_target!(|input: &[u8]| {
-    let decoder = webp_turbo::WebPDecoder::new(Cursor::new(input));
-    if let Ok(mut decoder) = decoder {
-        let (width, height) = decoder.dimensions();
-        let bytes_per_pixel = if decoder.has_alpha() { 4 } else { 3 };
-        let total_bytes = width as usize * height as usize * bytes_per_pixel;
-        if total_bytes <= 1024 * 1024 * 1024 {
-            let mut data = vec![0; total_bytes];
-            let _ = decoder.read_image(&mut data);
+    if let Ok(decoder) = WebPDecoder::new(Cursor::new(input)) {
+        decode(decoder);
+    }
+
+    // With a memory limit, the other upsampling, and a reader that never has a
+    // whole chunk in its buffer.
+    let mut options = WebPDecodeOptions::default();
+    options.lossy_upsampling = UpsamplingMethod::Simple;
+    let reader = BufReader::with_capacity(16, Cursor::new(input));
+    if let Ok(mut decoder) = WebPDecoder::new_with_options(reader, options) {
+        decoder.set_memory_limit(64);
+        decode(decoder);
+    }
+
+    // The planes of a file that is a lone VP8 chunk.
+    if let Some(frame) = input.get(20..)
+        && let Some(&[w0, w1, h0, h1]) = frame.get(6..10)
+    {
+        let side = |bytes| usize::from(u16::from_le_bytes(bytes) & 0x3fff);
+        if side([w0, w1]) * side([h0, h1]) <= MAX_PIXELS {
+            let _ = Vp8Decoder::decode_frame(frame);
         }
     }
 });

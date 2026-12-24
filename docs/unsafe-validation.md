@@ -67,6 +67,23 @@ not reach them, `portable` included.
 `unsafe-complete` fails if an AddressSanitizer or Miri lane fails, is
 cancelled or is skipped, and `ci-complete` requires it.
 
+The `fuzz` lane is short: a fixed seed and a number of runs that take a minute
+or two. The three targets that read files, `decode_still`, `decode_animated` and
+`mux_read`, start from the images under `tests/images/` and the tags in
+`fuzz/webp.dict`; random bytes do not get past the headers. The two that decode
+do it twice: from memory, then through a reader with a small buffer, with a
+memory limit and the other upsampling. The animations are then also put on a
+background color. For a longer run:
+
+```
+mkdir -p fuzz/corpus/decode_animated
+cargo +nightly fuzz run decode_animated fuzz/corpus/decode_animated tests/images/animated \
+    -- -max_total_time=600 -timeout=10 -max_len=65536 -rss_limit_mb=2048 -dict=fuzz/webp.dict
+```
+
+New inputs go to the first directory, which is not tracked. An input that fails
+becomes a test, in `tests/robust.rs` or next to the code it is about.
+
 AddressSanitizer reports an access outside an allocation. It does not report
 one that stays inside the allocation but outside the slice, nor a read of
 uninitialised memory. The comparison tests cover the first by giving a kernel

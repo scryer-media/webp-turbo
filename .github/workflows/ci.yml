@@ -267,24 +267,38 @@ jobs:
           toolchain: ${{ steps.msrv.outputs.version }}
       - run: cargo check --locked --lib
 
-  # A short, seeded run of every fuzz target: enough to catch a target that no
-  # longer builds or that fails on its first inputs.
+  # A short run of every fuzz target with a fixed seed: enough to catch a target
+  # that no longer builds or that fails on its first inputs. The targets that
+  # read files start from the images under tests/, as random bytes do not get
+  # past the headers. libFuzzer writes new inputs to the first directory only,
+  # which is not tracked.
   fuzz:
     name: fuzz (${{ matrix.target }})
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
       FUZZ_TARGET: ${{ matrix.target }}
+      FUZZ_SEEDS: ${{ matrix.seeds }}
+      FUZZ_ARGS: ${{ matrix.args }}
     strategy:
       fail-fast: false
       matrix:
-        target:
-          - decode_still
-          - decode_animated
-          - encode_lossy
-          - encode_lossless
-          - mux_read
-          - anim_encode
+        include:
+          - target: decode_still
+            seeds: tests/images/gallery1 tests/images/gallery2 tests/images/regression
+            args: -runs=3000 -max_total_time=180 -max_len=65536 -dict=fuzz/webp.dict
+          - target: decode_animated
+            seeds: tests/images/animated
+            args: -runs=10000 -max_total_time=180 -max_len=65536 -dict=fuzz/webp.dict
+          - target: mux_read
+            seeds: tests/images/animated tests/images/gallery2 tests/images/regression
+            args: -runs=1000000 -max_total_time=180 -max_len=65536 -dict=fuzz/webp.dict
+          - target: encode_lossy
+            args: -runs=2000 -max_len=16384
+          - target: encode_lossless
+            args: -runs=2000 -max_len=16384
+          - target: anim_encode
+            args: -runs=2000 -max_len=16384
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -293,7 +307,12 @@ jobs:
         with:
           toolchain: ${{ env.NIGHTLY_TOOLCHAIN }}
       - run: cargo install cargo-fuzz --version 0.13.2 --locked
-      - run: cargo "+$NIGHTLY_TOOLCHAIN" fuzz run "$FUZZ_TARGET" -- -runs=2000 -seed=1 -max_len=16384 -rss_limit_mb=2048
+      - run: |
+          read -ra seeds <<< "$FUZZ_SEEDS"
+          read -ra args <<< "$FUZZ_ARGS"
+          mkdir -p "fuzz/corpus/$FUZZ_TARGET"
+          cargo "+$NIGHTLY_TOOLCHAIN" fuzz run "$FUZZ_TARGET" "fuzz/corpus/$FUZZ_TARGET" "${seeds[@]}" -- \
+            "${args[@]}" -seed=1 -timeout=10 -rss_limit_mb=2048
 
   package:
     name: package
