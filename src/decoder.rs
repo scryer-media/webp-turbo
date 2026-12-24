@@ -264,6 +264,23 @@ enum ImageKind {
     Extended(WebPExtendedInfo),
 }
 
+/// Whether the canvas has to be there after a frame.
+#[derive(Clone, Copy, PartialEq)]
+enum Canvas {
+    Drop,
+    /// If the next frame shows anything of it.
+    KeepIfNeeded,
+    Keep,
+}
+
+/// What the caller can set between two frames.
+#[derive(Clone, Copy)]
+struct FrameSettings {
+    /// The color of the empty canvas.
+    canvas_color: [u8; 4],
+    upsampling: UpsamplingMethod,
+}
+
 struct AnimationState {
     next_frame: u32,
     next_frame_start: u64,
@@ -279,6 +296,9 @@ struct AnimationState {
     /// The number of frames the caller has got. More than `next_frame` while they
     /// are read again.
     num_read: u32,
+    /// Settings that were changed since, each for the frames before the one with
+    /// this number. They apply when a frame is read again.
+    old_settings: Vec<(u32, FrameSettings)>,
     /// The last image, before the previous frame is disposed of.
     ///
     /// `None` if that is the previous frame, and nothing of it is needed for the
@@ -298,6 +318,7 @@ impl Default for AnimationState {
             previous_frame_y_offset: 0,
             previous_frame_start: None,
             num_read: 0,
+            old_settings: Vec::new(),
             canvas: None,
         }
     }
@@ -831,6 +852,7 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
 
     /// Sets the background color if the image is an extended and animated webp.
     pub fn set_background_color(&mut self, color: [u8; 4]) -> Result<(), DecodingError> {
+        self.keep_settings();
         if let ImageKind::Extended(info) = &mut self.kind {
             info.background_color = Some(color);
             Ok(())
@@ -993,11 +1015,12 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
             let saved = std::mem::replace(&mut self.animation, first);
             let canvas = saved.canvas.as_ref().map_or(0, Vec::len);
             let had_alpha = self.canvas_has_alpha;
-            let result = self.read_frame_with_limit(buf, false, canvas);
+            let result = self.read_frame_with_limit(buf, Canvas::Drop, canvas);
             // A canvas of the other format is of no use.
             self.animation = if saved.canvas.is_some() && self.canvas_has_alpha != had_alpha {
                 AnimationState {
                     num_read: saved.num_read.max(saved.next_frame),
+                    old_settings: saved.old_settings,
                     ..self.first_frame()
                 }
             } else {
@@ -1069,19 +1092,20 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
         if Some(buf.len()) != self.output_buffer_size() {
             return Err(DecodingError::ImageTooLarge);
         }
-        self.read_frame_with_limit(buf, true, 0)
+        self.read_frame_with_limit(buf, Canvas::KeepIfNeeded, 0)
     }
 
     /// [`Self::read_next_frame`], after those that have to be read again.
     fn read_frame_with_limit(
         &mut self,
         buf: &mut [u8],
-        more_follow: bool,
+        canvas: Canvas,
         held: usize,
     ) -> Result<u32, DecodingError> {
         loop {
             let again = self.animation.next_frame < self.animation.num_read;
-            match self.read_next_frame(buf, more_follow || again, held)? {
+            let canvas = if again { Canvas::KeepIfNeeded } else { canvas };
+            match self.read_next_frame(buf, canvas, held)? {
                 Some(duration) if !again => return Ok(duration),
                 Some(_) => {}
                 // This happens once for a file.
@@ -1090,6 +1114,7 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
                     let num_read = self.animation.num_read.max(self.animation.next_frame);
                     self.animation = AnimationState {
                         num_read,
+                        old_settings: std::mem::take(&mut self.animation.old_settings),
                         ..self.first_frame()
                     };
                 }
@@ -1097,8 +1122,9 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
         }
     }
 
-    /// Whether an image takes the place of the whole canvas.
-    fn replaces_canvas(&self, frame: &FrameChunks) -> bool {
+    /// Whether an image takes the place of the whole canvas, which has
+    /// `canvas_color` where it is empty.
+    fn replaces_canvas(&self, frame: &FrameChunks, canvas_color: [u8; 4]) -> bool {
         let FrameInfo {
             width,
             height,
@@ -1108,27 +1134,51 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
         let is_vp8 = matches!(frame.image, Ok((WebPRiffChunk::VP8, _)));
         let is_opaque = !self.canvas_has_alpha || (is_vp8 && !frame.uses_alpha);
         (width, height) == (self.width, self.height)
-            && (is_opaque || !blend || (!frame.uses_alpha && self.canvas_color() == [0; 4]))
+            && (is_opaque || !blend || (!frame.uses_alpha && canvas_color == [0; 4]))
     }
 
-    /// The color of the empty canvas.
-    fn canvas_color(&self) -> [u8; 4] {
-        match &self.kind {
-            ImageKind::Extended(info) => info.background_color.unwrap_or([0; 4]),
-            _ => [0; 4],
+    fn current_settings(&self) -> FrameSettings {
+        FrameSettings {
+            canvas_color: match &self.kind {
+                ImageKind::Extended(info) => info.background_color.unwrap_or([0; 4]),
+                _ => [0; 4],
+            },
+            upsampling: self.webp_decode_options.lossy_upsampling,
+        }
+    }
+
+    /// The settings that frame `n` is or was read with.
+    fn settings(&self, n: u32) -> FrameSettings {
+        let old = &self.animation.old_settings;
+        old.iter()
+            .find(|&&(end, _)| n < end)
+            .map_or_else(|| self.current_settings(), |&(_, settings)| settings)
+    }
+
+    /// Notes the settings of the frames that were read, before one changes.
+    fn keep_settings(&mut self) {
+        let settings = self.current_settings();
+        let animation = &mut self.animation;
+        let end = animation.num_read.max(animation.next_frame);
+        let last_end = animation.old_settings.last().map_or(0, |&(end, _)| end);
+        if last_end < end {
+            animation.old_settings.push((end, settings));
         }
     }
 
     /// Whether the frame at `position` shows anything of the image before it.
     /// Leaves the reader somewhere else.
     fn needs_canvas(&mut self, position: u64) -> bool {
+        let settings = self.settings(self.animation.next_frame + 1);
         let frame = self
             .r
             .seek(io::SeekFrom::Start(position))
             .map_err(DecodingError::from)
             .and_then(|_| self.find_frame(position));
         match frame {
-            Ok(Some(frame)) if frame.image.is_ok() => !self.replaces_canvas(&frame),
+            Ok(Some(frame)) if frame.image.is_ok() => {
+                !self.replaces_canvas(&frame, settings.canvas_color)
+            }
             // It will not be read, or could be after all.
             _ => true,
         }
@@ -1140,8 +1190,25 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
         if let Some(canvas) = &self.animation.canvas {
             return extended::copy_canvas(canvas, buf);
         }
+        if !matches!(
+            self.read_previous_frame(buf, Canvas::Drop, held),
+            Ok(Some(_))
+        ) {
+            buf.fill(0);
+        }
+    }
+
+    /// Reads the previous frame again, which there is no canvas of. With
+    /// [`Canvas::Keep`] there is one then. `None` is as for
+    /// [`Self::read_next_frame`], or if there is no such frame.
+    fn read_previous_frame(
+        &mut self,
+        buf: &mut [u8],
+        canvas: Canvas,
+        held: usize,
+    ) -> Result<Option<u32>, DecodingError> {
         let Some(start) = self.animation.previous_frame_start else {
-            return buf.fill(0);
+            return Ok(None);
         };
         // The image is the previous frame as it is on an empty canvas.
         let previous = AnimationState {
@@ -1149,31 +1216,33 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
             next_frame_start: start,
             dispose_next_frame: true,
             previous_frame_was_key: true,
+            old_settings: self.animation.old_settings.clone(),
             ..Default::default()
         };
         let current = std::mem::replace(&mut self.animation, previous);
-        if !matches!(self.read_next_frame(buf, false, held), Ok(Some(_))) {
-            buf.fill(0);
-        }
-        self.animation = current;
+        let result = self.read_next_frame(buf, canvas, held);
+        let previous = std::mem::replace(&mut self.animation, current);
+        self.animation.canvas = previous.canvas;
+        result
     }
 
-    /// Reads the next frame. The one after it can be read only if
-    /// `more_follow`, for which the canvas has to be kept. `held` is memory that
-    /// is in use besides, which counts towards the limit.
+    /// Reads the next frame. The one after it can be read only if the canvas is
+    /// not dropped. `held` is memory that is in use besides, which counts towards
+    /// the limit.
     ///
     /// `None` if the canvas was RGB and has to be RGBA, for which all frames have
     /// to be read again.
     fn read_next_frame(
         &mut self,
         buf: &mut [u8],
-        more_follow: bool,
+        canvas: Canvas,
         held: usize,
     ) -> Result<Option<u32>, DecodingError> {
         if self.animation.next_frame == self.num_frames {
             return Err(DecodingError::NoMoreFrames);
         }
-        let more_follow = more_follow && self.animation.next_frame + 1 < self.num_frames;
+        let more_follow = canvas != Canvas::Drop && self.animation.next_frame + 1 < self.num_frames;
+        let settings = self.settings(self.animation.next_frame);
 
         self.r
             .seek(io::SeekFrom::Start(self.animation.next_frame_start))?;
@@ -1190,6 +1259,7 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
             blend: use_alpha_blending,
             dispose,
         } = frame.info;
+        let replaces_canvas = self.replaces_canvas(&frame, settings.canvas_color);
         // The size of an image that is missing is of no interest.
         let (chunk, chunk_size) = frame.image?;
         if frame_width > 16384 || frame_height > 16384 {
@@ -1200,6 +1270,20 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
         }
         if frame.uses_alpha && !self.canvas_has_alpha {
             return Ok(None);
+        }
+
+        // The canvas color may have changed since the canvas was dropped.
+        let animation = &self.animation;
+        if animation.canvas.is_none()
+            && animation.next_frame > 0
+            && !animation.dispose_next_frame
+            && !replaces_canvas
+        {
+            let start = self.r.stream_position()?;
+            if self.read_previous_frame(buf, Canvas::Keep, held)?.is_none() {
+                return Ok(None);
+            }
+            self.r.seek(io::SeekFrom::Start(start))?;
         }
 
         // The frame is decoded to where the canvas goes in the end, if it fits
@@ -1229,7 +1313,7 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
 
         // A frame is not blended with an empty canvas. Its transparent pixels
         // keep their colors then. A canvas with a background color is not empty.
-        let background_color = self.canvas_color();
+        let background_color = settings.canvas_color;
         let on_empty_canvas = is_key && background_color == [0; 4];
         let blend_alpha = use_alpha_blending && !on_empty_canvas;
         let frame_has_alpha =
@@ -1240,7 +1324,7 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
         let is_canvas = is_full && !blend && frame_bytes_per_pixel == bytes_per_pixel;
         let keep_canvas = more_follow
             && !(is_canvas && dispose)
-            && (!is_canvas || {
+            && (canvas == Canvas::Keep || !is_canvas || {
                 let start = self.r.stream_position()?;
                 let is_needed = self.needs_canvas(frame.end);
                 self.r.seek(io::SeekFrom::Start(start))?;
@@ -1277,7 +1361,7 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
             self.r.seek(io::SeekFrom::Start(start))?;
         }
 
-        let method = self.webp_decode_options.lossy_upsampling;
+        let method = settings.upsampling;
         let r = &mut self.r;
         // Whether the frame is as opaque as it has to be.
         let decoded = match (chunk, frame.alpha.take()) {
@@ -1429,6 +1513,7 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
 
     /// Sets the upsampling method that is used in lossy decoding
     pub fn set_lossy_upsampling(&mut self, upsampling_method: UpsamplingMethod) {
+        self.keep_settings();
         self.webp_decode_options.lossy_upsampling = upsampling_method;
     }
 }

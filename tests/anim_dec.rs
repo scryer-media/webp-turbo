@@ -432,3 +432,97 @@ fn a_background_color_that_is_set_shows() {
     decoder.read_frame(&mut canvas).unwrap();
     assert_eq!(canvas, *[[1, 2, 3, 255], color, color].as_flattened());
 }
+
+/// The canvas color can change between frames, also under pixels that have alpha
+/// in a file that says it has none. libwebp has no such setting, so this follows
+/// the frames one by one.
+#[test]
+fn a_background_color_that_changes_is_under_later_frames() {
+    // How often a frame that follows a change is on the canvas of the last one.
+    let mut seen = 0;
+    for seed in 0..300 {
+        let mut rng = Rng::new(seed);
+        let (width, height) = (2 + rng.below(20), 2 + rng.below(20));
+        let mut frames = Vec::new();
+        let mut pictures = Vec::new();
+        for _ in 0..8 {
+            let (mut x, mut y, mut w, mut h) = (0, 0, width, height);
+            if rng.one_in(4) {
+                x = rng.below(width) & !1;
+                y = rng.below(height) & !1;
+                w = 1 + rng.below(width - x);
+                h = 1 + rng.below(height - y);
+            }
+            let is_opaque = rng.one_in(2);
+            let pixels: Vec<u32> = (0..w * h)
+                .map(|_| {
+                    let is_clear = !is_opaque && rng.one_in(2);
+                    rng.argb(if is_clear { 0 } else { 255 })
+                })
+                .collect();
+            frames.push(Frame {
+                x_offset: x as i32,
+                y_offset: y as i32,
+                dispose_background: rng.one_in(3),
+                no_blend: rng.one_in(4),
+                ..frame(without_alpha_bit(&lossless(w, h, &pixels)))
+            });
+            pictures.push(((x, y, w, h), pixels));
+        }
+        let is_blended: Vec<_> = frames.iter().map(|frame| !frame.no_blend).collect();
+        let is_disposed: Vec<_> = frames.iter().map(|f| f.dispose_background).collect();
+        let file = animation((width, height), frames);
+        let mut decoder = WebPDecoder::new(Cursor::new(&file[..])).unwrap();
+        assert!(!decoder.has_alpha());
+        let mut actual = vec![0; decoder.output_buffer_size().unwrap()];
+
+        let mut color = [0; 4];
+        let mut canvas = vec![[0; 3]; (width * height) as usize];
+        // The area to clear before the next frame.
+        let mut disposed = None;
+        let mut was_key = true;
+        for (n, ((x, y, w, h), pixels)) in pictures.into_iter().enumerate() {
+            let changes = rng.one_in(3);
+            if changes {
+                color = [rng.channel(), rng.channel(), rng.channel(), 255].map(|v| v as u8);
+                if rng.one_in(3) {
+                    color = [0; 4];
+                }
+                decoder.set_background_color(color).unwrap();
+            }
+            let [r, g, b, _] = color;
+            if n == 0 {
+                canvas.fill([r, g, b]);
+            }
+            let is_full = (w, h) == (width, height);
+            let is_key = n == 0
+                || is_full
+                || disposed.is_some_and(|area| area == (0, 0, width, height) || was_key);
+            if let Some((x, y, w, h)) = disposed {
+                for y in y..y + h {
+                    canvas[(y * width + x) as usize..][..w as usize].fill([r, g, b]);
+                }
+            }
+            let blend = is_blended[n] && !(is_key && color == [0; 4]);
+            seen += u32::from(changes && is_full && blend && n > 0 && disposed.is_none());
+            for (i, argb) in (0..).zip(&pixels) {
+                let (x, y) = (x + i % w, y + i / w);
+                // Nothing is blended with an area that is cleared to nothing.
+                let is_cleared = color == [0; 4]
+                    && disposed.is_some_and(|(left, top, w, h)| {
+                        (left..left + w).contains(&x) && (top..top + h).contains(&y)
+                    });
+                let [b, g, r, a] = argb.to_le_bytes();
+                if a == 255 || !blend || is_cleared {
+                    canvas[(y * width + x) as usize] = [r, g, b];
+                }
+            }
+            disposed = is_disposed[n].then_some((x, y, w, h));
+            was_key = is_key;
+
+            decoder.read_frame(&mut actual).unwrap();
+            assert!(actual == canvas.as_flattened(), "seed {seed}, frame {n}");
+        }
+    }
+    assert!(seen > 100, "{seen}");
+}
