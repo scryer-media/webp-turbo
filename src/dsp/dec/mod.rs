@@ -8,7 +8,7 @@
 // Changes from the original: translated to Rust; the global function pointers
 // are a table built once; the kernels are reached through bounds-checking
 // functions; coefficients the vector transforms cannot hold go to the portable
-// one.
+// one; the blocks of a macroblock can be reconstructed in one call.
 
 //! Kernels of the lossy decoder: inverse transforms, intra predictors, loop
 //! filters, and the YUV to RGB upsamplers.
@@ -17,6 +17,7 @@ use std::sync::OnceLock;
 
 use crate::dsp::cpu::{self, CpuFeatures};
 
+pub(crate) mod blocks;
 mod portable;
 pub(crate) mod yuv;
 
@@ -153,6 +154,9 @@ pub(crate) struct DecDsp {
     simple_h_filter16: SimpleFilterFn,
     simple_v_filter16i: SimpleFilterFn,
     simple_h_filter16i: SimpleFilterFn,
+
+    /// The kernels for whole macroblocks, where there are any.
+    blocks: Option<blocks::Kernels>,
 }
 
 /// Panics unless `before` bytes precede `off` and `after` follow it.
@@ -316,10 +320,12 @@ impl DecDsp {
             simple_h_filter16: portable::simple_h_filter16,
             simple_v_filter16i: portable::simple_v_filter16i,
             simple_h_filter16i: portable::simple_h_filter16i,
+            blocks: None,
         };
         #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
         if features.neon {
             neon::init(&mut dsp);
+            dsp.blocks = Some(blocks::neon::KERNELS);
         }
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         {
@@ -328,9 +334,11 @@ impl DecDsp {
             }
             if features.sse41 {
                 sse41::init(&mut dsp);
+                dsp.blocks = Some(blocks::sse41::KERNELS);
             }
             if features.avx2 {
                 avx2::init(&mut dsp);
+                dsp.blocks = Some(blocks::sse41::KERNELS_AVX2);
             }
         }
         let _ = features;

@@ -7,11 +7,13 @@
 //
 // Changes from the original: translated to Rust; one macroblock row of cache, for a
 // single thread; no cropping, dithering or alpha; the cache of each plane is
-// an allocation of its own.
+// an allocation of its own; the blocks of a macroblock are reconstructed in one
+// call, where there are kernels for it.
 
 //! Frame-reconstruction functions: prediction and transforms, one macroblock at
 //! a time, and the loop filter, one row of them at a time.
 
+use crate::dsp::dec::blocks::Residual;
 use crate::dsp::dec::{BPS, DecDsp};
 
 use super::common::MAX_SEGMENTS;
@@ -219,6 +221,18 @@ fn do_transform(dsp: &DecDsp, bits: u32, src: &[i16; 16], dst: &mut [u8], off: u
     }
 }
 
+/// What the blocks have in common that `bits` has two bits each for.
+#[inline]
+fn residual(bits: u32) -> Residual {
+    if bits == 0 {
+        Residual::Zero
+    } else if bits & 0xaaaa_aaaa == 0 {
+        Residual::Dc
+    } else {
+        Residual::Full
+    }
+}
+
 fn do_uv_transform(dsp: &DecDsp, bits: u32, src: &[i16; 64], dst: &mut [u8], off: usize) {
     // any non-zero coeff at all?
     if bits & 0xff != 0 {
@@ -341,6 +355,7 @@ impl FrameBuffers {
         // predict and add residuals
         let (y_coeffs, _) = coeffs.y.as_chunks::<16>();
         let mut bits = block.non_zero_y;
+        let blocks = dsp.luma_blocks(&coeffs.y, residual(bits));
         if block.is_i4x4 {
             // 4x4
             const TOP_RIGHT: usize = Y_OFF - BPS + 16;
@@ -352,22 +367,30 @@ impl FrameBuffers {
                 };
                 yuv_b[TOP_RIGHT..][..4].copy_from_slice(&top_right);
             }
-            // replicate the top-right pixels below
-            for row in [4, 8, 12] {
-                yuv_b.copy_within(TOP_RIGHT..TOP_RIGHT + 4, TOP_RIGHT + row * BPS);
-            }
+            if let Some(blocks) = &blocks {
+                blocks.predict_and_add(&block.imodes, yuv_b, Y_OFF);
+            } else {
+                // replicate the top-right pixels below
+                for row in [4, 8, 12] {
+                    yuv_b.copy_within(TOP_RIGHT..TOP_RIGHT + 4, TOP_RIGHT + row * BPS);
+                }
 
-            // predict and add residuals for all 4x4 blocks in turn.
-            for ((&mode, src), scan) in block.imodes.iter().zip(y_coeffs).zip(SCAN) {
-                let dst = Y_OFF + scan;
-                dsp.pred_luma4(usize::from(mode), yuv_b, dst);
-                do_transform(dsp, bits, src, yuv_b, dst);
-                bits <<= 2;
+                // predict and add residuals for all 4x4 blocks in turn.
+                for ((&mode, src), scan) in block.imodes.iter().zip(y_coeffs).zip(SCAN) {
+                    let dst = Y_OFF + scan;
+                    dsp.pred_luma4(usize::from(mode), yuv_b, dst);
+                    do_transform(dsp, bits, src, yuv_b, dst);
+                    bits <<= 2;
+                }
             }
         } else {
             // 16x16
             dsp.pred_luma16(check_mode(mb_x, mb_y, block.imodes[0]), yuv_b, Y_OFF);
-            if bits != 0 {
+            if bits == 0 {
+                // nothing to add
+            } else if let Some(blocks) = &blocks {
+                blocks.add(yuv_b, Y_OFF);
+            } else {
                 for (src, scan) in y_coeffs.iter().zip(SCAN) {
                     do_transform(dsp, bits, src, yuv_b, Y_OFF + scan);
                     bits <<= 2;
@@ -380,8 +403,14 @@ impl FrameBuffers {
         let pred_func = check_mode(mb_x, mb_y, block.uvmode);
         dsp.pred_chroma8(pred_func, yuv_b, U_OFF);
         dsp.pred_chroma8(pred_func, yuv_b, V_OFF);
-        do_uv_transform(dsp, bits_uv, &coeffs.uv[0], yuv_b, U_OFF);
-        do_uv_transform(dsp, bits_uv >> 8, &coeffs.uv[1], yuv_b, V_OFF);
+        if bits_uv == 0 {
+            // nothing to add
+        } else if let Some(blocks) = dsp.chroma_blocks(&coeffs.uv, residual(bits_uv)) {
+            blocks.add(yuv_b, U_OFF);
+        } else {
+            do_uv_transform(dsp, bits_uv, &coeffs.uv[0], yuv_b, U_OFF);
+            do_uv_transform(dsp, bits_uv >> 8, &coeffs.uv[1], yuv_b, V_OFF);
+        }
 
         // stash away top samples for next block
         if mb_y + 1 < self.mb_h {

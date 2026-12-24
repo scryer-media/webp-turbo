@@ -137,6 +137,13 @@ the portable ones for coefficients up to `MAX_COEFF_16`, 2200, either way.
 `DecDsp` checks the coefficients and gives blocks with larger ones, which only a
 damaged stream has, to the portable kernel.
 
+### `src/dsp/dec/blocks`
+
+| Kernel file | Instruction set | Implements | Equals | Test |
+| --- | --- | --- | --- | --- |
+| `neon.rs` | NEON | Prediction and inverse transforms of the sixteen 4x4 luma blocks of a macroblock (`luma4`); inverse transforms of sixteen luma blocks (`add_luma`) and of eight chroma blocks (`add_chroma`) | The predictors and transforms for single blocks in `../portable.rs`, for coefficients from -2048 to 2047. Others go to the kernels for single blocks | `blocks_of_4x4_match_the_portable_kernels`, `residuals_match_the_portable_transform`, `large_coefficients_are_left_to_the_single_kernels` |
+| `sse41.rs` | SSE4.1, and compiled again for AVX2 | The same | As above | As above |
+
 ### `src/dsp/dec/yuv`
 
 | Kernel file | Instruction set | Implements | Equals | Test |
