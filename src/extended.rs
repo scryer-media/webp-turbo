@@ -71,21 +71,14 @@ pub(crate) fn composite_frame(
     // The canvas is always RGBA (4 bytes/pixel) regardless of whether the
     // current frame carries alpha, so we always clear with 4-byte pixels.
     if let Some(clear_color) = clear_color {
-        if frame_is_full_size {
-            for pixel in canvas.chunks_exact_mut(4) {
-                pixel.copy_from_slice(&clear_color);
-            }
-        } else {
-            for y in 0..previous_frame_height as usize {
-                for x in 0..previous_frame_width as usize {
-                    let canvas_index = ((x + previous_frame_offset_x as usize)
-                        + (y + previous_frame_offset_y as usize) * canvas_width as usize)
-                        * 4;
-
-                    let output = &mut canvas[canvas_index..][..4];
-                    output.copy_from_slice(&clear_color);
-                }
-            }
+        let start = previous_frame_offset_x as usize * 4;
+        let rows = canvas
+            .chunks_exact_mut(canvas_width as usize * 4)
+            .skip(previous_frame_offset_y as usize)
+            .take(previous_frame_height as usize);
+        for row in rows {
+            let (pixels, _) = row[start..][..previous_frame_width as usize * 4].as_chunks_mut();
+            pixels.fill(clear_color);
         }
     }
 
@@ -320,6 +313,35 @@ mod tests {
         for (width, height) in [(0, 3), (3, 0)] {
             let chunk = read_alpha_chunk(&mut &file[..], width, height).unwrap();
             assert!(chunk.data.is_empty());
+        }
+    }
+
+    /// Disposing of a frame clears its own rectangle, also when the next one
+    /// covers the canvas.
+    #[test]
+    fn a_fullsize_blended_frame_keeps_the_rest_of_the_canvas() {
+        let mut canvas = [7; 4 * 3 * 4];
+        let frame = [0; 4 * 3 * 4];
+        composite_frame(
+            &mut canvas,
+            4,
+            3,
+            Some([0; 4]),
+            &frame,
+            0,
+            0,
+            4,
+            3,
+            true,
+            true,
+            2,
+            1,
+            1,
+            2,
+        );
+        for (i, pixel) in canvas.chunks_exact(4).enumerate() {
+            let cleared = i / 4 == 2 && (1..3).contains(&(i % 4));
+            assert_eq!(pixel, [if cleared { 0 } else { 7 }; 4], "pixel {i}");
         }
     }
 
