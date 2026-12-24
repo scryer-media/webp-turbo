@@ -110,8 +110,8 @@ pub(super) struct Histogram<'a> {
 /// Counts a symbol, after a change to its distance if it has one. The counts are
 /// those of a [`Histogram`].
 #[inline]
-fn add_symbol(counts: &mut [u32], v: &PixOrCopy, distance_modifier: impl Fn(u32) -> u32) {
-    match *v {
+fn add_symbol(counts: &mut [u32], v: PixOrCopy, distance_modifier: impl Fn(u32) -> u32) {
+    match v {
         PixOrCopy::Literal(argb) => {
             counts[ALPHA_START + (argb >> 24) as usize] += 1;
             counts[RED_START + ((argb >> 16) & 0xFF) as usize] += 1;
@@ -138,16 +138,16 @@ impl Histogram<'static> {
         Ok(Histogram::from_counts(Cow::Owned(counts)))
     }
 
-    /// The histogram of some symbols, after a change to their distances.
+    /// The histogram of the symbols of an image, after a change to their
+    /// distances.
     pub(super) fn create(
+        argb: &[u32],
         refs: &BackwardRefs,
         cache_bits: u32,
         distance_modifier: impl Fn(u32) -> u32,
     ) -> Result<Histogram<'static>, EncodeError> {
         let mut counts = try_vec(num_counts(cache_bits), 0)?;
-        for v in refs.iter() {
-            add_symbol(&mut counts, v, &distance_modifier);
-        }
+        refs.for_each(argb, |v| add_symbol(&mut counts, v, &distance_modifier));
         Ok(Histogram::from_counts(Cow::Owned(counts)))
     }
 }
@@ -619,6 +619,7 @@ fn get_bin_id_for_entropy((min, max): (u64, u64), val: u64) -> usize {
 fn histogram_build(
     xsize: usize,
     histo_bits: u32,
+    argb: &[u32],
     backward_refs: &BackwardRefs,
     cache_bits: u32,
     counts: &mut [u32],
@@ -628,16 +629,17 @@ fn histogram_build(
     let num_counts = num_counts(cache_bits);
     let mut x = 0;
     let mut y = 0;
-    for v in backward_refs.iter() {
+    backward_refs.for_each(argb, |v| {
         let ix = (y >> histo_bits) * histo_xsize + (x >> histo_bits);
         let counts = &mut counts[ix * num_counts..][..num_counts];
+        let v_len = v.len();
         add_symbol(counts, v, |distance| distance);
-        x += v.len();
+        x += v_len;
         while x >= xsize {
             x -= xsize;
             y += 1;
         }
-    }
+    });
 }
 
 /// Partition histograms to different entropy bins for three dominant (literal,
@@ -1084,6 +1086,7 @@ fn get_combine_cost_factor(histo_size: usize, quality: i32) -> i64 {
 pub(super) fn get_histo_image_symbols(
     xsize: usize,
     ysize: usize,
+    argb: &[u32],
     refs: &BackwardRefs,
     quality: i32,
     low_effort: bool,
@@ -1102,7 +1105,7 @@ pub(super) fn get_histo_image_symbols(
     let entropy_combine_num_bins = if low_effort { NUM_PARTITIONS } else { BIN_SIZE };
 
     // Construct the histograms from backward references.
-    histogram_build(xsize, histogram_bits, refs, cache_bits, &mut counts);
+    histogram_build(xsize, histogram_bits, argb, refs, cache_bits, &mut counts);
     // Compute their bit_cost.
     let orig_histo: Vec<_> = counts
         .chunks_exact(num_counts)

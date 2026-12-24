@@ -45,11 +45,11 @@ impl ColorCache {
         hash_pix(argb, self.hash_shift)
     }
 
-    /// The slot of a colour, if the cache holds it.
+    /// Stores a colour, and returns whether the cache held it.
     #[inline]
-    pub(super) fn contains(&self, argb: u32) -> Option<usize> {
+    pub(super) fn replace(&mut self, argb: u32) -> bool {
         let key = self.index(argb);
-        (self.colors[key] == argb).then_some(key)
+        std::mem::replace(&mut self.colors[key], argb) == argb
     }
 
     /// The slot of a colour if the cache holds it; otherwise stores it.

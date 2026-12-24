@@ -13,8 +13,7 @@
 
 use super::{
     backward_refs::{
-        BackwardRefs, HashChain, MAX_LENGTH, PixOrCopy, distance_to_plane_code, match_length,
-        match_offset,
+        BackwardRefs, HashChain, MAX_LENGTH, distance_to_plane_code, match_length, match_offset,
     },
     color_cache::ColorCache,
     histogram::{
@@ -57,9 +56,14 @@ fn convert_population_count_table_to_bit_estimates(population_counts: &[u32], ou
 }
 
 impl CostModel {
-    fn build(xsize: usize, cache_bits: u32, refs: &BackwardRefs) -> Result<CostModel, EncodeError> {
+    fn build(
+        xsize: usize,
+        argb: &[u32],
+        cache_bits: u32,
+        refs: &BackwardRefs,
+    ) -> Result<CostModel, EncodeError> {
         // The distances are converted to plane codes.
-        let histo = Histogram::create(refs, cache_bits, |distance| {
+        let histo = Histogram::create(argb, refs, cache_bits, |distance| {
             distance_to_plane_code(xsize, distance)
         })?;
         let mut model = CostModel {
@@ -575,7 +579,7 @@ fn backward_references_hash_chain_distance_only(
     refs: &BackwardRefs,
     dist_array: &mut [u16],
 ) -> Result<(), EncodeError> {
-    let cost_model = CostModel::build(xsize, cache_bits, refs)?;
+    let cost_model = CostModel::build(xsize, argb, cache_bits, refs)?;
     let lengths = LengthCosts::new(argb.len(), &cost_model);
     find_cheapest_symbols(
         xsize,
@@ -704,33 +708,18 @@ fn backward_references_hash_chain_follow_chosen_path(
     hash_chain: &HashChain,
     refs: &mut BackwardRefs,
 ) -> Result<(), EncodeError> {
-    let mut hashers = (cache_bits > 0).then(|| ColorCache::new(cache_bits));
     let mut i = 0;
     refs.clear();
     for &len in chosen_path {
-        if len != 1 {
-            let distance = hash_chain.find_offset(i);
-            refs.push(PixOrCopy::Copy { distance, len })?;
-            let end = i + usize::from(len);
-            if let Some(hashers) = &mut hashers {
-                for &pixel in &argb[i..end] {
-                    hashers.insert(pixel);
-                }
-            }
-            i = end;
+        let len = usize::from(len);
+        if len == 1 {
+            refs.push_single();
         } else {
-            let mut v = PixOrCopy::Literal(argb[i]);
-            if let Some(hashers) = &mut hashers
-                && let Some(idx) = hashers.find_or_insert(argb[i])
-            {
-                // push pixel as a color cache index
-                v = PixOrCopy::CacheIdx(idx as u16);
-            }
-            refs.push(v)?;
-            i += 1;
+            refs.push_copy(hash_chain.find_offset(i), len)?;
         }
+        i += len;
     }
-    Ok(())
+    refs.use_cache(argb, cache_bits)
 }
 
 /// Finds the cheapest symbols, with the costs that `refs_src` lead to.

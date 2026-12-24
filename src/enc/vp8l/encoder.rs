@@ -587,6 +587,7 @@ fn store_image_to_bit_mask(
     bw: &mut BitWriter,
     width: usize,
     histo_bits: u32,
+    argb: &[u32],
     refs: &BackwardRefs,
     histogram_symbols: &[u32],
     huffman_codes: &[HuffmanCodes],
@@ -607,15 +608,15 @@ fn store_image_to_bit_mask(
     let (mut x, mut y) = (0, 0);
     let (mut tile_x, mut tile_y) = (0, 0);
     let mut codes = codes_at(0);
-    for v in refs.iter() {
+    refs.for_each(argb, |v| {
         if tile_x != x & tile_mask || tile_y != y & tile_mask {
             tile_x = x & tile_mask;
             tile_y = y & tile_mask;
             codes = codes_at((y >> histo_bits) * histo_xsize + (x >> histo_bits));
         }
-        match *v {
-            PixOrCopy::Literal(argb) => {
-                let [blue, green, red, alpha] = argb.to_le_bytes();
+        match v {
+            PixOrCopy::Literal(pixel) => {
+                let [blue, green, red, alpha] = pixel.to_le_bytes();
                 for (code, component) in codes.iter().zip([green, red, blue, alpha]) {
                     write_huffman_code(bw, code, usize::from(component));
                 }
@@ -648,7 +649,7 @@ fn store_image_to_bit_mask(
             x -= width;
             y += 1;
         }
-    }
+    });
     if bw.error() {
         return Err(EncodeError::OutOfMemory);
     }
@@ -689,7 +690,7 @@ fn encode_image_no_huffman(
     let refs = &refs_array[0];
 
     // Build histogram image and symbols from backward references.
-    let mut histogram = Histogram::create(refs, cache_bits, |distance| distance)?;
+    let mut histogram = Histogram::create(argb, refs, cache_bits, |distance| distance)?;
 
     // Create Huffman bit lengths and codes for the histogram.
     let mut codes = get_huff_bit_lengths_and_codes(&mut histogram, &mut scratch.huffman);
@@ -704,7 +705,7 @@ fn encode_image_no_huffman(
     }
 
     // Store actual literals. Only one tree, one symbol.
-    store_image_to_bit_mask(bw, width, 0, refs, &[0], &[codes])
+    store_image_to_bit_mask(bw, width, 0, argb, refs, &[0], &[codes])
 }
 
 /// What is kept between the configurations.
@@ -732,8 +733,8 @@ impl Encoder<'_> {
 
     /// Codes the image itself, with the best of the ways to do it. A
     /// `cache_bits` that is not zero has been set during the palette analysis.
-    /// The pixels and what was found in them are gone after the last
-    /// configuration, as soon as they are symbols.
+    /// What was found in the pixels is gone after the last configuration, as
+    /// soon as there are symbols.
     fn encode_image_internal(
         &mut self,
         bw: &mut BitWriter,
@@ -781,7 +782,6 @@ impl Encoder<'_> {
                 &mut self.refs,
             )?;
             if is_last_config && idx + 1 == sub_configs.len() {
-                self.argb = Vec::new();
                 self.hash_chain = HashChain::new(0)?;
                 let unused = if sub_config.do_no_cache { 2 } else { 1 };
                 self.refs[unused..].fill_with(|| BackwardRefs::new(histogram_image_xysize));
@@ -799,6 +799,7 @@ impl Encoder<'_> {
                 let mut histogram_image = get_histo_image_symbols(
                     width,
                     height,
+                    &self.argb,
                     &self.refs[i_cache],
                     quality,
                     low_effort,
@@ -864,6 +865,7 @@ impl Encoder<'_> {
                     bw,
                     width,
                     histogram_bits,
+                    &self.argb,
                     &self.refs[i_cache],
                     &histogram_argb,
                     &huffman_codes,
