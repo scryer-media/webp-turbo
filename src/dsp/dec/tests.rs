@@ -299,6 +299,79 @@ fn vector_kernels_match_the_portable_ones() {
     }
 }
 
+/// On buffers of just the bytes the methods ask for, so that AddressSanitizer
+/// sees an access past them.
+#[test]
+fn kernels_stay_within_the_smallest_buffers() {
+    /// The bytes from the first to the last of a block.
+    const fn span(width: usize, height: usize) -> usize {
+        (height - 1) * BPS + width
+    }
+    let portable = portable_table();
+    for (name, dsp) in vector_tables() {
+        let mut numbers = Numbers(0x5eed_0006);
+        for round in 0..ROUNDS {
+            let area = numbers.pixels::<AREA>();
+            let coeffs = numbers.coeffs::<64>();
+            let block = &coeffs.as_chunks::<16>().0[0];
+            let thresh = numbers.below(194) as i32;
+            let ithresh = numbers.below(64) as i32;
+            let hev = numbers.below(3) as i32;
+            // `before` bytes precede the block and `after` are from it on.
+            let same = |before: usize, after: usize, kernel: &dyn Fn(&DecDsp, &mut [u8])| {
+                let mut ours = area[OFF - before..OFF + after].to_vec();
+                let mut expected = ours.clone();
+                kernel(&dsp, &mut ours);
+                kernel(&portable, &mut expected);
+                assert_eq!(
+                    ours, expected,
+                    "{name}, {before} and {after}, round {round}"
+                );
+            };
+            same(0, span(4, 4), &|d, b| d.transform_one(block, b, 0));
+            same(0, span(4, 4), &|d, b| d.transform_ac3(block, b, 0));
+            same(0, span(4, 4), &|d, b| d.transform_dc(block, b, 0));
+            same(0, span(8, 8), &|d, b| d.transform_uv(&coeffs, b, 0));
+            same(0, span(8, 8), &|d, b| d.transform_dc_uv(&coeffs, b, 0));
+            let above = BPS + 1;
+            for mode in 0..10 {
+                same(above, span(8, 4), &|d, b| d.pred_luma4(mode, b, above));
+            }
+            for mode in 0..7 {
+                same(above, span(16, 16), &|d, b| d.pred_luma16(mode, b, above));
+                same(above, span(8, 8), &|d, b| d.pred_chroma8(mode, b, above));
+            }
+            macro_rules! luma {
+                ($($kernel:ident $simple:ident $before:expr, $rows:expr;)*) => {$(
+                    same($before, span(16, $rows), &|d, b| {
+                        d.$kernel(b, $before, BPS, thresh, ithresh, hev);
+                    });
+                    same($before, span(16, $rows), &|d, b| d.$simple(b, $before, BPS, thresh));
+                )*};
+            }
+            luma! {
+                v_filter16 simple_v_filter16 4 * BPS, 4;
+                h_filter16 simple_h_filter16 4, 16;
+                v_filter16i simple_v_filter16i 0, 16;
+                h_filter16i simple_h_filter16i 0, 16;
+            }
+            macro_rules! chroma {
+                ($($kernel:ident $before:expr;)*) => {$(
+                    same($before, span(8, 8), &|d, u| {
+                        let mut v: Vec<u8> = u.iter().rev().copied().collect();
+                        d.$kernel(u, &mut v, $before, BPS, thresh, ithresh, hev);
+                        // Puts both planes into what is compared.
+                        for (u, v) in u.iter_mut().zip(v) {
+                            *u = u.wrapping_mul(3) ^ v;
+                        }
+                    });
+                )*};
+            }
+            chroma! { v_filter8 4 * BPS; h_filter8 4; v_filter8i 0; h_filter8i 0; }
+        }
+    }
+}
+
 #[test]
 #[should_panic(expected = "assertion failed")]
 fn a_filter_needs_the_rows_it_reads() {

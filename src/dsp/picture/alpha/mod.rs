@@ -211,6 +211,61 @@ mod tests {
         }
     }
 
+    /// Rounding differs from one pair of value and alpha to the next, so all of
+    /// them are tried. The rows are long enough for a full step of any kernel.
+    #[test]
+    fn every_value_and_alpha_is_multiplied_alike() {
+        let values: Vec<u8> = (0..=255).collect();
+        for a in 0..=255u8 {
+            let alpha = [a; 256];
+            let argb: Vec<u32> = values
+                .iter()
+                .map(|&v| u32::from_be_bytes([a, v, !v, v ^ 0x55]))
+                .collect();
+            for inverse in [false, true] {
+                // As above, the inverse is for values up to alpha.
+                let (mut row, mut argb) = (values.clone(), argb.clone());
+                if inverse {
+                    row.iter_mut().for_each(|v| *v = (*v).min(a));
+                    for p in &mut argb {
+                        *p = u32::from_be_bytes(p.to_be_bytes().map(|v| v.min(a)));
+                    }
+                }
+                let (mut expected_row, mut expected_argb) = (row.clone(), argb.clone());
+                (portable::KERNELS.mult_row)(&mut expected_row, &alpha, inverse);
+                (portable::KERNELS.mult_argb_row)(&mut expected_argb, inverse);
+                for table in tables() {
+                    let mut out = row.clone();
+                    (table.mult_row)(&mut out, &alpha, inverse);
+                    assert_eq!(out, expected_row, "alpha {a}, inverse {inverse}");
+                    let mut out = argb.clone();
+                    (table.mult_argb_row)(&mut out, inverse);
+                    assert_eq!(out, expected_argb, "alpha {a}, inverse {inverse}");
+                }
+            }
+            for alpha_first in [false, true] {
+                let pixels: Vec<u8> = values
+                    .iter()
+                    .flat_map(|&v| {
+                        let rgb = [v, !v, v ^ 0x55];
+                        if alpha_first {
+                            [a, rgb[0], rgb[1], rgb[2]]
+                        } else {
+                            [rgb[0], rgb[1], rgb[2], a]
+                        }
+                    })
+                    .collect();
+                let mut expected = pixels.clone();
+                (portable::KERNELS.apply_alpha_multiply)(&mut expected, alpha_first, 256, 1, 1024);
+                for table in tables() {
+                    let mut out = pixels.clone();
+                    (table.apply_alpha_multiply)(&mut out, alpha_first, 256, 1, 1024);
+                    assert_eq!(out, expected, "alpha {a}, first {alpha_first}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn premultiplied_output_modes_match_libwebp() {
         let mut random = Random::new(2);
