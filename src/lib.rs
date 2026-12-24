@@ -7,8 +7,8 @@
 #![recursion_limit = "256"]
 
 pub use decoder::{
-    CropRect, DecodingError, LoopCount, OutputFormat, UpsamplingMethod, WebPDecodeOptions,
-    WebPDecoder,
+    CropRect, DecodingError, IncrementalDecoder, IncrementalStatus, LoopCount, OutputFormat,
+    UpsamplingMethod, WebPDecodeOptions, WebPDecoder,
 };
 pub use enc::{
     AlphaFiltering, Config as EncoderConfig, ConfigField, FilterType, ImageHint, InvalidConfig,

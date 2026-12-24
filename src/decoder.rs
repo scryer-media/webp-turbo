@@ -15,8 +15,10 @@ use format::{Output, Window};
 use memory::Budget;
 
 pub use format::{CropRect, OutputFormat};
+pub use incremental::{IncrementalDecoder, IncrementalStatus};
 
 pub(crate) mod format;
+mod incremental;
 pub(crate) mod memory;
 
 quick_error! {

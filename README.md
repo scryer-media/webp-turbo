@@ -66,7 +66,33 @@ fn decode_quarter(file: &[u8]) -> Result<Vec<u8>, DecodingError> {
 }
 ```
 
-The reader is anything that is `BufRead` and `Seek`. If
+`IncrementalDecoder` decodes a still image while its file arrives. The rows that
+are finished can be shown before the rest is there:
+
+```rust
+use std::io::Read;
+use webp_turbo::{DecodingError, IncrementalDecoder, IncrementalStatus};
+
+fn decode_stream(mut source: impl Read) -> Result<Vec<u8>, DecodingError> {
+    let mut decoder = IncrementalDecoder::new();
+    let mut piece = [0; 4096];
+    loop {
+        let len = source.read(&mut piece)?;
+        if len == 0 {
+            // An error, unless the image is complete.
+            decoder.finish()?;
+            break;
+        }
+        if decoder.append(&piece[..len])? == IncrementalStatus::Complete {
+            break;
+        }
+        // `decoder.rows()` has the first `decoder.num_rows()` rows.
+    }
+    Ok(decoder.into_pixels())
+}
+```
+
+The reader of a `WebPDecoder` is anything that is `BufRead` and `Seek`. If
 `decoder.is_animated()`, each call of `read_frame` gives the next canvas and
 how long to show it, in milliseconds.
 

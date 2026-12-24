@@ -6,7 +6,8 @@ use std::io::{BufRead, BufReader, Cursor, Seek};
 use libwebp_oracle::alloc::{Counting, peak};
 use webp_turbo::mux::{AnimEncoder, AnimEncoderOptions};
 use webp_turbo::{
-    ColorType, CropRect, DecodingError, EncoderConfig, OutputFormat, WebPDecoder, WebPEncoder,
+    ColorType, CropRect, DecodingError, EncoderConfig, IncrementalDecoder, OutputFormat,
+    WebPDecoder, WebPEncoder,
 };
 
 #[global_allocator]
@@ -397,6 +398,60 @@ fn an_animation_goes_on_after_the_limit_is_raised() {
             decoder.set_memory_limit(usize::MAX);
             decoder.read_frame(&mut frame).unwrap();
             assert!(frame == expected, "file {n}, frame {i}");
+        }
+    }
+}
+
+#[test]
+fn a_file_that_arrives_in_pieces_takes_little_more_memory() {
+    let mut files = images("gallery1");
+    files.extend(images("gallery2"));
+    files.extend(images("regression"));
+    for (name, file) in files {
+        let once = || {
+            let mut decoder = WebPDecoder::new(Cursor::new(&file)).unwrap();
+            let mut image = vec![1; decoder.output_buffer_size().unwrap()];
+            decoder.read_image(&mut image).unwrap();
+            image
+        };
+        let (expected, at_once) = peak(once);
+        let decode = |size, limit| {
+            peak(|| {
+                let mut decoder = IncrementalDecoder::new();
+                decoder.set_memory_limit(limit);
+                for piece in file.chunks(size) {
+                    decoder.append(piece)?;
+                }
+                decoder.finish()?;
+                Ok(decoder.into_pixels())
+            })
+        };
+        for size in [100, 4096, usize::MAX] {
+            let name = format!("{name}, {size} bytes at a time");
+            let (result, memory): (Result<_, DecodingError>, _) = decode(size, usize::MAX);
+            assert!(result.unwrap() == expected, "{name}");
+            // The pixels of a lossless image are not decoded in the output, the
+            // state between two pieces is not on the stack, and what is kept of
+            // the file is moved as it grows.
+            let is_lossless = !WebPDecoder::new(Cursor::new(&file)).unwrap().is_lossy();
+            let (width, _) = WebPDecoder::new(Cursor::new(&file)).unwrap().dimensions();
+            let window = 2 * 4 * (width as usize * 17 + (1 << 15));
+            let allowed = at_once + 3 * file.len() + if is_lossless { window } else { 1 << 13 };
+            assert!(memory <= allowed, "{name}: {memory}, not {at_once}");
+
+            let (result, _) = decode(size, memory - 1);
+            assert!(
+                matches!(result, Err(DecodingError::MemoryLimitExceeded)),
+                "{name}: takes {memory} bytes"
+            );
+            for part in [2, 3, 5, 10] {
+                let limit = memory - memory / part;
+                let (result, taken) = decode(size, limit);
+                assert!(result.is_err(), "{name}");
+                assert!(taken <= limit + (1 << 12), "{name}: {taken} of {limit}");
+            }
+            let (result, _) = decode(size, memory + memory / 4 + (1 << 12));
+            assert!(result.unwrap() == expected, "{name}");
         }
     }
 }

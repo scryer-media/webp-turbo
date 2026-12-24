@@ -217,6 +217,8 @@ pub(crate) struct AlphaDecoder {
     /// The last row, which predicts the next one.
     previous: Vec<u8>,
     source: AlphaSource,
+    /// What is left of it.
+    memory: Budget,
 }
 
 enum AlphaSource {
@@ -312,6 +314,7 @@ impl AlphaDecoder {
         let source = if compression == 1 {
             memory.take::<AlphaImage>(1)?;
             let image = AlphaImage::new(data, width, height, bottom, memory)?;
+            memory = image.memory_left();
             AlphaSource::Compressed(Box::new(image))
         } else {
             if data.len() < width as usize * height as usize {
@@ -327,7 +330,24 @@ impl AlphaDecoder {
             output,
             previous,
             source,
+            memory,
         })
+    }
+
+    /// Decodes the first `num_rows` rows of the output, but for those that were
+    /// decoded before, as [`decode`](Self::decode) does.
+    pub(crate) fn decode_rows(
+        &mut self,
+        data: &[u8],
+        num_rows: usize,
+        pixels: &mut [u8],
+    ) -> Result<(), DecodingError> {
+        self.decode(data, self.output.window.top + num_rows, pixels)
+    }
+
+    /// What is left of the memory it was given.
+    pub(crate) const fn memory_left(&self) -> Budget {
+        self.memory
     }
 
     /// Decodes the rows before `stop_row` of the image that were not yet,

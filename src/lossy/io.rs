@@ -87,6 +87,8 @@ pub(super) struct PixelWriter {
     height: usize,
     stride: usize,
     tmp: Unfinished,
+    /// How many rows are written.
+    num_final: usize,
 }
 
 /// A [`PixelWriter`] with the pixels it writes: those of its window.
@@ -114,7 +116,13 @@ impl PixelWriter {
                 u: vec![0; width.div_ceil(2)],
                 v: vec![0; width.div_ceil(2)],
             },
+            num_final: 0,
         }
+    }
+
+    /// How many rows of the window have their colors.
+    pub(super) const fn num_final(&self) -> usize {
+        self.num_final
     }
 
     /// Point-sampling U/V sampler.
@@ -126,6 +134,7 @@ impl PixelWriter {
             self.dsp
                 .sample_row(self.format, rows.luma(y), u, v, dst, self.width);
         }
+        self.num_final = y_end;
     }
 
     /// Fancy upsampling.
@@ -189,7 +198,9 @@ impl PixelWriter {
             dsp.upsample_line_pair(format, top, Some(bottom), uv, width);
         }
         // move to last row
+        self.num_final = y_end;
         if y_end < self.height {
+            self.num_final = y_end - 1;
             // Save the unfinished samples for next call (as we're not done yet).
             let half = width.div_ceil(2);
             self.tmp.y.copy_from_slice(&rows.luma(y_end - 1)[..width]);

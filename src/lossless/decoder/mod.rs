@@ -26,10 +26,14 @@
 mod bit_reader;
 mod color_cache;
 mod huffman;
+mod incremental;
 #[cfg(test)]
 mod tests;
 
 use std::hint::select_unpredictable;
+
+pub(crate) use bit_reader::ChunkData;
+pub(crate) use incremental::LosslessImage;
 
 use super::{CODE_LENGTH_CODE_ORDER, CODE_LENGTH_CODES};
 use crate::decoder::DecodingError;
@@ -297,11 +301,16 @@ impl AlphaImage {
         };
         Ok(Self {
             dec,
-            position: BitPosition::of(&br, data),
+            position: BitPosition::of(&br, &ChunkData::whole(data)),
             width,
             alpha,
             pixels,
         })
+    }
+
+    /// What is left of the memory it was given.
+    pub(crate) const fn memory_left(&self) -> Budget {
+        self.dec.memory
     }
 
     /// Decodes the rows before `stop_row` that were not yet, from the same
@@ -316,7 +325,8 @@ impl AlphaImage {
         emit: &mut dyn FnMut(usize, &mut [u8]),
     ) -> Result<(), DecodingError> {
         let (width, alpha) = (self.width, &mut self.alpha);
-        let mut br = self.position.reader(data);
+        let data = ChunkData::whole(data);
+        let mut br = self.position.reader(&data);
         match &mut self.pixels {
             AlphaPixels::Packed(unpacker, progress, pixels) => {
                 let packed_width = self.dec.width;
@@ -344,7 +354,7 @@ impl AlphaImage {
                 self.dec.decode_rows(&mut br, rows, stop_row, false, emit)?;
             }
         }
-        self.position = BitPosition::of(&br, self.position.rest_of(data)).after(&self.position);
+        self.position = BitPosition::of(&br, &data);
         Ok(())
     }
 }

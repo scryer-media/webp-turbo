@@ -17,6 +17,11 @@ impl Budget {
     /// More than there is.
     pub(crate) const UNLIMITED: Self = Self(usize::MAX);
 
+    /// How many bytes are left.
+    pub(crate) const fn left(self) -> usize {
+        self.0
+    }
+
     /// Counts room for `len` values, which is to be allocated next. Fails if it
     /// is too much.
     pub(crate) fn take<T>(&mut self, len: usize) -> Result<(), DecodingError> {
@@ -106,8 +111,8 @@ pub(super) fn lossy(width: u32, output_width: u32) -> u64 {
     macroblocks * per_macroblock + unfinished
 }
 
-/// The least memory to decode the first `height` rows of a VP8L chunk, so that an image that is far too
-/// large is refused before anything is done for it.
+/// The least memory to decode the first `height` rows of a VP8L chunk, so that an
+/// image that is far too large is refused before anything is done for it.
 pub(super) fn lossless(width: u32, height: u32) -> u64 {
     // Up to eight pixels are packed in one byte, and those are where the pixels
     // go in the end, but for 16 rows.
