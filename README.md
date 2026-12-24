@@ -49,7 +49,8 @@ fn open(file: &[u8]) -> Result<Vec<u8>, DecodeError> {
 `read` looks at the headers and decodes nothing, so the size, the kind of compression
 and the metadata are there before any of that work is done. It takes the bytes of the
 file as a slice, wherever they came from, borrows them and copies none. `decode` is
-`read` and `to_rgba8` in one.
+`read` and `to_rgba8` in one, and gives `DecodedPixels`: the pixels with their width,
+height and format.
 
 `DecodeOptions` asks for other pixels, and `write_pixels` puts them in a buffer of
 the caller's, such as the surface of a window:
@@ -270,7 +271,7 @@ for an opaque lossy picture of 4096x3088, whose pixels take 51 MB as RGBA.
 | You have | To decode | Memory |
 | --- | --- | --- |
 | the file in memory | `decode`, or `read` and then `Image::to_rgba8` or `to_pixels` | 51 MB, the pixels |
-| the file, and a buffer for the pixels | `Image::write_pixels` | 0.2 MB beside your buffer |
+| the file, and a buffer for the pixels | `Image::write_rgba8` for exactly `rgba_len()` bytes, or `write_pixels` | 0.2 MB beside your buffer |
 | the file, and a use for a few rows at a time | `Image::decode_pixel_rows` | 0.6 MB |
 | the file, and a use for YUV | `Image::decode_planes`, or `decode_rows` for a few rows at a time | 19 MB, or 0.2 MB |
 | an animation | `Image::animation` | the canvas is yours; another one is kept if a later frame needs it |
@@ -382,8 +383,9 @@ fn upload(file: &[u8]) -> Result<Vec<u8>, String> {
   up to 16383x16383, or 268 million, and is refused by default above 100 million.
 - **Memory.** There is no limit unless `with_max_memory` sets one. It holds for all
   that a decode has allocated at once, the pixels included if they are in a new
-  buffer. `Image::memory_estimate` gives an estimate from the headers before anything
-  is decoded. A lossy picture without alpha, decoded from a whole file, takes less than
+  buffer. `read` refuses a picture that is over it whatever it is decoded to.
+  `Image::memory_estimate` gives an estimate from the headers before anything is
+  decoded. A lossy picture without alpha, decoded from a whole file, takes less than
   1 MB beside its pixels at any size.
 - **Time.** It grows with the number of pixels. For an animation it can be all the
   pixels of the canvas for each frame. `Animation::num_frames` is known before the

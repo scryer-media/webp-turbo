@@ -38,9 +38,10 @@
 //!
 //! | The file is | Function | Gives |
 //! | --- | --- | --- |
-//! | in memory | [`decode`] | RGBA pixels, in one call |
+//! | in memory | [`decode`] | [`DecodedPixels`] as RGBA, in one call |
 //! | | [`Image::to_rgba8`], [`Image::to_pixels`] | pixels in a new buffer |
-//! | | [`Image::write_rgba8`], [`Image::write_pixels`] | pixels in a buffer of the caller |
+//! | | [`Image::write_rgba8`] | RGBA pixels in a buffer of the caller, of exactly [`Image::rgba_len`] bytes |
+//! | | [`Image::write_pixels`] | pixels in a buffer of the caller, of at least [`OutputSize::len`] bytes |
 //! | | [`Image::decode_pixel_rows`] | a few rows of pixels at a time |
 //! | | [`Image::decode_planes`], [`Image::decode_rows`] | the YUV planes of a lossy picture, whole or a few rows at a time |
 //! | | [`Image::animation`] | the frames of an animation, one by one |
@@ -79,8 +80,9 @@
 //! A few bytes can declare a picture of any size. [`DecodeLimits`] bounds the pixels, the
 //! width and the height, and is held before memory is taken for the picture. The default
 //! is [`MAX_PIXELS`], 100 million. There is no limit to the memory unless
-//! [`DecodeLimits::with_max_memory`] sets one. What else a file declares is held to the
-//! bytes that it has, and a file that breaks its format gives a [`DecodeError`].
+//! [`DecodeLimits::with_max_memory`] sets one. [`read`] refuses a picture that is over it
+//! whatever it is decoded to. What else a file declares is held to the bytes that it has,
+//! and a file that breaks its format gives a [`DecodeError`].
 //!
 //! # Processors
 //!
