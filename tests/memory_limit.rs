@@ -268,7 +268,29 @@ fn many_groups_of_codes_need_a_limit_close_to_what_they_take() {
         let expected = expected.data.chunks(4).map(|pixel| &pixel[..3]);
         assert!(actual[0].chunks(3).eq(expected), "{name}");
     }
+    for (name, memory) in files.iter().zip([512, 1]).map(|((name, file), groups)| {
+        let memory = decode(Cursor::new(file), None).1;
+        (name, memory.saturating_sub(groups * 6000))
+    }) {
+        // Five tables of 256 entries for each group in use, and little else.
+        assert!(memory < 100 << 10, "{name}: {memory} bytes too many");
+    }
     check_all(files.into(), 1.25);
+}
+
+/// No memory is taken for groups that the file is too short to have.
+#[test]
+fn groups_that_cannot_be_there_take_no_memory() {
+    const KEPT: usize = 2000;
+    let mut file = many_groups(true);
+    assert!(file.len() > 20 + KEPT);
+    file.truncate(20 + KEPT);
+    file[4..8].copy_from_slice(&(KEPT as u32 + 12).to_le_bytes());
+    file[16..20].copy_from_slice(&(KEPT as u32).to_le_bytes());
+    assert!(libwebp_oracle::decode_rgba(&file).is_none());
+    let (result, memory) = decode(Cursor::new(&file), None);
+    assert!(matches!(result, Err(DecodingError::BitStreamError)));
+    assert!(memory < 64 << 10, "{memory} bytes");
 }
 
 /// An image that was refused, from its headers or while it was read, can be read

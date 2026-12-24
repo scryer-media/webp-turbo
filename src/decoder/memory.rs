@@ -51,10 +51,21 @@ impl Budget {
         values: &mut Vec<T>,
         additional: usize,
     ) -> Result<(), DecodingError> {
+        let room = values.capacity().saturating_mul(2).max(4);
+        self.reserve_with_room(values, additional, room)
+    }
+
+    /// Makes room for `additional` values more. If there is not enough, there
+    /// is for `room` in all then, or for more if that is not enough either.
+    pub(crate) fn reserve_with_room<T>(
+        &mut self,
+        values: &mut Vec<T>,
+        additional: usize,
+        room: usize,
+    ) -> Result<(), DecodingError> {
         let (len, capacity) = (values.len(), values.capacity());
         if additional > capacity - len {
-            let needed = len.saturating_add(additional);
-            let new = needed.max(capacity.saturating_mul(2)).max(4);
+            let new = len.saturating_add(additional).max(room);
             self.take::<T>(new - capacity)?;
             values.reserve_exact(new - len);
         }

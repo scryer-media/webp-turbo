@@ -7,8 +7,9 @@
 //
 // Changes from the original: translated to Rust; incremental decoding,
 // cropping, scaling and YUV output are left out; failures are errors at the
-// point they are found instead of a status; storage for Huffman codes grows as
-// they are read; alpha comes out unfiltered; the pixels are decoded in a window
+// point they are found instead of a status; groups of codes that the data is too
+// short for are refused before they are read; storage for the codes grows if it
+// has to; alpha comes out unfiltered; the pixels are decoded in a window
 // sized by the longest distance that the image has a code for, not a whole
 // image, or right where the RGBA output goes; an image with only a palette is
 // decoded to indices at the end of the output, and those to RGB or RGBA; the
@@ -823,6 +824,9 @@ fn read_metadata(
 /// Marks a group of codes that no tile uses.
 const UNMAPPED: u32 = u32::MAX;
 
+/// The fewest bits of a group: five codes with a symbol of one bit.
+const MIN_GROUP_BITS: u64 = 5 * 4;
+
 /// `ReadHuffmanCodes`.
 fn read_huffman_codes(
     br: &mut BitReader<'_>,
@@ -833,6 +837,7 @@ fn read_huffman_codes(
     allow_recursion: bool,
 ) -> Result<(), DecodingError> {
     let mut num_htree_groups_max = 1;
+    let mut num_stored = 1;
     // The place each group is stored at, when not its own number.
     let mut mapping: Option<Vec<u32>> = None;
 
@@ -854,6 +859,7 @@ fn read_huffman_codes(
         }
         // With more groups than seems right, store only those in use, so that
         // a few high numbers do not take much memory.
+        num_stored = num_htree_groups_max;
         if num_htree_groups_max > 1000 || num_htree_groups_max > xsize * ysize {
             memory.take::<u32>(num_htree_groups_max)?;
             let mut places = vec![UNMAPPED; num_htree_groups_max];
@@ -866,24 +872,32 @@ fn read_huffman_codes(
                 }
                 *group = *place;
             }
-            memory.take::<HTreeGroup>(num_htree_groups as usize)?;
-            hdr.htree_groups = vec![HTreeGroup::EMPTY; num_htree_groups as usize];
+            num_stored = num_htree_groups as usize;
             mapping = Some(places);
         }
         hdr.huffman_image = huffman_image;
     }
 
-    if br.eos() {
+    // Nothing is allocated for groups that the data is too short for.
+    if br.eos() || br.num_bits_left() < num_htree_groups_max as u64 * MIN_GROUP_BITS {
         return Err(DecodingError::BitStreamError);
     }
 
     let color_cache_size = hdr.color_cache.as_ref().map_or(0, ColorCache::size);
     let mut code = CodeReader::new(ALPHABET_SIZE[GREEN] + color_cache_size, memory)?;
+    if mapping.is_some() {
+        memory.reserve_with_room(&mut hdr.htree_groups, num_stored, num_stored)?;
+        hdr.htree_groups.resize(num_stored, HTreeGroup::EMPTY);
+    }
+    let color_cache_bits = color_cache_size.checked_ilog2().unwrap_or(0);
+    hdr.huffman_tables
+        .expect_groups(num_stored, color_cache_bits);
     for i in 0..num_htree_groups_max {
         match &mapping {
             None => {
                 let group = read_htree_group(br, memory, &mut hdr.huffman_tables, &mut code)?;
-                memory.reserve(&mut hdr.htree_groups, 1)?;
+                let room = num_stored.min(2 * hdr.htree_groups.len());
+                memory.reserve_with_room(&mut hdr.htree_groups, 1, room)?;
                 hdr.last_dist_symbol = hdr.last_dist_symbol.max(code.last_symbol());
                 hdr.htree_groups.push(group);
             }
@@ -914,6 +928,7 @@ fn read_htree_group(
     tables: &mut HuffmanTables,
     code: &mut CodeReader,
 ) -> Result<HTreeGroup, DecodingError> {
+    tables.reserve_group(memory)?;
     let mut group = HTreeGroup::EMPTY;
     let mut max_bits = 0;
     for (j, htree) in group.htrees.iter_mut().enumerate() {

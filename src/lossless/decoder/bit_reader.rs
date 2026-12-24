@@ -77,6 +77,11 @@ impl<'a> BitReader<'a> {
         self.eos
     }
 
+    /// How many bits there are to read, or a few more at the end of the data.
+    pub(super) fn num_bits_left(&self) -> u64 {
+        self.rest.len() as u64 * 8 + u64::from(u64::BITS.saturating_sub(self.bit_pos))
+    }
+
     /// Makes at least 32 bits available to [`Self::prefetch_bits`].
     #[inline(always)]
     pub(super) fn fill_bit_window(&mut self) {
