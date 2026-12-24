@@ -11,7 +11,7 @@
 //! Collects the colours of an image and puts them in an order that
 //! compresses well.
 
-use super::{Source, color_cache::hash_pix, try_vec};
+use super::{Source, color_cache::hash_pix, pixels::Pixel, try_vec};
 use crate::{dsp::lossless_enc::sub_pixels, enc::EncodeError};
 
 /// The largest number of colours a palette holds.
@@ -76,7 +76,7 @@ const COLOR_HASH_RIGHT_SHIFT: u32 = 22; // 32 - log2(COLOR_HASH_SIZE).
 
 /// The colours of a picture in increasing order, or `None` if there are more
 /// than a palette can hold.
-pub(super) fn get_color_palette(pic: Source<'_>) -> Option<Vec<u32>> {
+pub(super) fn get_color_palette<P: Pixel>(pic: Source<'_, P>) -> Option<Vec<u32>> {
     let mut num_colors = 0;
     let mut colors = [None::<u32>; COLOR_HASH_SIZE];
     let mut last_pix = !pic.first_pixel(); // so we're sure that last_pix != argb[0]
@@ -199,7 +199,10 @@ fn co_occurrence_find_max(cooccurrence: &[u32], num_colors: usize) -> (usize, us
 }
 
 /// Builds the cooccurrence matrix.
-fn co_occurrence_build(pic: Source<'_>, palette: &[u32]) -> Result<Vec<u32>, EncodeError> {
+fn co_occurrence_build<P: Pixel>(
+    pic: Source<'_, P>,
+    palette: &[u32],
+) -> Result<Vec<u32>, EncodeError> {
     let num_colors = palette.len();
     let mut cooccurrence = try_vec(num_colors * num_colors, 0u32)?;
     let mut prev_pix = !pic.first_pixel();
@@ -233,8 +236,8 @@ fn co_occurrence_build(pic: Source<'_>, palette: &[u32]) -> Result<Vec<u32>, Enc
     Ok(cooccurrence)
 }
 
-fn palette_sort_modified_zeng(
-    pic: Source<'_>,
+fn palette_sort_modified_zeng<P: Pixel>(
+    pic: Source<'_, P>,
     palette_in: &[u32],
 ) -> Result<Vec<u32>, EncodeError> {
     let num_colors = palette_in.len();
@@ -318,9 +321,9 @@ fn palette_sort_modified_zeng(
 // -----------------------------------------------------------------------------
 
 /// Sorts a palette. `palette_sorted` is what [`get_color_palette`] returned.
-pub(super) fn palette_sort(
+pub(super) fn palette_sort<P: Pixel>(
     method: PaletteSorting,
-    pic: Source<'_>,
+    pic: Source<'_, P>,
     palette_sorted: &[u32],
 ) -> Result<Vec<u32>, EncodeError> {
     match method {
@@ -338,13 +341,13 @@ pub(super) fn palette_sort(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{super::pixels::Pixels, *};
 
     fn source(width: usize, argb: &[u32]) -> Source<'_> {
         Source {
             width,
             height: argb.len() / width,
-            argb,
+            pixels: Pixels::argb(argb),
             stride: width,
             clear_transparent: false,
         }

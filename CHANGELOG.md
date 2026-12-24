@@ -200,6 +200,8 @@ Memory:
    tries to code an image, so that the allocator can reuse them.
  - An alpha plane that is stored uncompressed is kept in memory only once.
  - A lossless animation is encoded with one canvas less.
+ - An alpha plane is compressed from its values, at one byte a pixel instead of
+   four.
  - A lossless image with a palette is encoded from indices of one byte a pixel
    instead of four.
 

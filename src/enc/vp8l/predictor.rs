@@ -12,12 +12,21 @@
 // channels that are constant around a tile are not predicted; the residuals of
 // one channel in a large tile are counted in several histograms; only the counts
 // that were used are reset for the smallest tiles; the cross-colour multipliers
-// are chosen from the colours of a tile and their numbers when there are few.
+// are chosen from the colours of a tile and their numbers when there are few; an
+// image that has a byte for each pixel is predicted a few rows at a time, and its
+// residuals are bytes again.
 
 //! Image transform methods for the lossless encoder: the choice of the spatial
 //! predictors and of the cross-colour multipliers, and their application.
 
-use super::{color_cache::hash_pix, try_vec};
+use std::ops::Range;
+
+use super::{
+    color_cache::hash_pix,
+    green_colors,
+    pixels::{ColorTable, Pixel},
+    try_vec,
+};
 use crate::{
     dsp::lossless_enc::{
         ARGB_BLACK, LOG_2_PRECISION_BITS, Multipliers, add_pixels, dsp, fast_slog2,
@@ -583,6 +592,57 @@ fn get_residual(
     }
 }
 
+/// Some rows of an image, from one of them on.
+#[derive(Clone, Copy)]
+struct Rows<'a> {
+    first: usize,
+    argb: &'a [u32],
+}
+
+impl Rows<'_> {
+    /// Where a row starts.
+    #[inline]
+    fn start_of(self, y: usize, width: usize) -> usize {
+        (y - self.first) * width
+    }
+}
+
+/// An image to find predictors for.
+enum Image<'a> {
+    Argb(&'a [u32]),
+    /// The bytes that stand for its pixels, and room for the colours of some
+    /// rows.
+    Bytes {
+        bytes: &'a [u8],
+        colors: &'a ColorTable,
+        argb: Vec<u32>,
+    },
+}
+
+impl Image<'_> {
+    /// The rows of a range, and maybe more.
+    fn rows(&mut self, range: Range<usize>, width: usize) -> Result<Rows<'_>, EncodeError> {
+        match self {
+            Image::Argb(argb) => Ok(Rows { first: 0, argb }),
+            Image::Bytes {
+                bytes,
+                colors,
+                argb,
+            } => {
+                let bytes = &bytes[range.start * width..range.end * width];
+                argb.clear();
+                argb.try_reserve_exact(bytes.len())
+                    .map_err(|_| EncodeError::OutOfMemory)?;
+                argb.extend(bytes.iter().map(|&byte| byte.color(colors)));
+                Ok(Rows {
+                    first: range.start,
+                    argb,
+                })
+            }
+        }
+    }
+}
+
 /// The histograms of every sampling. A sampling has one of each mode.
 struct Search {
     all_argb: Vec<Histo>,
@@ -607,17 +667,18 @@ const SMALL_TILE_SIZE: usize = 1 << MIN_TRANSFORM_BITS;
 /// Those that this mode predicts too are always found. Others are not at the
 /// edges of the image, where it predicts from the neighbours.
 fn constant_channels(
-    argb: &[u32],
+    rows: Rows<'_>,
     width: usize,
     (start_x, start_y): (usize, usize),
     (max_x, max_y): (usize, usize),
 ) -> [bool; 4] {
-    let first = argb[start_y * width + start_x];
+    let argb = rows.argb;
+    let first = argb[rows.start_of(start_y, width) + start_x];
     let mut different = 0;
     for y in start_y.saturating_sub(1)..start_y + max_y {
         // With a pixel to the left and one to the right, which is the first of
         // the next row at the end of a row.
-        let start = y * width + start_x;
+        let start = rows.start_of(y, width) + start_x;
         let end = (start + max_x + 1).min(argb.len());
         let row = &argb[start.saturating_sub(1)..end];
         different |= row.iter().fold(0, |bits, &pixel| bits | (pixel ^ first));
@@ -716,8 +777,9 @@ impl Search {
         (tile_x, tile_y): (usize, usize),
         min_bits: u32,
         update_up_to_index: usize,
-        argb: &[u32],
+        image_rows: Rows<'_>,
     ) {
+        let argb = image_rows.argb;
         let Params { width, height, .. } = *params;
         let start_x = tile_x << min_bits;
         let start_y = tile_y << min_bits;
@@ -749,7 +811,8 @@ impl Search {
         let histos = histos.as_chunks_mut::<NUM_PRED_MODES>().0;
         // Where no pixel of the tile changes, the image can stand for the rows
         // of context.
-        let mut rows = argb[start_y * width..].chunks(width).take(max_y);
+        let start_of = |y: usize| image_rows.start_of(y, width);
+        let mut rows = argb[start_of(start_y)..].chunks(width).take(max_y);
         if params.exact
             || (params.max_quantization == 1
                 && rows.all(|row| {
@@ -758,7 +821,7 @@ impl Search {
                 }))
         {
             let start = (start_x, start_y);
-            let constant = constant_channels(argb, width, start, (max_x, max_y));
+            let constant = constant_channels(image_rows, width, start, (max_x, max_y));
             for same in &mut *all_same {
                 for (same, constant) in same.iter_mut().zip(constant) {
                     *same &= constant;
@@ -766,7 +829,7 @@ impl Search {
             }
             let varying = constant.map(|constant| !constant);
             if constant != [false; 4] {
-                let first = sub_pixels(argb[start_y * width + start_x], ARGB_BLACK);
+                let first = sub_pixels(argb[start_of(start_y) + start_x], ARGB_BLACK);
                 let count = (max_x * max_y) as u32;
                 // It is zero for the other modes.
                 keep(0, 0, &[first]);
@@ -796,8 +859,8 @@ impl Search {
                 for (mode, histo) in histos.iter_mut().enumerate() {
                     let mut parts = [[0; 256]; 4];
                     for y in start_y..start_y + max_y {
-                        let current = &argb[y * width..];
-                        let upper = if y > 0 { &argb[(y - 1) * width..] } else { &[] };
+                        let current = &argb[start_of(y)..];
+                        let upper = if y > 0 { &argb[start_of(y - 1)..] } else { &[] };
                         predict_batch(mode, start_x, y, current, upper, residuals);
                         count_channel(&mut parts, channel, residuals);
                     }
@@ -808,8 +871,8 @@ impl Search {
                 return;
             }
             for y in start_y..start_y + max_y {
-                let current = &argb[y * width..];
-                let upper = if y > 0 { &argb[(y - 1) * width..] } else { &[] };
+                let current = &argb[start_of(y)..];
+                let upper = if y > 0 { &argb[start_of(y - 1)..] } else { &[] };
                 for mode in 0..NUM_PRED_MODES {
                     predict_batch(mode, start_x, y, current, upper, residuals);
                     keep(mode, start_of_row(y), residuals);
@@ -828,7 +891,7 @@ impl Search {
                 // a pixel to the right in all cases (wrapping to the leftmost
                 // pixel of the next row if it does not exist).
                 let len = max_x + have_left + 1;
-                let src = &argb[(start_y - 1) * width + context_start_x..][..len];
+                let src = &argb[start_of(start_y - 1) + context_start_x..][..len];
                 scratch.current_row[context_start_x..][..len].copy_from_slice(src);
             }
             for y in start_y..start_y + max_y {
@@ -838,7 +901,7 @@ impl Search {
                 // bottom right corner of the image (wrapping to the leftmost
                 // pixel of the next row if it does not exist in the current
                 // row).
-                let start = y * width + context_start_x;
+                let start = start_of(y) + context_start_x;
                 let len = max_x + have_left + usize::from(y + 1 < height);
                 scratch.current_row[context_start_x..][..len]
                     .copy_from_slice(&argb[start..][..len]);
@@ -1009,7 +1072,7 @@ fn get_best_predictors_and_sub_sampling(
     scratch: &mut Scratch,
     min_bits: u32,
     max_bits: u32,
-    argb: &[u32],
+    mut image: Image<'_>,
 ) -> Result<(Vec<u32>, u32), EncodeError> {
     let Params { width, height, .. } = *params;
     let tiles_per_row = sub_sample_size(width, min_bits);
@@ -1047,6 +1110,13 @@ fn get_best_predictors_and_sub_sampling(
     let (mut max_tile_x, mut max_tile_y) = (0, 0);
     let (mut tile_x, mut tile_y) = (0, 0);
 
+    // The rows of a max-tile, with the one above and the one below.
+    let rows_of = |max_tile_y: usize| {
+        let start = max_tile_y << max_bits;
+        start.saturating_sub(1)..(start + (1 << max_bits) + 1).min(height)
+    };
+    let mut rows = image.rows(rows_of(0), width)?;
+
     while tile_y < tiles_per_col {
         search.compute_residuals_for_tile(
             params,
@@ -1054,7 +1124,7 @@ fn get_best_predictors_and_sub_sampling(
             (tile_x, tile_y),
             min_bits,
             update_up_to_index,
-            argb,
+            rows,
         );
 
         // Update all the super-tiles that are complete.
@@ -1104,6 +1174,9 @@ fn get_best_predictors_and_sub_sampling(
             if tile_x == tiles_per_row - 1 {
                 max_tile_x = 0;
                 max_tile_y += 1;
+                if max_tile_y << max_bits < height {
+                    rows = image.rows(rows_of(max_tile_y), width)?;
+                }
             } else {
                 max_tile_x += 1;
             }
@@ -1188,10 +1261,158 @@ pub(super) fn residual_image(
         let modes = try_vec(tiles, ARGB_BLACK | ((PRED_LOW_EFFORT as u32) << 8))?;
         (modes, max_bits)
     } else {
-        get_best_predictors_and_sub_sampling(&params, &mut scratch, min_bits, max_bits, argb)?
+        let image = Image::Argb(argb);
+        get_best_predictors_and_sub_sampling(&params, &mut scratch, min_bits, max_bits, image)?
     };
     copy_image_with_prediction(&params, &mut scratch, best_bits, &modes, argb, low_effort);
     Ok((modes, best_bits))
+}
+
+/// The same, without low effort, for an image that has a byte for each pixel. Its
+/// colours only differ in the green channel, and their alpha is 0 or 255.
+/// Transparent pixels keep their colour.
+///
+/// The bytes and their colours become those of the residuals. If there are too
+/// many of these for bytes, the residuals are returned as colours too, and the
+/// bytes are of no use.
+pub(super) fn residual_bytes(
+    width: usize,
+    height: usize,
+    min_bits: u32,
+    max_bits: u32,
+    bytes: &mut [u8],
+    colors: &mut ColorTable,
+) -> Result<((Vec<u32>, u32), Option<Vec<u32>>), EncodeError> {
+    let params = Params {
+        width,
+        height,
+        max_quantization: 1,
+        exact: true,
+        used_subtract_green: false,
+    };
+    let mut scratch = Scratch::new(width)?;
+    let image = Image::Bytes {
+        bytes,
+        colors,
+        argb: Vec::new(),
+    };
+    let (modes, bits) =
+        get_best_predictors_and_sub_sampling(&params, &mut scratch, min_bits, max_bits, image)?;
+    let used = copy_bytes_with_prediction(&params, &mut scratch, bits, &modes, bytes, colors)?;
+    let argb = color_residuals(&params, bits, &modes, bytes, colors, &used)?;
+    Ok(((modes, bits), argb))
+}
+
+/// The greens that the residuals of an image have, without and with an alpha.
+type UsedGreens = [[bool; 256]; 2];
+
+/// Replaces the bytes that stand for pixels by the green of their residuals.
+fn copy_bytes_with_prediction(
+    params: &Params,
+    scratch: &mut Scratch,
+    bits: u32,
+    modes: &[u32],
+    bytes: &mut [u8],
+    colors: &ColorTable,
+) -> Result<UsedGreens, EncodeError> {
+    let Params { width, height, .. } = *params;
+    let tiles_per_row = sub_sample_size(width, bits);
+    let mut used = [[false; 256]; 2];
+    let mut residuals = try_vec(width, 0u32)?;
+    for y in 0..height {
+        std::mem::swap(&mut scratch.upper_row, &mut scratch.current_row);
+        let start = y * width;
+        let len = width + usize::from(y + 1 < height);
+        for (pixel, &byte) in scratch.current_row.iter_mut().zip(&bytes[start..][..len]) {
+            *pixel = byte.color(colors);
+        }
+        let modes = &modes[(y >> bits) * tiles_per_row..][..tiles_per_row];
+        for (tile_x, (out, &mode)) in residuals.chunks_mut(1 << bits).zip(modes).enumerate() {
+            let mode = mode_of(mode) as usize;
+            get_residual(params, scratch, mode, tile_x << bits, y, out);
+        }
+        for (byte, &residual) in bytes[start..].iter_mut().zip(&residuals) {
+            debug_assert_eq!(residual & 0xFEFF_00FF, 0);
+            *byte = (residual >> 8) as u8;
+            used[(residual >> 24 & 1) as usize][usize::from(*byte)] = true;
+        }
+    }
+    Ok(used)
+}
+
+/// Makes `colors` those of the residuals, whose green the bytes are.
+///
+/// The residuals of transparent pixels that are predicted from
+/// [`ARGB_BLACK`] have an alpha of one. If others have the same green, they get
+/// a byte that no pixel has. If there are none left, the residuals are returned
+/// as colours.
+fn color_residuals(
+    params: &Params,
+    bits: u32,
+    modes: &[u32],
+    bytes: &mut [u8],
+    colors: &mut ColorTable,
+    used: &UsedGreens,
+) -> Result<Option<Vec<u32>>, EncodeError> {
+    const ALPHA: u32 = 0x0100_0000;
+    let Params { width, height, .. } = *params;
+    *colors = green_colors(0);
+    let [plain, with_alpha] = used;
+    let mut free = (0..=255u8).filter(|&byte| {
+        let byte = usize::from(byte);
+        !plain[byte] && !with_alpha[byte]
+    });
+    let mut stand_ins: [u8; 256] = std::array::from_fn(|byte| byte as u8);
+    let mut enough = true;
+    for green in (0..256).filter(|&green| with_alpha[green]) {
+        if plain[green] {
+            match free.next() {
+                Some(byte) => stand_ins[green] = byte,
+                None => enough = false,
+            }
+        }
+        colors[usize::from(stand_ins[green])] = ALPHA | (green as u32) << 8;
+    }
+    if enough && !(0..256).any(|green| plain[green] && with_alpha[green]) {
+        return Ok(None);
+    }
+
+    // The first pixel, and those of the tiles with the first mode but for the
+    // first row and column, which have modes of their own.
+    let tiles_per_row = sub_sample_size(width, bits);
+    let for_each_with_alpha = |f: &mut dyn FnMut(Range<usize>)| {
+        f(0..1);
+        for y in 1..height {
+            let modes = &modes[(y >> bits) * tiles_per_row..][..tiles_per_row];
+            for (tile_x, _) in modes
+                .iter()
+                .enumerate()
+                .filter(|&(_, &mode)| mode_of(mode) == 0)
+            {
+                let start = (tile_x << bits).max(1);
+                let end = ((tile_x + 1) << bits).min(width);
+                f(y * width + start.min(end)..y * width + end);
+            }
+        }
+    };
+    if enough {
+        for_each_with_alpha(&mut |range| {
+            for byte in &mut bytes[range] {
+                *byte = stand_ins[usize::from(*byte)];
+            }
+        });
+        return Ok(None);
+    }
+    let mut argb = Vec::new();
+    argb.try_reserve_exact(bytes.len())
+        .map_err(|_| EncodeError::OutOfMemory)?;
+    argb.extend(bytes.iter().map(|&green| u32::from(green) << 8));
+    for_each_with_alpha(&mut |range| {
+        for pixel in &mut argb[range] {
+            *pixel |= ALPHA;
+        }
+    });
+    Ok(Some(argb))
 }
 
 //------------------------------------------------------------------------------
@@ -1618,6 +1839,68 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn bytes_have_the_residuals_of_their_colours() {
+        let (width, height) = (150, 140);
+        let mut state = 1u32;
+        let mut random = |n: u32| {
+            state = state.wrapping_mul(0x915F_77F5).wrapping_add(0x2545_F491);
+            (state >> 8) % n
+        };
+        // How often there were enough bytes for the residuals, and how often
+        // some had to stand for others.
+        let (mut as_bytes, mut as_colors, mut stood_in) = (0, 0, 0);
+        for content in 0..5 {
+            let plane: Vec<u8> = (0..width * height)
+                .map(|i| {
+                    let (x, y) = (i % width, i / width);
+                    match content {
+                        0 => (x + y) as u8,
+                        1 => random(256) as u8,
+                        // Far from their neighbours but near to black, beside
+                        // a gradient or noise.
+                        2 if x / 32 % 2 == 0 => [0, 0, 0, 3][random(4) as usize],
+                        2 => (x + y / 2) as u8,
+                        3 if x / 32 % 2 == 0 => [0, 0, 0, 130][random(4) as usize],
+                        3 => random(256) as u8,
+                        _ => 0,
+                    }
+                })
+                .collect();
+            for others in [0, 0xFF00_0000] {
+                for (min_bits, max_bits) in [(2, 2), (4, 4), (3, 6), (2, 9)] {
+                    let mut colors = green_colors(others);
+                    let mut bytes = plane.clone();
+                    let mut argb: Vec<u32> = plane.iter().map(|p| p.color(&colors)).collect();
+                    let expected = residual_image(
+                        width, height, min_bits, max_bits, false, &mut argb, 100, true, false,
+                    )
+                    .unwrap();
+                    let (transform, wide) =
+                        residual_bytes(width, height, min_bits, max_bits, &mut bytes, &mut colors)
+                            .unwrap();
+                    let name = format!("{content}, {others:x}, {min_bits} to {max_bits}");
+                    assert!(transform == expected, "{name}");
+                    let residuals = if let Some(argb) = wide {
+                        as_colors += 1;
+                        argb
+                    } else {
+                        as_bytes += 1;
+                        let green =
+                            |(&byte, &pixel): (&u8, &u32)| u32::from(byte) == pixel >> 8 & 0xFF;
+                        stood_in += u32::from(!bytes.iter().zip(&argb).all(green));
+                        bytes.iter().map(|byte| byte.color(&colors)).collect()
+                    };
+                    assert!(residuals == argb, "{name}");
+                }
+            }
+        }
+        assert!(
+            as_bytes > 0 && as_colors > 0 && stood_in > 0,
+            "{as_bytes} {as_colors} {stood_in}"
+        );
     }
 
     #[test]

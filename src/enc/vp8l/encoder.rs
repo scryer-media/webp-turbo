@@ -9,7 +9,9 @@
 // and no statistics; a palette is applied through a lookup of the sorted colours
 // when no perfect hash is found first; the pixels between two copies are written
 // in pieces of a tile, two at a time if only their green differs; the indices of
-// a palette take a byte for each pixel, with a table of their colours.
+// a palette take a byte for each pixel, with a table of their colours, and so do
+// the levels of an alpha plane, which are only copied where a transform changes
+// them.
 
 //! Chooses the transforms of a lossless image and codes it.
 
@@ -20,12 +22,13 @@ use super::{
         Config, EncodeError, Picture,
         encode::{in_parallel, uses_threads},
     },
-    Source,
+    LEVEL_COLORS, Source,
     backward_refs::{
         BackwardRefs, HashChain, LZ77_BOX, LZ77_RLE, LZ77_STANDARD, MAX_COLOR_CACHE_BITS, Piece,
         PixOrCopy, get_backward_references,
     },
     bit_writer::BitWriter,
+    green_colors,
     histogram::{
         CODE_LENGTH_CODES, Histogram, NUM_LENGTH_CODES, NUM_LITERAL_CODES, bits_entropy,
         get_histo_image_symbols,
@@ -42,7 +45,7 @@ use super::{
     pixels::{ColorTable, Pixel, Pixels},
     predictor::{
         MAX_TRANSFORM_BITS, MIN_TRANSFORM_BITS, color_space_transform, optimize_sampling,
-        residual_image,
+        residual_bytes, residual_image,
     },
     try_vec,
 };
@@ -135,8 +138,8 @@ fn hash_pix(pix: u32) -> usize {
 
 /// The transforms that seem best, and whether they leave nothing in red and
 /// blue.
-fn analyze_entropy(
-    pic: Source<'_>,
+fn analyze_entropy<P: Pixel>(
+    pic: Source<'_, P>,
     palette_size: Option<usize>,
     transform_bits: u32,
 ) -> (EntropyIx, bool) {
@@ -345,7 +348,7 @@ struct Analysis {
     red_and_blue_always_zero: bool,
 }
 
-fn encoder_analyze(config: &Config, pic: Source<'_>) -> Analysis {
+fn encoder_analyze<P: Pixel>(config: &Config, pic: Source<'_, P>) -> Analysis {
     let method = u32::from(config.method);
     let low_effort = method == 0;
 
@@ -760,17 +763,28 @@ fn encode_image_no_huffman(
     store_image_to_bit_mask(bw, width, 0, argb, refs, &[0], &[codes])
 }
 
+/// The image to code.
+enum Input<'a> {
+    /// The pixels of a picture.
+    Picture(Source<'a>),
+    /// A picture whose pixels are only needed once, and may be transformed in
+    /// place. They are gone afterwards.
+    Owned(Vec<u32>),
+    /// The levels of an alpha plane. If they are owned, that is the same.
+    Levels(Cow<'a, [u8]>),
+}
+
 /// What is kept between the configurations.
 struct Encoder<'a> {
     config: &'a Config,
-    pic: Source<'a>,
+    input: Input<'a>,
+    width: usize,
+    height: usize,
     analysis: &'a Analysis,
     /// The image, transformed so far. Its rows are `current_width` long.
     argb: Vec<u32>,
     /// The same instead of `argb` for an image that has a byte for each pixel.
-    bytes: Option<(Vec<u8>, ColorTable)>,
-    /// Whether `argb` already holds the picture, and `pic` does not.
-    has_input: bool,
+    bytes: Option<(Cow<'a, [u8]>, ColorTable)>,
     current_width: usize,
     hash_chain: HashChain,
     /// The best references, those with no cache, and temporaries.
@@ -778,7 +792,7 @@ struct Encoder<'a> {
     scratch: CodeScratch,
 }
 
-impl Encoder<'_> {
+impl<'a> Encoder<'a> {
     fn quality(&self) -> i32 {
         self.config.quality as i32
     }
@@ -815,7 +829,7 @@ impl Encoder<'_> {
         cache_bits: u32,
         is_last_config: bool,
     ) -> Result<(), EncodeError> {
-        let (width, height) = (self.current_width, self.pic.height);
+        let (width, height) = (self.current_width, self.height);
         let (quality, low_effort) = (self.quality(), self.low_effort());
         let histogram_bits_in = self.analysis.histo_bits;
         let sub_configs = &self.analysis.sub_configs;
@@ -970,11 +984,15 @@ impl Encoder<'_> {
         Ok(&mut self.argb)
     }
 
-    fn apply_subtract_green(&mut self, bw: &mut BitWriter) -> Result<(), EncodeError> {
+    fn apply_subtract_green(&mut self, bw: &mut BitWriter) {
         bw.put_bits(TRANSFORM_PRESENT, 1);
         bw.put_bits(SUBTRACT_GREEN_TRANSFORM, 2);
-        (dsp().subtract_green)(self.argb()?);
-        Ok(())
+        let argb = match &mut self.bytes {
+            // The green stays, so different colours do.
+            Some((_, colors)) => colors,
+            None => &mut self.argb[..],
+        };
+        (dsp().subtract_green)(argb);
     }
 
     /// Writes the image of a transform.
@@ -995,7 +1013,7 @@ impl Encoder<'_> {
             &mut self.refs,
             &mut self.scratch,
             sub_sample_size(self.current_width, best_bits),
-            sub_sample_size(self.pic.height, best_bits),
+            sub_sample_size(self.height, best_bits),
             quality,
             low_effort,
         )
@@ -1007,7 +1025,7 @@ impl Encoder<'_> {
         use_palette: bool,
         used_subtract_green: bool,
     ) -> Result<(), EncodeError> {
-        let (width, height) = (self.current_width, self.pic.height);
+        let (width, height) = (self.current_width, self.height);
         let near_lossless_strength = if use_palette {
             100
         } else {
@@ -1028,6 +1046,21 @@ impl Encoder<'_> {
         let min_bits = clamp(max_bits.saturating_sub(2 * method.saturating_sub(4)));
 
         let (low_effort, exact) = (self.low_effort(), self.config.exact);
+        if !low_effort
+            && !used_subtract_green
+            && near_lossless_strength == 100
+            && let Some((bytes, colors)) = &mut self.bytes
+        {
+            // Its colours only differ in the green channel.
+            let bytes = try_to_mut(bytes)?;
+            let (transform, argb) =
+                residual_bytes(width, height, min_bits, max_bits, bytes, colors)?;
+            if let Some(argb) = argb {
+                self.bytes = None;
+                self.argb = argb;
+            }
+            return self.encode_transform_data(bw, PREDICTOR_TRANSFORM, transform);
+        }
         let transform = residual_image(
             width,
             height,
@@ -1044,7 +1077,7 @@ impl Encoder<'_> {
 
     fn apply_cross_color_filter(&mut self, bw: &mut BitWriter) -> Result<(), EncodeError> {
         let quality = self.quality();
-        let (width, height) = (self.current_width, self.pic.height);
+        let (width, height) = (self.current_width, self.height);
         let bits = self.analysis.transform_bits;
         let transform = color_space_transform(width, height, bits, quality, self.argb()?)?;
         self.encode_transform_data(bw, CROSS_COLOR_TRANSFORM, transform)
@@ -1053,16 +1086,23 @@ impl Encoder<'_> {
     /// Makes the image buffer hold a copy of the picture.
     fn make_input_image_copy(&mut self) -> Result<(), EncodeError> {
         self.bytes = None;
-        if !std::mem::take(&mut self.has_input) {
-            self.argb.clear();
-            self.argb
-                .try_reserve_exact(self.pic.width * self.pic.height)
-                .map_err(|_| EncodeError::OutOfMemory)?;
-            for row in self.pic.rows() {
-                self.argb.extend(row);
+        match &mut self.input {
+            Input::Picture(pic) => {
+                self.argb.clear();
+                self.argb
+                    .try_reserve_exact(pic.width * pic.height)
+                    .map_err(|_| EncodeError::OutOfMemory)?;
+                for row in pic.rows() {
+                    self.argb.extend(row);
+                }
+            }
+            Input::Owned(argb) => self.argb = std::mem::take(argb),
+            Input::Levels(levels) => {
+                self.argb = Vec::new();
+                self.bytes = Some((take_levels(levels), LEVEL_COLORS));
             }
         }
-        self.current_width = self.pic.width;
+        self.current_width = self.width;
         Ok(())
     }
 
@@ -1076,15 +1116,35 @@ impl Encoder<'_> {
             5..=16 => 1,
             _ => 0,
         };
-        let width = self.pic.width;
+        let width = self.width;
         self.current_width = sub_sample_size(width, xbits);
-        let size = self.current_width * self.pic.height;
+        let size = self.current_width * self.height;
         self.argb = Vec::new();
         self.bytes = None;
+        if let Input::Levels(levels) = &mut self.input
+            && xbits == 0
+        {
+            // Each level can stand for its index.
+            let mut colors = [0; 256];
+            for (index, &color) in (0..).zip(palette) {
+                colors[((color >> 8) & 0xFF) as usize] = 0xFF00_0000 | index << 8;
+            }
+            self.bytes = Some((take_levels(levels), colors));
+            return Ok(());
+        }
         let mut indices = try_vec(size, 0)?;
         let dst = indices.chunks_exact_mut(self.current_width);
-        apply_palette(self.pic, dst, palette, xbits)?;
-        self.bytes = Some((indices, green_colors(0xFF00_0000)));
+        match &mut self.input {
+            Input::Picture(pic) => apply_palette(*pic, dst, palette, xbits)?,
+            // There is none for a palette.
+            Input::Owned(_) => return Err(EncodeError::InvalidConfiguration),
+            Input::Levels(levels) => {
+                let levels = take_levels(levels);
+                let pic = Source::levels(&levels, width, self.height);
+                apply_palette(pic, dst, palette, xbits)?;
+            }
+        }
+        self.bytes = Some((indices.into(), green_colors(0xFF00_0000)));
         Ok(())
     }
 
@@ -1148,11 +1208,16 @@ impl Encoder<'_> {
 
         if use_palette {
             // Encode palette
-            let palette = palette_sort(
-                crunch_config.palette_sorting_type,
-                self.pic,
-                &self.analysis.palette_sorted,
-            )?;
+            let method = crunch_config.palette_sorting_type;
+            let sorted = &self.analysis.palette_sorted;
+            let palette = match &self.input {
+                Input::Picture(pic) => palette_sort(method, *pic, sorted)?,
+                Input::Owned(_) => return Err(EncodeError::InvalidConfiguration),
+                Input::Levels(levels) => {
+                    let pic = Source::levels(levels, self.width, self.height);
+                    palette_sort(method, pic, sorted)?
+                }
+            };
             self.encode_palette(bw, &palette)?;
             self.map_image_from_palette(&palette)?;
             // If using a color cache, do not have it bigger than the number of
@@ -1165,7 +1230,7 @@ impl Encoder<'_> {
             self.make_input_image_copy()?;
             // Apply near-lossless preprocessing.
             if self.config.near_lossless < 100 && !use_predict {
-                let (width, height) = (self.current_width, self.pic.height);
+                let (width, height) = (self.current_width, self.height);
                 let near_lossless = self.config.near_lossless;
                 apply_near_lossless(width, height, near_lossless, self.argb()?)?;
             }
@@ -1173,7 +1238,7 @@ impl Encoder<'_> {
 
         // Apply transforms and write transform data.
         if use_subtract_green {
-            self.apply_subtract_green(bw)?;
+            self.apply_subtract_green(bw);
         }
         if use_predict {
             self.apply_predict_filter(bw, use_palette, use_subtract_green)?;
@@ -1188,16 +1253,32 @@ impl Encoder<'_> {
     }
 }
 
-/// The colours of bytes that are the green of a pixel, whose other channels are
-/// those of `others`.
-fn green_colors(others: u32) -> ColorTable {
-    std::array::from_fn(|green| others | (green as u32) << 8)
+/// The levels, which are no longer in their place afterwards if they are owned.
+/// Then they are only needed once.
+fn take_levels<'a>(levels: &mut Cow<'a, [u8]>) -> Cow<'a, [u8]> {
+    match levels {
+        Cow::Borrowed(levels) => Cow::Borrowed(levels),
+        Cow::Owned(levels) => Cow::Owned(std::mem::take(levels)),
+    }
+}
+
+/// [`Cow::to_mut`], which may fail.
+fn try_to_mut<'a>(bytes: &'a mut Cow<'_, [u8]>) -> Result<&'a mut [u8], EncodeError> {
+    if let Cow::Borrowed(borrowed) = *bytes {
+        let mut owned = Vec::new();
+        owned
+            .try_reserve_exact(borrowed.len())
+            .map_err(|_| EncodeError::OutOfMemory)?;
+        owned.extend_from_slice(borrowed);
+        *bytes = Cow::Owned(owned);
+    }
+    Ok(bytes.to_mut())
 }
 
 /// Remap argb values of the picture to packed palettes entries in the rows
 /// `dst`. All values have a corresponding entry in the palette.
-fn apply_palette<'a>(
-    pic: Source<'_>,
+fn apply_palette<'a, P: Pixel>(
+    pic: Source<'_, P>,
     dst: impl Iterator<Item = &'a mut [u8]>,
     palette: &[u32],
     xbits: u32,
@@ -1243,8 +1324,8 @@ fn apply_palette<'a>(
     }
 }
 
-fn apply_palette_for<'a>(
-    pic: Source<'_>,
+fn apply_palette_for<'a, P: Pixel>(
+    pic: Source<'_, P>,
     dst: impl Iterator<Item = &'a mut [u8]>,
     first_color: u32,
     xbits: u32,
@@ -1280,26 +1361,27 @@ fn apply_palette_for<'a>(
 
 /// `EncodeStreamHook`: writes the smallest result of some configurations.
 ///
-/// The pixels are in `argb` instead of `pic` if there is one configuration and
-/// it has no palette.
+/// The input is owned only if there is one configuration, and a picture only
+/// if that has no palette.
 fn encode_configs(
     config: &Config,
-    pic: Source<'_>,
-    argb: Option<Vec<u32>>,
+    input: Input<'_>,
+    (width, height): (usize, usize),
     analysis: &Analysis,
     crunch_configs: &[CrunchConfig],
     bw: &mut BitWriter,
 ) -> Result<(), EncodeError> {
     let mut enc = Encoder {
         config,
-        pic,
+        input,
+        width,
+        height,
         analysis,
-        has_input: argb.is_some(),
-        argb: argb.unwrap_or_default(),
+        argb: Vec::new(),
         bytes: None,
         current_width: 0,
-        hash_chain: HashChain::new(pic.width * pic.height)?,
-        refs: std::array::from_fn(|_| BackwardRefs::new(pic.width * pic.height)),
+        hash_chain: HashChain::new(width * height)?,
+        refs: std::array::from_fn(|_| BackwardRefs::new(width * height)),
         scratch: CodeScratch::default(),
     };
     let bw_init = bw.mark();
@@ -1327,6 +1409,34 @@ fn encode_configs(
     Ok(())
 }
 
+/// Writes the smallest result of all configurations, on two threads if there
+/// may be. `input` returns the image for each.
+fn encode_all<'a>(
+    config: &Config,
+    input: impl Fn() -> Input<'a> + Sync,
+    size: (usize, usize),
+    analysis: &Analysis,
+    bw: &mut BitWriter,
+) -> Result<(), EncodeError> {
+    let configs = &analysis.crunch_configs[..];
+    if !uses_threads(config) || configs.len() < 2 {
+        return encode_configs(config, input(), size, analysis, configs, bw);
+    }
+    // The second thread takes the later half of the configurations, without
+    // the one in the middle.
+    let (main, side) = configs.split_at(configs.len().div_ceil(2));
+    let mut bw_side = bw.clone();
+    let (bw_side, ()) = in_parallel(
+        || encode_configs(config, input(), size, analysis, side, &mut bw_side).map(|()| bw_side),
+        || encode_configs(config, input(), size, analysis, main, bw),
+    )?;
+    // Of results of the same size the first is kept, as on one thread.
+    if bw_side.num_bytes() < bw.num_bytes() {
+        *bw = bw_side;
+    }
+    Ok(())
+}
+
 /// `VP8LEncodeStream`: appends the transforms and the entropy-coded image.
 /// The picture has been checked. If `clear_transparent`, its fully transparent
 /// pixels are taken to be zero.
@@ -1337,6 +1447,7 @@ pub(super) fn encode_stream(
     bw: &mut BitWriter,
 ) -> Result<(), EncodeError> {
     let pic = Source::new(&picture, clear_transparent);
+    let size = (pic.width, pic.height);
     // Analyze image (entropy, num_palettes etc)
     let analysis = encoder_analyze(config, pic);
     let configs = &analysis.crunch_configs[..];
@@ -1346,37 +1457,32 @@ pub(super) fn encode_stream(
         && let Cow::Owned(picture) = picture
     {
         // The image is only needed once, so there is no need for a copy.
-        let (width, height) = (picture.width, picture.height);
         let mut argb = picture.argb;
-        argb.truncate(width * height);
+        argb.truncate(size.0 * size.1);
         if clear_transparent {
             for pixel in &mut argb {
                 *pixel = if *pixel >> 24 == 0 { 0 } else { *pixel };
             }
         }
-        let pic = Source {
-            width,
-            height,
-            argb: &[],
-            stride: width,
-            clear_transparent,
-        };
-        return encode_configs(config, pic, Some(argb), &analysis, configs, bw);
+        return encode_configs(config, Input::Owned(argb), size, &analysis, configs, bw);
     }
-    if !uses_threads(config) || configs.len() < 2 {
-        return encode_configs(config, pic, None, &analysis, configs, bw);
+    encode_all(config, || Input::Picture(pic), size, &analysis, bw)
+}
+
+/// The same for the levels of an alpha plane, which have been checked.
+pub(super) fn encode_levels(
+    config: &Config,
+    levels: Cow<'_, [u8]>,
+    width: usize,
+    height: usize,
+    bw: &mut BitWriter,
+) -> Result<(), EncodeError> {
+    let size = (width, height);
+    let analysis = encoder_analyze(config, Source::levels(&levels, width, height));
+    let configs = &analysis.crunch_configs[..];
+    if configs.len() == 1 {
+        return encode_configs(config, Input::Levels(levels), size, &analysis, configs, bw);
     }
-    // The second thread takes the later half of the configurations, without
-    // the one in the middle.
-    let (main, side) = configs.split_at(configs.len().div_ceil(2));
-    let mut bw_side = bw.clone();
-    let (bw_side, ()) = in_parallel(
-        || encode_configs(config, pic, None, &analysis, side, &mut bw_side).map(|()| bw_side),
-        || encode_configs(config, pic, None, &analysis, main, bw),
-    )?;
-    // Of results of the same size the first is kept, as on one thread.
-    if bw_side.num_bytes() < bw.num_bytes() {
-        *bw = bw_side;
-    }
-    Ok(())
+    let input = || Input::Levels(Cow::Borrowed(&levels));
+    encode_all(config, input, size, &analysis, bw)
 }
