@@ -410,15 +410,14 @@ unsafe extern "C" fn transform_ac3_c(input: *const i16, dst: *mut u8) {
     unsafe { transform_one_c(coeffs.as_ptr(), dst) }
 }
 
-/// Decodes a file to RGBA with libwebp's defaults and the inverse transforms of
-/// its C code.
+/// Makes libwebp decode with the inverse transforms of its C code from here on,
+/// in the whole process.
 ///
 /// Coefficients outside the range of a valid stream make libwebp's own vector
 /// transforms saturate (NEON) or wrap (SSE2) where the C code does not, so that
-/// what it decodes a damaged file to depends on the CPU. This does not. Those
-/// transforms are in use in the whole process from the first call on; for other
-/// files they change nothing.
-pub fn decode_rgba_c_transforms(file: &[u8]) -> Option<crate::Rgba> {
+/// what it decodes a damaged file to depends on the CPU. With these it does
+/// not. For other files they change nothing.
+pub fn use_c_transforms() {
     static INSTALL: Once = Once::new();
     init();
     INSTALL.call_once(|| {
@@ -435,7 +434,6 @@ pub fn decode_rgba_c_transforms(file: &[u8]) -> Option<crate::Rgba> {
                 .store(ac3 as *mut (), Ordering::Release);
         }
     });
-    crate::decode_rgba(file)
 }
 
 /// Decodes a file to RGBA with `no_fancy_upsampling` set: `WebPDecode`.
