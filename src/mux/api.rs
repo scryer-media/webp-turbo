@@ -74,14 +74,14 @@ pub enum MuxError {
     /// A frame goes over the edge of the canvas.
     FrameOutsideCanvas {
         /// Which frame, counted from 0.
-        index: usize,
+        index: u32,
     },
     /// There is no such frame.
     NoSuchFrame {
         /// The frame asked for, counted from 0.
-        index: usize,
+        index: u32,
         /// How many there are.
-        num_frames: usize,
+        num_frames: u32,
     },
     /// A still image cannot have frames added to it.
     StillImage,
@@ -392,8 +392,9 @@ impl<'a> Mux<'a> {
     /// The number of images: 1 for a still file, the number of frames for an
     /// animation.
     #[must_use]
-    pub fn num_frames(&self) -> usize {
-        self.parts.num_images()
+    pub fn num_frames(&self) -> u32 {
+        // Each image takes far more than a byte of memory.
+        u32::try_from(self.parts.num_images()).unwrap_or(u32::MAX)
     }
 
     /// An image or frame, counted from 0. The image is copied into a file of its own.
@@ -402,8 +403,8 @@ impl<'a> Mux<'a> {
     /// # Errors
     ///
     /// [`MuxError::NoSuchFrame`].
-    pub fn frame(&self, index: usize) -> Result<MuxFrame<'static>, MuxError> {
-        match self.parts.frame(index) {
+    pub fn frame(&self, index: u32) -> Result<MuxFrame<'static>, MuxError> {
+        match self.parts.frame(index as usize) {
             Ok(frame) => Ok(MuxFrame { frame }),
             Err(super::MuxError::NotFound) => Err(self.no_such_frame(index)),
             // The alpha and the image together are over 4 GiB.
@@ -441,12 +442,12 @@ impl<'a> Mux<'a> {
     /// # Errors
     ///
     /// [`MuxError::NoSuchFrame`].
-    pub fn remove_frame(&mut self, index: usize) -> Result<(), MuxError> {
-        let removed = self.parts.delete_frame(index);
+    pub fn remove_frame(&mut self, index: u32) -> Result<(), MuxError> {
+        let removed = self.parts.delete_frame(index as usize);
         removed.map_err(|_| self.no_such_frame(index))
     }
 
-    fn no_such_frame(&self, index: usize) -> MuxError {
+    fn no_such_frame(&self, index: u32) -> MuxError {
         MuxError::NoSuchFrame {
             index,
             num_frames: self.num_frames(),
@@ -555,7 +556,7 @@ impl<'a> Mux<'a> {
         {
             return Err(canvas);
         }
-        for (index, image) in parts.images.iter().enumerate() {
+        for (index, image) in (0..).zip(&parts.images) {
             let (x, y) = image.offset().unwrap_or((0, 0));
             if x + image.width > width || y + image.height > height {
                 return Err(MuxError::FrameOutsideCanvas { index });
