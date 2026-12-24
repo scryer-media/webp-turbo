@@ -127,8 +127,6 @@ impl<R: Read> LosslessDecoder<R> {
     }
 
     /// Decodes a frame to RGB, dropping its alpha.
-    // Its caller still decodes to RGBA and drops the alpha itself.
-    #[allow(dead_code)]
     pub(crate) fn decode_frame_rgb(
         &mut self,
         width: u32,

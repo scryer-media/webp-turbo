@@ -130,18 +130,6 @@ pub(crate) fn composite_frame(
     }
 }
 
-/// What to add to a value of [`AlphaChunk::data`]: nothing, since
-/// [`read_alpha_chunk`] has undone the prediction.
-pub(crate) fn get_alpha_predictor(
-    _x: usize,
-    _y: usize,
-    _width: usize,
-    _filtering_method: FilteringMethod,
-    _image_slice: &[u8],
-) -> u8 {
-    0
-}
-
 pub(crate) fn read_extended_header<R: Read>(
     reader: &mut R,
 ) -> Result<WebPExtendedInfo, DecodingError> {
@@ -190,15 +178,12 @@ pub(crate) fn read_3_bytes<R: Read>(reader: &mut R) -> Result<u32, DecodingError
 #[derive(Debug)]
 pub(crate) struct AlphaChunk {
     _preprocessing: bool,
-    pub(crate) filtering_method: FilteringMethod,
     /// The alpha values, `width` of them for each row.
     pub(crate) data: Vec<u8>,
 }
 
 impl AlphaChunk {
     /// Stores the values in the alpha channel of rows of `width` RGBA pixels.
-    // `WebPDecoder` still does this one pixel at a time.
-    #[allow(dead_code)]
     pub(crate) fn apply(&self, width: usize, rgba: &mut [u8]) {
         if width == 0 || rgba.len() < 4 {
             return;
@@ -207,12 +192,6 @@ impl AlphaChunk {
         let dispatch = alpha::kernels().dispatch_alpha;
         dispatch(&self.data, width, width, height, &mut rgba[3..], 4 * width);
     }
-}
-
-/// The filter still to undo. There is none: [`read_alpha_chunk`] does it.
-#[derive(Debug, Copy, Clone)]
-pub(crate) enum FilteringMethod {
-    None,
 }
 
 /// Turns prediction errors back into alpha values, in place.
@@ -274,7 +253,6 @@ pub(crate) fn read_alpha_chunk<R: BufRead>(
 
     let chunk = AlphaChunk {
         _preprocessing: preprocessing,
-        filtering_method: FilteringMethod::None,
         data,
     };
 
@@ -323,7 +301,6 @@ mod tests {
     fn alpha_is_applied_to_the_fourth_channel() {
         let chunk = AlphaChunk {
             _preprocessing: false,
-            filtering_method: FilteringMethod::None,
             data: (1..=35 * 3).collect(),
         };
         let mut rgba = vec![200; 35 * 3 * 4];

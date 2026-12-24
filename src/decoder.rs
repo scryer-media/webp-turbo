@@ -7,7 +7,7 @@ use std::num::NonZeroU16;
 use std::ops::Range;
 
 use crate::dsp::dec::yuv::PixelFormat;
-use crate::extended::{self, AlphaChunk, WebPExtendedInfo, get_alpha_predictor, read_alpha_chunk};
+use crate::extended::{self, WebPExtendedInfo, read_alpha_chunk};
 
 use super::lossless::LosslessDecoder;
 use super::lossy::{decode_pixels, decode_pixels_into};
@@ -685,11 +685,7 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
             if self.has_alpha {
                 decoder.decode_frame(self.width, self.height, false, buf)?;
             } else {
-                let mut data = vec![0; self.width as usize * self.height as usize * 4];
-                decoder.decode_frame(self.width, self.height, false, &mut data)?;
-                for (rgba_val, chunk) in data.chunks_exact(4).zip(buf.chunks_exact_mut(3)) {
-                    chunk.copy_from_slice(&rgba_val[..3]);
-                }
+                decoder.decode_frame_rgb(self.width, self.height, buf)?;
             }
         } else {
             let range = self
@@ -713,7 +709,7 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
                     width as u16,
                     height as u16,
                 )?;
-                add_alpha(&alpha_chunk, width as usize, buf);
+                alpha_chunk.apply(width as usize, buf);
             } else {
                 decode_pixels_into(reader, width, height, PixelFormat::Rgb, method, buf)?;
             }
@@ -817,7 +813,7 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
                     PixelFormat::Rgba,
                     self.webp_decode_options.lossy_upsampling,
                 )?;
-                add_alpha(&alpha_chunk, frame_width as usize, &mut rgba_frame);
+                alpha_chunk.apply(frame_width as usize, &mut rgba_frame);
 
                 (rgba_frame, true)
             }
@@ -904,16 +900,6 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
     /// Sets the upsampling method that is used in lossy decoding
     pub fn set_lossy_upsampling(&mut self, upsampling_method: UpsamplingMethod) {
         self.webp_decode_options.lossy_upsampling = upsampling_method;
-    }
-}
-
-/// Undoes the prediction of an alpha plane and stores it in RGBA pixels.
-fn add_alpha(alpha: &AlphaChunk, width: usize, rgba: &mut [u8]) {
-    for (y, row) in alpha.data.chunks_exact(width).enumerate() {
-        for (x, &residual) in row.iter().enumerate() {
-            let predictor = get_alpha_predictor(x, y, width, alpha.filtering_method, rgba);
-            rgba[(y * width + x) * 4 + 3] = predictor.wrapping_add(residual);
-        }
     }
 }
 
