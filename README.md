@@ -253,7 +253,8 @@ decoding, and five of them for encoding. The rows for alpha and for lossless met
 are of one poster each. Each process was pinned to one core, and wall time was the
 same as CPU time. Energy was not measured. The figures are from 2026-12-24, before the
 release of 0.3.0. The build for Graviton4 had kernels for SVE2, since removed, which
-took as long as those for the dot product.
+took as long as those for the dot product. The conversion for sharp YUV has taken
+less memory since: on an Apple M5 Max the peak is now 56 MB, and libwebp's is 150 MB.
 [docs/performance.md](docs/performance.md) has all methods, wall time, more machines
 and the way it was measured. `tools/webp-bench` compares the two on a directory of
 WebP files of your own:

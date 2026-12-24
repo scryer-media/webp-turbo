@@ -8,6 +8,9 @@ on 2026-12-24. Every file that this crate wrote had the size of libwebp's.
   `4e10665f9c37db54304783b6ad8c2575493a5798` on the others. The Graviton4 build
   still had SVE2 kernels, removed since, which performed the same as the dot product
   kernels used now.
+- **Sharp YUV:** the conversion has taken less memory since. Its peak memory on the
+  Apple M5 Max is that of git tree `eb2f6888f1848ba1ccbdbf73ee8227c282cb0914`. Its rows for
+  the two AWS machines are from before, as is its time on all three.
 - **libwebp:** built from the source in `libwebp-sys`, optimised. It chooses its own
   best kernels for the CPU.
 - **Compiler:** Rust 1.97.1
@@ -73,7 +76,7 @@ macOS 27.2.1. Other programs were running.
 | Encode, lossy, method 2 | 6.8 | 17.7 | 2.59 | 41 | 43 | 1.04 |
 | Encode, lossy, method 4 | 17.0 | 37.3 | 2.19 | 55 | 59 | 1.07 |
 | Encode, lossy, method 6 | 31.2 | 71.4 | 2.29 | 56 | 60 | 1.08 |
-| Encode, lossy, method 4, sharp YUV | 26.1 | 69.4 | 2.66 | 114 | 151 | 1.32 |
+| Encode, lossy, method 4, sharp YUV | 26.1 | 69.4 | 2.66 | 56 | 150 | 2.69 |
 | Encode, lossy, method 4, with alpha | 47.0 | 105.9 | 2.26 | 113 | 204 | 1.80 |
 | Encode, lossless, method 0 | 43.8 | 147.3 | 3.36 | 145 | 205 | 1.41 |
 | Encode, lossless, method 4 | 116.3 | 401.7 | 3.45 | 150 | 344 | 2.29 |
@@ -95,7 +98,7 @@ plain code on this CPU, and so do the few kernels of the lossless encoder that t
 | Encode, lossy, method 2 | 16.8 | 22.6 | 1.35 | 41 | 43 | 1.05 |
 | Encode, lossy, method 4 | 59.6 | 60.8 | 1.02 | 55 | 59 | 1.07 |
 | Encode, lossy, method 6 | 60.1 | 77.1 | 1.28 | 55 | 59 | 1.08 |
-| Encode, lossy, method 4, sharp YUV | 73.4 | 107.0 | 1.46 | 114 | 151 | 1.32 |
+| Encode, lossy, method 4, sharp YUV | 73.4 | 107.0 | 1.46 | 56 | 144 | 2.58 |
 | Encode, lossy, method 4, with alpha | 97.5 | 141.7 | 1.45 | 111 | 203 | 1.82 |
 | Encode, lossless, method 0 | 51.7 | 178.5 | 3.46 | 145 | 205 | 1.41 |
 | Encode, lossless, method 4 | 121.6 | 333.3 | 2.74 | 149 | 342 | 2.29 |
