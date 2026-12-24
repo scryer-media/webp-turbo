@@ -44,7 +44,10 @@ use std::time::{Duration, Instant};
 use std::{env, fs, io};
 
 use libwebp_oracle::Source;
-use webp_turbo::{ColorType, EncoderConfig, WebPDecoder, WebPEncoder};
+use libwebp_oracle::sys::{WebPConfig, WebPPreset};
+use webp_turbo::{
+    AlphaFiltering, ColorType, EncoderConfig, FilterType, Preset, WebPDecoder, WebPEncoder,
+};
 
 const USAGE: &str = "\
 webp-measure decode --lib ours|libwebp [--runs N] <files or directories>
@@ -69,6 +72,9 @@ webp-measure encode compare [--runs N] [settings] <files or directories>
   --target-psnr N
                look for the quality that gives a PSNR of N dB, a whole number;
                needs more than one pass
+  --set NAME=N set any other field of the configuration, by its name in this
+               crate, as in --set segments=1; flags are 0 or 1, and preset,
+               filter_type and alpha_filtering are numbered as in libwebp
   --lossless   encode losslessly
   --sharp-yuv  convert to YUV the slower, sharper way
   --mt         let the encoder use a second thread";
@@ -294,8 +300,92 @@ fn decode(library: Library, file: &[u8], header: Header) -> Result<Vec<u8>, Stri
     }
 }
 
+/// A field that `--set` changes.
+struct Field {
+    name: &'static str,
+    ours: fn(&mut EncoderConfig, u8),
+    libwebp: fn(&mut WebPConfig, u8),
+}
+
+/// Fields that are numbers in both libraries, and flags in this one.
+macro_rules! fields {
+    ([$($number:ident)*] [$($flag:ident)*] $($other:expr),*) => {
+        [
+            $(Field {
+                name: stringify!($number),
+                ours: |config, value| config.$number = value.into(),
+                libwebp: |config, value| config.$number = value.into(),
+            },)*
+            $(Field {
+                name: stringify!($flag),
+                ours: |config, value| config.$flag = value != 0,
+                libwebp: |config, value| config.$flag = value.into(),
+            },)*
+            $($other,)*
+        ]
+    };
+}
+
+const PRESETS: [(Preset, WebPPreset); 6] = [
+    (Preset::Default, WebPPreset::WEBP_PRESET_DEFAULT),
+    (Preset::Picture, WebPPreset::WEBP_PRESET_PICTURE),
+    (Preset::Photo, WebPPreset::WEBP_PRESET_PHOTO),
+    (Preset::Drawing, WebPPreset::WEBP_PRESET_DRAWING),
+    (Preset::Icon, WebPPreset::WEBP_PRESET_ICON),
+    (Preset::Text, WebPPreset::WEBP_PRESET_TEXT),
+];
+
+static FIELDS: [Field; 20] = fields!(
+    [segments sns_strength filter_strength filter_sharpness alpha_quality preprocessing
+     partitions partition_limit near_lossless qmin qmax]
+    [autofilter alpha_compression emulate_jpeg_size low_memory exact show_compressed]
+    Field {
+        name: "filter_type",
+        ours: |config, value| {
+            config.filter_type = [FilterType::Simple, FilterType::Strong][usize::from(value != 0)];
+        },
+        libwebp: |config, value| config.filter_type = value.into(),
+    },
+    Field {
+        name: "alpha_filtering",
+        ours: |config, value| {
+            config.alpha_filtering = match value {
+                0 => AlphaFiltering::None,
+                1 => AlphaFiltering::Fast,
+                _ => AlphaFiltering::Best,
+            };
+        },
+        libwebp: |config, value| config.alpha_filtering = value.into(),
+    },
+    // Not a field: it changes several of them, and those set later win.
+    Field {
+        name: "preset",
+        ours: |config, value| {
+            let (preset, _) = PRESETS[usize::from(value) % PRESETS.len()];
+            if let Ok(preset) = EncoderConfig::preset(preset, config.quality) {
+                config.sns_strength = preset.sns_strength;
+                config.filter_strength = preset.filter_strength;
+                config.filter_sharpness = preset.filter_sharpness;
+                config.filter_type = preset.filter_type;
+                config.preprocessing = preset.preprocessing;
+                config.segments = preset.segments;
+            }
+        },
+        libwebp: |config, value| {
+            let (_, preset) = PRESETS[usize::from(value) % PRESETS.len()];
+            let preset = libwebp_oracle::config_preset(preset, config.quality);
+            config.sns_strength = preset.sns_strength;
+            config.filter_strength = preset.filter_strength;
+            config.filter_sharpness = preset.filter_sharpness;
+            config.filter_type = preset.filter_type;
+            config.preprocessing = preset.preprocessing;
+            config.segments = preset.segments;
+        },
+    }
+);
+
 /// The settings of an encode.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Settings {
     quality: u8,
     method: u8,
@@ -305,6 +395,8 @@ struct Settings {
     lossless: bool,
     sharp_yuv: bool,
     threads: bool,
+    /// Other fields and their values.
+    fields: Vec<(&'static Field, u8)>,
 }
 
 impl Settings {
@@ -325,6 +417,9 @@ impl Settings {
         args.extend(self.lossless.then(|| "--lossless".into()));
         args.extend(self.sharp_yuv.then(|| "--sharp-yuv".into()));
         args.extend(self.threads.then(|| "--mt".into()));
+        for (field, value) in &self.fields {
+            args.extend(["--set".into(), format!("{}={value}", field.name)]);
+        }
         args
     }
 }
@@ -341,7 +436,7 @@ fn encode(
         Library::Ours => {
             let mut file = Vec::new();
             let mut encoder = WebPEncoder::new(&mut file);
-            encoder.set_config(EncoderConfig {
+            let mut config = EncoderConfig {
                 lossless: settings.lossless,
                 quality: settings.quality.into(),
                 method: settings.method,
@@ -351,7 +446,11 @@ fn encode(
                 use_sharp_yuv: settings.sharp_yuv,
                 thread_level: settings.threads,
                 ..EncoderConfig::default()
-            });
+            };
+            for (field, value) in &settings.fields {
+                (field.ours)(&mut config, *value);
+            }
+            encoder.set_config(config);
             let color = if header.has_alpha {
                 ColorType::Rgba8
             } else {
@@ -372,14 +471,19 @@ fn encode(
             config.target_PSNR = settings.target_psnr.into();
             config.use_sharp_yuv = settings.sharp_yuv.into();
             config.thread_level = settings.threads.into();
+            for (field, value) in &settings.fields {
+                (field.libwebp)(&mut config, *value);
+            }
             let source = if header.has_alpha {
                 Source::Rgba(pixels)
             } else {
                 Source::Rgb(pixels)
             };
             // The conversion to YUV is part of encoding only when that starts
-            // from ARGB, which is how `cwebp` calls it.
-            let use_argb = settings.lossless || settings.sharp_yuv;
+            // from ARGB, which is how `cwebp` calls it. Only that one is sharp or
+            // dithers.
+            let special = settings.sharp_yuv || config.preprocessing & 6 != 0;
+            let use_argb = settings.lossless || special;
             libwebp_oracle::picture::encode_in_place(&config, width, height, source, use_argb)
                 .map(|size| size as u64)
                 .map_err(|e| format!("libwebp cannot encode it: {e:?}"))
@@ -532,6 +636,7 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Options, Stri
             lossless: false,
             sharp_yuv: false,
             threads: false,
+            fields: Vec::new(),
         },
         compare: false,
         library: None,
@@ -576,6 +681,15 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Options, Stri
             "--target-psnr" if encode => {
                 let psnr = args.next().and_then(|value| value.parse().ok());
                 options.settings.target_psnr = psnr.ok_or("--target-psnr takes 0 to 255")?;
+            }
+            "--set" if encode => {
+                let field = args.next().and_then(|arg| {
+                    let (name, value) = arg.split_once('=')?;
+                    let field = FIELDS.iter().find(|field| field.name == name)?;
+                    Some((field, value.parse().ok()?))
+                });
+                let field = field.ok_or("--set takes a field and a number, as in segments=1")?;
+                options.settings.fields.push(field);
             }
             "--lossless" if encode => options.settings.lossless = true,
             "--sharp-yuv" if encode => options.settings.sharp_yuv = true,
