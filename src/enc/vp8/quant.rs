@@ -6,7 +6,8 @@
 // the root of this crate.
 //
 // Changes from the original: translated to Rust; swapped pointers to scratch
-// blocks became copies of the block that is kept.
+// blocks became indices of two blocks, or copies of the block that is kept; the
+// trellis search computes what depends on a coefficient alone beforehand.
 
 //! Quantisation, trellis search and the choice of the prediction modes.
 
@@ -20,12 +21,13 @@ use super::types::{
     Encoder, MAX_COST, ModeScore, NUM_BMODES, NUM_MB_SEGMENTS, NUM_PRED_MODES, RdLevel, RdScore,
     Score, SegmentInfo,
 };
-use crate::dsp::enc::cost::{bit_cost, level_cost};
+use crate::dsp::enc::cost::bit_cost;
 use crate::dsp::enc::filter::transform_wht;
 use crate::dsp::enc::{
     BPS, C8DC8, C8HE8, C8TM8, C8VE8, DSP_SCAN, ENC_BANDS, I4DC4, I4HD4, I4HE4, I4HU4, I4LD4, I4RD4,
-    I4TM4, I4VE4, I4VL4, I4VR4, I16DC16, I16HE16, I16TM16, I16VE16, MAX_LEVEL, QFIX, U_OFF_ENC,
-    Vp8Matrix, Y_OFF_ENC, ZIGZAG, copy4x4, copy16x8, quantdiv,
+    I4TM4, I4VE4, I4VL4, I4VR4, I16DC16, I16HE16, I16TM16, I16VE16, LEVEL_FIXED_COSTS, MAX_LEVEL,
+    MAX_VARIABLE_LEVEL, NUM_BANDS, QFIX, U_OFF_ENC, Vp8Matrix, Y_OFF_ENC, ZIGZAG, copy4x4,
+    copy16x8, quantdiv,
 };
 use crate::enc::FilterType;
 
@@ -366,7 +368,8 @@ fn is_flat(levels: &[[i16; 16]], thresh: u32) -> bool {
     let mut score = 0;
     for levels in levels {
         // omit DC, we're only interested in AC
-        score += levels[1..].iter().map(|&v| u32::from(v != 0)).sum::<u32>();
+        let nonzero: u16 = levels.iter().map(|&v| u16::from(v != 0)).sum();
+        score += u32::from(nonzero) - u32::from(levels[0] != 0);
         if score > thresh {
             return false;
         }
@@ -386,8 +389,7 @@ fn is_flat_source16(src: &[u8]) -> bool {
 // Trellis node
 #[derive(Clone, Copy, Default)]
 struct Node {
-    prev: i8,   // best previous node
-    sign: bool, // sign of coeff_i
+    prev: u8,   // best previous node
     level: i16, // level
 }
 
@@ -396,6 +398,17 @@ struct Node {
 // with MIN_DELTA = 0 and MAX_DELTA = 1.
 // We don't test negative values though.
 const NUM_NODES: usize = 2;
+
+/// The position after that of each coefficient in the zigzag order.
+const ZIGZAG_END: [i32; 16] = {
+    let mut end = [0; 16];
+    let mut n = 0;
+    while n < 16 {
+        end[ZIGZAG[n] as usize] = n as i32 + 1;
+        n += 1;
+    }
+    end
+};
 
 fn rd_score_trellis(lambda: i32, rate: i32, distortion: i32) -> Score {
     Score::from(rate) * Score::from(lambda) + RD_DISTO_MULT * Score::from(distortion)
@@ -419,21 +432,50 @@ fn trellis_quantize_block(
     let costs = &enc.proba.level_cost[coeff_type];
     let first = usize::from(coeff_type == TYPE_I16_AC);
     let mut nodes = [[Node::default(); NUM_NODES]; 16];
-    let mut best_path = None; // best-last/best-level/best-previous
 
     let thresh = i32::from(mtx.q[1]) * i32::from(mtx.q[1]) / 4;
     let last_proba = probas[band(first)][ctx0][0];
 
+    // note: it's important to take sign of the _original_ coeff,
+    // so we don't have to consider level < 0 afterward.
+    let original = *input;
+
+    // What depends on a coefficient alone is computed for all of them at once.
+    let mut levels0 = [0i32; 16];
+    let mut thresh_levels = [0i32; 16];
+    let mut delta_errors = [[0i32; 16]; NUM_NODES];
+    let [deltas0, deltas1] = &mut delta_errors;
+    for j in 0..16 {
+        let v = i32::from(original[j]);
+        let q = u32::from(mtx.q[j]);
+        let iq = u32::from(mtx.iq[j]);
+        let coeff0 = v.unsigned_abs() + u32::from(mtx.sharpen[j]);
+        let level0 = quantdiv(coeff0, iq, bias(0x00)).min(MAX_LEVEL); // neutral bias
+        levels0[j] = level0;
+        thresh_levels[j] = quantdiv(coeff0, iq, bias(0x80)).min(MAX_LEVEL);
+        // Compute delta_error = how much coding a level will
+        // subtract to max_error as distortion.
+        // Here, distortion = sum of (|coeff_i| - level_i * Q_i)^2
+        let max_error = coeff0.wrapping_mul(coeff0);
+        let weight = u32::from(WEIGHT_TRELLIS[j]);
+        let delta_error = |error: u32| {
+            let delta = error.wrapping_mul(error).wrapping_sub(max_error);
+            weight.wrapping_mul(delta) as i32
+        };
+        let error0 = coeff0.wrapping_sub((level0 as u32).wrapping_mul(q));
+        deltas0[j] = delta_error(error0);
+        deltas1[j] = delta_error(error0.wrapping_sub(q));
+    }
+
     // compute the position of the last interesting coefficient
-    let last = (first..16)
-        .rev()
-        .find(|&n| {
-            let v = i32::from(input[usize::from(ZIGZAG[n])]);
-            v * v > thresh
-        })
-        // we don't need to go inspect up to n = 16 coeffs. We can just go up
-        // to last + 1 (inclusive) without losing much.
-        .map_or(first, |last| (last + 1).min(15));
+    // we don't need to go inspect up to n = 16 coeffs. We can just go up
+    // to last + 1 (inclusive) without losing much.
+    let mut last = 0;
+    for (&v, end) in original.iter().zip(ZIGZAG_END) {
+        let v = i32::from(v);
+        last = last.max(if v * v > thresh { end } else { 0 });
+    }
+    let last = (last as usize).clamp(first, 15);
 
     // compute 'skip' score. This is the max score one can do.
     let mut best_score = rd_score_trellis(lambda, bit_cost(false, last_proba), 0);
@@ -445,84 +487,66 @@ fn trellis_quantize_block(
     } else {
         0
     };
-    let source = (rd_score_trellis(lambda, rate, 0), &costs[band(first)][ctx0]);
-    let mut ss_cur = [source; NUM_NODES];
+    let mut scores = [rd_score_trellis(lambda, rate, 0); NUM_NODES];
+    let mut tables = [&costs[band(first)][ctx0]; NUM_NODES];
+    let mut best_path = None; // best-last/best-level
 
-    // traverse trellis.
-    for n in first..=last {
-        let j = usize::from(ZIGZAG[n]);
-        let q = u32::from(mtx.q[j]);
-        let iq = u32::from(mtx.iq[j]);
-        // note: it's important to take sign of the _original_ coeff,
-        // so we don't have to consider level < 0 afterward.
-        let sign = input[j] < 0;
-        let coeff0 = i32::from(input[j]).unsigned_abs() + u32::from(mtx.sharpen[j]);
-        let level0 = quantdiv(coeff0, iq, bias(0x00)).min(MAX_LEVEL); // neutral bias
-        let thresh_level = quantdiv(coeff0, iq, bias(0x80)).min(MAX_LEVEL);
+    // traverse trellis. There is no branch on the levels or the scores, which
+    // could not be predicted.
+    for (n, nodes) in nodes.iter_mut().enumerate().take(last + 1).skip(first) {
+        let j = usize::from(ZIGZAG[n]) % 16;
+        let next_band = band(n + 1) % NUM_BANDS;
+        let (next_costs, next_probas) = (&costs[next_band], &probas[next_band]);
 
-        let ss_prev = ss_cur;
-
-        // test all alternate level values around level0.
-        for m in 0..NUM_NODES {
-            let level = level0 + m as i32;
-            let ctx = level.min(2) as usize;
-            let next_band = band(n + 1);
-            ss_cur[m].1 = &costs[next_band][ctx];
-            if level > thresh_level {
-                ss_cur[m].0 = MAX_COST;
-                // Node is dead.
-                continue;
-            }
-
-            // Compute delta_error = how much coding this level will
-            // subtract to max_error as distortion.
-            // Here, distortion = sum of (|coeff_i| - level_i * Q_i)^2
-            let new_error = coeff0.wrapping_sub((level as u32).wrapping_mul(q));
-            let delta_error = u32::from(WEIGHT_TRELLIS[j]).wrapping_mul(
-                new_error
-                    .wrapping_mul(new_error)
-                    .wrapping_sub(coeff0.wrapping_mul(coeff0)),
-            ) as i32;
-            let base_score = rd_score_trellis(lambda, 0, delta_error);
-
-            // Inspect all possible non-dead predecessors. Retain only the best one.
-            // The base_score is added to all scores so it is only added for the final
-            // value after the loop.
-            let mut best_cur_score = MAX_COST * 2;
-            let mut best_prev = 0;
-            for (p, prev) in ss_prev.iter().enumerate() {
-                // Dead nodes (with a score >= MAX_COST) are automatically
-                // eliminated since their score can't be better than the current best.
-                let cost = level_cost(prev.1, level as usize);
-                // Examine node assuming it's a non-terminal one.
-                let score = prev.0 + rd_score_trellis(lambda, cost, 0);
-                if p == 0 || score < best_cur_score {
-                    best_cur_score = score;
-                    best_prev = p as i8;
-                }
-            }
-            best_cur_score += base_score;
-            // Store best finding in current node.
-            nodes[n][m] = Node {
-                prev: best_prev,
-                sign,
+        // What the level costs after each node. Retain only the best one.
+        // Dead nodes (with a score >= MAX_COST) are automatically eliminated
+        // since their score can't be better than the other one.
+        let visit = |level: i32, delta_error: i32| {
+            // A level of MAX_LEVEL + 1 is dead: its costs do not matter.
+            let level = level as usize % LEVEL_FIXED_COSTS.len();
+            let variable_level = level.min(MAX_VARIABLE_LEVEL);
+            let score0 = scores[0] + rd_score_trellis(lambda, tables[0][variable_level].into(), 0);
+            let score1 = scores[1] + rd_score_trellis(lambda, tables[1][variable_level].into(), 0);
+            let fixed_cost = LEVEL_FIXED_COSTS[level].into();
+            let score = score0.min(score1) + rd_score_trellis(lambda, fixed_cost, delta_error);
+            let node = Node {
+                prev: u8::from(score1 < score0),
                 level: level as i16,
             };
-            ss_cur[m].0 = best_cur_score;
+            // The context of the next level, and what it costs to end here.
+            let ctx = level.min(2);
+            let last_pos_cost = if n < 15 {
+                rd_score_trellis(lambda, bit_cost(false, next_probas[ctx][0]), 0)
+            } else {
+                0
+            };
+            (score, node, &next_costs[ctx], last_pos_cost)
+        };
 
-            // Now, record best terminal node (and thus best entry in the graph).
-            if level != 0 && best_cur_score < best_score {
-                let last_pos_cost = if n < 15 {
-                    bit_cost(false, probas[next_band][ctx][0])
-                } else {
-                    0
-                };
-                let score = best_cur_score + rd_score_trellis(lambda, last_pos_cost, 0);
-                if score < best_score {
-                    best_score = score;
-                    best_path = Some((n, m, best_prev));
-                }
-            }
+        // test all alternate level values around level0.
+        let level = levels0[j];
+        let (score0, node0, table0, last_pos_cost0) = visit(level, deltas0[j]);
+        let (score1, node1, table1, last_pos_cost1) = visit(level + 1, deltas1[j]);
+        let score1 = if level < thresh_levels[j] {
+            score1
+        } else {
+            MAX_COST // Node is dead.
+        };
+        // Store best finding in current nodes.
+        *nodes = [node0, node1];
+        scores = [score0, score1];
+        tables = [table0, table1];
+
+        // Now, record best terminal node (and thus best entry in the graph).
+        let end_score = score0 + last_pos_cost0;
+        if (level != 0) & (end_score < best_score) {
+            best_score = end_score;
+            best_path = Some((n, 0));
+        }
+        let end_score = score1 + last_pos_cost1;
+        if end_score < best_score {
+            best_score = end_score;
+            best_path = Some((n, 1));
         }
     }
 
@@ -530,22 +554,23 @@ fn trellis_quantize_block(
     // Beware! We must preserve input[0]/out[0] value for TYPE_I16_AC case.
     input[first..].fill(0);
     out[first..].fill(0);
-    let Some((last, mut best_node, best_prev)) = best_path else {
+    let Some((last, mut best_node)) = best_path else {
         return false; // skip!
     };
 
     // Unwind the best path.
-    // Note: best-prev on terminal node is not necessarily equal to the
-    // best_prev for non-terminal. So we patch best_path[2] in.
-    nodes[last][best_node].prev = best_prev; // force best-prev for terminal
     let mut nz = false;
     for n in (first..=last).rev() {
         let node = &nodes[n][best_node];
-        let j = usize::from(ZIGZAG[n]);
-        out[n] = if node.sign { -node.level } else { node.level };
+        let j = usize::from(ZIGZAG[n]) % 16;
+        out[n] = if original[j] < 0 {
+            -node.level
+        } else {
+            node.level
+        };
         nz |= node.level != 0;
         input[j] = (i32::from(out[n]) * i32::from(mtx.q[j])) as i16;
-        best_node = node.prev as usize;
+        best_node = usize::from(node.prev) % NUM_NODES;
     }
     nz
 }
@@ -915,28 +940,32 @@ fn pick_best_intra4(it: &mut Iterator, enc: &mut Encoder, rd: &mut ModeScore) ->
     let mut best_levels = [[0i16; 16]; 16];
     rd_best.h = 211; // '211' is the value of bit_cost(false, 145)
     rd_best.set_score(lambda_mode);
+    // The levels and samples of the best mode and of the one being tried.
+    let mut levels = [[0i16; 16]; 2];
+    let mut dst = [[0u8; 4 * BPS]; 2];
     it.start_i4(enc);
     loop {
         let mut rd_i4 = RdScore::worst();
         let mut best_mode = None;
+        let mut best = 0;
         let mode_costs = get_cost_mode_i4(it, enc, &rd.modes_i4);
         let scan = Y_OFF_ENC + DSP_SCAN[it.i4];
 
         it.make_intra4_preds(enc);
         for (mode, &mode_cost) in mode_costs.iter().enumerate() {
             let mut rd_tmp = RdScore::default();
-            let mut tmp_levels = [[0i16; 16]; 1];
-            let mut tmp_dst = [0u8; 4 * BPS];
+            let tmp_levels = &mut levels[1 - best];
+            let tmp_dst = &mut dst[1 - best];
 
             // Reconstruct
-            let nz = reconstruct_intra4(it, enc, &mut tmp_levels[0], &mut tmp_dst, mode);
+            let nz = reconstruct_intra4(it, enc, tmp_levels, tmp_dst, mode);
             rd_tmp.nz = u32::from(nz) << it.i4;
 
             // Compute RD-score
             let src = &it.yuv_in[scan..];
-            rd_tmp.d = (enc.dsp.sse4x4)(src, &tmp_dst).into();
+            rd_tmp.d = (enc.dsp.sse4x4)(src, tmp_dst).into();
             rd_tmp.sd = if tlambda != 0 {
-                mult_8b(tlambda, (enc.dsp.tdisto4x4)(src, &tmp_dst, &WEIGHT_Y))
+                mult_8b(tlambda, (enc.dsp.tdisto4x4)(src, tmp_dst, &WEIGHT_Y))
             } else {
                 0
             };
@@ -944,7 +973,7 @@ fn pick_best_intra4(it: &mut Iterator, enc: &mut Encoder, rd: &mut ModeScore) ->
 
             // Add flatness penalty, to avoid flat area to be mispredicted
             // by a complex mode.
-            rd_tmp.r = if mode > 0 && is_flat(&tmp_levels, FLATNESS_LIMIT_I4) {
+            rd_tmp.r = if mode > 0 && is_flat(std::slice::from_ref(tmp_levels), FLATNESS_LIMIT_I4) {
                 FLATNESS_PENALTY
             } else {
                 0
@@ -957,16 +986,17 @@ fn pick_best_intra4(it: &mut Iterator, enc: &mut Encoder, rd: &mut ModeScore) ->
             }
 
             // finish computing score
-            rd_tmp.r += Score::from(get_cost_luma4(it, enc, &tmp_levels[0]));
+            rd_tmp.r += Score::from(get_cost_luma4(it, enc, tmp_levels));
             rd_tmp.set_score(lambda);
 
             if best_mode.is_none() || rd_tmp.score < rd_i4.score {
                 rd_i4 = rd_tmp;
                 best_mode = Some(mode as u8);
-                copy4x4(&tmp_dst, &mut it.yuv_out2[scan..]);
-                best_levels[it.i4] = tmp_levels[0];
+                best = 1 - best;
             }
         }
+        copy4x4(&dst[best], &mut it.yuv_out2[scan..]);
+        best_levels[it.i4] = levels[best];
         rd_i4.set_score(lambda_mode);
         rd_best.add(&rd_i4);
         if rd_best.score >= rd.rd.score {
