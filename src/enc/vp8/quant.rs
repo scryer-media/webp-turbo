@@ -32,7 +32,7 @@ use crate::dsp::dec::DecDsp;
 use crate::dsp::enc::{
     BPS, C8DC8, C8HE8, C8TM8, C8VE8, DSP_SCAN, I4Coeffs, I4DC4, I4HD4, I4HE4, I4HU4, I4LD4, I4RD4,
     I4Scores, I4TM4, I4VE4, I4VL4, I4VR4, I16DC16, I16HE16, I16TM16, I16VE16, NUM_BMODES, NUM_CTX,
-    QFIX, Trellis, U_OFF_ENC, Vp8Matrix, Y_OFF_ENC, copy4x4, copy16x8, quantdiv,
+    QFIX, Trellis, U_OFF_ENC, Vp8Matrix, Y_OFF_ENC, copy16x8, quantdiv,
 };
 use crate::enc::FilterType;
 
@@ -460,78 +460,109 @@ fn nonzero_bits(counts: [u8; 2]) -> u32 {
     u32::from(counts[0] != 0) | u32::from(counts[1] != 0) << 1
 }
 
-/// Reconstructs the luma with a 16x16 prediction, four 4x4 blocks at a time. After
-/// each four, `stop` gets the levels, the source, the samples and the numbers of
-/// levels that are not zero in the blocks so far.
+/// Transforms the difference of the luma and its 16x16 prediction into `tmp`, and
+/// quantises the DCs. Returns them, and the bit that says whether they have levels.
+#[inline(always)]
+fn transform_intra16(
+    enc: &Encoder,
+    src: &[u8],
+    reference: &[u8],
+    tmp: &mut [i16; 256],
+    y_dc_levels: &mut [i16; 16],
+    dqm: &SegmentInfo,
+) -> ([i16; 16], u32) {
+    for (n, tmp) in pairs(tmp).iter_mut().enumerate() {
+        let scan = DSP_SCAN[2 * n];
+        (enc.dsp.ftransform2)(&src[scan..], &reference[scan..], tmp);
+    }
+    let mut dc_tmp = [0i16; 16];
+    (enc.dsp.ftransform_wht)(tmp, &mut dc_tmp);
+    let has_dc = (enc.dsp.quantize_block_wht)(&mut dc_tmp, y_dc_levels, &dqm.y2);
+    (dc_tmp, u32::from(has_dc) << 24)
+}
+
+/// Quantises the row `y` of the 4x4 blocks of a macroblock with a 16x16 prediction.
+/// Returns the bits of the blocks that have levels, and the numbers of levels that
+/// are not zero.
+#[inline(always)]
+fn quantize_intra16_row(
+    enc: &Encoder,
+    trellis: Option<(&mut [u32; 9], &mut u32)>,
+    y: usize,
+    tmp: &mut [i16; 64],
+    levels: &mut [[i16; 16]; 4],
+    dqm: &SegmentInfo,
+) -> (u32, [u8; 4]) {
+    let mut counts = [0; 4];
+    let mut nz = 0;
+    if let Some((top_nz, left_nz)) = trellis {
+        let blocks = tmp.as_chunks_mut::<16>().0.iter_mut().zip(levels);
+        for (x, ((tmp, levels), top_nz)) in blocks.zip(top_nz).enumerate() {
+            let count = trellis_quantize_block(
+                enc,
+                tmp,
+                levels,
+                *top_nz + *left_nz,
+                TYPE_I16_AC,
+                &dqm.y1,
+                dqm.lambda_trellis_i16,
+            );
+            counts[x] = count as u8;
+            let non_zero = u32::from(count != 0);
+            *top_nz = non_zero;
+            *left_nz = non_zero;
+            nz |= non_zero << x;
+        }
+    } else {
+        let blocks = pairs(tmp).iter_mut().zip(pairs(levels.as_flattened_mut()));
+        for (x, (tmp, levels)) in blocks.enumerate() {
+            // Zero-out the first coeff, so that: a) nz is correct below, and
+            // b) finding the last non-zero coeffs is simplified.
+            tmp[0] = 0;
+            tmp[16] = 0;
+            let pair = (enc.dsp.quantize2_blocks)(tmp, levels, &dqm.y1);
+            counts.as_chunks_mut().0[x] = pair;
+            nz |= nonzero_bits(pair) << (2 * x);
+        }
+    }
+    (nz << (4 * y), counts)
+}
+
+/// Reconstructs the luma with a 16x16 prediction into `yuv_out2`, four 4x4 blocks at
+/// a time. After each four, `stop` gets the levels, the source, the samples and the
+/// numbers of levels that are not zero in the blocks so far.
 /// Returns nothing if it says that the mode is not worth more work.
-fn reconstruct_intra16(
+fn try_intra16(
     it: &mut Iterator,
     enc: &Encoder,
     rd: &mut ModeScore,
-    target: Target,
-    mode: u8,
+    mode: usize,
     mut stop: impl FnMut(&ModeScore, &[u8], &[u8], &[u8]) -> bool,
 ) -> Option<u32> {
     if it.do_trellis {
         it.nz_to_bytes(enc);
     }
-    let yuv_out = match target {
-        Target::YuvOut => &mut it.yuv_out,
-        Target::YuvOut2 => &mut it.yuv_out2,
-    };
-    let yuv_out = &mut yuv_out[Y_OFF_ENC..];
-    let reference = &it.yuv_p[I16_MODE_OFFSETS[usize::from(mode)]..];
+    let yuv_out = &mut it.yuv_out2[Y_OFF_ENC..];
+    let reference = &it.yuv_p[I16_MODE_OFFSETS[mode]..];
     let src = &it.yuv_in[Y_OFF_ENC..];
     let dqm = &enc.dqm[usize::from(enc.mb_info[it.mb].segment)];
     let mut tmp = [0i16; 256];
     let mut dcs = [0i16; 256];
-    let mut dc_tmp = [0i16; 16];
-
-    for (n, tmp) in pairs(&mut tmp).iter_mut().enumerate() {
-        let scan = DSP_SCAN[2 * n];
-        (enc.dsp.ftransform2)(&src[scan..], &reference[scan..], tmp);
-    }
-    (enc.dsp.ftransform_wht)(&tmp, &mut dc_tmp);
-    let has_dc = (enc.dsp.quantize_block_wht)(&mut dc_tmp, &mut rd.y_dc_levels, &dqm.y2);
-    let mut nz = u32::from(has_dc) << 24;
     let mut counts = [0; 16];
+
+    let (dc_tmp, mut nz) =
+        transform_intra16(enc, src, reference, &mut tmp, &mut rd.y_dc_levels, dqm);
     DecDsp::get().transform_wht(&dc_tmp, &mut dcs);
 
     let rows = tmp.as_chunks_mut::<64>().0.iter_mut();
     for (y, (tmp, dcs)) in rows.zip(dcs.as_chunks::<64>().0).enumerate() {
         let levels = &mut rd.y_ac_levels.as_chunks_mut::<4>().0[y];
-        if it.do_trellis {
-            let blocks = tmp.as_chunks_mut::<16>().0;
-            for (x, (tmp, levels)) in blocks.iter_mut().zip(levels).enumerate() {
-                let ctx = it.top_nz[x] + it.left_nz[y];
-                let non_zero = trellis_quantize_block(
-                    enc,
-                    tmp,
-                    levels,
-                    ctx,
-                    TYPE_I16_AC,
-                    &dqm.y1,
-                    dqm.lambda_trellis_i16,
-                );
-                counts[4 * y + x] = non_zero as u8;
-                let non_zero = u32::from(non_zero != 0);
-                it.top_nz[x] = non_zero;
-                it.left_nz[y] = non_zero;
-                nz |= non_zero << (4 * y + x);
-            }
-        } else {
-            let levels = pairs(levels.as_flattened_mut());
-            for (x, (tmp, levels)) in pairs(tmp).iter_mut().zip(levels).enumerate() {
-                // Zero-out the first coeff, so that: a) nz is correct below, and
-                // b) finding the last non-zero coeffs is simplified.
-                tmp[0] = 0;
-                tmp[16] = 0;
-                let pair = (enc.dsp.quantize2_blocks)(tmp, levels, &dqm.y1);
-                let n = 4 * y + 2 * x;
-                counts[n..n + 2].copy_from_slice(&pair);
-                nz |= nonzero_bits(pair) << n;
-            }
-        }
+        let trellis = it
+            .do_trellis
+            .then_some((&mut it.top_nz, &mut it.left_nz[y]));
+        let (row_nz, row_counts) = quantize_intra16_row(enc, trellis, y, tmp, levels, dqm);
+        nz |= row_nz;
+        counts.as_chunks_mut().0[y] = row_counts;
 
         // Transform back
         for x in 0..4 {
@@ -548,22 +579,53 @@ fn reconstruct_intra16(
     Some(nz)
 }
 
-/// The same with the mode that was chosen, into `yuv_out`.
-fn reconstruct_intra16_fully(it: &mut Iterator, enc: &Encoder, rd: &mut ModeScore) -> u32 {
-    let mode = enc.preds[it.preds];
-    reconstruct_intra16(it, enc, rd, Target::YuvOut, mode, |_, _, _, _| false).unwrap_or(0)
+/// Reconstructs the luma with the 16x16 prediction that was chosen into `yuv_out`.
+fn reconstruct_intra16(it: &mut Iterator, enc: &Encoder, rd: &mut ModeScore) -> u32 {
+    if it.do_trellis {
+        it.nz_to_bytes(enc);
+    }
+    let mode = usize::from(enc.preds[it.preds]);
+    let yuv_out = &mut it.yuv_out[Y_OFF_ENC..];
+    let reference = &it.yuv_p[I16_MODE_OFFSETS[mode]..];
+    let src = &it.yuv_in[Y_OFF_ENC..];
+    let dqm = &enc.dqm[usize::from(enc.mb_info[it.mb].segment)];
+    let mut tmp = [0i16; 256];
+
+    let (dc_tmp, mut nz) =
+        transform_intra16(enc, src, reference, &mut tmp, &mut rd.y_dc_levels, dqm);
+    let rows = tmp.as_chunks_mut::<64>().0.iter_mut();
+    let levels = rd.y_ac_levels.as_chunks_mut::<4>().0;
+    for (y, (tmp, levels)) in rows.zip(levels).enumerate() {
+        let trellis = it
+            .do_trellis
+            .then_some((&mut it.top_nz, &mut it.left_nz[y]));
+        nz |= quantize_intra16_row(enc, trellis, y, tmp, levels, dqm).0;
+    }
+
+    // Transform back
+    DecDsp::get().transform_wht(&dc_tmp, &mut tmp);
+    for (n, tmp) in pairs(&mut tmp).iter().enumerate() {
+        let scan = DSP_SCAN[2 * n];
+        (enc.dsp.itransform)(&reference[scan..], tmp, &mut yuv_out[scan..], true);
+    }
+    nz
 }
 
-/// Reconstructs the current 4x4 block into `yuv_out`.
+/// Reconstructs the current 4x4 block into its place in a buffer of the iterator.
 fn reconstruct_intra4(
-    it: &Iterator,
+    it: &mut Iterator,
     enc: &Encoder,
     levels: &mut [i16; 16],
-    yuv_out: &mut [u8],
+    target: Target,
     mode: usize,
-) -> bool {
+) -> u32 {
+    let at = Y_OFF_ENC + DSP_SCAN[it.i4];
     let reference = &it.yuv_p[I4_MODE_OFFSETS[mode]..];
-    let src = &it.yuv_in[Y_OFF_ENC + DSP_SCAN[it.i4]..];
+    let src = &it.yuv_in[at..];
+    let yuv_out = match target {
+        Target::YuvOut => &mut it.yuv_out[at..],
+        Target::YuvOut2 => &mut it.yuv_out2[at..],
+    };
     let dqm = &enc.dqm[usize::from(enc.mb_info[it.mb].segment)];
     let mut tmp = [0i16; 16];
 
@@ -584,24 +646,6 @@ fn reconstruct_intra4(
         (enc.dsp.quantize_block)(&mut tmp, levels, &dqm.y1)
     };
     (enc.dsp.itransform)(reference, &tmp, yuv_out, false);
-    nz
-}
-
-/// The same, into the block's place in a buffer of the iterator.
-fn reconstruct_intra4_in_place(
-    it: &mut Iterator,
-    enc: &Encoder,
-    levels: &mut [i16; 16],
-    target: Target,
-    mode: usize,
-) -> u32 {
-    let mut block = [0; 4 * BPS];
-    let nz = reconstruct_intra4(it, enc, levels, &mut block, mode);
-    let yuv_out = match target {
-        Target::YuvOut => &mut it.yuv_out,
-        Target::YuvOut2 => &mut it.yuv_out2,
-    };
-    copy4x4(&block, &mut yuv_out[Y_OFF_ENC + DSP_SCAN[it.i4]..]);
     u32::from(nz) << it.i4
 }
 
@@ -631,6 +675,7 @@ fn quantize_single(v: &mut i16, mtx: &Vp8Matrix) -> i32 {
     signed(value) >> DSCALE
 }
 
+#[inline(always)]
 fn correct_dc_values(
     top: &[[i8; 2]; 2],
     left: &[[i8; 2]; 2],
@@ -851,8 +896,7 @@ fn pick_best_intra16(it: &mut Iterator, enc: &mut Encoder, rd: &mut ModeScore) {
             least.set_score(lambda);
             least.score >= limit
         };
-        let nz = reconstruct_intra16(it, enc, rd_cur, Target::YuvOut2, mode as u8, stop);
-        let Some(nz) = nz else {
+        let Some(nz) = try_intra16(it, enc, rd_cur, mode, stop) else {
             continue;
         };
         rd_cur.rd.nz = nz;
@@ -1290,14 +1334,14 @@ fn simple_quantize(it: &mut Iterator, enc: &Encoder, rd: &mut ModeScore) {
     let mut nz = 0;
 
     if mb.i16 {
-        nz = reconstruct_intra16_fully(it, enc, rd);
+        nz = reconstruct_intra16(it, enc, rd);
     } else {
         it.start_i4(enc);
         loop {
             let mode = enc.preds[it.preds + (it.i4 & 3) + (it.i4 >> 2) * enc.preds_w];
             it.make_intra4_preds(enc);
             let levels = &mut rd.y_ac_levels[it.i4];
-            nz |= reconstruct_intra4_in_place(it, enc, levels, Target::YuvOut, mode.into());
+            nz |= reconstruct_intra4(it, enc, levels, Target::YuvOut, mode.into());
             if !it.rotate_i4_with_yuv_out() {
                 break;
             }
@@ -1388,7 +1432,7 @@ fn refine_using_distortion(
             }
             // reconstruct partial block inside yuv_out2 buffer
             let levels = &mut rd.y_ac_levels[it.i4];
-            nz |= reconstruct_intra4_in_place(it, enc, levels, Target::YuvOut2, best_i4_mode);
+            nz |= reconstruct_intra4(it, enc, levels, Target::YuvOut2, best_i4_mode);
             if !it.rotate_i4() {
                 break;
             }
@@ -1401,7 +1445,7 @@ fn refine_using_distortion(
         swap_out(it);
         best_score = score_i4;
     } else {
-        nz = reconstruct_intra16_fully(it, enc, rd);
+        nz = reconstruct_intra16(it, enc, rd);
     }
 
     // ... and UV!

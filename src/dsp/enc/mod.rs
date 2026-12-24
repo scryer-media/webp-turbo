@@ -435,12 +435,6 @@ pub(crate) fn quantdiv(n: u32, iq: u32, b: u32) -> i32 {
     (n.wrapping_mul(iq).wrapping_add(b) >> QFIX) as i32
 }
 
-/// Copies a 4x4 block between buffers of stride `BPS`.
-#[inline]
-pub(crate) fn copy4x4(src: &[u8], dst: &mut [u8]) {
-    copy(src, dst, 4, 4);
-}
-
 /// Copies a 16x8 block between buffers of stride `BPS`.
 #[inline]
 pub(crate) fn copy16x8(src: &[u8], dst: &mut [u8]) {
