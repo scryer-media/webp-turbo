@@ -1,7 +1,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use webp_turbo::{DecodeLimits, DecodeOptions, PixelFormat, Upsampling, read};
+use webp_turbo::{Channel, DecodeError, DecodeLimits, DecodeOptions, PixelFormat, Upsampling, read};
 
 /// Images with more pixels are not decoded: they only take the fuzzer's time.
 const MAX_PIXELS: u64 = 1 << 20;
@@ -32,6 +32,32 @@ fuzz_target!(|input: &[u8]| {
         if !image.is_animated() {
             options = options.with_stride(stride);
         }
-        let _ = image.to_pixels(&options);
+        let pixels = image.to_pixels(&options);
+
+        // Rows take another amount of memory, so that only one of them can be refused.
+        let mut rows = Vec::new();
+        let result = image.decode_pixel_rows(&options, |part| {
+            for row in part.rows().filter_map(|y| part.row(y)) {
+                rows.extend_from_slice(row);
+            }
+            Ok::<_, DecodeError>(())
+        });
+        if let (Ok(pixels), Ok(())) = (pixels, result) {
+            let row_len = image.width() as usize * 4;
+            let packed = pixels.chunks(if image.is_animated() { row_len } else { stride });
+            assert!(packed.flat_map(|row| &row[..row_len]).eq(&rows), "other rows");
+        }
+
+        let mut luma = Vec::new();
+        let result = image.decode_rows(|part| {
+            let plane = part.plane(Channel::Luma).expect("there is always luma");
+            for row in plane.rows().filter_map(|y| plane.row(y)) {
+                luma.extend_from_slice(row);
+            }
+            Ok::<_, DecodeError>(())
+        });
+        if let (Ok(planes), Ok(())) = (image.decode_planes(), result) {
+            assert!(planes.luma == luma, "another plane");
+        }
     }
 });

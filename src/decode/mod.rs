@@ -5,7 +5,10 @@ pub use image::{Image, RgbaImage, decode, read};
 pub use incremental::{IncrementalDecoder, Progress};
 pub use limits::DecodeLimits;
 pub use options::{Crop, DecodeOptions, OutputSize, Upsampling};
-pub use stream::{DecodedPixels, OwnedImage, decode_from, read_from};
+pub use rows::{CodedRows, PixelRows, PlanarPicture, PlaneRows};
+pub use stream::{
+    DecodedPixels, OwnedImage, decode_from, decode_pixel_rows_from, read_from, write_pixels_from,
+};
 
 mod animation;
 mod file;
@@ -15,6 +18,7 @@ mod incremental;
 mod limits;
 pub(crate) mod memory;
 mod options;
+mod rows;
 mod stream;
 
 use std::num::NonZeroU16;

@@ -5,9 +5,10 @@
 #![deny(missing_docs)]
 
 pub use decode::{
-    Animation, Compression, Crop, DecodeLimits, DecodeOptions, DecodedPixels, FrameInfo, Image,
-    IncrementalDecoder, LoopCount, OutputSize, OwnedImage, Progress, RgbaImage, Upsampling, decode,
-    decode_from, read, read_from,
+    Animation, CodedRows, Compression, Crop, DecodeLimits, DecodeOptions, DecodedPixels, FrameInfo,
+    Image, IncrementalDecoder, LoopCount, OutputSize, OwnedImage, PixelRows, PlanarPicture,
+    PlaneRows, Progress, RgbaImage, Upsampling, decode, decode_from, decode_pixel_rows_from, read,
+    read_from, write_pixels_from,
 };
 pub use dsp::cpu::cpu_level;
 pub use enc::{AlphaFilter, Preset};

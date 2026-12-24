@@ -8,6 +8,8 @@ use crate::error::{DecodeError, ReadError};
 
 use super::file::{self, Canvas, File};
 use super::image::{self, check_animation_options};
+use super::incremental::Destination;
+use super::rows::{PixelRows, or_stop, until_stopped};
 use super::{DecodeLimits, DecodeOptions, Image, IncrementalDecoder, OutputSize, Progress};
 
 /// How much is read at once.
@@ -52,7 +54,8 @@ impl fmt::Debug for DecodedPixels {
 /// [`BufReader`](std::io::BufReader) around it is of no use.
 ///
 /// For a file that is in memory already, [`read`](crate::read) takes less time and
-/// memory. To use rows as soon as they are finished, or if the data does not come from a
+/// memory. [`write_pixels_from`] decodes to a buffer that is there already, and
+/// [`decode_pixel_rows_from`] hands out a few rows at a time. If the data does not come from a
 /// [`Read`], use an [`IncrementalDecoder`].
 ///
 /// # Errors
@@ -94,31 +97,139 @@ pub fn decode_from(
     limits: impl Into<DecodeLimits>,
     options: &DecodeOptions,
 ) -> Result<DecodedPixels, ReadError> {
+    let (size, pixels) = decode(&mut reader, limits.into(), options, &mut Destination::Kept)?;
+    Ok(DecodedPixels { size, pixels })
+}
+
+/// Decodes a picture from a reader to `out`, which can be longer than needed. Gives the size
+/// of the picture there.
+///
+/// This is [`decode_from`] for a buffer that is there already, such as a surface or one that
+/// is used for many pictures. The rest of it is left as it is.
+///
+/// How large a picture is shows only once it is read. If its rows have to be in given
+/// places, set a [stride](DecodeOptions::with_stride) that is enough for all that the
+/// [limits](DecodeLimits::with_max_width) let through.
+///
+/// # Errors
+///
+/// Those of [`decode_from`], and [`BufferLength`](DecodeError::BufferLength) if `out` is too
+/// short, which is unchanged then. With any other error, some rows can have been written.
+///
+/// # Examples
+///
+/// ```
+/// use std::fs::File;
+/// use webp_turbo::{DecodeLimits, DecodeOptions, PixelFormat, write_pixels_from};
+///
+/// // One buffer for thumbnails of up to 1024 by 1024 pixels.
+/// let limits = DecodeLimits::new(1024 * 1024).with_max_width(1024).with_max_height(1024);
+/// let options = DecodeOptions::new(PixelFormat::Bgra8);
+/// let mut buffer = vec![0; 1024 * 1024 * 4];
+/// for name in ["tests/images/gallery1/1.webp", "tests/images/gallery1/4.webp"] {
+///     let size = write_pixels_from(File::open(name)?, limits, &options, &mut buffer)?;
+///     let pixels = &buffer[..size.len];
+///     println!("{}x{}, {} bytes", size.width, size.height, pixels.len());
+/// }
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+pub fn write_pixels_from(
+    mut reader: impl Read,
+    limits: impl Into<DecodeLimits>,
+    options: &DecodeOptions,
+    out: &mut [u8],
+) -> Result<OutputSize, ReadError> {
+    let mut out = Destination::Buffer(out);
+    Ok(decode(&mut reader, limits.into(), options, &mut out)?.0)
+}
+
+/// Decodes a picture from a reader a few rows at a time, and hands them to `take` from the top
+/// down and each once. Gives the size of all of them together.
+///
+/// This is [`decode_from`] and [`Image::decode_pixel_rows`] in one: neither the file nor the
+/// pixels are held as a whole. Rows are handed out as soon as enough of the file was read. An
+/// animation is the exception, for which there are both, and the rows of its first frame come
+/// at once.
+///
+/// # Errors
+///
+/// When `take` fails it is not called again and nothing more is read, and its error comes
+/// back.
+///
+/// Otherwise those of [`decode_from`]. Damage can show only after rows were handed out.
+///
+/// # Examples
+///
+/// ```
+/// use std::fs::File;
+/// use std::io::{self, Write};
+/// use webp_turbo::{DecodeLimits, DecodeOptions, PixelFormat, ReadError, decode_pixel_rows_from};
+///
+/// /// Writes the pixels as they come.
+/// fn convert(name: &str, mut output: impl Write) -> Result<(), ReadError> {
+///     let options = DecodeOptions::new(PixelFormat::Rgb8);
+///     let file = File::open(name)?;
+///     let size = decode_pixel_rows_from(file, DecodeLimits::default(), &options, |rows| {
+///         output.write_all(rows.pixels()).map_err(ReadError::Io)
+///     })?;
+///     println!("{} rows of {} pixels", size.height, size.width);
+///     Ok(())
+/// }
+/// convert("tests/images/gallery1/1.webp", io::sink())?;
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+pub fn decode_pixel_rows_from<E: From<ReadError>>(
+    mut reader: impl Read,
+    limits: impl Into<DecodeLimits>,
+    options: &DecodeOptions,
+    mut take: impl FnMut(&PixelRows<'_>) -> Result<(), E>,
+) -> Result<OutputSize, E> {
     let limits = limits.into();
-    let (mut piece, mut len) = read_start(&mut reader, limits)?;
+    until_stopped(|reason| {
+        let take = &mut |rows: &PixelRows<'_>| or_stop(take(rows), reason);
+        let mut out = Destination::Rows(take);
+        Ok::<_, ReadError>(decode(&mut reader, limits, options, &mut out)?.0)
+    })
+}
+
+/// Gives the size of the picture, and its pixels if `out` is [`Destination::Kept`].
+fn decode(
+    reader: &mut dyn Read,
+    limits: DecodeLimits,
+    options: &DecodeOptions,
+    out: &mut Destination<'_, '_>,
+) -> Result<(OutputSize, Vec<u8>), ReadError> {
+    let (mut piece, mut len) = read_start(reader, limits)?;
     let canvas = file::canvas(&piece[..len]);
     if let Some(canvas) = canvas.filter(|canvas| canvas.is_animated) {
         check_size(&canvas, limits)?;
         check_animation_options(options)?;
-        let bytes = read_rest(&mut reader, piece, len, limits)?;
+        let bytes = read_rest(reader, piece, len, limits)?;
         let image = Image::new(&bytes, bytes.capacity() as u64, limits)?;
-        return Ok(DecodedPixels {
-            size: image.output_size(options)?,
-            pixels: image.to_pixels(options)?,
-        });
+        let size = image.output_size(options)?;
+        let mut pixels = Vec::new();
+        match out {
+            Destination::Kept => pixels = image.to_pixels(options)?,
+            Destination::Buffer(out) => image.write_pixels(out, options)?,
+            Destination::Rows(take) => image.pixel_rows(options, take)?,
+        }
+        return Ok((size, pixels));
     }
 
-    let mut decoder = IncrementalDecoder::new(limits, options).beside(piece.capacity());
-    while decoder.push(&piece[..len])? != Progress::Complete {
-        len = read_some(&mut reader, &mut piece)?;
+    let mut decoder = IncrementalDecoder::new(limits, options).for_reader(piece.capacity());
+    while decoder.push_to(&piece[..len], out)? != Progress::Complete {
+        len = read_some(reader, &mut piece)?;
         if len == 0 {
-            decoder.finish()?;
+            decoder.finish_to(out)?;
             break;
         }
     }
     let size = decoder.output_size().ok_or(ENDS_EARLY)?;
-    let pixels = decoder.into_pixels();
-    Ok(DecodedPixels { size, pixels })
+    let pixels = match out {
+        Destination::Kept => decoder.into_pixels(),
+        _ => Vec::new(),
+    };
+    Ok((size, pixels))
 }
 
 /// Reads a whole WebP file, still or animated, and its headers. Nothing is decoded.
@@ -218,7 +329,7 @@ impl fmt::Debug for OwnedImage {
 }
 
 /// Reads what is there, at most the length of `buffer`. 0 at the end.
-fn read_some(reader: &mut impl Read, buffer: &mut [u8]) -> Result<usize, ReadError> {
+fn read_some(reader: &mut dyn Read, buffer: &mut [u8]) -> Result<usize, ReadError> {
     loop {
         return match reader.read(buffer) {
             Err(error) if error.kind() == ErrorKind::Interrupted => continue,
@@ -231,7 +342,7 @@ fn read_some(reader: &mut impl Read, buffer: &mut [u8]) -> Result<usize, ReadErr
 
 /// Reads until it is known whether the file is an animation, or there is no more.
 /// Gives a buffer and how much of it is filled.
-fn read_start(reader: &mut impl Read, limits: DecodeLimits) -> Result<(Vec<u8>, usize), ReadError> {
+fn read_start(reader: &mut dyn Read, limits: DecodeLimits) -> Result<(Vec<u8>, usize), ReadError> {
     memory::budget(limits, 0, PIECE_LEN as u64)?;
     let mut buffer = memory::zeros(PIECE_LEN)?;
     let mut len = 0;
@@ -246,7 +357,7 @@ fn read_start(reader: &mut impl Read, limits: DecodeLimits) -> Result<(Vec<u8>, 
 
 /// Reads the rest of the file, whose first `len` bytes are in `buffer`.
 fn read_rest(
-    reader: &mut impl Read,
+    reader: &mut dyn Read,
     mut buffer: Vec<u8>,
     mut len: usize,
     limits: DecodeLimits,

@@ -3,14 +3,16 @@
 use std::fmt;
 use std::ops::Range;
 
-use crate::decode::format::Output;
+use crate::decode::format::{Band, Output};
 use crate::decode::memory;
 use crate::error::{DecodeError, FourCc, Malformed, Unsupported};
 use crate::extended::AlphaDecoder;
-use crate::lossless::{ChunkData, LosslessImage};
+use crate::lossless::{ChunkData, LosslessImage, LosslessOutput};
 use crate::lossy::{self, LossyImage};
 
 use super::file::{self, ALPH, Canvas, MAX_CHUNK_PAYLOAD, VP8, VP8L, VP8X, VP8X_CHUNK_SIZE};
+use super::image::room_len;
+use super::rows::{PixelRows, TakeRows};
 use super::{DecodeLimits, DecodeOptions, OutputSize};
 
 /// Whether an [`IncrementalDecoder`] needs more data.
@@ -99,11 +101,14 @@ pub struct IncrementalDecoder {
     /// The width and height of the picture.
     size: Option<(u32, u32)>,
     output: Option<Output>,
-    /// All the pixels of the output, once there are any.
+    /// All the pixels of the output, once there are any. With [`Destination::Rows`] only
+    /// room for a few rows.
     pixels: Vec<u8>,
     num_rows: usize,
     /// Memory that the caller holds and that counts towards the limit.
     beside: usize,
+    /// Whether nobody looks at the rows before the picture is complete.
+    is_unseen: bool,
     /// What went wrong, after which nothing more is decoded.
     error: Option<DecodeError>,
 }
@@ -217,6 +222,17 @@ impl ChunkEnd {
     }
 }
 
+/// Where the pixels go.
+pub(super) enum Destination<'a, 'b> {
+    /// To those of the decoder.
+    Kept,
+    /// To a buffer for all of them, which is the caller's.
+    Buffer(&'a mut [u8]),
+    /// A few rows at a time to a function. The decoder has no [rows](IncrementalDecoder::rows)
+    /// then.
+    Rows(&'a mut TakeRows<'b>),
+}
+
 enum Image {
     Lossy(Box<LossyImage>, Option<(Alpha, AlphaDecoder)>),
     Lossless(Box<LosslessImage>),
@@ -292,13 +308,17 @@ impl IncrementalDecoder {
             pixels: Vec::new(),
             num_rows: 0,
             beside: 0,
+            is_unseen: false,
             error: None,
         }
     }
 
-    /// Counts `memory` that the caller holds towards the limit.
-    pub(super) fn beside(mut self, memory: usize) -> Self {
+    /// For a caller that holds `memory`, which counts towards the limit, and does not look
+    /// at [`rows`](Self::rows) before the picture is complete. There may be fewer of them,
+    /// for the sake of memory.
+    pub(super) fn for_reader(mut self, memory: usize) -> Self {
         self.beside = memory;
+        self.is_unseen = true;
         self
     }
 
@@ -317,8 +337,18 @@ impl IncrementalDecoder {
     /// [`InputMode`](DecodeError::InputMode) after [`update`](Self::update), which
     /// changes nothing.
     pub fn push(&mut self, data: &[u8]) -> Result<Progress, DecodeError> {
+        self.push_to(data, &mut Destination::Kept)
+    }
+
+    /// Does what [`push`](Self::push) does, with pixels that go to `out`. That has to be the
+    /// same each time, and for [`finish_to`](Self::finish_to).
+    pub(super) fn push_to(
+        &mut self,
+        data: &[u8],
+        out: &mut Destination<'_, '_>,
+    ) -> Result<Progress, DecodeError> {
         self.set_source(Source::Push)?;
-        let result = self.push_data(data);
+        let result = self.push_data(data, out);
         self.finish_step(result)
     }
 
@@ -339,12 +369,13 @@ impl IncrementalDecoder {
             return Err(DecodeError::InputMode);
         }
         self.len = file.len();
-        let result = self.advance(Data {
+        let data = Data {
             bytes: file,
             base: 0,
             is_last: false,
             held: 0,
-        });
+        };
+        let result = self.advance(data, &mut Destination::Kept);
         self.finish_step(result)
     }
 
@@ -357,6 +388,11 @@ impl IncrementalDecoder {
     /// it is decoded from a slice that ends here, too: only bytes that make no
     /// difference may be missing. After [`update`](Self::update) none may.
     pub fn finish(&mut self) -> Result<(), DecodeError> {
+        self.finish_to(&mut Destination::Kept)
+    }
+
+    /// Does what [`finish`](Self::finish) does after [`push_to`](Self::push_to).
+    pub(super) fn finish_to(&mut self, out: &mut Destination<'_, '_>) -> Result<(), DecodeError> {
         if matches!(self.stage, Stage::Complete) {
             return Ok(());
         }
@@ -371,12 +407,13 @@ impl IncrementalDecoder {
         } else {
             let input = std::mem::take(&mut self.input);
             let bytes = &input[self.num_used..];
-            self.advance(Data {
+            let data = Data {
                 bytes,
                 base: self.len - bytes.len(),
                 is_last: true,
                 held: input.capacity(),
-            })
+            };
+            self.advance(data, out)
         };
         match self.finish_step(result)? {
             Progress::Complete => Ok(()),
@@ -480,7 +517,7 @@ impl IncrementalDecoder {
         })
     }
 
-    fn push_data(&mut self, data: &[u8]) -> Result<(), DecodeError> {
+    fn push_data(&mut self, data: &[u8], out: &mut Destination<'_, '_>) -> Result<(), DecodeError> {
         if matches!(self.stage, Stage::Complete) {
             return Ok(());
         }
@@ -490,12 +527,13 @@ impl IncrementalDecoder {
             .ok_or(DecodeError::OutOfMemory)?;
         if self.input.is_empty() {
             // Most of it may not have to be kept.
-            self.advance(Data {
+            let all = Data {
                 bytes: data,
                 base,
                 is_last: false,
                 held: 0,
-            })?;
+            };
+            self.advance(all, out)?;
             if matches!(self.stage, Stage::Complete) {
                 return Ok(());
             }
@@ -507,12 +545,13 @@ impl IncrementalDecoder {
         let input = std::mem::take(&mut self.input);
         let bytes = &input[self.num_used..];
         let base = self.len - bytes.len();
-        let result = self.advance(Data {
+        let all = Data {
             bytes,
             base,
             is_last: false,
             held: input.capacity(),
-        });
+        };
+        let result = self.advance(all, out);
         let used = self.first_byte.saturating_sub(base).min(bytes.len());
         if used < bytes.len() {
             self.num_used += used;
@@ -568,7 +607,11 @@ impl IncrementalDecoder {
     }
 
     /// Does all that can be done with the data there is.
-    fn advance(&mut self, data: Data<'_>) -> Result<(), DecodeError> {
+    fn advance(
+        &mut self,
+        data: Data<'_>,
+        out: &mut Destination<'_, '_>,
+    ) -> Result<(), DecodeError> {
         loop {
             // An error leaves this.
             self.stage = match std::mem::replace(&mut self.stage, Stage::Stopped) {
@@ -592,7 +635,8 @@ impl IncrementalDecoder {
                 },
                 Stage::Headers(chunk) => {
                     let end = ChunkEnd::new(&chunk, &data);
-                    let stage = self.read_headers(chunk, &data).map_err(|e| end.error(e))?;
+                    let stage = self.read_headers(chunk, &data, out);
+                    let stage = stage.map_err(|e| end.error(e))?;
                     if matches!(stage, Stage::Headers(_)) {
                         return self.wait(stage, &data);
                     }
@@ -600,7 +644,8 @@ impl IncrementalDecoder {
                 }
                 Stage::Image(chunk, image) => {
                     let end = ChunkEnd::new(&chunk, &data);
-                    self.stage = self.decode(chunk, image, &data).map_err(|e| end.error(e))?;
+                    let stage = self.decode(chunk, image, &data, out);
+                    self.stage = stage.map_err(|e| end.error(e))?;
                     return Ok(());
                 }
                 stage => {
@@ -793,7 +838,12 @@ impl IncrementalDecoder {
 
     /// Reads what is in front of the pixels in the chunk of the image. Returns
     /// [`Stage::Headers`] if that is not there yet.
-    fn read_headers(&mut self, mut chunk: Chunk, data: &Data<'_>) -> Result<Stage, DecodeError> {
+    fn read_headers(
+        &mut self,
+        mut chunk: Chunk,
+        data: &Data<'_>,
+        out: &mut Destination<'_, '_>,
+    ) -> Result<Stage, DecodeError> {
         let len = chunk.end - chunk.start;
         let bytes = data.chunk(chunk.start, chunk.end).bytes;
         let is_complete = data.is_last || bytes.len() == len;
@@ -812,7 +862,15 @@ impl IncrementalDecoder {
             }
         };
         let (width, height) = self.size.ok_or(Malformed::ImageSize)?;
-        let output_len = output.len()?;
+        // What is allocated for the pixels.
+        let pixels_len = match out {
+            Destination::Kept => output.len()?,
+            Destination::Buffer(buffer) => {
+                output.part_of(buffer)?;
+                0
+            }
+            Destination::Rows(_) => room_len(&output, !chunk.is_lossy)?,
+        };
 
         // What is left for decoding.
         let (rows, window) = (output.window.bottom() as u32, output.window);
@@ -829,7 +887,7 @@ impl IncrementalDecoder {
         let alpha_len = chunk.alpha.as_ref().map_or(0, Alpha::memory);
         let held = (self.memory_held() as u64)
             .saturating_add((data.held + alpha_len) as u64)
-            .saturating_add(output_len as u64);
+            .saturating_add(pixels_len as u64);
         let mut budget = memory::budget(self.limits, held, least)?;
         let before = budget.left();
 
@@ -851,6 +909,7 @@ impl IncrementalDecoder {
                 }
                 None => None,
             };
+            memory::set_len(&mut self.pixels, pixels_len)?;
             Image::Lossy(Box::new(image), alpha)
         } else {
             // The codes have to be there as a whole, and nothing says how long
@@ -864,16 +923,21 @@ impl IncrementalDecoder {
             }
             budget.take::<LosslessImage>(1)?;
             let image = LosslessImage::new(bytes, is_complete, width, height, output, budget)?;
-            let Some(image) = image else {
+            let Some(mut image) = image else {
                 chunk.needed = have + (have / 8).max(1);
                 return Ok(Stage::Headers(chunk));
             };
+            memory::set_len(&mut self.pixels, pixels_len)?;
+            image.start(match out {
+                Destination::Kept if self.is_unseen => Some(&mut self.pixels),
+                Destination::Buffer(buffer) => Some(output.part_of(buffer)?),
+                _ => None,
+            })?;
             budget = image.memory_left();
             Image::Lossless(Box::new(image))
         };
         // From here on, what decoding takes.
         chunk.memory = (before - budget.left()).saturating_add(alpha_len);
-        memory::set_len(&mut self.pixels, output_len)?;
         Ok(Stage::Image(chunk, image))
     }
 
@@ -903,28 +967,59 @@ impl IncrementalDecoder {
         chunk: Chunk,
         mut image: Image,
         data: &Data<'_>,
+        out: &mut Destination<'_, '_>,
     ) -> Result<Stage, DecodeError> {
+        // It is known from the headers on.
+        let output = self.output.ok_or(Malformed::ImageSize)?;
+        let (pixels, take) = match out {
+            Destination::Kept => (&mut self.pixels[..], None),
+            Destination::Buffer(buffer) => (output.part_of(buffer)?, None),
+            Destination::Rows(take) => (&mut self.pixels[..], Some(take)),
+        };
+        let mut take = take.map(|take| |band: Band<'_>| take(&PixelRows::new(&output, band)));
         let bytes = data.chunk(chunk.start, chunk.end);
         let is_complete = data.is_last || data.end() >= chunk.end;
         let first_byte = match &mut image {
             Image::Lossy(image, alpha) => {
-                image.decode(&bytes, is_complete, &mut self.pixels)?;
-                let num_rows = image.num_rows();
-                if let (Some((alpha, decoder)), true) = (alpha, num_rows > self.num_rows) {
-                    decoder.decode_rows(alpha.bytes(data), num_rows, &mut self.pixels)?;
+                match &mut take {
+                    Some(take) => {
+                        image.decode_bands(&bytes, is_complete, pixels, &mut |band| {
+                            let Band { first_row, pixels } = band;
+                            if let Some((alpha, decoder)) = alpha {
+                                let band = Band {
+                                    first_row,
+                                    pixels: &mut *pixels,
+                                };
+                                let end = first_row + output.rows_in(band.pixels.len());
+                                decoder.decode_rows(alpha.bytes(data), end, band)?;
+                            }
+                            take(Band { first_row, pixels })
+                        })?;
+                    }
+                    None => {
+                        image.decode(&bytes, is_complete, pixels)?;
+                        let num_rows = image.num_rows();
+                        if let (Some((alpha, decoder)), true) = (alpha, num_rows > self.num_rows) {
+                            let band = Band::whole(pixels);
+                            decoder.decode_rows(alpha.bytes(data), num_rows, band)?;
+                        }
+                    }
                 }
-                self.num_rows = num_rows;
+                self.num_rows = image.num_rows();
                 image.first_byte()
             }
             Image::Lossless(image) => {
-                let result = image.decode(&bytes, is_complete, &mut self.pixels);
+                let out = match &mut take {
+                    Some(take) => LosslessOutput::Bands(pixels, take),
+                    None => LosslessOutput::Whole(pixels),
+                };
+                let result = image.decode(&bytes, is_complete, out);
                 self.num_rows = image.num_rows();
                 result?;
                 image.first_byte()
             }
         };
-        let height = self.output.map_or(0, |output| output.window.height);
-        if self.num_rows == height {
+        if self.num_rows == output.window.height {
             return Ok(Stage::Complete);
         }
         self.first_byte = self.first_byte.max(chunk.start + first_byte);

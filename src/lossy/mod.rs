@@ -1,5 +1,5 @@
 use crate::decode::Upsampling;
-use crate::decode::format::Output;
+use crate::decode::format::{Output, TakeBand, Window};
 use crate::decode::memory::set_len;
 use crate::error::{DecodeError, Malformed, Vp8Error};
 use crate::lossless::ChunkData;
@@ -13,6 +13,8 @@ mod io;
 mod quant;
 mod tree;
 mod vp8;
+
+pub(crate) use io::{MAX_ROWS, Rows};
 
 /// Decodes a frame of `width` by `height` pixels, or the part of it that
 /// `output` says, into `buf`, whatever its length was. All pixels are opaque.
@@ -48,6 +50,41 @@ pub(crate) fn decode_pixels_into(
 ) -> Result<(), DecodeError> {
     let headers = get_headers_for(data, data.len(), width, height)?;
     decode_rows(headers, data, output, upsampling, buf)
+}
+
+/// Decodes a frame of `width` by `height` pixels, or the part of it that `output` says,
+/// a few rows at a time. `room` has the length of [`MAX_ROWS`] rows, or of all if there
+/// are fewer, and is where they are when `take` gets them. All pixels are opaque.
+pub(crate) fn decode_bands(
+    data: &[u8],
+    width: u32,
+    height: u32,
+    output: &Output,
+    upsampling: Upsampling,
+    room: &mut [u8],
+    take: &mut TakeBand<'_>,
+) -> Result<(), DecodeError> {
+    let headers = get_headers_for(data, data.len(), width, height)?;
+    let mut writer = io::PixelWriter::new(output, upsampling)?;
+    let mut sink = io::BandSink {
+        writer: &mut writer,
+        room,
+        take,
+    };
+    vp8::parse_frame(headers, data, &output.window, &mut sink)
+}
+
+/// Decodes a frame of `width` by `height` pixels to the samples it has, a few rows at a
+/// time. The first of them is even.
+pub(crate) fn decode_samples(
+    data: &[u8],
+    width: u32,
+    height: u32,
+    take: &mut dyn FnMut(&Rows<'_>) -> Result<(), DecodeError>,
+) -> Result<(), DecodeError> {
+    let headers = get_headers_for(data, data.len(), width, height)?;
+    let window = Window::full(width, height);
+    vp8::parse_frame(headers, data, &window, &mut io::SampleSink(take))
 }
 
 fn get_headers_for(
@@ -140,6 +177,23 @@ impl LossyImage {
         self.frame.decode(data, is_complete, &mut sink)
     }
 
+    /// Decodes what there is as [`decode`](Self::decode) does, and passes the finished
+    /// rows on as [`decode_bands`] does.
+    pub(crate) fn decode_bands(
+        &mut self,
+        data: &ChunkData<'_>,
+        is_complete: bool,
+        room: &mut [u8],
+        take: &mut TakeBand<'_>,
+    ) -> Result<(), DecodeError> {
+        let mut sink = io::BandSink {
+            writer: &mut self.writer,
+            room,
+            take,
+        };
+        self.frame.decode(data, is_complete, &mut sink)
+    }
+
     /// The first byte of the frame that is still needed.
     pub(crate) fn first_byte(&self) -> usize {
         self.frame.first_byte()
@@ -159,7 +213,6 @@ impl LossyImage {
 #[cfg(all(test, not(target_family = "wasm")))]
 mod tests {
     use super::*;
-    use crate::decode::format::Window;
     use crate::decode::{DecodeLimits, DecodeOptions, read};
     use crate::enc::{Config, test_util};
     use crate::pixel::PixelFormat;

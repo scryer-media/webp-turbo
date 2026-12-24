@@ -5,30 +5,31 @@
 // The licence is in LICENSE-BSD-3-Clause and the patent grant in PATENTS, at
 // the root of this crate.
 //
-// Changes from the original: translated to Rust; the output is packed pixels or
-// the planes of a `Frame`; no scaling.
+// Changes from the original: translated to Rust; the output is packed pixels, all
+// of them or a few rows at a time, or the rows as they are; no scaling; what takes the rows
+// can fail.
 
-//! Where the decoded rows go: into the caller's pixels, or into planes.
+//! Where the decoded rows go: into pixels, or on as they are.
 
 use crate::decode::Upsampling;
-use crate::decode::format::{Output, Window};
+use crate::decode::format::{Band, Output, TakeBand, Window};
 use crate::decode::memory::zeros;
 use crate::dsp::dec::yuv::{ChromaRows, PixelFormat, RowPair, YuvDsp};
 use crate::error::DecodeError;
 
 /// Finished rows of samples. The strides are multiples of the width of a
 /// macroblock, and `top` is even.
-pub(super) struct Rows<'a> {
+pub(crate) struct Rows<'a> {
     /// The first row's position in the picture.
-    pub(super) top: usize,
+    pub(crate) top: usize,
     /// How many rows of luma there are. The last ones can be below the bottom
     /// of the picture.
-    pub(super) height: usize,
-    pub(super) y: &'a [u8],
-    pub(super) u: &'a [u8],
-    pub(super) v: &'a [u8],
-    pub(super) y_stride: usize,
-    pub(super) uv_stride: usize,
+    pub(crate) height: usize,
+    pub(crate) y: &'a [u8],
+    pub(crate) u: &'a [u8],
+    pub(crate) v: &'a [u8],
+    pub(crate) y_stride: usize,
+    pub(crate) uv_stride: usize,
 }
 
 impl<'a> Rows<'a> {
@@ -66,7 +67,8 @@ impl<'a> Rows<'a> {
 
 /// Takes the rows of a picture, from top to bottom.
 pub(super) trait RowSink {
-    fn put(&mut self, rows: &Rows<'_>);
+    /// An error ends the decoding, and is what comes out of it.
+    fn put(&mut self, rows: &Rows<'_>) -> Result<(), DecodeError>;
 }
 
 /// The samples a call leaves for the next one.
@@ -94,6 +96,10 @@ pub(super) struct PixelWriter {
     /// How many rows are written.
     num_final: usize,
 }
+
+/// The most rows that are finished by one call: those of a row of macroblocks, 8 that the
+/// loop filter held back, and one that waited for its neighbour's colours.
+pub(crate) const MAX_ROWS: usize = 16 + 8 + 1;
 
 /// A [`PixelWriter`] with the pixels it writes: those of its window.
 ///
@@ -132,11 +138,11 @@ impl PixelWriter {
     }
 
     /// Point-sampling U/V sampler.
-    fn emit_sampled(&mut self, rows: &Rows<'_>, dst: &mut [u8]) {
+    fn emit_sampled(&mut self, rows: &Rows<'_>, dst: &mut [u8], first_row: usize) {
         let y_end = rows.top + rows.height;
         for y in rows.top..y_end {
             let (u, v) = rows.chroma(y);
-            let dst = &mut dst[y * self.stride..][..self.row_len];
+            let dst = &mut dst[(y - first_row) * self.stride..][..self.row_len];
             self.dsp
                 .sample_row(self.format, rows.luma(y), u, v, dst, self.width);
         }
@@ -144,7 +150,7 @@ impl PixelWriter {
     }
 
     /// Fancy upsampling.
-    fn emit_fancy(&mut self, rows: &Rows<'_>, dst: &mut [u8]) {
+    fn emit_fancy(&mut self, rows: &Rows<'_>, dst: &mut [u8], first_row: usize) {
         let y_end = rows.top + rows.height;
         let (dsp, format, width) = (self.dsp, self.format, self.width);
         let (row_len, stride) = (self.row_len, self.stride);
@@ -165,7 +171,7 @@ impl PixelWriter {
             dsp.upsample_line_pair(format, top, None, uv, width);
         } else {
             // We can finish the left-over line from previous call.
-            let (above, below) = dst[(y - 1) * stride..].split_at_mut(stride);
+            let (above, below) = dst[(y - 1 - first_row) * stride..].split_at_mut(stride);
             let top = RowPair {
                 y: &self.tmp.y,
                 dst: &mut above[..row_len],
@@ -187,7 +193,7 @@ impl PixelWriter {
             y += 2;
             let (top_u, top_v) = (cur_u, cur_v);
             (cur_u, cur_v) = rows.chroma(y);
-            let (above, below) = dst[(y - 1) * stride..].split_at_mut(stride);
+            let (above, below) = dst[(y - 1 - first_row) * stride..].split_at_mut(stride);
             let top = RowPair {
                 y: rows.luma(y - 1),
                 dst: &mut above[..row_len],
@@ -217,7 +223,7 @@ impl PixelWriter {
             // Process the very last row of even-sized picture
             let top = RowPair {
                 y: rows.luma(y_end - 1),
-                dst: &mut dst[(y_end - 1) * stride..][..row_len],
+                dst: &mut dst[(y_end - 1 - first_row) * stride..][..row_len],
             };
             let uv = ChromaRows {
                 top_u: cur_u,
@@ -230,16 +236,63 @@ impl PixelWriter {
     }
 }
 
-impl RowSink for PixelSink<'_> {
-    fn put(&mut self, rows: &Rows<'_>) {
+impl PixelWriter {
+    /// Writes the pixels that `rows` finish. `band` has room for them, and starts with
+    /// the first that is not finished yet or before.
+    fn write(&mut self, rows: &Rows<'_>, band: Band<'_>) {
         // This leaves out what is below the last row, too.
-        let Some(rows) = rows.cropped(&self.writer.window) else {
+        let Some(rows) = rows.cropped(&self.window) else {
             return;
         };
-        match self.writer.upsampling {
-            Upsampling::Fancy => self.writer.emit_fancy(&rows, self.dst),
-            Upsampling::Nearest => self.writer.emit_sampled(&rows, self.dst),
+        let Band { first_row, pixels } = band;
+        match self.upsampling {
+            Upsampling::Fancy => self.emit_fancy(&rows, pixels, first_row),
+            Upsampling::Nearest => self.emit_sampled(&rows, pixels, first_row),
         }
+    }
+}
+
+impl RowSink for PixelSink<'_> {
+    fn put(&mut self, rows: &Rows<'_>) -> Result<(), DecodeError> {
+        self.writer.write(rows, Band::whole(self.dst));
+        Ok(())
+    }
+}
+
+/// A [`PixelWriter`] whose pixels are passed on, a few rows at a time.
+///
+/// `room` has the length of [`MAX_ROWS`] rows of the output, or of all if there are fewer.
+pub(super) struct BandSink<'a, 'b> {
+    pub(super) writer: &'a mut PixelWriter,
+    pub(super) room: &'a mut [u8],
+    pub(super) take: &'a mut TakeBand<'b>,
+}
+
+impl RowSink for BandSink<'_, '_> {
+    fn put(&mut self, rows: &Rows<'_>) -> Result<(), DecodeError> {
+        let first_row = self.writer.num_final;
+        let pixels = &mut *self.room;
+        self.writer.write(rows, Band { first_row, pixels });
+        let num_rows = self.writer.num_final - first_row;
+        let Some(others) = num_rows.checked_sub(1) else {
+            return Ok(());
+        };
+        let len = others * self.writer.stride + self.writer.row_len;
+        (self.take)(Band {
+            first_row,
+            pixels: &mut self.room[..len],
+        })
+    }
+}
+
+/// Passes the rows on as they are.
+pub(super) struct SampleSink<'a>(
+    pub(super) &'a mut dyn FnMut(&Rows<'_>) -> Result<(), DecodeError>,
+);
+
+impl RowSink for SampleSink<'_> {
+    fn put(&mut self, rows: &Rows<'_>) -> Result<(), DecodeError> {
+        (self.0)(rows)
     }
 }
 
@@ -254,11 +307,12 @@ pub(super) struct PlaneSink {
 
 #[cfg(all(test, not(target_family = "wasm")))]
 impl RowSink for PlaneSink {
-    fn put(&mut self, rows: &Rows<'_>) {
+    fn put(&mut self, rows: &Rows<'_>) -> Result<(), DecodeError> {
         let y_size = rows.height * rows.y_stride;
         let uv_size = rows.height / 2 * rows.uv_stride;
         self.y.extend_from_slice(&rows.y[..y_size]);
         self.u.extend_from_slice(&rows.u[..uv_size]);
         self.v.extend_from_slice(&rows.v[..uv_size]);
+        Ok(())
     }
 }

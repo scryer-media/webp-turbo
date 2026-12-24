@@ -2,16 +2,17 @@
 
 use std::fmt;
 
-use crate::decode::format::{Output, Window};
+use crate::decode::format::{Band, Output, Window};
 use crate::decode::memory;
 use crate::dsp::dec::yuv::PixelLayout;
 use crate::error::{DecodeError, Unsupported};
-use crate::extended::decode_alpha_chunk;
-use crate::lossless::LosslessDecoder;
+use crate::extended::{AlphaDecoder, decode_alpha_chunk};
+use crate::lossless::{self, LosslessDecoder};
 use crate::lossy;
 use crate::pixel::{AlphaOutput, PixelFormat};
 
 use super::file::{self, Chunk, Content, File, Still, VP8L};
+use super::rows::{CodedRows, PixelRows, PlanarPicture, TakeRows, or_stop, until_stopped};
 use super::{Animation, Compression, DecodeLimits, DecodeOptions, OutputSize, Upsampling};
 
 /// Reads the headers of a WebP file, still or animated. Nothing is decoded.
@@ -310,6 +311,160 @@ impl<'a> Image<'a> {
         self.decode_to(&output, options, output.part_of(out)?, self.held)
     }
 
+    /// Decodes a few rows at a time and hands them to `take`, from the top down and each
+    /// once. All the pixels are never held together, so that a large picture can be scaled
+    /// or passed on in little memory.
+    ///
+    /// The rows are those that [`to_pixels`](Self::to_pixels) gives. How many there are at a
+    /// time depends on the file, and can differ from one call to the next: for a still
+    /// picture there are at most 25. An animation is the exception. Its first frame is
+    /// decoded to a whole canvas, whose rows come at once.
+    ///
+    /// ```
+    /// use webp_turbo::{DecodeError, DecodeLimits, DecodeOptions, PixelFormat, read};
+    ///
+    /// # let file = std::fs::read("tests/images/gallery1/1.webp")?;
+    /// let image = read(&file, DecodeLimits::default())?;
+    /// // The mean of green, without the picture.
+    /// let mut sum = 0;
+    /// image.decode_pixel_rows(&DecodeOptions::new(PixelFormat::Rgb8), |rows| {
+    ///     for y in rows.rows() {
+    ///         let row = rows.row(y).unwrap_or_default();
+    ///         sum += row.iter().skip(1).step_by(3).map(|&v| u64::from(v)).sum::<u64>();
+    ///     }
+    ///     Ok::<_, DecodeError>(())
+    /// })?;
+    /// println!("{}", sum / (u64::from(image.width()) * u64::from(image.height())));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// When `take` fails it is not called again, and its error comes back.
+    ///
+    /// Otherwise those of [`to_pixels`](Self::to_pixels). Damage can show only after rows
+    /// were handed out.
+    pub fn decode_pixel_rows<E: From<DecodeError>>(
+        &self,
+        options: &DecodeOptions,
+        mut take: impl FnMut(&PixelRows<'_>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        until_stopped(|reason| self.pixel_rows(options, &mut |rows| or_stop(take(rows), reason)))
+    }
+
+    /// Decodes a lossy still picture to its planes, a few rows of each at a time, and hands
+    /// them to `take` from the top down and each once.
+    ///
+    /// Nothing is converted, and no plane is held as a whole. Alpha comes with the colours
+    /// of the same rows.
+    ///
+    /// ```
+    /// use webp_turbo::{Channel, DecodeError, DecodeLimits, read};
+    ///
+    /// # let file = std::fs::read("tests/images/gallery1/1.webp")?;
+    /// let image = read(&file, DecodeLimits::default())?;
+    /// let mut histogram = [0; 256];
+    /// image.decode_rows(|rows| {
+    ///     if let Some(luma) = rows.plane(Channel::Luma) {
+    ///         for row in luma.rows().filter_map(|y| luma.row(y)) {
+    ///             row.iter().for_each(|&sample| histogram[usize::from(sample)] += 1);
+    ///         }
+    ///     }
+    ///     Ok::<_, DecodeError>(())
+    /// })?;
+    /// assert_eq!(histogram.iter().sum::<u32>(), image.width() * image.height());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// When `take` fails it is not called again, and its error comes back.
+    ///
+    /// Otherwise those of [`decode_planes`](Self::decode_planes). Damage can show only after
+    /// rows were handed out.
+    pub fn decode_rows<E: From<DecodeError>>(
+        &self,
+        mut take: impl FnMut(&CodedRows<'_>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        until_stopped(|reason| self.coded_rows(&mut |rows| or_stop(take(rows), reason)))
+    }
+
+    /// Decodes a lossy still picture to its planes: luma, Cb and Cr for each two by two
+    /// pixels, and alpha if there is any. Nothing is converted.
+    ///
+    /// ```
+    /// use webp_turbo::{DecodeLimits, EncodeOptions, encode_planes, read};
+    ///
+    /// # let file = std::fs::read("tests/images/gallery1/1.webp")?;
+    /// // To a smaller file, without a loss from converting to RGB and back.
+    /// let planes = read(&file, DecodeLimits::default())?.decode_planes()?;
+    /// let smaller = encode_planes(&planes.as_image(), &EncodeOptions::lossy(40.0))?;
+    /// # assert!(smaller.len() < file.len());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`Unsupported::PlanesOfLossless`] or [`Unsupported::PlanesOfAnimation`] for a picture
+    /// that is not lossy or not still.
+    ///
+    /// [`Truncated`](DecodeError::Truncated), [`Malformed`](DecodeError::Malformed) or
+    /// [`Unsupported`](DecodeError::Unsupported) if the image is damaged, and
+    /// [`TooMuchMemory`](DecodeError::TooMuchMemory) or
+    /// [`OutOfMemory`](DecodeError::OutOfMemory).
+    pub fn decode_planes(&self) -> Result<PlanarPicture, DecodeError> {
+        let Still { image, alpha } = self.lossy_still()?;
+        let (width, height) = (self.width(), self.height());
+        let (uv_width, uv_height) = (width.div_ceil(2), height.div_ceil(2));
+        let (y_len, uv_len) = (plane_len(width, height)?, plane_len(uv_width, uv_height)?);
+        let alpha_len = if alpha.is_some() { y_len } else { 0 };
+        let held = self.held + (y_len as u64 + 2 * uv_len as u64 + alpha_len as u64);
+        memory::budget(self.limits, held, memory::lossy(width, 0))?;
+        // The two are decoded in turn.
+        let alpha = match alpha {
+            Some(alpha) => Some((alpha, self.alpha_budget(&alpha, height, held)?)),
+            None => None,
+        };
+
+        let mut planes = [Vec::new(), Vec::new(), Vec::new()];
+        for (plane, len) in planes.iter_mut().zip([y_len, uv_len, uv_len]) {
+            memory::reserve(plane, len)?;
+        }
+        lossy::decode_samples(image.data(self.bytes), width, height, &mut |rows| {
+            let rows = CodedRows::new((width, height), rows, None);
+            let rows = rows.iter().flat_map(CodedRows::planes);
+            for (rows, plane) in rows.zip(&mut planes) {
+                for row in rows.samples().chunks(rows.stride()) {
+                    plane.extend_from_slice(&row[..rows.width() as usize]);
+                }
+            }
+            Ok(())
+        })
+        .map_err(|e| image.error(e))?;
+        let alpha = match alpha {
+            Some((chunk, memory)) => {
+                let data = chunk.data(self.bytes);
+                let mut plane = memory::zeros(alpha_len)?;
+                AlphaDecoder::new_plane(data, width, height, memory)
+                    .and_then(|mut decoder| {
+                        decoder.decode(data, height as usize, Band::whole(&mut plane))
+                    })
+                    .map_err(|e| chunk.error(e))?;
+                Some(plane)
+            }
+            None => None,
+        };
+        let [luma, cb, cr] = planes;
+        Ok(PlanarPicture {
+            width,
+            height,
+            luma,
+            cb,
+            cr,
+            alpha,
+        })
+    }
+
     /// The memory that decoding takes, in bytes, beside the pixels, whose size is the
     /// [`output_size`](Self::output_size).
     ///
@@ -318,6 +473,9 @@ impl<'a> Image<'a> {
     /// it: the estimate is more than what files from common encoders take, and a
     /// file can be made that takes more. [`DecodeLimits::with_max_memory`] stops
     /// that one. For an animation it is for all of its frames.
+    ///
+    /// The methods that hand out a few rows at a time need these rows, which are part of the
+    /// pixels, and decode alpha together with lossy colours, not after them.
     ///
     /// ```
     /// use webp_turbo::{DecodeLimits, DecodeOptions, PixelFormat, read};
@@ -439,6 +597,144 @@ impl<'a> Image<'a> {
         }
     }
 
+    /// Decodes and hands out a few rows at a time.
+    pub(super) fn pixel_rows(
+        &self,
+        options: &DecodeOptions,
+        take: &mut TakeRows<'_>,
+    ) -> Result<(), DecodeError> {
+        let output = self.output(options)?;
+        let Content::Still(Still { image, alpha }) = self.file.content else {
+            let mut pixels = self.to_pixels(options)?;
+            return take(&PixelRows::new(&output, Band::whole(&mut pixels)));
+        };
+        let (file, limits) = (self.bytes, self.limits);
+        let (width, height) = (self.width(), self.height());
+        let window = output.window;
+        let bottom = window.bottom() as u32;
+        let is_lossless = image.kind == VP8L;
+        let room_len = room_len(&output, is_lossless)?;
+        let held = self.held.saturating_add(room_len as u64);
+        let mut take = |band: Band<'_>| take(&PixelRows::new(&output, band));
+        if is_lossless {
+            let memory = memory::budget(limits, held, memory::lossless(width, bottom))?;
+            let mut room = memory::zeros(room_len)?;
+            return LosslessDecoder::new(image.data(file), memory)
+                .decode_bands(width, height, &output, &mut room, &mut take)
+                .map_err(|e| image.error(e));
+        }
+        let held = held.saturating_add(memory::lossy(width, window.width as u32));
+        memory::budget(limits, held, 0)?;
+        let mut alpha = match alpha.filter(|_| output.layout.bytes() == 4) {
+            Some(alpha) => {
+                let (data, memory) = (alpha.data(file), self.alpha_budget(&alpha, bottom, held)?);
+                let decoder = AlphaDecoder::new(data, width, height, output, memory)
+                    .map_err(|e| alpha.error(e))?;
+                Some((alpha, decoder))
+            }
+            None => None,
+        };
+        let mut room = memory::zeros(room_len)?;
+        let upsampling = options.upsampling();
+        // The error of alpha is about another chunk.
+        let mut alpha_error = None;
+        let result = lossy::decode_bands(
+            image.data(file),
+            width,
+            height,
+            &output,
+            upsampling,
+            &mut room,
+            &mut |band| {
+                let Band { first_row, pixels } = band;
+                if let Some((chunk, decoder)) = &mut alpha {
+                    let band = Band {
+                        first_row,
+                        pixels: &mut *pixels,
+                    };
+                    let end = first_row + output.rows_in(band.pixels.len());
+                    decoder
+                        .decode_rows(chunk.data(file), end, band)
+                        .inspect_err(|&e| alpha_error = Some(chunk.error(e)))?;
+                }
+                take(Band { first_row, pixels })
+            },
+        );
+        match alpha_error {
+            Some(error) => Err(error),
+            None => result.map_err(|e| image.error(e)),
+        }
+    }
+
+    /// Decodes and hands out a few rows of each plane at a time.
+    fn coded_rows(
+        &self,
+        take: &mut dyn FnMut(&CodedRows<'_>) -> Result<(), DecodeError>,
+    ) -> Result<(), DecodeError> {
+        let Still { image, alpha } = self.lossy_still()?;
+        let (width, height) = (self.width(), self.height());
+        let held = self.held.saturating_add(memory::lossy(width, 0));
+        memory::budget(self.limits, held, 0)?;
+        let mut alpha = match alpha {
+            Some(alpha) => {
+                let len = width as usize * lossy::MAX_ROWS.min(height as usize);
+                let held = held.saturating_add(len as u64);
+                let memory = self.alpha_budget(&alpha, height, held)?;
+                let decoder =
+                    AlphaDecoder::new_plane(alpha.data(self.bytes), width, height, memory)
+                        .map_err(|e| alpha.error(e))?;
+                Some((alpha, decoder, memory::zeros::<u8>(len)?))
+            }
+            None => None,
+        };
+        // The error of alpha is about another chunk.
+        let mut alpha_error = None;
+        let result = lossy::decode_samples(image.data(self.bytes), width, height, &mut |rows| {
+            let size = (width, height);
+            let Some(without_alpha) = CodedRows::new(size, rows, None) else {
+                return Ok(());
+            };
+            let Some((chunk, decoder, plane)) = &mut alpha else {
+                return take(&without_alpha);
+            };
+            let range = without_alpha.rows();
+            let band = Band {
+                first_row: range.start as usize,
+                pixels: plane,
+            };
+            decoder
+                .decode(chunk.data(self.bytes), range.end as usize, band)
+                .inspect_err(|&e| alpha_error = Some(chunk.error(e)))?;
+            CodedRows::new(size, rows, Some(plane)).map_or(Ok(()), |rows| take(&rows))
+        });
+        match alpha_error {
+            Some(error) => Err(error),
+            None => result.map_err(|e| image.error(e)),
+        }
+    }
+
+    /// The image and its alpha, if it has planes.
+    fn lossy_still(&self) -> Result<Still, DecodeError> {
+        match self.file.content {
+            Content::Still(still) if still.image.kind == VP8L => {
+                Err(Unsupported::PlanesOfLossless.into())
+            }
+            Content::Still(still) => Ok(still),
+            Content::Animation(_) => Err(Unsupported::PlanesOfAnimation.into()),
+        }
+    }
+
+    /// What is left for decoding the first `rows` rows of alpha beside `held` bytes.
+    fn alpha_budget(
+        &self,
+        alpha: &Chunk,
+        rows: u32,
+        held: u64,
+    ) -> Result<memory::Budget, DecodeError> {
+        let info = alpha.data(self.bytes).first().copied().unwrap_or(0);
+        memory::budget(self.limits, held, memory::alpha(self.width(), rows, info))
+    }
+
     fn metadata(&self, chunk: Option<Chunk>) -> Option<&'a [u8]> {
         let chunk = chunk?;
         let data = chunk.data(self.bytes);
@@ -469,11 +765,7 @@ impl<'a> Image<'a> {
         memory::budget(limits, held, memory::lossy(width, window.width as u32))?;
         // The file can say that there is alpha and have none. The image is opaque then.
         let alpha = match alpha.filter(|_| output.layout.bytes() == 4) {
-            Some(alpha) => {
-                let info = alpha.data(file).first().copied().unwrap_or(0);
-                let least = memory::alpha(width, rows, info);
-                Some((alpha, memory::budget(limits, held, least)?))
-            }
+            Some(alpha) => Some((alpha, self.alpha_budget(&alpha, rows, held)?)),
             None => None,
         };
         lossy::decode_pixels_into(image.data(file), width, height, output, upsampling, out)
@@ -501,6 +793,21 @@ impl<'a> Image<'a> {
             None => colors,
         }
     }
+}
+
+/// The number of bytes that the rows take that are handed out at a time.
+pub(super) fn room_len(output: &Output, is_lossless: bool) -> Result<usize, DecodeError> {
+    let most = if is_lossless {
+        lossless::MAX_ROWS
+    } else {
+        lossy::MAX_ROWS
+    };
+    output.len_of(most.min(output.window.height))
+}
+
+fn plane_len(width: u32, height: u32) -> Result<usize, DecodeError> {
+    let len = (width as usize).checked_mul(height as usize);
+    len.ok_or(DecodeError::OutOfMemory)
 }
 
 const fn rgba8(alpha: AlphaOutput) -> DecodeOptions {

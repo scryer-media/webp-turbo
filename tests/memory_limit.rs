@@ -9,7 +9,8 @@ use webp_turbo::mux::{Mux, MuxFrame};
 use webp_turbo::{
     AlphaOutput, AnimationEncoder, AnimationOptions, Coding, Compression, Crop, DecodeError,
     DecodeLimits, DecodeOptions, EncodeOptions, IncrementalDecoder, Lossless, LosslessError, Lossy,
-    Malformed, PixelFormat, Pixels, ReadError, decode_from, encode_rgba8, read, read_from,
+    Malformed, PixelFormat, Pixels, ReadError, decode_from, decode_pixel_rows_from, encode_rgba8,
+    read, read_from, write_pixels_from,
 };
 
 #[global_allocator]
@@ -619,6 +620,122 @@ fn an_estimate_is_more_than_what_decoding_takes() {
             // An estimate far too high is of no use either.
             let len = pixels.len() as u64;
             assert!(estimate <= 5 * len + (1 << 18), "{name}: {estimate}");
+        }
+    }
+}
+
+/// Neither the pixels nor the planes are held, and the limit holds for each way to get a
+/// few rows at a time.
+#[test]
+fn a_few_rows_at_a_time_take_little_memory() {
+    let (width, height) = (1600, 1200);
+    let len = (width * height * 4) as usize;
+    for (name, lossless, opaque, most) in [
+        // A few rows of pixels and of samples.
+        ("lossy", false, true, 400_000),
+        // For alpha there is a window of a byte for each pixel, and its tables.
+        ("lossy with alpha", false, false, 1_200_000),
+        // The rows that can be copied from.
+        ("lossless", true, false, 9_500_000),
+    ] {
+        let file = encoded(width, height, lossless, opaque);
+        let options = DecodeOptions::new(PixelFormat::Rgba8);
+        let decode = |how, limit| {
+            peak(|| -> Result<u32, ReadError> {
+                let mut num_rows = 0;
+                match how {
+                    "rows" => read(&file, limits(limit))?.decode_pixel_rows(&options, |rows| {
+                        num_rows += rows.rows().len() as u32;
+                        Ok::<_, DecodeError>(())
+                    })?,
+                    "planes" => read(&file, limits(limit))?.decode_rows(|rows| {
+                        num_rows += rows.rows().len() as u32;
+                        Ok::<_, DecodeError>(())
+                    })?,
+                    _ => {
+                        let limits = limits(limit);
+                        decode_pixel_rows_from(&file[..], limits, &options, |rows| {
+                            num_rows += rows.rows().len() as u32;
+                            Ok::<_, ReadError>(())
+                        })?;
+                    }
+                }
+                Ok(num_rows)
+            })
+        };
+        for how in ["rows", "from a reader", "planes"] {
+            if lossless && how == "planes" {
+                continue;
+            }
+            let (result, memory) = decode(how, usize::MAX);
+            assert_eq!(result.unwrap(), height, "{name}, {how}");
+            println!("{name}, {how}: {memory} bytes, {} for the file", file.len());
+            let allowed = most
+                + if how == "from a reader" {
+                    file.len()
+                } else {
+                    0
+                };
+            assert!(memory < allowed.min(len), "{name}, {how}: {memory} bytes");
+
+            let mut accepted = 0;
+            for step in 0..=20 {
+                let limit = 2 * memory * step / 20;
+                let (result, memory) = decode(how, limit);
+                assert!(memory <= limit, "{name}, {how}: {memory}, limit {limit}");
+                match result {
+                    Ok(_) => accepted += 1,
+                    Err(ReadError::Decode(DecodeError::TooMuchMemory { needed, .. })) => {
+                        assert!(needed > limit as u64);
+                        assert_eq!(accepted, 0, "{name}, {how}: a lower limit was enough");
+                    }
+                    Err(error) => panic!("{name}, {how}: {error:?}"),
+                }
+            }
+            assert!(accepted > 5, "{name}, {how}: {accepted}");
+        }
+    }
+}
+
+/// So does it for planes, and for the caller's buffer.
+#[test]
+fn a_limit_covers_planes_and_what_goes_to_a_buffer() {
+    for (lossless, opaque) in [(false, true), (false, false), (true, false)] {
+        let file = encoded(640, 480, lossless, opaque);
+        let options = DecodeOptions::new(PixelFormat::Rgba8);
+        let mut buffer = vec![0; 640 * 480 * 4];
+        let mut decode = |planes: bool, limit| {
+            peak(|| -> Result<(), ReadError> {
+                if planes {
+                    let planes = read(&file, limits(limit))?.decode_planes()?;
+                    assert_eq!(planes.luma.len(), 640 * 480);
+                } else {
+                    write_pixels_from(&file[..], limits(limit), &options, &mut buffer)?;
+                }
+                Ok(())
+            })
+        };
+        for planes in [true, false] {
+            if planes && lossless {
+                continue;
+            }
+            let (result, most) = decode(planes, usize::MAX);
+            result.unwrap();
+            println!("lossless {lossless}, opaque {opaque}, planes {planes}: {most} bytes");
+            for step in 0..=20 {
+                let limit = 2 * most * step / 20;
+                let (result, memory) = decode(planes, limit);
+                assert!(memory <= limit, "{memory} bytes, limit {limit}");
+                match result {
+                    // What lossy colours take is estimated.
+                    Ok(()) => assert!(limit >= most),
+                    Err(ReadError::Decode(DecodeError::TooMuchMemory { needed, .. })) => {
+                        assert!(needed > limit as u64);
+                        assert!(limit < most + most / 4, "{limit}, {most} are used");
+                    }
+                    Err(error) => panic!("{error:?}"),
+                }
+            }
         }
     }
 }

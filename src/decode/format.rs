@@ -135,6 +135,12 @@ impl Output {
         self.len_of(self.window.height)
     }
 
+    /// The number of rows in `len` bytes, which is what [`Self::len_of`] gives for them.
+    pub(crate) const fn rows_in(&self, len: usize) -> usize {
+        // Not `len / stride`: a last row has no padding.
+        len.div_ceil(self.stride)
+    }
+
     /// The part of `buf` that is for the pixels. Fails if it is too short.
     pub(crate) fn part_of<'b>(&self, buf: &'b mut [u8]) -> Result<&'b mut [u8], DecodeError> {
         let expected = self.len()?;
@@ -143,3 +149,24 @@ impl Output {
             .ok_or(DecodeError::BufferLength { expected, actual })
     }
 }
+
+/// Some rows of the output, one below the other.
+pub(crate) struct Band<'a> {
+    /// The first one in the output.
+    pub(crate) first_row: usize,
+    /// As the output would have them, without what follows the last one.
+    pub(crate) pixels: &'a mut [u8],
+}
+
+impl<'a> Band<'a> {
+    /// All of the output.
+    pub(crate) const fn whole(pixels: &'a mut [u8]) -> Self {
+        Self {
+            first_row: 0,
+            pixels,
+        }
+    }
+}
+
+/// Takes rows of the output as they are finished, each once and from the top down.
+pub(crate) type TakeBand<'a> = dyn FnMut(Band<'_>) -> Result<(), DecodeError> + 'a;

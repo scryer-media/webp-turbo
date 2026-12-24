@@ -527,7 +527,12 @@ impl FrameBuffers {
     /// decoded. Meanwhile, we must preserve them by rotating them in the cache
     /// area. This doesn't hold for the very bottom row of the picture of
     /// course.
-    pub(super) fn finish_row(&mut self, dsp: &DecDsp, mb_y: usize, sink: &mut impl RowSink) {
+    pub(super) fn finish_row(
+        &mut self,
+        dsp: &DecDsp,
+        mb_y: usize,
+        sink: &mut dyn RowSink,
+    ) -> Result<(), DecodeError> {
         let extra_y_rows = filter_extra_rows(self.filter_type);
         let is_last_row = mb_y + 1 >= self.limits.end_y;
 
@@ -548,7 +553,7 @@ impl FrameBuffers {
             v: self.cache_v.rows(rows_before / 2),
             y_stride: self.cache_y.stride,
             uv_stride: self.cache_u.stride,
-        });
+        })?;
 
         // rotate top samples if needed
         if !is_last_row && extra_y_rows > 0 {
@@ -556,5 +561,6 @@ impl FrameBuffers {
             self.cache_u.rotate(extra_y_rows / 2);
             self.cache_v.rotate(extra_y_rows / 2);
         }
+        Ok(())
     }
 }

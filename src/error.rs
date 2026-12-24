@@ -175,6 +175,10 @@ pub enum Unsupported {
     AlphaFirstAnimation,
     /// The frames of a file that is not an animation.
     NotAnimated,
+    /// The planes of a lossless picture, which has none.
+    PlanesOfLossless,
+    /// The planes of an animation.
+    PlanesOfAnimation,
 }
 
 impl From<Malformed> for DecodeError {
@@ -384,6 +388,8 @@ impl fmt::Display for Unsupported {
             Self::StrideOfAnimation => "padding between the rows of an animation",
             Self::AlphaFirstAnimation => "an animation with alpha before the colours",
             Self::NotAnimated => "the frames of a still image",
+            Self::PlanesOfLossless => "the planes of a lossless image",
+            Self::PlanesOfAnimation => "the planes of an animation",
         })
     }
 }

@@ -138,6 +138,12 @@ pub(crate) fn copied<T: Copy>(values: &[T]) -> Result<Vec<T>, DecodeError> {
     Ok(copy)
 }
 
+/// Makes room for `len` values in an empty buffer, which are not counted.
+pub(crate) fn reserve<T>(values: &mut Vec<T>, len: usize) -> Result<(), DecodeError> {
+    let result = values.try_reserve_exact(len);
+    result.map_err(|_| DecodeError::OutOfMemory)
+}
+
 /// Sets the length of a buffer whose contents do not matter.
 pub(crate) fn set_len(buf: &mut Vec<u8>, len: usize) -> Result<(), DecodeError> {
     if buf.capacity() < len {

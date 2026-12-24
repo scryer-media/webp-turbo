@@ -1,6 +1,7 @@
 use super::lossless::AlphaImage;
-use crate::decode::format::Output;
+use crate::decode::format::{Band, Output, Window};
 use crate::decode::memory::Budget;
+use crate::dsp::dec::yuv::PixelLayout;
 use crate::error::{DecodeError, Malformed};
 
 use crate::{
@@ -152,7 +153,8 @@ pub(crate) fn copy_canvas(canvas: &[u8], buf: &mut [u8]) {
 /// How many rows of alpha that is not compressed are decoded at a time.
 const RAW_ROWS: usize = 16;
 
-/// Decodes an ALPH chunk into the alpha channel of pixels, a few rows at a time.
+/// Decodes an ALPH chunk into the alpha channel of pixels, or to a plane of its own, a few
+/// rows at a time.
 ///
 /// The filter of all rows down to the window's last is undone, as each is
 /// predicted from the one before.
@@ -160,6 +162,8 @@ pub(crate) struct AlphaDecoder {
     filter: FilterType,
     width: usize,
     output: Output,
+    /// Whether it is a plane: the rows of the image, without anything between them.
+    is_plane: bool,
     /// The last row, which predicts the next one.
     previous: Vec<u8>,
     source: AlphaSource,
@@ -181,8 +185,9 @@ struct AlphaSink<'a> {
     filter: FilterType,
     width: usize,
     output: &'a Output,
+    is_plane: bool,
     previous: &'a mut Vec<u8>,
-    pixels: &'a mut [u8],
+    band: Band<'a>,
 }
 
 impl AlphaSink<'_> {
@@ -202,6 +207,11 @@ impl AlphaSink<'_> {
                 self.previous.extend_from_slice(last);
             }
         }
+        if self.is_plane {
+            let start = (first_row - self.band.first_row) * width;
+            self.band.pixels[start..][..rows.len()].copy_from_slice(rows);
+            return;
+        }
         let Output {
             layout,
             window,
@@ -213,7 +223,8 @@ impl AlphaSink<'_> {
         }
         let kernels = alpha::kernels();
         let rows = &rows[above * width + window.left..];
-        let pixels = &mut self.pixels[(first_row + above - window.top) * stride..];
+        let row = first_row + above - window.top - self.band.first_row;
+        let pixels = &mut self.band.pixels[row * stride..];
         let alpha = &mut pixels[layout.alpha_offset()..];
         let is_transparent =
             (kernels.dispatch_alpha)(rows, width, window.width, height, alpha, stride);
@@ -275,9 +286,27 @@ impl AlphaDecoder {
             filter,
             width: width as usize,
             output,
+            is_plane: false,
             previous,
             source,
             memory,
+        })
+    }
+
+    /// The same for all rows of the image as a plane, for which
+    /// [`decode`](Self::decode) gets the room.
+    pub(crate) fn new_plane(
+        data: &[u8],
+        width: u32,
+        height: u32,
+        memory: Budget,
+    ) -> Result<Self, DecodeError> {
+        // Its rows count, and not the layout.
+        let output = Output::new(PixelLayout::RGBA, Window::full(width, height));
+        let decoder = Self::new(data, width, height, output, memory)?;
+        Ok(Self {
+            is_plane: true,
+            ..decoder
         })
     }
 
@@ -287,9 +316,9 @@ impl AlphaDecoder {
         &mut self,
         data: &[u8],
         num_rows: usize,
-        pixels: &mut [u8],
+        band: Band<'_>,
     ) -> Result<(), DecodeError> {
-        self.decode(data, self.output.window.top + num_rows, pixels)
+        self.decode(data, self.output.window.top + num_rows, band)
     }
 
     /// What is left of the memory it was given.
@@ -298,13 +327,12 @@ impl AlphaDecoder {
     }
 
     /// Decodes the rows before `stop_row` of the image that were not yet,
-    /// from the same `data`. `pixels` are all those of the output, of which these
-    /// rows have their colors, and no alpha yet.
+    /// from the same `data`. `band` has these rows, with their colors and no alpha yet.
     pub(crate) fn decode(
         &mut self,
         data: &[u8],
         stop_row: usize,
-        pixels: &mut [u8],
+        band: Band<'_>,
     ) -> Result<(), DecodeError> {
         let data = data.get(1..).unwrap_or_default();
         let width = self.width;
@@ -312,8 +340,9 @@ impl AlphaDecoder {
             filter: self.filter,
             width,
             output: &self.output,
+            is_plane: self.is_plane,
             previous: &mut self.previous,
-            pixels,
+            band,
         };
         match &mut self.source {
             AlphaSource::Raw { next_row, rows } => {
@@ -357,15 +386,13 @@ pub(crate) fn decode_alpha_chunk(
     AlphaDecoder::new(data, width, height, output, memory)?.decode(
         data,
         output.window.bottom(),
-        pixels,
+        Band::whole(pixels),
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::decode::format::Window;
-    use crate::dsp::dec::yuv::PixelLayout;
 
     fn decode_alpha(
         data: &[u8],
