@@ -257,15 +257,34 @@ fn filter_2(a: i16, b: i16, w0: u16, bit_depth: u32) -> u16 {
     (v0 + i32::from(w0)).clamp(0, (1 << bit_depth) - 1) as u16
 }
 
+/// Reads one channel of a row whose samples are `STEP` apart. A constant step
+/// is what lets the compiler vectorize this. The last sample ends `src`.
+#[inline]
+fn import_channel<S: Sample, const STEP: usize>(src: &[S], dst: &mut [u16], precision: i32) {
+    let import = |v: S| shift(v.into(), precision) as u16;
+    let last = dst.len() - 1;
+    for (dst, src) in dst.iter_mut().zip(src.chunks_exact(STEP)) {
+        *dst = import(src[0]);
+    }
+    dst[last] = import(src[last * STEP]);
+}
+
 /// Reads row `y` of the source, with its last pixel repeated when the width is
 /// odd.
 fn import_one_row<S: Sample>(rgb: &RgbSource<'_, S>, y: usize, width: usize, dst: &mut [u16]) {
     let precision = precision_shift(rgb.bit_depth);
     let w = dst.len() / 3;
     for (channel, dst) in [rgb.r, rgb.g, rgb.b].into_iter().zip(dst.chunks_mut(w)) {
-        let src = channel[y * rgb.stride..].iter().step_by(rgb.step);
-        for (dst, &src) in dst[..width].iter_mut().zip(src) {
-            *dst = shift(src.into(), precision) as u16;
+        let src = &channel[y * rgb.stride..][..(width - 1) * rgb.step + 1];
+        let dst_row = &mut dst[..width];
+        match rgb.step {
+            3 => import_channel::<_, 3>(src, dst_row, precision),
+            4 => import_channel::<_, 4>(src, dst_row, precision),
+            step => {
+                for (dst, &src) in dst_row.iter_mut().zip(src.iter().step_by(step)) {
+                    *dst = shift(src.into(), precision) as u16;
+                }
+            }
         }
         if width < w {
             dst[width] = dst[width - 1];
@@ -328,13 +347,21 @@ fn convert_wrgb_to_yuv<D: Sample>(
     for (j, best_y) in best_y.chunks_exact(w).take(height).enumerate() {
         let (r, g, b) = channels(&best_uv[(j / 2) * 3 * uv_w..][..3 * uv_w]);
         let dst = &mut yuv.y[j * yuv.y_stride..][..width];
-        for (i, (dst, &luma)) in dst.iter_mut().zip(best_y).enumerate() {
-            let luma = i32::from(luma);
-            let r = i32::from(r[i / 2]) + luma;
-            let g = i32::from(g[i / 2]) + luma;
-            let b = i32::from(b[i / 2]) + luma;
+        // Two samples of luma for each of chroma, and maybe one at the end.
+        let convert = |luma: u16, r: i16, g: i16, b: i16| {
+            let [r, g, b] = [r, g, b].map(|v| i32::from(v) + i32::from(luma));
             let y = rgb_to_yuv_component(r, g, b, &matrix.rgb_to_y, sfix);
-            *dst = D::clip(y, bit_depth);
+            D::clip(y, bit_depth)
+        };
+        let chroma = r.iter().zip(g).zip(b);
+        let mut pairs = dst.chunks_exact_mut(2);
+        for ((dst, luma), ((&r, &g), &b)) in (&mut pairs).zip(best_y.chunks_exact(2)).zip(chroma) {
+            dst[0] = convert(luma[0], r, g, b);
+            dst[1] = convert(luma[1], r, g, b);
+        }
+        if let [dst] = pairs.into_remainder() {
+            let i = uv_w - 1;
+            *dst = convert(best_y[2 * i], r[i], g[i], b[i]);
         }
     }
 
@@ -344,12 +371,13 @@ fn convert_wrgb_to_yuv<D: Sample>(
         let (r, g, b) = channels(best_uv);
         let dst_u = &mut yuv.u[j * yuv.uv_stride..][..uv_w];
         let dst_v = &mut yuv.v[j * yuv.uv_stride..][..uv_w];
-        for i in 0..uv_w {
-            let (r, g, b) = (r[i].into(), g[i].into(), b[i].into());
+        let dst = dst_u.iter_mut().zip(dst_v);
+        for ((dst_u, dst_v), ((&r, &g), &b)) in dst.zip(r.iter().zip(g).zip(b)) {
+            let (r, g, b) = (r.into(), g.into(), b.into());
             let u = rgb_to_yuv_component(r, g, b, &matrix.rgb_to_u, sfix);
             let v = rgb_to_yuv_component(r, g, b, &matrix.rgb_to_v, sfix);
-            dst_u[i] = D::clip(u, bit_depth);
-            dst_v[i] = D::clip(v, bit_depth);
+            *dst_u = D::clip(u, bit_depth);
+            *dst_v = D::clip(v, bit_depth);
         }
     }
 }
