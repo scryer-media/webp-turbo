@@ -77,7 +77,6 @@ impl FilterHeader {
 
 /// Everything that precedes the macroblocks, and where to read these.
 pub(super) struct Headers<'a> {
-    pub(super) profile: u8,
     pub(super) clamp_type: bool,
     pub(super) width: u16,
     pub(super) height: u16,
@@ -235,7 +234,6 @@ pub(super) fn get_headers(data: &[u8]) -> Result<Headers<'_>, DecodingError> {
     }
 
     Ok(Headers {
-        profile,
         clamp_type,
         width,
         height,
