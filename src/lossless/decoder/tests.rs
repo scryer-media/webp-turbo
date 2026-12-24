@@ -175,6 +175,43 @@ impl BitWriter {
         self
     }
 
+    /// A code given by the length for each symbol, from the first on.
+    fn put_code(&mut self, lengths: &[u32]) -> &mut Self {
+        // The code for the lengths: 4 bits each for 0 to 15, and no repeats.
+        self.put(0, 1).put(CODE_LENGTH_CODES as u32 - 4, 4);
+        for symbol in CODE_LENGTH_CODE_ORDER {
+            self.put(if symbol < 16 { 4 } else { 0 }, 3);
+        }
+        self.put(1, 1).put(4, 3).put(lengths.len() as u32 - 2, 10);
+        for &len in lengths {
+            self.put(len.reverse_bits() >> 28, 4);
+        }
+        self
+    }
+
+    /// A code with two symbols, the first being that of a zero bit.
+    fn put_two(&mut self, first: usize, second: usize) -> &mut Self {
+        let mut lengths = vec![0; second + 1];
+        lengths[first] = 1;
+        lengths[second] = 1;
+        self.put_code(&lengths)
+    }
+
+    /// Codes with one symbol, for blue, alpha and distances.
+    fn put_rest(&mut self) -> &mut Self {
+        self.put_simple_code(&[3])
+            .put_simple_code(&[255])
+            .put_simple_code(&[0])
+    }
+
+    /// Bits without a pattern.
+    fn put_noise(&mut self, n_bits: usize) -> &mut Self {
+        let mut rng = 0x2545_f491;
+        self.0
+            .extend((0..n_bits).map(|_| xorshift(&mut rng) & 0x400 != 0));
+        self
+    }
+
     fn header(width: u32, height: u32) -> Self {
         let mut w = Self::default();
         w.put(MAGIC_BYTE, 8)
@@ -303,4 +340,265 @@ fn far_copies_in_a_large_image() {
     );
     let (width, height) = (width as u32, height as u32);
     assert!(check(&vp8l_payload(&file), width, height, "far copies"));
+}
+
+/// Codes as long as they can be, so that a pixel takes 60 bits, in data that
+/// ends anywhere.
+#[test]
+fn the_longest_codes_are_read_up_to_the_end_of_the_data() {
+    let lengths: Vec<u32> = (1..=15).chain([15]).collect();
+    let (width, height) = (7, 5);
+    for ones in [true, false] {
+        // Without and with bits for alpha.
+        for alpha in [false, true] {
+            let mut w = BitWriter::header(width, height);
+            w.put(0, 3)
+                .put_code(&lengths)
+                .put_code(&lengths)
+                .put_code(&lengths);
+            if alpha {
+                w.put_code(&lengths);
+            } else {
+                w.put_simple_code(&[255]);
+            }
+            w.put_simple_code(&[0]);
+            let start = w.bytes().len();
+            if ones {
+                w.0.resize(w.0.len() + 60 * 35, true);
+            } else {
+                w.put_noise(60 * 35);
+            }
+            let bytes = w.bytes();
+            assert!(check(&bytes, width, height, "all of the data"));
+            let mut refused = 0;
+            for len in start..bytes.len() {
+                let what = format!("ones {ones}, alpha {alpha}, {len} bytes");
+                refused += usize::from(!check(&bytes[..len], width, height, &what));
+            }
+            assert!(refused > 0);
+        }
+    }
+}
+
+/// Copies from before the image and past its end are refused, and those that
+/// repeat a pattern are as in libwebp.
+#[test]
+fn copies_stay_inside_the_image() {
+    const LEN: usize = 20 * 10;
+    let distances = (1..=17).chain([31, 32, 33, 34, 35, 63, 64, 65, 72]);
+    for distance in distances {
+        for literals in [0, distance - 1, distance, distance + 1, 90] {
+            for length in [33, 40, 47, 48] {
+                // In the middle or up to the end, and one pixel past that.
+                for before in [literals, LEN - length, LEN - length + 1] {
+                    let mut w = BitWriter::header(20, 10);
+                    // Green is a zero bit, and then red is a bit. A length has
+                    // four more bits.
+                    w.put(0, 3)
+                        .put_two(5, 256 + 10)
+                        .put_simple_code(&[1, 2])
+                        .put_simple_code(&[3])
+                        .put_simple_code(&[255])
+                        .put_simple_code(&[13, 14]);
+                    let mut rng = 0x1357_9bdf;
+                    let mut put_literals = |w: &mut BitWriter, n: usize| {
+                        for _ in 0..n {
+                            w.put(0, 1).put(xorshift(&mut rng) >> 9 & 1, 1);
+                        }
+                    };
+                    put_literals(&mut w, before);
+                    w.put(1, 1).put(length as u32 - 33, 4);
+                    // The first 120 distance codes are for pixels nearby.
+                    if distance <= 8 {
+                        w.put(0, 1).put(distance as u32 + 23, 5);
+                    } else {
+                        w.put(1, 1).put(distance as u32 - 9, 6);
+                    }
+                    put_literals(&mut w, LEN.saturating_sub(before + length));
+                    w.put(0, 32).put(0, 32);
+                    let what = format!("{length} from {distance} back at {before}");
+                    let valid = check(&w.bytes(), 20, 10, &what);
+                    assert_eq!(
+                        valid,
+                        distance <= before && before + length <= LEN,
+                        "{what}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// The alphabet of the green symbols ends with the colours of the cache.
+#[test]
+fn a_code_has_no_symbols_past_the_colour_cache() {
+    for cache_bits in 0..=12 {
+        let size = if cache_bits == 0 { 0 } else { 1 << cache_bits };
+        for past_the_end in [0, 1] {
+            let last = LEN_CODE_LIMIT + size - 1 + past_the_end;
+            let mut w = BitWriter::header(9, 6);
+            w.put(0, 1);
+            if cache_bits == 0 {
+                w.put(0, 1);
+            } else {
+                w.put(1, 1).put(cache_bits, 4);
+            }
+            w.put(0, 1);
+            // Up to 1025 lengths can be asked for with 10 bits.
+            if last < 1025 {
+                w.put_two(5, last);
+            } else {
+                w.put_simple_code(&[5, 6]);
+            }
+            // With no cache the last symbol is a copy, here of 3073 pixels or
+            // more, so none is used.
+            w.put_simple_code(&[1]).put_rest();
+            if cache_bits == 0 {
+                w.0.resize(w.0.len() + 200, false);
+            } else {
+                w.put_noise(200);
+            }
+            let what = format!("{cache_bits} bits, symbol {last}");
+            let valid = check(&w.bytes(), 9, 6, &what);
+            let expected = cache_bits <= MAX_CACHE_BITS && (last >= 1025 || past_the_end == 0);
+            assert_eq!(valid, expected, "{what}");
+        }
+    }
+}
+
+#[test]
+fn codes_that_are_not_complete_are_refused() {
+    for (lengths, valid) in [
+        (&[0, 0][..], false),
+        (&[0, 1], true),
+        (&[0, 15], true),
+        (&[1, 2], false),
+        (&[1, 1], true),
+        (&[1, 1, 1], false),
+        (&[1, 1, 15], false),
+        (&[2, 2, 2], false),
+        (&[2, 2, 2, 2], true),
+        (&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15], false),
+        (&[15; 40], false),
+    ] {
+        for at in 0..4 {
+            let mut w = BitWriter::header(9, 6);
+            w.put(0, 3);
+            for i in 0..4 {
+                w.put_code(if i == at { lengths } else { &[1, 1] });
+            }
+            w.put_simple_code(&[0]).put_noise(4 * 15 * 54);
+            let what = format!("lengths {lengths:?} for channel {at}");
+            assert_eq!(check(&w.bytes(), 9, 6, &what), valid, "{what}");
+        }
+    }
+}
+
+/// Tiles of every size, for transforms and for groups of codes, in images that
+/// are smaller and a little larger than one.
+#[test]
+fn tiles_of_every_size_are_read_like_libwebp() {
+    for bits in 0..8 {
+        let tile = 4 << bits;
+        for (width, height) in [
+            (1, 1),
+            (tile - 1, 2),
+            (tile, 3),
+            (tile + 1, 5),
+            (3, tile + 1),
+        ] {
+            for kind in 0..3 {
+                let mut w = BitWriter::header(width, height);
+                if kind == 2 {
+                    // No transform, no colour cache, two groups of codes.
+                    w.put(0, 2).put(1, 1).put(bits, 3);
+                    w.put(0, 1).put_simple_code(&[0, 1]).put_simple_code(&[0]);
+                } else {
+                    w.put(1, 1).put(kind, 2).put(bits, 3);
+                    w.put(0, 1)
+                        .put_simple_code(&[11, 13])
+                        .put_simple_code(&[2, 200]);
+                }
+                w.put_rest();
+                let across = width.div_ceil(tile);
+                let tiles = across * height.div_ceil(tile);
+                let mut groups = 1;
+                if kind == 2 {
+                    for i in 0..tiles {
+                        w.put(i % 2, 1);
+                    }
+                    groups = tiles.min(2);
+                } else {
+                    w.put_noise(2 * tiles as usize).put(0, 3);
+                }
+                for _ in 0..groups {
+                    w.put_simple_code(&[7, 90])
+                        .put_simple_code(&[1, 130])
+                        .put_rest();
+                }
+                w.put_noise((2 * width * height) as usize + 64);
+                let what = format!("kind {kind}, tiles of {tile}, {width}x{height}");
+                assert!(check(&w.bytes(), width, height, &what), "{what}");
+            }
+        }
+    }
+}
+
+/// An index the palette does not have stands for transparent black.
+#[test]
+fn an_index_past_the_palette_is_transparent_black() {
+    for num_colors in [1, 2, 3, 4, 5, 15, 16, 17, 200, 256] {
+        let (width, height) = (13, 6);
+        let mut w = BitWriter::header(width, height);
+        w.put(1, 1).put(3, 2).put(num_colors - 1, 8);
+        // Every colour is a little more than the one before it.
+        w.put(0, 1)
+            .put_simple_code(&[1])
+            .put_simple_code(&[2])
+            .put_rest();
+        // Any byte can be the index, or the indices packed in it.
+        w.put(0, 3)
+            .put_code(&[8; 256])
+            .put_simple_code(&[1])
+            .put_rest()
+            .put_noise(8 * 13 * 6 + 64);
+        let bytes = w.bytes();
+        let what = format!("{num_colors} colours");
+        assert!(check(&bytes, width, height, &what), "{what}");
+        let mut rgba = vec![0; 4 * 13 * 6];
+        LosslessDecoder::new(&bytes)
+            .decode_frame(width, height, false, &mut rgba)
+            .unwrap();
+        // The first colour is not black, so black is from past the end.
+        let past_the_end = rgba.as_chunks().0.contains(&[0; 4]);
+        assert_eq!(
+            past_the_end,
+            !matches!(num_colors, 2 | 4 | 16 | 256),
+            "{what}"
+        );
+    }
+}
+
+/// An alpha plane that ends before the image does.
+#[test]
+fn a_short_alpha_plane_is_refused() {
+    let (width, height) = (17, 9);
+    for kind in [0, 2, 5] {
+        let payload = vp8l_payload(&encode(kind, width, height, 4, 75.));
+        let mut chunk = vec![1];
+        chunk.extend(&payload[FRAME_HEADER_SIZE..]);
+        let decode = |data: &[u8], height: u32| {
+            let mut rgba = vec![0; (4 * width * height) as usize];
+            crate::extended::decode_alpha_chunk(data, width, height, &mut rgba)
+        };
+        decode(&chunk, height).unwrap();
+        // More rows than the data has.
+        assert!(decode(&chunk, 4 * height).is_err(), "image {kind}");
+        for len in 0..chunk.len() - 4 {
+            assert!(
+                decode(&chunk[..len], height).is_err(),
+                "image {kind}, {len}"
+            );
+        }
+    }
 }

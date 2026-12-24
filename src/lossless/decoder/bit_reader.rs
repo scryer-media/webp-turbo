@@ -169,6 +169,11 @@ const LOOKAHEAD_BYTES: usize = 24;
 ///
 /// It is filled without a branch, and what was read is shifted out, so that a
 /// symbol's bits are there one shift after its table entry.
+///
+/// A refill takes at most 7 bytes. So after [`Self::can_refill`] two of them
+/// find the 8 bytes they load, and leave the 8 that [`Self::finish`] needs,
+/// however the data ends. Reading more bits than are available gives wrong
+/// values, but touches no memory.
 pub(super) struct Lookahead<'a> {
     /// Bits not yet read, from the lowest on. Those from `num_bits` on are
     /// either zero or already those of `rest`.
