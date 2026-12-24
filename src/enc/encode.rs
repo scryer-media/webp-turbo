@@ -22,7 +22,7 @@ const MAX_DIMENSION: usize = 16383;
 
 /// `WebPEncode`: the complete WebP file of a picture. It is converted first
 /// when it is not in the form the configuration needs.
-pub(crate) fn encode(config: &Config, picture: &Picture) -> Result<Vec<u8>, EncodeError> {
+pub(crate) fn encode(config: &Config, picture: &Picture<'_>) -> Result<Vec<u8>, EncodeError> {
     encode_cow(config, Cow::Borrowed(picture))
 }
 
@@ -32,7 +32,7 @@ pub(crate) fn encode_owned(config: &Config, picture: Picture) -> Result<Vec<u8>,
     encode_cow(config, Cow::Owned(picture))
 }
 
-fn encode_cow(config: &Config, mut picture: Cow<'_, Picture>) -> Result<Vec<u8>, EncodeError> {
+fn encode_cow(config: &Config, mut picture: Cow<'_, Picture<'_>>) -> Result<Vec<u8>, EncodeError> {
     config.validate()?;
     if !(1..=MAX_DIMENSION).contains(&picture.width)
         || !(1..=MAX_DIMENSION).contains(&picture.height)
@@ -409,10 +409,10 @@ mod tests {
                 let planes = Yuva {
                     width,
                     height,
-                    y: picture.y.clone(),
-                    u: picture.u.clone(),
-                    v: picture.v.clone(),
-                    a: picture.has_alpha_plane().then(|| picture.a.clone()),
+                    y: picture.y.to_vec(),
+                    u: picture.u.to_vec(),
+                    v: picture.v.to_vec(),
+                    a: picture.has_alpha_plane().then(|| picture.a.to_vec()),
                 };
                 let source = Source::Yuva(&planes);
                 let theirs = to_libwebp(&config);

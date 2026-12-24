@@ -55,7 +55,7 @@ use super::{
 /// The largest width and height.
 const MAX_DIMENSION: usize = 16383;
 
-fn new_encoder<'a>(config: &'a Config, pic: Cow<'a, Picture>) -> Encoder<'a> {
+fn new_encoder<'a, 'p>(config: &'a Config, pic: Cow<'a, Picture<'p>>) -> Encoder<'a, 'p> {
     let use_filter = config.filter_strength > 0 || config.autofilter;
     let mb_w = (pic.width + 15) >> 4;
     let mb_h = (pic.height + 15) >> 4;
@@ -150,7 +150,7 @@ fn is_plane_valid(plane: &[u8], stride: usize, width: usize, height: usize) -> b
 
 /// Encodes a YUV picture to a complete WebP file.
 #[cfg(all(test, not(target_family = "wasm")))]
-pub(crate) fn encode(config: &Config, picture: &Picture) -> Result<Vec<u8>, EncodeError> {
+pub(crate) fn encode(config: &Config, picture: &Picture<'_>) -> Result<Vec<u8>, EncodeError> {
     encode_cow(config, Cow::Borrowed(picture))
 }
 
@@ -158,8 +158,8 @@ pub(crate) fn encode(config: &Config, picture: &Picture) -> Result<Vec<u8>, Enco
 #[cfg(all(test, not(target_family = "wasm")))]
 fn encode_with(
     config: &Config,
-    picture: &Picture,
-    encode_alpha: impl FnOnce(&Config, &Picture) -> Result<Vec<u8>, EncodeError> + Send,
+    picture: &Picture<'_>,
+    encode_alpha: impl FnOnce(&Config, &Picture<'_>) -> Result<Vec<u8>, EncodeError> + Send,
 ) -> Result<Vec<u8>, EncodeError> {
     encode_cow_with(config, Cow::Borrowed(picture), encode_alpha)
 }
@@ -169,15 +169,15 @@ fn encode_with(
 /// alpha plane as soon as that is encoded.
 pub(crate) fn encode_cow(
     config: &Config,
-    picture: Cow<'_, Picture>,
+    picture: Cow<'_, Picture<'_>>,
 ) -> Result<Vec<u8>, EncodeError> {
     encode_cow_with(config, picture, alpha::encode_alpha)
 }
 
 fn encode_cow_with(
     config: &Config,
-    mut picture: Cow<'_, Picture>,
-    encode_alpha: impl FnOnce(&Config, &Picture) -> Result<Vec<u8>, EncodeError> + Send,
+    mut picture: Cow<'_, Picture<'_>>,
+    encode_alpha: impl FnOnce(&Config, &Picture<'_>) -> Result<Vec<u8>, EncodeError> + Send,
 ) -> Result<Vec<u8>, EncodeError> {
     config.validate()?;
     if config.lossless || picture.use_argb {
@@ -199,7 +199,9 @@ fn encode_cow_with(
 
     let has_alpha = picture.has_transparency();
     if has_alpha && !config.exact {
-        picture.to_mut().cleanup_transparent_area();
+        let picture = picture.to_mut();
+        picture.own_colors()?;
+        picture.cleanup_transparent_area();
     }
 
     let mut encode_alpha = has_alpha.then_some(encode_alpha);
@@ -213,7 +215,7 @@ fn encode_cow_with(
     if encode_alpha.is_none()
         && let Cow::Owned(picture) = &mut picture
     {
-        picture.a = Vec::new();
+        picture.a = Cow::default();
         picture.a_stride = 0;
     }
 

@@ -139,7 +139,10 @@ impl<'a> Pixels<'a> {
 
     /// Converts the pixels, to YUV as `conversion` says or without one to ARGB, and
     /// lets go of them.
-    pub(super) fn import(self, conversion: Option<YuvConversion>) -> Result<Picture, EncodeError> {
+    pub(super) fn import(
+        self,
+        conversion: Option<YuvConversion>,
+    ) -> Result<Picture<'static>, EncodeError> {
         let stride = self.check()?;
         let (width, height) = (self.width as usize, self.height as usize);
         let is_plain = matches!(conversion, None | Some(YuvConversion::Plain));

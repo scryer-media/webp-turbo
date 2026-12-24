@@ -142,7 +142,7 @@ impl Input {
         }
     }
 
-    fn picture(&self) -> Picture {
+    fn picture(&self) -> Picture<'static> {
         Picture {
             use_argb: true,
             width: self.width,

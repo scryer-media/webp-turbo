@@ -525,9 +525,13 @@ fn record_residuals(
 
 /// The luma samples of the rows of macroblocks before row `y`, as memory for
 /// something else if the encoder owns them.
-fn spare_memory<'a>(pic: &'a mut Cow<Picture>, may_reuse: bool, y: usize) -> &'a mut [u8] {
+fn spare_memory<'a>(pic: &'a mut Cow<Picture<'_>>, may_reuse: bool, y: usize) -> &'a mut [u8] {
     match pic {
-        Cow::Owned(pic) if may_reuse => &mut pic.y[..y * 16 * pic.y_stride],
+        Cow::Owned(Picture {
+            y: Cow::Owned(luma),
+            y_stride,
+            ..
+        }) if may_reuse => &mut luma[..y * 16 * *y_stride],
         _ => &mut [],
     }
 }
@@ -804,15 +808,17 @@ fn pre_loop_initialize(enc: &mut Encoder) {
 /// Frees the samples of the picture, if they are the encoder's.
 fn release_luma(enc: &mut Encoder) {
     if let Cow::Owned(pic) = &mut enc.pic {
-        pic.y = Vec::new();
+        pic.y = Cow::default();
     }
 }
 
 /// Has the file written where the chroma samples were, if they are the encoder's.
 fn reuse_chroma(enc: &mut Encoder) {
     if let Cow::Owned(pic) = &mut enc.pic {
-        enc.parts[0].write_into(mem::take(&mut pic.u));
-        pic.v = Vec::new();
+        if let Cow::Owned(chroma) = mem::take(&mut pic.u) {
+            enc.parts[0].write_into(chroma);
+        }
+        pic.v = Cow::default();
     }
 }
 

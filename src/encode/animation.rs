@@ -14,7 +14,7 @@ use crate::decode::LoopCount;
 use crate::enc::{self, Config, Picture};
 use crate::pixel::Rgba;
 
-type StillEncoder = fn(&Config, Cow<'_, Picture>) -> Result<Vec<u8>, enc::EncodeError>;
+type StillEncoder = fn(&Config, Cow<'_, Picture<'_>>) -> Result<Vec<u8>, enc::EncodeError>;
 
 /// What an animation as a whole is like, and how hard to work on it.
 ///

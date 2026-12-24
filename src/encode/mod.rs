@@ -211,6 +211,10 @@ pub fn encode(pixels: Pixels<'_>, options: &EncodeOptions<'_>) -> Result<Vec<u8>
 /// The samples go to the encoder as they are, which spares a conversion to RGB and
 /// back, and the loss of it.
 ///
+/// The planes are read where they are. Those of colour are copied if the picture is
+/// transparent somewhere, so that what is not seen can be made to take less, unless
+/// [`Lossy::with_exact`] is set. Cb and Cr are copied if their strides differ.
+///
 /// ```
 /// use webp_turbo::{EncodeOptions, InputPlane, PlanarImage, encode_planes};
 ///
@@ -255,7 +259,7 @@ fn check_size((width, height): (u32, u32)) -> Result<(), EncodeError> {
 
 fn encode_picture(
     config: &Config,
-    picture: Picture,
+    picture: Picture<'_>,
     size: (u32, u32),
     metadata: &Metadata<'_>,
 ) -> Result<Vec<u8>, EncodeError> {

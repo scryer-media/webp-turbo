@@ -39,7 +39,7 @@ impl Bytes<'_> {
     }
 
     /// Pixels, of which some repeat the last so that there are runs.
-    fn argb(&mut self, width: usize, height: usize) -> Picture {
+    fn argb(&mut self, width: usize, height: usize) -> Picture<'static> {
         let mut pixel = 0;
         let mut argb = Vec::with_capacity(width * height);
         while argb.len() < width * height {
@@ -132,15 +132,15 @@ pub fn encode_lossy(input: &[u8]) {
         use_argb: false,
         width,
         height,
-        y: bytes.plane(width * height),
-        u: bytes.plane(uv_width * uv_height),
-        v: bytes.plane(uv_width * uv_height),
+        y: bytes.plane(width * height).into(),
+        u: bytes.plane(uv_width * uv_height).into(),
+        v: bytes.plane(uv_width * uv_height).into(),
         y_stride: width,
         uv_stride: uv_width,
         a: if has_alpha {
-            bytes.plane(width * height)
+            bytes.plane(width * height).into()
         } else {
-            Vec::new()
+            Default::default()
         },
         a_stride: if has_alpha { width } else { 0 },
         ..Picture::default()

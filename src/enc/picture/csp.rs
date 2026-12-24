@@ -396,7 +396,7 @@ fn import_yuva(
     width: usize,
     height: usize,
     conversion: YuvConversion,
-) -> Result<Picture, EncodeError> {
+) -> Result<Picture<'static>, EncodeError> {
     let alpha_offset = source
         .alpha
         .filter(|_| source.has_transparency(width, height));
@@ -418,9 +418,9 @@ fn import_yuva(
                 bit_depth: 8,
             },
             &mut YuvPlanes {
-                y: &mut picture.y,
-                u: &mut picture.u,
-                v: &mut picture.v,
+                y: picture.y.to_mut(),
+                u: picture.u.to_mut(),
+                v: picture.v.to_mut(),
                 y_stride: picture.y_stride,
                 uv_stride: picture.uv_stride,
                 bit_depth: 8,
@@ -435,7 +435,14 @@ fn import_yuva(
         })?;
         if let Some(offset) = alpha_offset {
             let argb = &source.pixels[offset..];
-            extract_alpha(argb, source.stride, width, height, &mut picture.a, width);
+            extract_alpha(
+                argb,
+                source.stride,
+                width,
+                height,
+                picture.a.to_mut(),
+                width,
+            );
         }
         return Ok(picture);
     }
@@ -457,9 +464,16 @@ fn import_yuva(
 
     let chroma_rows = picture
         .u
+        .to_mut()
         .chunks_exact_mut(uv_width)
-        .zip(picture.v.chunks_exact_mut(uv_width));
-    for ((pair, luma), (u, v)) in picture.y.chunks_mut(2 * width).enumerate().zip(chroma_rows) {
+        .zip(picture.v.to_mut().chunks_exact_mut(uv_width));
+    for ((pair, luma), (u, v)) in picture
+        .y
+        .to_mut()
+        .chunks_mut(2 * width)
+        .enumerate()
+        .zip(chroma_rows)
+    {
         let y = 2 * pair;
         let rows = luma.len() / width;
         // The last row of an odd height counts twice.
@@ -468,7 +482,7 @@ fn import_yuva(
 
         let rows_alpha = alpha_offset.filter(|&offset| {
             let argb = &source.pixels[y * source.stride + offset..];
-            let alpha = &mut picture.a[y * width..][..rows * width];
+            let alpha = &mut picture.a.to_mut()[y * width..][..rows * width];
             !extract_alpha(argb, source.stride, width, rows, alpha, width)
         });
 
@@ -533,7 +547,7 @@ fn import_yuva(
     Ok(picture)
 }
 
-impl Picture {
+impl Picture<'_> {
     /// The YUV picture that [`import`](Self::import) as ARGB and
     /// [`argb_to_yuva`](Self::argb_to_yuva) make, without the ARGB one.
     pub(crate) fn import_yuva(
@@ -543,7 +557,7 @@ impl Picture {
         stride: usize,
         layout: PixelLayout,
         conversion: YuvConversion,
-    ) -> Result<Picture, EncodeError> {
+    ) -> Result<Picture<'static>, EncodeError> {
         layout.check(pixels, width, height, stride)?;
         let source = Source {
             pixels,
@@ -566,7 +580,7 @@ impl Picture {
         stride: usize,
         layout: PixelLayout,
         use_argb: bool,
-    ) -> Result<Picture, EncodeError> {
+    ) -> Result<Picture<'static>, EncodeError> {
         if !use_argb {
             let conversion = YuvConversion::Plain;
             return Picture::import_yuva(width, height, pixels, stride, layout, conversion);
@@ -619,7 +633,7 @@ impl Picture {
         stride: usize,
         has_alpha: bool,
         use_argb: bool,
-    ) -> Result<Picture, EncodeError> {
+    ) -> Result<Picture<'static>, EncodeError> {
         validate_size(width, height)?;
         let row_len = width.checked_mul(1 + usize::from(has_alpha));
         let row_len = row_len.ok_or(EncodeError::BadDimension)?;
@@ -655,7 +669,7 @@ impl Picture {
             let grey = i32::from(grey);
             rgb_to_y(grey, grey, grey, YUV_HALF)
         };
-        for (y, row) in picture.y.chunks_exact_mut(width).zip(rows()) {
+        for (y, row) in picture.y.to_mut().chunks_exact_mut(width).zip(rows()) {
             if has_alpha {
                 for (y, p) in y.iter_mut().zip(row.chunks_exact(2)) {
                     *y = luma(p[0]);
@@ -666,14 +680,14 @@ impl Picture {
                 }
             }
         }
-        for (a, row) in picture.a.chunks_exact_mut(width).zip(rows()) {
+        for (a, row) in picture.a.to_mut().chunks_exact_mut(width).zip(rows()) {
             for (a, p) in a.iter_mut().zip(row.chunks_exact(2)) {
                 *a = p[1];
             }
         }
         // The coefficients of U and of V add up to zero.
-        picture.u.fill(128);
-        picture.v.fill(128);
+        picture.u.to_mut().fill(128);
+        picture.v.to_mut().fill(128);
         Ok(picture)
     }
 
@@ -775,7 +789,7 @@ impl Picture {
 
     /// The ARGB picture that [`yuva_to_argb`](Self::yuva_to_argb) turns this
     /// one into.
-    pub(crate) fn yuva_as_argb(&self) -> Result<Picture, EncodeError> {
+    pub(crate) fn yuva_as_argb(&self) -> Result<Picture<'static>, EncodeError> {
         self.validate()?;
         if self.use_argb {
             return Err(EncodeError::InvalidConfiguration);

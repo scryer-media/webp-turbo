@@ -187,7 +187,7 @@ fn apply_filters_and_encode<'a>(
 ///
 /// libwebp leaves the chunk out when no pixel is transparent, which is for the
 /// caller to check with [`Picture::has_transparency`].
-pub(crate) fn encode_alpha(config: &Config, picture: &Picture) -> Result<Vec<u8>, EncodeError> {
+pub(crate) fn encode_alpha(config: &Config, picture: &Picture<'_>) -> Result<Vec<u8>, EncodeError> {
     picture.validate()?;
     let quality = usize::from(config.alpha_quality);
     if picture.use_argb || !picture.has_alpha_plane() || quality > 100 || config.method > 6 {
@@ -216,7 +216,7 @@ pub(crate) fn encode_alpha(config: &Config, picture: &Picture) -> Result<Vec<u8>
 /// The alpha values, with as many levels as `quality` asks for, after the header
 /// if there is one.
 fn copy_alpha(
-    picture: &Picture,
+    picture: &Picture<'_>,
     quality: usize,
     header: Option<u8>,
 ) -> Result<Vec<u8>, EncodeError> {
@@ -305,7 +305,7 @@ mod tests {
         alph_chunk(&file).unwrap().to_vec()
     }
 
-    fn picture(width: usize, height: usize, alpha: &[u8]) -> Picture {
+    fn picture(width: usize, height: usize, alpha: &[u8]) -> Picture<'static> {
         let mut picture = Picture::alloc_yuva(width, height, true).unwrap();
         // Rows wider than the picture.
         picture.a_stride = width + 3;

@@ -142,7 +142,7 @@ struct Rect {
 
 impl Rect {
     /// All of a picture.
-    fn of(picture: &Picture) -> Rect {
+    fn of(picture: &Picture<'_>) -> Rect {
         Rect {
             x: 0,
             y: 0,
@@ -225,11 +225,11 @@ pub(crate) struct AnimEncoder<E> {
     /// The current canvas once lossless encoding has made transparent pixels
     /// of it black, if that changed any: the next candidate is made from this,
     /// unless the last one was made with changes of its own.
-    cleared_canvas: Option<Picture>,
+    cleared_canvas: Option<Picture<'static>>,
     /// The previous canvas. While a frame is tried on top of the canvas after
     /// the previous frame is disposed of, it is that one. Before the first
     /// frame it is a single transparent row, with a stride of 0.
-    prev_canvas: Picture,
+    prev_canvas: Picture<'static>,
 
     /// Frames not yet written, because which form they take is undecided.
     encoded_frames: VecDeque<EncodedFrame>,
@@ -259,7 +259,7 @@ pub(crate) struct AnimEncoder<E> {
 
 impl<E> AnimEncoder<E>
 where
-    E: FnMut(&Config, Cow<'_, Picture>) -> Result<Vec<u8>, EncodeError>,
+    E: FnMut(&Config, Cow<'_, Picture<'_>>) -> Result<Vec<u8>, EncodeError>,
 {
     /// Starts an animation on a canvas of this size: `WebPAnimEncoderNew`.
     pub(crate) fn new(
@@ -319,7 +319,7 @@ where
     /// The picture becomes the previous canvas of the next one.
     pub(crate) fn add(
         &mut self,
-        mut picture: Picture,
+        mut picture: Picture<'static>,
         timestamp: u32,
         config: Option<&Config>,
     ) -> Result<(), AnimEncodeError> {
@@ -424,7 +424,7 @@ where
     /// `EncodeCandidate`: encodes the pixels of a rectangle of the canvas.
     fn encode_candidate(
         &mut self,
-        pixels: Cow<'_, Picture>,
+        pixels: Cow<'_, Picture<'_>>,
         rect: Rect,
         config: &Config,
         use_blending: bool,
@@ -457,7 +457,7 @@ where
     #[allow(clippy::too_many_arguments)]
     fn generate_candidates(
         &mut self,
-        picture: &mut Picture,
+        picture: &mut Picture<'static>,
         candidates: &mut Candidates,
         dispose: Dispose,
         is_lossless: bool,
@@ -655,7 +655,7 @@ where
     /// the smallest, or `None` when nothing changed.
     fn set_frame(
         &mut self,
-        picture: &mut Picture,
+        picture: &mut Picture<'static>,
         config: &Config,
         is_key_frame: bool,
     ) -> Result<Option<Frame<'static>>, EncodeError> {
@@ -760,7 +760,7 @@ where
     /// whether it is a key frame.
     fn cache_frame(
         &mut self,
-        mut picture: Picture,
+        mut picture: Picture<'static>,
         config: &Config,
     ) -> Result<(), AnimEncodeError> {
         // Its place in the cache.
@@ -899,7 +899,7 @@ where
 /// The still encoder of an [`AnimEncoder`].
 pub(crate) fn encode_still(
     config: &Config,
-    picture: Cow<'_, Picture>,
+    picture: Cow<'_, Picture<'_>>,
 ) -> Result<Vec<u8>, EncodeError> {
     match picture {
         Cow::Borrowed(picture) => enc::encode(config, picture),
@@ -928,7 +928,7 @@ fn rows_mut<'a>(picture: &'a mut Picture, rect: &Rect) -> impl Iterator<Item = &
 }
 
 /// `WebPPictureView`, as a copy.
-fn copy_rect(picture: &Picture, rect: &Rect) -> Result<Picture, EncodeError> {
+fn copy_rect(picture: &Picture<'_>, rect: &Rect) -> Result<Picture<'static>, EncodeError> {
     let mut argb = Vec::new();
     argb.try_reserve_exact(rect.width * rect.height)
         .map_err(|_| EncodeError::OutOfMemory)?;
@@ -946,7 +946,7 @@ fn copy_rect(picture: &Picture, rect: &Rect) -> Result<Picture, EncodeError> {
 }
 
 /// Whether making the transparent pixels of a rectangle black changes any.
-fn has_colored_transparency(picture: &Picture, rect: &Rect) -> bool {
+fn has_colored_transparency(picture: &Picture<'_>, rect: &Rect) -> bool {
     let is_colored = |pixel: u32| (pixel >> 24 == 0) & (pixel != TRANSPARENT_COLOR);
     rows(picture, rect).any(|row| {
         let any = |any, &pixel| any | is_colored(pixel);
@@ -956,7 +956,7 @@ fn has_colored_transparency(picture: &Picture, rect: &Rect) -> bool {
 
 /// Exchanges the pixels of `rect` with others. Those are transparent to start
 /// with, which makes this `ClearRectangle` and then its undoing.
-fn swap_pixels(picture: &mut Picture, rect: &Rect, pixels: &mut [u32]) {
+fn swap_pixels(picture: &mut Picture<'_>, rect: &Rect, pixels: &mut [u32]) {
     let pixels = pixels.chunks_exact_mut(rect.width.max(1));
     for (row, pixels) in rows_mut(picture, rect).zip(pixels) {
         row.swap_with_slice(pixels);
@@ -965,7 +965,7 @@ fn swap_pixels(picture: &mut Picture, rect: &Rect, pixels: &mut [u32]) {
 
 /// How many colours a rectangle has, or 257 when it has more than 256:
 /// `WebPGetColorPalette` with no palette.
-fn count_colors(picture: &Picture, rect: &Rect) -> usize {
+fn count_colors(picture: &Picture<'_>, rect: &Rect) -> usize {
     let start = (rect.y * picture.argb_stride + rect.x).min(picture.argb.len());
     let argb = &picture.argb[start..];
     vp8l::count_colors(argb, picture.argb_stride, rect.width, rect.height)
@@ -1044,8 +1044,8 @@ fn quality_to_max_diff(quality: f32) -> u32 {
 /// are the same in both pictures, for a meaning of "same" that depends on
 /// whether the coding is lossless.
 fn minimize_change_rectangle(
-    src: &Picture,
-    dst: &Picture,
+    src: &Picture<'_>,
+    dst: &Picture<'_>,
     rect: &mut Rect,
     is_lossless: bool,
     quality: f32,
@@ -1059,8 +1059,8 @@ fn minimize_change_rectangle(
 }
 
 fn minimize_change_rectangle_with(
-    src: &Picture,
-    dst: &Picture,
+    src: &Picture<'_>,
+    dst: &Picture<'_>,
     rect: &mut Rect,
     same: impl Fn(u32, u32) -> bool,
 ) {
@@ -1103,8 +1103,8 @@ fn minimize_change_rectangle_with(
 /// `GetSubRect`: the part of the canvas a frame must cover. `rect` is a first
 /// guess that contains it.
 fn get_sub_rect(
-    prev_canvas: &Picture,
-    curr_canvas: &Picture,
+    prev_canvas: &Picture<'_>,
+    curr_canvas: &Picture<'_>,
     minimize: bool,
     empty_rect_allowed: bool,
     is_lossless: bool,
@@ -1127,8 +1127,8 @@ fn get_sub_rect(
 
 /// `GetSubRects`.
 fn get_sub_rects(
-    prev_canvas: &Picture,
-    curr_canvas: &Picture,
+    prev_canvas: &Picture<'_>,
+    curr_canvas: &Picture<'_>,
     is_key_frame: bool,
     is_first_frame: bool,
     empty_rect_allowed: bool,
@@ -1168,8 +1168,8 @@ fn get_sub_rects(
 /// canvases are not ARGB pictures of one size.
 #[cfg(all(test, not(target_family = "wasm")))]
 pub(super) fn refine_rect(
-    prev_canvas: &Picture,
-    curr_canvas: &Picture,
+    prev_canvas: &Picture<'_>,
+    curr_canvas: &Picture<'_>,
     is_lossless: bool,
     quality: f32,
     (x, y, width, height): (usize, usize, usize, usize),
@@ -1200,8 +1200,8 @@ pub(super) fn refine_rect(
 /// `IsLosslessBlendingPossible` and `IsLossyBlendingPossible`: blending can
 /// reach an opaque pixel, or one that is already there, and no other.
 fn is_blending_possible(
-    src: &Picture,
-    dst: &Picture,
+    src: &Picture<'_>,
+    dst: &Picture<'_>,
     rect: &Rect,
     same: impl Fn(u32, u32) -> bool,
 ) -> bool {
@@ -1213,7 +1213,7 @@ fn is_blending_possible(
 
 /// `IncreaseTransparency`: makes the pixels of `dst`, which is only the
 /// rectangle, that are already in `src` transparent. True when any changed.
-fn increase_transparency(src: &Picture, rect: &Rect, dst: &mut Picture) -> bool {
+fn increase_transparency(src: &Picture<'_>, rect: &Rect, dst: &mut Picture<'_>) -> bool {
     let mut changed = 0;
     for (src, dst) in rows(src, rect).zip(rows_mut(dst, &Rect::of(dst))) {
         for (&src, dst) in src.iter().zip(dst) {
@@ -1227,7 +1227,7 @@ fn increase_transparency(src: &Picture, rect: &Rect, dst: &mut Picture) -> bool 
 
 /// Undoes [`increase_transparency`] over the whole of `dst` if it could be
 /// blended. The transparent pixels of such a picture are those of `src`.
-fn undo_transparency(src: &Picture, dst: &mut Picture) {
+fn undo_transparency(src: &Picture<'_>, dst: &mut Picture<'_>) {
     let all = Rect::of(dst);
     for (src, dst) in rows(src, &all).zip(rows_mut(dst, &all)) {
         for (&src, dst) in src.iter().zip(dst) {
@@ -1239,7 +1239,12 @@ fn undo_transparency(src: &Picture, dst: &mut Picture) {
 /// `FlattenSimilarBlocks`: gives each 8x8 block of `dst`, which is only the
 /// rectangle, that is close to `src` one transparent colour, its average,
 /// which compresses well when lossy. The blocks are those of the canvas.
-fn flatten_similar_blocks(src: &Picture, rect: &Rect, dst: &mut Picture, max_allowed_diff: u32) {
+fn flatten_similar_blocks(
+    src: &Picture<'_>,
+    rect: &Rect,
+    dst: &mut Picture<'_>,
+    max_allowed_diff: u32,
+) {
     const BLOCK_SIZE: usize = 8;
     const MASK: usize = !(BLOCK_SIZE - 1);
     let (x_start, x_end) = ((rect.x + BLOCK_SIZE) & MASK, (rect.x + rect.width) & MASK);
@@ -1285,7 +1290,11 @@ fn flatten_similar_blocks(src: &Picture, rect: &Rect, dst: &mut Picture, max_all
 
 /// `DecodeFrameOntoCanvas`: a frame's pixels in place on a transparent
 /// canvas.
-fn decode_frame_onto_canvas(frame: &Frame<'_>, width: usize, height: usize) -> Option<Picture> {
+fn decode_frame_onto_canvas(
+    frame: &Frame<'_>,
+    width: usize,
+    height: usize,
+) -> Option<Picture<'static>> {
     let mut canvas = Picture::alloc_argb(width, height).ok()?;
     // Its size was checked when it was encoded.
     let image = read(&frame.bitstream, u64::MAX).ok()?;
@@ -1317,7 +1326,7 @@ fn decode_frame_onto_canvas(frame: &Frame<'_>, width: usize, height: usize) -> O
 mod rect_tests {
     use super::*;
 
-    fn picture(width: usize, height: usize, argb: Vec<u32>) -> Picture {
+    fn picture(width: usize, height: usize, argb: Vec<u32>) -> Picture<'static> {
         Picture {
             use_argb: true,
             width,

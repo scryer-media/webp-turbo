@@ -51,7 +51,7 @@ Lossless encoder:
 Encoding:
  - Added `encode_rgba8`, for pixels in the common layout, `encode`, for `Pixels` in
    any layout with or without padding, and `encode_planes`, for a `PlanarImage` of
-   YUV 4:2:0. They return the bytes of the file.
+   YUV 4:2:0, which is read in place. They return the bytes of the file.
  - Added `EncodeOptions`, which has the coding, the threads and the metadata. The
    settings of `Lossy` and `Lossless` coding are types of their own, so that a
    setting that has no effect cannot be given. `Preset` has libwebp's presets, and

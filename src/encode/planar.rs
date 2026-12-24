@@ -20,8 +20,8 @@ impl<'a> InputPlane<'a> {
         Self { samples, stride }
     }
 
-    /// `height` rows of `width` samples without anything between them.
-    fn packed(&self, plane: Channel, width: usize, height: usize) -> Result<Vec<u8>, EncodeError> {
+    /// The plane without what follows its last sample, if it is large enough.
+    fn check(&self, plane: Channel, width: usize, height: usize) -> Result<Self, EncodeError> {
         if self.stride < width {
             return Err(EncodeError::PlaneStride {
                 plane,
@@ -33,18 +33,22 @@ impl<'a> InputPlane<'a> {
             .checked_mul(self.stride)
             .and_then(|len| len.checked_add(width));
         let expected = expected.unwrap_or(usize::MAX);
-        if self.samples.len() < expected {
-            return Err(EncodeError::PlaneLength {
-                plane,
-                expected,
-                actual: self.samples.len(),
-            });
-        }
+        let samples = self.samples.get(..expected);
+        let samples = samples.ok_or(EncodeError::PlaneLength {
+            plane,
+            expected,
+            actual: self.samples.len(),
+        })?;
+        Ok(Self::new(samples, self.stride))
+    }
+
+    /// Rows of `width` samples without anything between them.
+    fn packed(&self, width: usize, height: usize) -> Result<Vec<u8>, EncodeError> {
         let mut packed = Vec::new();
         packed
             .try_reserve_exact(width * height)
             .map_err(|_| EncodeError::OutOfMemory)?;
-        for row in self.samples.chunks(self.stride).take(height) {
+        for row in self.samples.chunks(self.stride) {
             packed.extend_from_slice(&row[..width]);
         }
         Ok(packed)
@@ -92,26 +96,37 @@ impl<'a> PlanarImage<'a> {
         (self.width, self.height)
     }
 
-    /// The encoder's copy of the planes. The size is checked.
-    pub(super) fn import(&self) -> Result<Picture, EncodeError> {
+    /// The planes for the encoder. The size is checked. They are the caller's, unless
+    /// the strides of Cb and Cr differ, which the encoder cannot do with.
+    pub(super) fn import(&self) -> Result<Picture<'a>, EncodeError> {
         let (width, height) = (self.width as usize, self.height as usize);
         let (uv_width, uv_height) = (width.div_ceil(2), height.div_ceil(2));
         let [y, u, v] = &self.planes;
         let alpha = match &self.alpha {
-            Some(alpha) => alpha.packed(Channel::Alpha, width, height)?,
-            None => Vec::new(),
+            Some(alpha) => alpha.check(Channel::Alpha, width, height)?,
+            None => InputPlane::new(&[], 0),
+        };
+        let y = y.check(Channel::Luma, width, height)?;
+        let u = u.check(Channel::Cb, uv_width, uv_height)?;
+        let v = v.check(Channel::Cr, uv_width, uv_height)?;
+        let (uv_stride, u, v) = if u.stride == v.stride {
+            (u.stride, u.samples.into(), v.samples.into())
+        } else {
+            let u = u.packed(uv_width, uv_height)?;
+            let v = v.packed(uv_width, uv_height)?;
+            (uv_width, u.into(), v.into())
         };
         Ok(Picture {
             use_argb: false,
             width,
             height,
-            y: y.packed(Channel::Luma, width, height)?,
-            u: u.packed(Channel::Cb, uv_width, uv_height)?,
-            v: v.packed(Channel::Cr, uv_width, uv_height)?,
-            y_stride: width,
-            uv_stride: uv_width,
-            a_stride: if alpha.is_empty() { 0 } else { width },
-            a: alpha,
+            y: y.samples.into(),
+            u,
+            v,
+            y_stride: y.stride,
+            uv_stride,
+            a: alpha.samples.into(),
+            a_stride: alpha.stride,
             ..Picture::default()
         })
     }

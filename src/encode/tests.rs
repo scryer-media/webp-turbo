@@ -352,25 +352,44 @@ fn planes_give_the_file_of_libwebp() {
         let options = EncodeOptions::lossy(75.0);
         assert!(encode_planes(&image, &options).unwrap() == expected.unwrap());
 
-        // The same with something between the rows.
-        let spread = |samples: &[u8], width: usize| {
+        // They are not copied first, whatever the encoder does with them.
+        for method in 0..=6 {
+            let mut config = libwebp_oracle::config();
+            config.method = method.into();
+            for exact in [false, true] {
+                config.exact = exact.into();
+                let expected =
+                    libwebp_oracle::encode(&config, size.0, size.1, Source::Yuva(&yuva)).unwrap();
+                let coding = Lossy::new(75.0).with_method(method).with_exact(exact);
+                for threads in [1, 2] {
+                    let options = EncodeOptions::new(coding).with_threads(threads);
+                    assert!(encode_planes(&image, &options).unwrap() == expected);
+                }
+            }
+        }
+
+        // The same with something between the rows, as much for both chroma planes or
+        // not.
+        let spread = |samples: &[u8], width: usize, gap: usize| {
             let rows = samples.chunks_exact(width);
-            let mut spread: Vec<u8> = rows.flat_map(|row| [row, &[9; 5]].concat()).collect();
-            spread.truncate(spread.len() - 5);
+            let mut spread: Vec<u8> = rows.flat_map(|row| [row, &vec![9; gap]].concat()).collect();
+            spread.truncate(spread.len() - gap);
             spread
         };
-        let spread_planes = planes.map(|(samples, width)| (spread(samples, width), width + 5));
-        let mut apart = PlanarImage::new(
-            size.0,
-            size.1,
-            [0, 1, 2].map(|i| InputPlane::new(&spread_planes[i].0, spread_planes[i].1)),
-        );
-        let alpha = a.as_ref().map(|a| spread(a, width));
-        if let Some(alpha) = &alpha {
-            apart = apart.with_alpha(InputPlane::new(alpha, width + 5));
-        }
         let encoded = encode_planes(&image, &options.with_exif(b"exif")).unwrap();
-        assert!(encode_planes(&apart, &options.with_exif(b"exif")).unwrap() == encoded);
+        for gaps in [[5, 5, 5], [1, 0, 7]] {
+            let samples = [0, 1, 2].map(|i| spread(planes[i].0, planes[i].1, gaps[i]));
+            let mut apart = PlanarImage::new(
+                size.0,
+                size.1,
+                [0, 1, 2].map(|i| InputPlane::new(&samples[i], planes[i].1 + gaps[i])),
+            );
+            let alpha = a.as_ref().map(|a| spread(a, width, 5));
+            if let Some(alpha) = &alpha {
+                apart = apart.with_alpha(InputPlane::new(alpha, width + 5));
+            }
+            assert!(encode_planes(&apart, &options.with_exif(b"exif")).unwrap() == encoded);
+        }
     }
 }
 

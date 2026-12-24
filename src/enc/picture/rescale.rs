@@ -62,7 +62,7 @@ fn rescale_plane(
     }
 }
 
-impl Picture {
+impl Picture<'_> {
     /// `WebPPictureView` followed by `WebPPictureCopy`: a copy of a
     /// rectangle. In a YUV picture its left and top are rounded down to an
     /// even position, where a chroma sample starts.
@@ -72,7 +72,7 @@ impl Picture {
         mut top: usize,
         width: usize,
         height: usize,
-    ) -> Result<Picture, EncodeError> {
+    ) -> Result<Picture<'static>, EncodeError> {
         self.validate()?;
         if !self.use_argb {
             left &= !1;
@@ -101,20 +101,20 @@ impl Picture {
                 &self.y,
                 self.y_stride,
                 (left, top),
-                &mut copy.y,
+                copy.y.to_mut(),
                 width,
                 width,
             );
             let (uv_width, uv_stride) = (width.div_ceil(2), self.uv_stride);
             let position = (left / 2, top / 2);
-            let (u, v) = (&mut copy.u, &mut copy.v);
+            let (u, v) = (copy.u.to_mut(), copy.v.to_mut());
             copy_plane(&self.u, uv_stride, position, u, uv_width, uv_width);
             copy_plane(&self.v, uv_stride, position, v, uv_width, uv_width);
             copy_plane(
                 &self.a,
                 self.a_stride,
                 (left, top),
-                &mut copy.a,
+                copy.a.to_mut(),
                 width,
                 width,
             );
@@ -174,11 +174,11 @@ impl Picture {
                     &self.a,
                     self.height,
                     self.a_stride,
-                    &mut scaled.a,
+                    scaled.a.to_mut(),
                     width,
                 );
                 mult_rows(
-                    &mut self.y,
+                    self.y.to_mut(),
                     self.y_stride,
                     &self.a,
                     self.a_stride,
@@ -187,16 +187,24 @@ impl Picture {
                     false,
                 );
             }
-            let luma = &mut scaled.y;
+            let luma = scaled.y.to_mut();
             rescale_plane(y_rescaler, &self.y, self.height, self.y_stride, luma, width);
             for (rescaler, src, dst) in [
-                (u_rescaler, &self.u, &mut scaled.u),
-                (v_rescaler, &self.v, &mut scaled.v),
+                (u_rescaler, &self.u, scaled.u.to_mut()),
+                (v_rescaler, &self.v, scaled.v.to_mut()),
             ] {
                 rescale_plane(rescaler, src, uv_src_size.1, self.uv_stride, dst, uv_size.0);
             }
             if scaled.has_alpha_plane() {
-                mult_rows(&mut scaled.y, width, &scaled.a, width, width, height, true);
+                mult_rows(
+                    scaled.y.to_mut(),
+                    width,
+                    &scaled.a,
+                    width,
+                    width,
+                    height,
+                    true,
+                );
             }
         }
         *self = scaled;
@@ -214,7 +222,7 @@ mod tests {
         enc::picture::test_util::{argb, pixels, yuva},
     };
 
-    fn pictures(random: &mut Random, width: usize, height: usize) -> [Picture; 3] {
+    fn pictures(random: &mut Random, width: usize, height: usize) -> [Picture<'static>; 3] {
         [
             argb(random, width, height),
             yuva(random, width, height, true),

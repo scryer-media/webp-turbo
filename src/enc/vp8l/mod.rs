@@ -126,7 +126,7 @@ const VP8L_MAGIC_BYTE: u8 = 0x2F;
 const CHUNK_START: usize = 20;
 
 /// Refuses a picture that cannot be coded or that lacks ARGB samples.
-fn check(config: &Config, picture: &Picture) -> Result<(), EncodeError> {
+fn check(config: &Config, picture: &Picture<'_>) -> Result<(), EncodeError> {
     config.validate()?;
     let dimensions = 1..=WEBP_MAX_DIMENSION;
     if !dimensions.contains(&picture.width) || !dimensions.contains(&picture.height) {
@@ -146,7 +146,10 @@ fn check(config: &Config, picture: &Picture) -> Result<(), EncodeError> {
 ///
 /// Unless the configuration is exact, the colour of fully transparent pixels
 /// is not kept, as in `WebPEncode`.
-pub(crate) fn encode(config: &Config, picture: Cow<'_, Picture>) -> Result<Vec<u8>, EncodeError> {
+pub(crate) fn encode(
+    config: &Config,
+    picture: Cow<'_, Picture<'_>>,
+) -> Result<Vec<u8>, EncodeError> {
     check(config, &picture)?;
     let has_alpha = Source::new(&picture, false)
         .stored_rows()
@@ -194,7 +197,7 @@ pub(crate) fn encode(config: &Config, picture: Cow<'_, Picture>) -> Result<Vec<u
 /// replaced beforehand.
 pub(crate) fn encode_stream(
     config: &Config,
-    picture: Cow<'_, Picture>,
+    picture: Cow<'_, Picture<'_>>,
     out: &mut Vec<u8>,
 ) -> Result<(), EncodeError> {
     check(config, &picture)?;

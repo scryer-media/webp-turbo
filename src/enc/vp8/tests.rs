@@ -43,18 +43,18 @@ fn yuv(kind: u32, width: u32, height: u32) -> Yuva {
     to_yuva(width, height, Source::Rgb(&rgb), ToYuv::Plain).unwrap()
 }
 
-pub(super) fn picture(yuva: &Yuva) -> Picture {
+pub(super) fn picture(yuva: &Yuva) -> Picture<'static> {
     let width = yuva.width as usize;
     Picture {
         use_argb: false,
         width,
         height: yuva.height as usize,
-        y: yuva.y.clone(),
-        u: yuva.u.clone(),
-        v: yuva.v.clone(),
+        y: yuva.y.clone().into(),
+        u: yuva.u.clone().into(),
+        v: yuva.v.clone().into(),
         y_stride: width,
         uv_stride: width.div_ceil(2),
-        a: yuva.a.clone().unwrap_or_default(),
+        a: yuva.a.clone().unwrap_or_default().into(),
         a_stride: if yuva.a.is_some() { width } else { 0 },
         ..Picture::default()
     }
@@ -430,9 +430,9 @@ fn padded_rows_do_not_matter() {
             .collect::<Vec<_>>()
     };
     let padded = Picture {
-        y: widen(&packed.y, packed.y_stride),
-        u: widen(&packed.u, packed.uv_stride),
-        v: widen(&packed.v, packed.uv_stride),
+        y: widen(&packed.y, packed.y_stride).into(),
+        u: widen(&packed.u, packed.uv_stride).into(),
+        v: widen(&packed.v, packed.uv_stride).into(),
         y_stride: packed.y_stride + 5,
         uv_stride: packed.uv_stride + 5,
         ..packed.clone()
@@ -454,7 +454,10 @@ fn bad_input_is_refused() {
     assert_eq!(bad(|p| p.height = 0), Err(EncodeError::BadDimension));
     assert_eq!(bad(|p| p.width = 16384), Err(EncodeError::BadDimension));
     assert_eq!(bad(|p| p.y_stride = 19), Err(EncodeError::BadDimension));
-    assert_eq!(bad(|p| p.u.truncate(99)), Err(EncodeError::BadDimension));
+    assert_eq!(
+        bad(|p| p.u.to_mut().truncate(99)),
+        Err(EncodeError::BadDimension)
+    );
     assert_eq!(
         bad(|p| p.use_argb = true),
         Err(EncodeError::InvalidConfiguration)

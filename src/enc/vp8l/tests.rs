@@ -116,7 +116,7 @@ impl Image {
     }
 
     /// The picture, with some pixels between the rows.
-    fn picture(&self) -> Picture {
+    fn picture(&self) -> Picture<'static> {
         let argb_stride = self.width + 3;
         let mut argb = Vec::new();
         for row in self.argb.chunks(self.width) {
@@ -475,10 +475,10 @@ fn pictures_that_cannot_be_coded_are_refused() {
     assert_eq!(encode(|p| p.height = 0), Err(EncodeError::BadDimension));
     assert_eq!(encode(|p| p.width = 16384), Err(EncodeError::BadDimension));
     for edit in [
-        |p: &mut Picture| p.argb.clear(),
-        |p: &mut Picture| p.argb_stride = 7,
-        |p: &mut Picture| p.argb_stride = usize::MAX,
-        |p: &mut Picture| p.argb.truncate(80),
+        |p: &mut Picture<'_>| p.argb.clear(),
+        |p: &mut Picture<'_>| p.argb_stride = 7,
+        |p: &mut Picture<'_>| p.argb_stride = usize::MAX,
+        |p: &mut Picture<'_>| p.argb.truncate(80),
     ] {
         assert_eq!(encode(edit), Err(EncodeError::InvalidConfiguration));
     }

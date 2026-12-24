@@ -14,13 +14,13 @@ use crate::Rgba;
 use crate::enc::test_util::to_libwebp;
 use crate::enc::{Config, EncodeError, Picture};
 
-fn encode(config: &Config, picture: Cow<'_, Picture>) -> Result<Vec<u8>, EncodeError> {
+fn encode(config: &Config, picture: Cow<'_, Picture<'_>>) -> Result<Vec<u8>, EncodeError> {
     assert_eq!(picture.argb_stride, picture.width);
     let (width, height) = (picture.width as u32, picture.height as u32);
     Ok(oracle::encode_argb(&to_libwebp(config), width, height, &picture.argb).unwrap())
 }
 
-fn argb_picture(width: u32, height: u32, argb: &[u32]) -> Picture {
+fn argb_picture(width: u32, height: u32, argb: &[u32]) -> Picture<'static> {
     Picture {
         use_argb: true,
         width: width as usize,
@@ -31,17 +31,17 @@ fn argb_picture(width: u32, height: u32, argb: &[u32]) -> Picture {
     }
 }
 
-fn yuva_picture(yuva: &Yuva) -> Picture {
+fn yuva_picture(yuva: &Yuva) -> Picture<'static> {
     Picture {
         use_argb: false,
         width: yuva.width as usize,
         height: yuva.height as usize,
-        y: yuva.y.clone(),
-        u: yuva.u.clone(),
-        v: yuva.v.clone(),
+        y: yuva.y.clone().into(),
+        u: yuva.u.clone().into(),
+        v: yuva.v.clone().into(),
         y_stride: yuva.width as usize,
         uv_stride: yuva.width.div_ceil(2) as usize,
-        a: yuva.a.clone().unwrap_or_default(),
+        a: yuva.a.clone().unwrap_or_default().into(),
         a_stride: if yuva.a.is_some() {
             yuva.width as usize
         } else {
@@ -551,7 +551,7 @@ fn a_picture_the_still_encoder_refuses_leaves_the_rest() {
         let failing = std::cell::Cell::new(false);
         let options = AnimEncoderOptions::default();
         let mut encoder =
-            AnimEncoder::new(6, 6, options, |config: &Config, p: Cow<'_, Picture>| {
+            AnimEncoder::new(6, 6, options, |config: &Config, p: Cow<'_, Picture<'_>>| {
                 if failing.get() {
                     return Err(EncodeError::OutOfMemory);
                 }
