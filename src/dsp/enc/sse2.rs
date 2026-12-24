@@ -14,7 +14,7 @@
 // pairs and only counts the bins that matter; the residual cost computes the
 // place of each cost with vectors, and the fixed costs are part of the others; the source of a 4x4 block is loaded and
 // transformed once for its ten predictions; what is around the trellis search
-// is new.
+// is new; the quantisation of two blocks counts their levels.
 
 //! The lossy encoder's kernels for x86 SSE2.
 
@@ -1267,6 +1267,13 @@ pub(super) fn any_non_zero(v: __m128i) -> bool {
     _mm_movemask_epi8(_mm_cmpeq_epi8(v, _mm_setzero_si128())) != 0xffff
 }
 
+/// The number of bytes that are not zero.
+#[inline]
+#[target_feature(enable = "sse2")]
+pub(super) fn count_non_zero(v: __m128i) -> u8 {
+    horizontal_add8b(_mm_min_epu8(v, _mm_set1_epi8(1))) as u8
+}
+
 #[target_feature(enable = "sse2")]
 fn quantize_block(input: &mut [i16; 16], out: &mut [i16; 16], mtx: &Vp8Matrix) -> bool {
     any_non_zero(do_quantize_block(input, out, Some(&mtx.sharpen), mtx))
@@ -1278,13 +1285,17 @@ fn quantize_block_wht(input: &mut [i16; 16], out: &mut [i16; 16], mtx: &Vp8Matri
 }
 
 #[target_feature(enable = "sse2")]
-fn quantize2_blocks(input: &mut [i16; 32], out: &mut [i16; 32], mtx: &Vp8Matrix) -> u32 {
-    let mut nz = 0;
-    let blocks = input.as_chunks_mut().0.iter_mut();
-    for (n, (input, out)) in blocks.zip(out.as_chunks_mut().0).enumerate() {
-        nz |= u32::from(quantize_block(input, out, mtx)) << n;
+fn quantize2_blocks(input: &mut [i16; 32], out: &mut [i16; 32], mtx: &Vp8Matrix) -> [u8; 2] {
+    let mut counts = [0; 2];
+    let blocks = input
+        .as_chunks_mut()
+        .0
+        .iter_mut()
+        .zip(out.as_chunks_mut().0);
+    for (count, (input, out)) in counts.iter_mut().zip(blocks) {
+        *count = count_non_zero(do_quantize_block(input, out, Some(&mtx.sharpen), mtx));
     }
-    nz
+    counts
 }
 
 //------------------------------------------------------------------------------
@@ -1473,7 +1484,7 @@ macro_rules! intra4_trials {
             let blocks = coeffs.iter_mut().zip(levels);
             for (count, (coeffs, levels)) in counts.iter_mut().zip(blocks) {
                 let packed = do_quantize_block(coeffs, levels, Some(&mtx.sharpen), mtx);
-                *count = horizontal_add8b(_mm_min_epu8(packed, _mm_set1_epi8(1))) as u8;
+                *count = count_non_zero(packed);
             }
             counts
         }
@@ -1660,7 +1671,7 @@ pub(super) const TABLE: EncDsp = EncDsp {
     tdisto16x16: kernel!(disto16x16(a: &[u8], b: &[u8], w: &[u16; 16]) -> i32),
     mean16x4: kernel!(mean16x4(r: &[u8], d: &mut [u32; 4])),
     quantize_block: kernel!(quantize_block(i: &mut [i16; 16], o: &mut [i16; 16], m: &Vp8Matrix) -> bool),
-    quantize2_blocks: kernel!(quantize2_blocks(i: &mut [i16; 32], o: &mut [i16; 32], m: &Vp8Matrix) -> u32),
+    quantize2_blocks: kernel!(quantize2_blocks(i: &mut [i16; 32], o: &mut [i16; 32], m: &Vp8Matrix) -> [u8; 2]),
     quantize_block_wht: kernel!(quantize_block_wht(i: &mut [i16; 16], o: &mut [i16; 16], m: &Vp8Matrix) -> bool),
     trellis_quantize_block: kernel!(trellis_quantize_block(i: &mut [i16; 16], o: &mut [i16; 16], t: &Trellis) -> u32),
     transform_modes: kernel!(transform_modes(s: &[u8], p: &[u8], o: &mut I4Coeffs)),

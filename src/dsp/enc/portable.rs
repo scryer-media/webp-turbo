@@ -6,7 +6,8 @@
 // the root of this crate.
 //
 // Changes from the original: translated to Rust; the clipping table is
-// computed instead of looked up; pointers became slices.
+// computed instead of looked up; pointers became slices; the quantisation of
+// two blocks counts their levels.
 
 //! The portable kernels of the lossy encoder.
 
@@ -567,14 +568,27 @@ pub(super) fn quantize_block(input: &mut [i16; 16], out: &mut [i16; 16], mtx: &V
     any
 }
 
-pub(super) fn quantize2_blocks(input: &mut [i16; 32], out: &mut [i16; 32], mtx: &Vp8Matrix) -> u32 {
-    let mut nz = 0;
-    let (input, _) = input.as_chunks_mut::<16>();
-    let (out, _) = out.as_chunks_mut::<16>();
-    for (n, (input, out)) in input.iter_mut().zip(out).enumerate() {
-        nz |= u32::from(quantize_block(input, out, mtx)) << n;
+/// The number of levels that are not zero.
+fn count_non_zero(levels: &[i16; 16]) -> u8 {
+    levels.iter().map(|&level| u8::from(level != 0)).sum()
+}
+
+pub(super) fn quantize2_blocks(
+    input: &mut [i16; 32],
+    out: &mut [i16; 32],
+    mtx: &Vp8Matrix,
+) -> [u8; 2] {
+    let mut counts = [0; 2];
+    let blocks = input
+        .as_chunks_mut()
+        .0
+        .iter_mut()
+        .zip(out.as_chunks_mut().0);
+    for (count, (input, out)) in counts.iter_mut().zip(blocks) {
+        quantize_block(input, out, mtx);
+        *count = count_non_zero(out);
     }
-    nz
+    counts
 }
 
 //------------------------------------------------------------------------------
@@ -600,7 +614,7 @@ pub(super) fn quantize_modes(
     for (coeffs, levels) in coeffs.iter_mut().zip(levels.iter_mut()) {
         quantize_block(coeffs, levels, mtx);
     }
-    levels.map(|levels| levels.iter().map(|&level| u8::from(level != 0)).sum())
+    levels.map(|levels| count_non_zero(&levels))
 }
 
 pub(super) fn score_modes(

@@ -458,6 +458,11 @@ fn pairs(coeffs: &mut [i16]) -> &mut [[i16; 32]] {
     coeffs.as_chunks_mut().0
 }
 
+/// A bit for each block, whether it has levels.
+fn nonzero_bits(counts: [u8; 2]) -> u32 {
+    u32::from(counts[0] != 0) | u32::from(counts[1] != 0) << 1
+}
+
 fn reconstruct_intra16(
     it: &mut Iterator,
     enc: &Encoder,
@@ -513,7 +518,7 @@ fn reconstruct_intra16(
             // b) finding the last non-zero coeffs is simplified.
             tmp[0] = 0;
             tmp[16] = 0;
-            nz |= (enc.dsp.quantize2_blocks)(tmp, levels, &dqm.y1) << (2 * n);
+            nz |= nonzero_bits((enc.dsp.quantize2_blocks)(tmp, levels, &dqm.y1)) << (2 * n);
         }
     }
 
@@ -688,7 +693,7 @@ fn reconstruct_uv(
 
     let levels = pairs(rd.uv_levels.as_flattened_mut());
     for (n, (tmp, levels)) in pairs(&mut tmp).iter_mut().zip(levels).enumerate() {
-        nz |= (enc.dsp.quantize2_blocks)(tmp, levels, &dqm.uv) << (2 * n);
+        nz |= nonzero_bits((enc.dsp.quantize2_blocks)(tmp, levels, &dqm.uv)) << (2 * n);
     }
 
     for (n, tmp) in pairs(&mut tmp).iter().enumerate() {

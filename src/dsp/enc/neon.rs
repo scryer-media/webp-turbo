@@ -12,7 +12,8 @@
 // predictions of a 4x4 block are tried two at a time, and the source is
 // transformed once for all of them; the fixed
 // costs of levels are part of the others; only the bins of a histogram that matter are
-// counted; the chroma predictions are new; what is around the trellis search is new; bounds are checked once for a block.
+// counted; the chroma predictions are new; what is around the trellis search is new; bounds are checked once for a block;
+// the quantisation of two blocks counts their levels.
 
 //! The lossy encoder's kernels for AArch64 NEON.
 
@@ -767,9 +768,14 @@ const SHUFFLES: [[u8; 16]; 2] = [
     ],
 ];
 
+/// Gives the levels, in their natural order.
 #[inline]
 #[target_feature(enable = "neon")]
-fn quantize_block(input: &mut [i16; 16], out: &mut [i16; 16], mtx: &Vp8Matrix) -> bool {
+fn do_quantize_block(
+    input: &mut [i16; 16],
+    out: &mut [i16; 16],
+    mtx: &Vp8Matrix,
+) -> [int16x8_t; 2] {
     let out0 = quantize(input, mtx, 0);
     let out1 = quantize(input, mtx, 8);
     let all_out = uint8x16x2_t(vreinterpretq_u8_s16(out0), vreinterpretq_u8_s16(out1));
@@ -778,18 +784,38 @@ fn quantize_block(input: &mut [i16; 16], out: &mut [i16; 16], mtx: &Vp8Matrix) -
     let high = vqtbl2q_u8(all_out, load16(&SHUFFLES[1]));
     store_s16(out, vreinterpretq_s16_u8(low));
     store_s16(&mut out[8..], vreinterpretq_s16_u8(high));
-    // test zeros
-    vmaxvq_u8(vorrq_u8(low, high)) != 0
+    [out0, out1]
 }
 
 #[target_feature(enable = "neon")]
-fn quantize2_blocks(input: &mut [i16; 32], out: &mut [i16; 32], mtx: &Vp8Matrix) -> u32 {
-    let mut nz = 0;
-    let blocks = input.as_chunks_mut().0.iter_mut();
-    for (n, (input, out)) in blocks.zip(out.as_chunks_mut().0).enumerate() {
-        nz |= u32::from(quantize_block(input, out, mtx)) << n;
+fn quantize_block(input: &mut [i16; 16], out: &mut [i16; 16], mtx: &Vp8Matrix) -> bool {
+    let [out0, out1] = do_quantize_block(input, out, mtx);
+    // test zeros
+    vmaxvq_u16(vreinterpretq_u16_s16(vorrq_s16(out0, out1))) != 0
+}
+
+/// Quantises a block and returns the number of levels that are not zero.
+#[inline]
+#[target_feature(enable = "neon")]
+fn quantize_and_count(input: &mut [i16; 16], out: &mut [i16; 16], mtx: &Vp8Matrix) -> u8 {
+    let [out0, out1] = do_quantize_block(input, out, mtx);
+    // Each level that is zero counts as -1.
+    let zeros = vaddq_u16(vceqzq_s16(out0), vceqzq_s16(out1));
+    (16 + vaddvq_s16(vreinterpretq_s16_u16(zeros))) as u8
+}
+
+#[target_feature(enable = "neon")]
+fn quantize2_blocks(input: &mut [i16; 32], out: &mut [i16; 32], mtx: &Vp8Matrix) -> [u8; 2] {
+    let mut counts = [0; 2];
+    let blocks = input
+        .as_chunks_mut()
+        .0
+        .iter_mut()
+        .zip(out.as_chunks_mut().0);
+    for (count, (input, out)) in counts.iter_mut().zip(blocks) {
+        *count = quantize_and_count(input, out, mtx);
     }
-    nz
+    counts
 }
 
 /// Puts values in zigzag order.
@@ -930,17 +956,7 @@ fn quantize_modes(
 ) -> [u8; NUM_BMODES] {
     let mut nonzero = [0; NUM_BMODES];
     for ((coeffs, levels), nonzero) in coeffs.iter_mut().zip(levels).zip(&mut nonzero) {
-        let out0 = quantize(coeffs, mtx, 0);
-        let out1 = quantize(coeffs, mtx, 8);
-        let all_out = uint8x16x2_t(vreinterpretq_u8_s16(out0), vreinterpretq_u8_s16(out1));
-        // Zigzag reordering
-        let low = vqtbl2q_u8(all_out, load16(&SHUFFLES[0]));
-        let high = vqtbl2q_u8(all_out, load16(&SHUFFLES[1]));
-        store_s16(levels, vreinterpretq_s16_u8(low));
-        store_s16(&mut levels[8..], vreinterpretq_s16_u8(high));
-        // Each level that is zero counts as -1.
-        let zeros = vaddq_u16(vceqzq_s16(out0), vceqzq_s16(out1));
-        *nonzero = (16 + vaddvq_s16(vreinterpretq_s16_u16(zeros))) as u8;
+        *nonzero = quantize_and_count(coeffs, levels, mtx);
     }
     nonzero
 }
@@ -1314,7 +1330,7 @@ pub(super) const TABLE: EncDsp = EncDsp {
     tdisto4x4: kernel!(disto4x4(a: &[u8], b: &[u8], w: &[u16; 16]) -> i32),
     tdisto16x16: kernel!(disto16x16(a: &[u8], b: &[u8], w: &[u16; 16]) -> i32),
     quantize_block: kernel!(quantize_block(i: &mut [i16; 16], o: &mut [i16; 16], m: &Vp8Matrix) -> bool),
-    quantize2_blocks: kernel!(quantize2_blocks(i: &mut [i16; 32], o: &mut [i16; 32], m: &Vp8Matrix) -> u32),
+    quantize2_blocks: kernel!(quantize2_blocks(i: &mut [i16; 32], o: &mut [i16; 32], m: &Vp8Matrix) -> [u8; 2]),
     quantize_block_wht: kernel!(quantize_block(i: &mut [i16; 16], o: &mut [i16; 16], m: &Vp8Matrix) -> bool),
     trellis_quantize_block: kernel!(trellis_quantize_block(i: &mut [i16; 16], o: &mut [i16; 16], t: &Trellis) -> u32),
     transform_modes: kernel!(transform_modes(s: &[u8], p: &[u8], o: &mut I4Coeffs)),

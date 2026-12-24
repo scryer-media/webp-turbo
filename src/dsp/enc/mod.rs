@@ -8,7 +8,8 @@
 //
 // Changes from the original: translated to Rust; the global function pointers
 // are the fields of one table that is filled once; pointers became slices; the
-// ten predictions of a 4x4 block are tried in one call of a kernel.
+// ten predictions of a 4x4 block are tried in one call of a kernel; the
+// quantisation of two blocks counts their levels.
 
 //! Encoder kernels for lossy images: the forward and inverse transforms,
 //! intra prediction, distortion metrics, quantisation and coefficient costs.
@@ -212,8 +213,8 @@ pub(crate) type WMetricFn = fn(&[u8], &[u8], &[u16; 16]) -> i32;
 pub(crate) type MeanMetricFn = fn(&[u8], &mut [u32; 4]);
 /// Quantises `in` into `out` and leaves the dequantised values in `in`.
 pub(crate) type QuantizeBlockFn = fn(&mut [i16; 16], &mut [i16; 16], &Vp8Matrix) -> bool;
-/// The same for two blocks; the result has one bit for each.
-pub(crate) type Quantize2BlocksFn = fn(&mut [i16; 32], &mut [i16; 32], &Vp8Matrix) -> u32;
+/// The same for two blocks; returns the numbers of levels that are not zero.
+pub(crate) type Quantize2BlocksFn = fn(&mut [i16; 32], &mut [i16; 32], &Vp8Matrix) -> [u8; 2];
 /// Quantises `in` into `out` with a trellis search and leaves the dequantised
 /// values in `in`; returns the number of levels that are not zero.
 pub(crate) type TrellisQuantizeBlockFn = fn(&mut [i16; 16], &mut [i16; 16], &Trellis) -> u32;

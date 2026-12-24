@@ -11,7 +11,7 @@
 // the histogram transforms blocks in pairs and only counts the bins that matter;
 // the source of a 4x4 block is loaded and transformed once for its ten
 // predictions; the 4x4 predictions by table lookups and what is around the
-// trellis search are new.
+// trellis search are new; the quantisation of two blocks counts their levels.
 
 //! The lossy encoder's kernels for x86 SSE4.1. What is not here comes from
 //! SSE2.
@@ -22,10 +22,11 @@ use std::arch::x86::*;
 use std::arch::x86_64::*;
 
 use super::sse2::{
-    POSITION_BITS, abs_sums, any_non_zero, ftransform, ftransform2, hadamard_pass, histogram,
-    horizontal_add8b, horizontal_add32b, intra4_trials, itransform_rows, load_s16, load_u16, load4,
-    load8, load16, next_blocks, quantdiv8, shuffle, store_s16, store_two_s32, store_u16, store8,
-    store16, subtract_and_square, transpose_2_4x4_16b, trellis_quantizer, two_sums,
+    POSITION_BITS, abs_sums, any_non_zero, count_non_zero, ftransform, ftransform2, hadamard_pass,
+    histogram, horizontal_add8b, horizontal_add32b, intra4_trials, itransform_rows, load_s16,
+    load_u16, load4, load8, load16, next_blocks, quantdiv8, shuffle, store_s16, store_two_s32,
+    store_u16, store8, store16, subtract_and_square, transpose_2_4x4_16b, trellis_quantizer,
+    two_sums,
 };
 use super::trellis::{MAX_TWICE_LEVEL, TrellisCoeffs, positions, search};
 use super::*;
@@ -258,13 +259,17 @@ fn quantize_block_wht(input: &mut [i16; 16], out: &mut [i16; 16], mtx: &Vp8Matri
 }
 
 #[target_feature(enable = "sse4.1")]
-fn quantize2_blocks(input: &mut [i16; 32], out: &mut [i16; 32], mtx: &Vp8Matrix) -> u32 {
-    let mut nz = 0;
-    let blocks = input.as_chunks_mut().0.iter_mut();
-    for (n, (input, out)) in blocks.zip(out.as_chunks_mut().0).enumerate() {
-        nz |= u32::from(quantize_block(input, out, mtx)) << n;
+fn quantize2_blocks(input: &mut [i16; 32], out: &mut [i16; 32], mtx: &Vp8Matrix) -> [u8; 2] {
+    let mut counts = [0; 2];
+    let blocks = input
+        .as_chunks_mut()
+        .0
+        .iter_mut()
+        .zip(out.as_chunks_mut().0);
+    for (count, (input, out)) in counts.iter_mut().zip(blocks) {
+        *count = count_non_zero(do_quantize_block(input, out, Some(&mtx.sharpen), mtx));
     }
-    nz
+    counts
 }
 
 //------------------------------------------------------------------------------
@@ -402,7 +407,7 @@ pub(super) const TABLE: EncDsp = EncDsp {
     tdisto4x4: kernel!(disto4x4(a: &[u8], b: &[u8], w: &[u16; 16]) -> i32),
     tdisto16x16: kernel!(disto16x16(a: &[u8], b: &[u8], w: &[u16; 16]) -> i32),
     quantize_block: kernel!(quantize_block(i: &mut [i16; 16], o: &mut [i16; 16], m: &Vp8Matrix) -> bool),
-    quantize2_blocks: kernel!(quantize2_blocks(i: &mut [i16; 32], o: &mut [i16; 32], m: &Vp8Matrix) -> u32),
+    quantize2_blocks: kernel!(quantize2_blocks(i: &mut [i16; 32], o: &mut [i16; 32], m: &Vp8Matrix) -> [u8; 2]),
     quantize_block_wht: kernel!(quantize_block_wht(i: &mut [i16; 16], o: &mut [i16; 16], m: &Vp8Matrix) -> bool),
     trellis_quantize_block: kernel!(trellis_quantize_block(i: &mut [i16; 16], o: &mut [i16; 16], t: &Trellis) -> u32),
     quantize_modes: kernel!(quantize_modes(c: &mut I4Coeffs, l: &mut I4Coeffs, m: &Vp8Matrix) -> [u8; NUM_BMODES]),

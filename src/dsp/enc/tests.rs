@@ -342,8 +342,13 @@ fn quantisation_matches_libwebp() {
         for (t, table) in tables().into_iter().enumerate() {
             let mut a = (input, [0i16; 32]);
             let mut b = (input, [0i16; 32]);
-            let nz = (table.quantize2_blocks)(&mut a.0, &mut a.1, &m);
+            let counts = (table.quantize2_blocks)(&mut a.0, &mut a.1, &m);
+            let nz = u32::from(counts[0] != 0) | u32::from(counts[1] != 0) << 1;
             assert_eq!(nz, oracle::quantize2_blocks(&mut b.0, &mut b.1, &o));
+            for (count, levels) in counts.into_iter().zip(b.1.as_chunks::<16>().0) {
+                let expected = levels.iter().filter(|&&level| level != 0).count();
+                assert_eq!(usize::from(count), expected, "count {t} {round}");
+            }
             assert_eq!(a, b, "quantize2_blocks {t} {round}");
             for (f, wht, m, o) in [
                 (table.quantize_block, false, &m, &o),
@@ -912,7 +917,7 @@ fn the_portable_kernels_agree_with_each_other() {
     let (before, mut levels) = (input, [1; 32]);
     assert_eq!(
         (dsp.quantize2_blocks)(&mut input, &mut levels, &matrix),
-        0b10
+        [0, 16]
     );
     assert_eq!(input, before);
     assert_eq!(

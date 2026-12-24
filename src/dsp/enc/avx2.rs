@@ -601,13 +601,18 @@ fn quantize_block_wht(input: &mut [i16; 16], out: &mut [i16; 16], mtx: &Vp8Matri
 }
 
 #[target_feature(enable = "avx2")]
-fn quantize2_blocks(input: &mut [i16; 32], out: &mut [i16; 32], mtx: &Vp8Matrix) -> u32 {
-    let mut nz = 0;
-    let blocks = input.as_chunks_mut().0.iter_mut();
-    for (n, (input, out)) in blocks.zip(out.as_chunks_mut().0).enumerate() {
-        nz |= u32::from(quantize_block(input, out, mtx)) << n;
+fn quantize2_blocks(input: &mut [i16; 32], out: &mut [i16; 32], mtx: &Vp8Matrix) -> [u8; 2] {
+    let mut counts = [0; 2];
+    let blocks = input
+        .as_chunks_mut()
+        .0
+        .iter_mut()
+        .zip(out.as_chunks_mut().0);
+    for (count, (input, out)) in counts.iter_mut().zip(blocks) {
+        let levels = do_quantize_block(input, out, Some(&mtx.sharpen), mtx);
+        *count = count_non_zero(levels) as u8;
     }
-    nz
+    counts
 }
 
 //------------------------------------------------------------------------------
@@ -911,7 +916,7 @@ pub(super) const TABLE: EncDsp = EncDsp {
     tdisto16x16: kernel!(disto16x16(a: &[u8], b: &[u8], w: &[u16; 16]) -> i32),
     mean16x4: kernel!(mean16x4(r: &[u8], d: &mut [u32; 4])),
     quantize_block: kernel!(quantize_block(i: &mut [i16; 16], o: &mut [i16; 16], m: &Vp8Matrix) -> bool),
-    quantize2_blocks: kernel!(quantize2_blocks(i: &mut [i16; 32], o: &mut [i16; 32], m: &Vp8Matrix) -> u32),
+    quantize2_blocks: kernel!(quantize2_blocks(i: &mut [i16; 32], o: &mut [i16; 32], m: &Vp8Matrix) -> [u8; 2]),
     quantize_block_wht: kernel!(quantize_block_wht(i: &mut [i16; 16], o: &mut [i16; 16], m: &Vp8Matrix) -> bool),
     trellis_quantize_block: kernel!(trellis_quantize_block(i: &mut [i16; 16], o: &mut [i16; 16], t: &Trellis) -> u32),
     transform_modes: kernel!(transform_modes(s: &[u8], p: &[u8], o: &mut I4Coeffs)),
