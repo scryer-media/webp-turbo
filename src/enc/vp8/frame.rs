@@ -26,7 +26,7 @@ use super::iterator::Iterator;
 use super::quant::{decimate, set_segment_params};
 use super::recording::{Contexts, Recording};
 use super::tables::{COEFFS_PROBA0, COEFFS_UPDATE_PROBA};
-use super::token::{CAT3, CAT4, CAT5, CAT6};
+use super::token::{CAT3, CAT4, CAT5, CAT6, TokenBuffer};
 use super::types::{Encoder, ModeScore, NUM_MB_SEGMENTS, Proba, RdLevel};
 use crate::dsp::enc::cost::bit_cost;
 use crate::dsp::enc::{ENC_BANDS, EncDsp, NUM_BANDS, NUM_CTX, NUM_PROBAS, NUM_TYPES, ProbaArray};
@@ -603,15 +603,20 @@ fn code_recorded(enc: &mut Encoder, recording: Recording) {
 fn record_tokens(it: &mut Iterator, enc: &mut Encoder, rd: &ModeScore, only_stats: bool) {
     it.nz_to_bytes(enc);
     let is_i16 = enc.mb_info[it.mb].i16;
-    let only_stats = only_stats && enc.proba.has_stats_room();
+    let has_room = enc.proba.has_stats_room();
     let (tokens, stats) = (&mut enc.tokens, &mut enc.proba.stats);
-    if only_stats {
+    if only_stats && has_room {
         for_each_residual(it, enc.dsp, is_i16, rd, |ctx, res| {
             record_coeffs_fast::<true>(ctx, res, &mut stats[res.coeff_type])
         });
     } else {
+        let record = if has_room {
+            TokenBuffer::record_coeffs::<true>
+        } else {
+            TokenBuffer::record_coeffs::<false>
+        };
         for_each_residual(it, enc.dsp, is_i16, rd, |ctx, res| {
-            tokens.record_coeffs(ctx, res, &mut stats[res.coeff_type])
+            record(tokens, ctx, res, &mut stats[res.coeff_type])
         });
     }
     it.bytes_to_nz(enc);

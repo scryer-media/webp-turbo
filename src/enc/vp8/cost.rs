@@ -513,7 +513,8 @@ mod tests {
                 let block = Levels::new(&PORTABLE, first, coeff_type, &levels);
                 let ctx = u32::from(level as u16) % NUM_CTX as u32;
                 let coded = record_coeffs_fast::<true>(ctx, &block, &mut proba.stats[coeff_type]);
-                let with_tokens = tokens.record_coeffs(ctx, &block, &mut expected[coeff_type]);
+                let with_tokens =
+                    tokens.record_coeffs::<false>(ctx, &block, &mut expected[coeff_type]);
                 assert_eq!(coded, with_tokens);
             }
             assert!(proba.stats == expected, "level {level}");
