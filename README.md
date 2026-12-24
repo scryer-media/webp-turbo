@@ -306,7 +306,7 @@ instead of being set on the decoder first. For decoding:
 | image-webp | webp-turbo |
 | --- | --- |
 | `WebPDecoder::new(Cursor::new(file))` | `read(file, limits)` |
-| `WebPDecoder::new(reader)` | read it to a `Vec` first, or give it to an `IncrementalDecoder` in pieces |
+| `WebPDecoder::new(reader)` | `read_from(reader, limits)`, or `decode_from(reader, limits, &options)` for the pixels |
 | `dimensions()` | `width()` and `height()` |
 | `is_lossy()` | `compression()` |
 | `output_buffer_size()` | `output_size(&options)?.len` |
@@ -318,7 +318,7 @@ instead of being set on the decoder first. For decoding:
 | `num_frames()`, `loop_count()` | the same, on `Animation` |
 | `loop_duration()`, `reset_animation()` | `duration_ms()`, `rewind()`, on `Animation` |
 | `background_color_hint()`, blue first | `Animation::background()`, an `Rgba` |
-| `set_background_color(color)` | `Animation::with_background(color)` |
+| `set_background_color([r, g, b, a])` | `Animation::with_background(Rgba::new(r, g, b, a))` |
 | `DecodingError` | `DecodeError` |
 
 Pictures over 100 million pixels are refused unless the limits allow more.

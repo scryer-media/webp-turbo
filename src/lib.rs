@@ -38,6 +38,11 @@ mod lossy;
 mod pixel;
 mod sharpyuv;
 
+/// The examples of the README, which are tested with those of the documentation.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;
+
 /// What the targets in `fuzz/` run.
 #[cfg(fuzzing)]
 #[doc(hidden)]
