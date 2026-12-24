@@ -262,15 +262,9 @@ pub(crate) fn read_alpha_chunk<R: BufRead>(
     let mut data = if lossless_compression {
         let mut decoder = LosslessDecoder::new(reader);
 
-        let mut data = vec![0; width * height * 4];
-        decoder.decode_frame(width as u32, height as u32, true, &mut data)?;
-
-        let mut green = vec![0; width * height];
-        if !green.is_empty() {
-            let extract = alpha::kernels().extract_alpha;
-            extract(&data[1..], 4 * width, width, height, &mut green, width);
-        }
-        green
+        let mut data = vec![0; width * height];
+        decoder.decode_alpha(width as u32, height as u32, &mut data)?;
+        data
     } else {
         let mut framedata = vec![0; width * height];
         reader.read_exact(&mut framedata)?;
