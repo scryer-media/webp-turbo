@@ -32,12 +32,9 @@ impl Rng {
     }
 }
 
-/// Widths that leave every possible tail after 4, 8 and 16-pixel blocks, and
-/// for the 64-pixel ones no block, one and two, with several tails.
-const LENGTHS: [usize; 34] = [
-    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 19, 23, 24, 25, 31, 32, 33, 47, 48,
-    63, 64, 65, 79, 100, 127, 128, 150,
-];
+/// Widths that leave every possible tail after no block of 4, 8, 16, 32 and 64
+/// pixels, after one and after two.
+const LENGTHS: std::ops::Range<usize> = 1..192;
 
 /// Every table this CPU can run, the portable one first.
 fn tables() -> Vec<Kernels> {
@@ -67,9 +64,11 @@ fn predictors_match_libwebp() {
     for kernels in tables() {
         for mode in 0..16 {
             for n in LENGTHS {
-                for flavour in 0..3 {
+                // The last has rows so alike that the costs of the select
+                // predictor are often equal.
+                for (flavour, upper) in [(0, 0), (1, 1), (2, 1), (2, 2)] {
                     let residuals = rng.pixels(n, flavour);
-                    let upper = rng.pixels(n + 2, flavour.min(1));
+                    let upper = rng.pixels(n + 2, upper);
                     let left = rng.next();
                     let expected = oracle::predictor_add(mode, &residuals, &upper, left);
 
