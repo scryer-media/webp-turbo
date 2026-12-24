@@ -43,6 +43,34 @@ mod sharpyuv;
 #[doc = include_str!("../README.md")]
 struct Readme;
 
+/// The types that a caller may keep or move to another thread.
+#[cfg(test)]
+const _: () = {
+    const fn shared<T: Send + Sync + std::fmt::Debug>() {}
+    shared::<Image<'_>>();
+    shared::<OwnedImage>();
+    shared::<Animation<'_>>();
+    shared::<IncrementalDecoder>();
+    shared::<PixelRows<'_>>();
+    shared::<CodedRows<'_>>();
+    shared::<RgbaImage>();
+    shared::<DecodedPixels>();
+    shared::<PlanarPicture>();
+    shared::<DecodeOptions>();
+    shared::<DecodeError>();
+    shared::<ReadError>();
+    shared::<EncodeOptions<'_>>();
+    shared::<Pixels<'_>>();
+    shared::<PlanarImage<'_>>();
+    shared::<RowEncoder<'_>>();
+    shared::<AnimationOptions<'_>>();
+    shared::<AnimationEncoder>();
+    shared::<EncodeError>();
+    shared::<mux::Mux<'_>>();
+    shared::<mux::MuxFrame<'_>>();
+    shared::<mux::MuxError>();
+};
+
 /// What the targets in `fuzz/` run.
 #[cfg(fuzzing)]
 #[doc(hidden)]

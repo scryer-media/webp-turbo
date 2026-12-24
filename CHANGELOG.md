@@ -59,7 +59,8 @@ Encoding:
    YUV 4:2:0, which is read in place. They return the bytes of the file.
  - Added `RowEncoder`, which takes the RGBA8 or RGB8 rows of a picture a few at a time
    and converts them as they come, so that its pixels are never held as a whole. The
-   file is that of `encode_rgba8`.
+   file is that of `encode_rgba8`. Rows that do not fit are refused
+   (`EncodeError::RowLength`, `EncodeError::RowCount`), and the encoder can go on.
  - The sharp YUV conversion holds the planes it makes and a few rows, instead of
    planes of its own of 7 bytes a pixel.
  - Added `EncodeOptions`, which has the coding, the threads and the metadata. The

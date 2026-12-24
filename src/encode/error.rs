@@ -29,20 +29,21 @@ pub enum EncodeError {
         /// The bytes the buffer holds.
         actual: usize,
     },
-    /// Rows that were pushed do not end with a whole row.
+    /// Rows that were pushed do not end with a whole row. None of them was taken.
     RowLength {
         /// The bytes in a row.
         expected: usize,
-        /// The bytes pushed.
+        /// The bytes pushed at once.
         actual: usize,
     },
-    /// More rows were pushed than the picture has, or it was finished without all of
-    /// them.
+    /// More rows were pushed than the picture has, and none of them was taken, or it was
+    /// finished without all of them.
     RowCount {
         /// The height of the picture.
         expected: u32,
-        /// The rows there are, with those just pushed.
-        actual: usize,
+        /// The rows there would have been with those just pushed, or those there were at
+        /// the end.
+        actual: u64,
     },
     /// The rows are closer together than they are long.
     Stride {

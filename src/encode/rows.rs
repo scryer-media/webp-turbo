@@ -38,7 +38,7 @@ use crate::enc::picture::{PixelLayout, RowImport};
 /// assert_eq!(file, encode_rgba8(whole, 40, 100, &options)?);
 /// # Ok::<(), webp_turbo::EncodeError>(())
 /// ```
-#[must_use]
+#[must_use = "`finish` makes the file"]
 pub struct RowEncoder<'a> {
     config: Config,
     metadata: Metadata<'a>,
@@ -106,7 +106,7 @@ impl<'a> RowEncoder<'a> {
     ///
     /// [`RowLength`](EncodeError::RowLength) if the last row is not whole and
     /// [`RowCount`](EncodeError::RowCount) if there are more than the picture has. None
-    /// of them is taken then. After [`OutOfMemory`](EncodeError::OutOfMemory) the
+    /// of them is taken then, and the encoder goes on as if they had not been pushed. After [`OutOfMemory`](EncodeError::OutOfMemory) the
     /// picture cannot be finished.
     pub fn push_rows(&mut self, rows: &[u8]) -> Result<(), EncodeError> {
         if let Some(error) = self.failed {
@@ -123,7 +123,7 @@ impl<'a> RowEncoder<'a> {
         if after > self.size.1 as usize {
             return Err(EncodeError::RowCount {
                 expected: self.size.1,
-                actual: after,
+                actual: after as u64,
             });
         }
         self.rows = after;
@@ -167,7 +167,7 @@ impl<'a> RowEncoder<'a> {
         if self.rows != self.size.1 as usize {
             return Err(EncodeError::RowCount {
                 expected: self.size.1,
-                actual: self.rows,
+                actual: self.rows as u64,
             });
         }
         drop(self.pair);
@@ -180,8 +180,9 @@ impl fmt::Debug for RowEncoder<'_> {
     /// The settings, and how many rows there are.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RowEncoder")
-            .field("size", &self.size)
-            .field("rows", &self.rows)
+            .field("width", &self.size.0)
+            .field("height", &self.size.1)
+            .field("rows_taken", &self.rows)
             .field("metadata", &self.metadata)
             .finish_non_exhaustive()
     }

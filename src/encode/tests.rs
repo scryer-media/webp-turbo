@@ -863,9 +863,6 @@ fn rows_match_libwebp_with_every_setting() {
 
 #[test]
 fn rows_that_do_not_fit_are_refused() {
-    const fn is_send<T: Send>() {}
-    const { is_send::<RowEncoder<'static>>() }
-
     for (width, height) in [(0, 1), (1, 0), (MAX_DIMENSION + 1, 1), (1, u32::MAX)] {
         let refused = RowEncoder::rgba8(width, height, &EncodeOptions::lossless());
         assert_eq!(
@@ -892,12 +889,14 @@ fn rows_that_do_not_fit_are_refused() {
         assert_eq!(encoder.push_rows(&data[3 * 36..]), Ok(()));
         let refused = encoder.push_rows(&data[..36]);
         assert_eq!(refused, Err(EncodeError::RowCount { expected, actual }));
+        let shown = format!("{encoder:?}");
+        assert!(shown.contains("rows_taken: 5"), "{shown}");
         assert_eq!(encoder.finish(), encode_rgba8(&data, 9, 5, &options));
 
         for rows in 0..5 {
             let mut encoder = RowEncoder::rgba8(9, 5, &options).unwrap();
             encoder.push_rows(&data[..rows * 36]).unwrap();
-            let actual = rows;
+            let actual = rows as u64;
             let refused = Err(EncodeError::RowCount { expected, actual });
             assert_eq!(encoder.finish(), refused);
         }
