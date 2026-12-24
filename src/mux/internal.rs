@@ -47,7 +47,7 @@ pub(super) const MAX_CHUNK_PAYLOAD: usize = (u32::MAX - CHUNK_HEADER_SIZE as u32
 /// `WebPMuxError`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
-pub(crate) enum MuxError {
+pub enum MuxError {
     /// `WEBP_MUX_NOT_FOUND`: no such chunk or frame, or the place for the
     /// chunk is taken.
     NotFound,
@@ -75,7 +75,7 @@ impl std::error::Error for MuxError {}
 
 /// What a file contains, as its `VP8X` chunk declares: `WebPFeatureFlags`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Features(pub(super) u32);
+pub struct Features(pub(super) u32);
 
 impl Features {
     pub(super) const ANIMATION: u32 = 0x02;
@@ -85,27 +85,27 @@ impl Features {
     pub(super) const ICCP: u32 = 0x20;
 
     /// The file is an animation.
-    pub(crate) fn animation(self) -> bool {
+    pub fn animation(self) -> bool {
         self.0 & Self::ANIMATION != 0
     }
 
     /// The file has XMP metadata.
-    pub(crate) fn xmp(self) -> bool {
+    pub fn xmp(self) -> bool {
         self.0 & Self::XMP != 0
     }
 
     /// The file has Exif metadata.
-    pub(crate) fn exif(self) -> bool {
+    pub fn exif(self) -> bool {
         self.0 & Self::EXIF != 0
     }
 
     /// An image in the file may have transparency.
-    pub(crate) fn alpha(self) -> bool {
+    pub fn alpha(self) -> bool {
         self.0 & Self::ALPHA != 0
     }
 
     /// The file has an ICC profile.
-    pub(crate) fn iccp(self) -> bool {
+    pub fn iccp(self) -> bool {
         self.0 & Self::ICCP != 0
     }
 }
@@ -113,7 +113,8 @@ impl Features {
 /// What happens to a frame's rectangle once its duration ends:
 /// `WebPMuxAnimDispose`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum Dispose {
+#[non_exhaustive]
+pub enum Dispose {
     /// It stays as it is.
     #[default]
     None,
@@ -123,7 +124,8 @@ pub(crate) enum Dispose {
 
 /// How a frame's pixels meet the canvas: `WebPMuxAnimBlend`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum Blend {
+#[non_exhaustive]
+pub enum Blend {
     /// Alpha-blended over it.
     #[default]
     Over,
@@ -133,29 +135,29 @@ pub(crate) enum Blend {
 
 /// One frame of an animation: `WebPMuxFrameInfo`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Frame<'a> {
+pub struct Frame<'a> {
     /// A still WebP file, or the payload of a `VP8 ` or `VP8L` chunk.
-    pub(crate) bitstream: Cow<'a, [u8]>,
+    pub bitstream: Cow<'a, [u8]>,
     /// Left edge on the canvas. Odd values are rounded down to even.
-    pub(crate) x_offset: u32,
+    pub x_offset: u32,
     /// Top edge on the canvas. Odd values are rounded down to even.
-    pub(crate) y_offset: u32,
+    pub y_offset: u32,
     /// Milliseconds the frame is shown for, below 2^24.
-    pub(crate) duration: u32,
+    pub duration: u32,
     /// What happens to the rectangle afterwards.
-    pub(crate) dispose: Dispose,
+    pub dispose: Dispose,
     /// How the pixels meet the canvas.
-    pub(crate) blend: Blend,
+    pub blend: Blend,
 }
 
 /// Settings for the whole animation: `WebPMuxAnimParams`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct AnimParams {
+pub struct AnimParams {
     /// Background colour, `0xAARRGGBB` as a number: the bytes in the file are
     /// blue, green, red, alpha. Decoders may ignore it.
-    pub(crate) bgcolor: u32,
+    pub bgcolor: u32,
     /// How many times to play the animation. 0 is forever.
-    pub(crate) loop_count: u16,
+    pub loop_count: u16,
 }
 
 /// Which part of a container a chunk belongs to: `WebPChunkId`.

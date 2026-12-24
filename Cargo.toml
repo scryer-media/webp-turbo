@@ -21,6 +21,9 @@ members = ["tools/libwebp-oracle", "tools/webp-bench", "xtask"]
 exclude = ["fuzz"]
 resolver = "3"
 
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
+
 [dependencies]
 byteorder-lite = "0.1.0"
 quick-error = "2.0.1"

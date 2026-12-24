@@ -1,173 +1,267 @@
 //! What the encoder is asked to do: libwebp's `WebPConfig`, its presets and
 //! its validation, ported from `src/enc/config_enc.c`.
 
-/// What kind of image is being encoded: `WebPImageHint`. Lossless only.
+use std::fmt;
+
+/// What kind of image is being encoded: libwebp's `WebPImageHint`.
+///
+/// Accepted and ignored: libwebp only sizes a buffer by it, and the file does
+/// not depend on it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum ImageHint {
-    /// `WEBP_HINT_DEFAULT`.
+#[non_exhaustive]
+pub enum ImageHint {
+    /// Nothing in particular.
     #[default]
     Default,
-    /// `WEBP_HINT_PICTURE`: a digital picture, such as a portrait or an
-    /// indoor shot.
+    /// A digital picture, such as a portrait or an indoor shot.
     Picture,
-    /// `WEBP_HINT_PHOTO`: an outdoor photograph with natural lighting.
+    /// An outdoor photograph with natural lighting.
     Photo,
-    /// `WEBP_HINT_GRAPH`: a discrete-tone image, such as a graph or map tiles.
+    /// An image with few distinct tones, such as a graph or map tiles.
     Graph,
 }
 
-/// A starting point for the lossy settings: `WebPPreset`.
+/// A starting point for the lossy settings: libwebp's `WebPPreset`. Give one
+/// to [`EncoderConfig::preset`](crate::EncoderConfig::preset).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum Preset {
-    /// `WEBP_PRESET_DEFAULT`.
+#[non_exhaustive]
+pub enum Preset {
+    /// The settings of `EncoderConfig::default()`.
     #[default]
     Default,
-    /// `WEBP_PRESET_PICTURE`.
+    /// A digital picture, such as a portrait or an indoor shot.
     Picture,
-    /// `WEBP_PRESET_PHOTO`.
+    /// An outdoor photograph with natural lighting.
     Photo,
-    /// `WEBP_PRESET_DRAWING`.
+    /// A hand or line drawing with fine, high-contrast detail.
     Drawing,
-    /// `WEBP_PRESET_ICON`.
+    /// A small, colourful image.
     Icon,
-    /// `WEBP_PRESET_TEXT`.
+    /// An image of text.
     Text,
 }
 
-/// Which in-loop deblocking filter a lossy image asks its decoder for:
-/// `filter_type`.
+/// Which deblocking filter a lossy image asks its decoder to apply.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum FilterType {
-    /// 0: the simple filter.
+#[non_exhaustive]
+pub enum FilterType {
+    /// The simple filter, which leaves colour alone and is faster to decode.
     Simple,
-    /// 1: the strong filter, which also filters chroma.
+    /// The strong filter, which also smooths colour.
     #[default]
     Strong,
 }
 
-/// How the alpha plane is predicted before it is compressed:
-/// `alpha_filtering`.
+/// How the alpha of a lossy image is predicted before it is stored.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum AlphaFiltering {
-    /// 0: no prediction.
+#[non_exhaustive]
+pub enum AlphaFiltering {
+    /// It is not predicted.
     None,
-    /// 1: one filter, chosen by a quick estimate.
+    /// One predictor, chosen by a quick estimate.
     #[default]
     Fast,
-    /// 2: every filter is tried and the smallest result kept.
+    /// Every predictor is tried and the smallest result kept. Slower.
     Best,
 }
 
-/// Encoder settings. Each field is the `WebPConfig` field of the same name
-/// and means what libwebp's `encode.h` says it means; where libwebp uses an
-/// `int` for a yes or no, this uses a `bool`.
+/// Every setting of the encoder. The names, ranges and defaults are those of
+/// libwebp's `WebPConfig`, and the same settings give the file libwebp gives.
+///
+/// Start from [`default`](Self::default) or [`preset`](Self::preset), change
+/// what matters, and give the result to
+/// [`WebPEncoder::set_config`](crate::WebPEncoder::set_config):
+///
+/// ```
+/// use webp_turbo::{ColorType, EncoderConfig, WebPEncoder};
+///
+/// let config = EncoderConfig {
+///     quality: 80.0,
+///     method: 6,
+///     ..EncoderConfig::default()
+/// };
+/// let mut file = Vec::new();
+/// let mut encoder = WebPEncoder::new(&mut file);
+/// encoder.set_config(config);
+/// encoder.encode(&[128; 8 * 8 * 3], 8, 8, ColorType::Rgb8)?;
+/// # Ok::<(), webp_turbo::EncodingError>(())
+/// ```
+///
+/// A setting out of its range is refused when encoding starts, or earlier by
+/// [`validate`](Self::validate).
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Config {
-    /// Lossless when true, lossy when false.
-    pub(crate) lossless: bool,
-    /// 0.0..=100.0. Lossy: 0 is the smallest file, 100 the best quality.
-    /// Lossless: the effort spent, 100 being the slowest and smallest.
-    pub(crate) quality: f32,
-    /// 0..=6: the speed against size trade-off, 6 being slowest and smallest.
-    pub(crate) method: u8,
-    /// The kind of image. Lossless only.
-    pub(crate) image_hint: ImageHint,
-    /// When non-zero, the file size in bytes to aim for. Overrides `quality`.
-    pub(crate) target_size: u32,
-    /// When non-zero, the PSNR in dB to aim for. Overrides `target_size`.
-    pub(crate) target_psnr: f32,
-    /// 1..=4: the most segments to use.
-    pub(crate) segments: u8,
-    /// 0..=100: spatial noise shaping strength.
-    pub(crate) sns_strength: u8,
-    /// 0..=100: deblocking filter strength, 0 being off.
-    pub(crate) filter_strength: u8,
-    /// 0..=7: deblocking filter sharpness, 0 being sharpest.
-    pub(crate) filter_sharpness: u8,
-    /// Which deblocking filter, when `filter_strength` or `autofilter` is on.
-    pub(crate) filter_type: FilterType,
-    /// Adjust the filter strength automatically.
-    pub(crate) autofilter: bool,
-    /// Compress the alpha plane losslessly; false stores it raw.
-    pub(crate) alpha_compression: bool,
-    /// How the alpha plane is predicted.
-    pub(crate) alpha_filtering: AlphaFiltering,
-    /// 0..=100: 100 keeps alpha exactly, lower values quantise its levels.
-    pub(crate) alpha_quality: u8,
-    /// 1..=10: entropy-analysis passes.
-    pub(crate) pass: u8,
-    /// Export the compressed picture back, without in-loop filtering.
-    pub(crate) show_compressed: bool,
-    /// 0..=7, a bit set: 1 is segment smoothing, 2 is pseudo-random
-    /// dithering, 4 is libwebp's reserved third bit.
-    pub(crate) preprocessing: u8,
-    /// 0..=3: log2 of the number of token partitions.
-    pub(crate) partitions: u8,
-    /// 0..=100: quality degradation allowed to fit the first partition's
-    /// 512 KiB limit.
-    pub(crate) partition_limit: u8,
-    /// Remap the settings to match the size a JPEG of this quality would be.
-    pub(crate) emulate_jpeg_size: bool,
-    /// Encode with more than one thread.
-    pub(crate) thread_level: bool,
-    /// Use less memory at the cost of more CPU time.
-    pub(crate) low_memory: bool,
-    /// 0..=100: near-lossless preprocessing, 100 being off and 0 the most
-    /// loss.
-    pub(crate) near_lossless: u8,
-    /// Keep the RGB values under fully transparent pixels.
-    pub(crate) exact: bool,
-    /// Use the sharp, slower RGB to YUV conversion when one is needed.
-    pub(crate) use_sharp_yuv: bool,
-    /// 0..=100: the lowest quality factor a size or PSNR search may use.
-    pub(crate) qmin: u8,
-    /// 0..=100, at least `qmin`: the highest one.
-    pub(crate) qmax: u8,
+pub struct Config {
+    /// Encode losslessly. Default: false.
+    pub lossless: bool,
+    /// 0.0 to 100.0. For a lossy image, 0 gives the smallest file and 100 the
+    /// best picture. For a lossless one, the effort to spend: 0 is fastest and
+    /// 100 gives the smallest file. Default: 75.
+    pub quality: f32,
+    /// 0 to 6: how hard to work. 0 is fastest, 6 is slowest and gives the
+    /// smallest file for the quality. Default: 4.
+    pub method: u8,
+    /// What kind of image this is. Accepted and ignored: it does not change
+    /// the file.
+    pub image_hint: ImageHint,
+    /// The file size to aim for, in bytes, instead of using `quality`. 0 for
+    /// none, the default. Wins over `target_psnr`, and takes effect with
+    /// `pass` above 1. Lossy only.
+    pub target_size: u32,
+    /// The least distortion to aim for, as a PSNR in dB, instead of using
+    /// `quality`. 0 for none, the default. Takes effect with `pass` above 1.
+    /// Lossy only.
+    pub target_psnr: f32,
+    /// 1 to 4: how many groups the blocks of a lossy image may be divided
+    /// into, each with its own quality. Default: 4.
+    pub segments: u8,
+    /// 0 to 100: how much detail to move from busy areas, where losses show
+    /// less, to smooth ones. 0 is off. Default: 50. Lossy only.
+    pub sns_strength: u8,
+    /// 0 to 100: how strongly the decoder smooths the edges of blocks. 0 is
+    /// off. Default: 60. Lossy only.
+    pub filter_strength: u8,
+    /// 0 to 7: how much that smoothing spares detail. 0 is the sharpest
+    /// setting. Default: 0. Lossy only.
+    pub filter_sharpness: u8,
+    /// Which smoothing filter to use, if `filter_strength` or `autofilter`
+    /// asks for one. Lossy only.
+    pub filter_type: FilterType,
+    /// Find the best `filter_strength` for the image. Slower. Default: false.
+    /// Lossy only.
+    pub autofilter: bool,
+    /// Compress the alpha of a lossy image losslessly, instead of storing it
+    /// as it is. Default: true.
+    pub alpha_compression: bool,
+    /// How the alpha of a lossy image is predicted.
+    pub alpha_filtering: AlphaFiltering,
+    /// 0 to 100: 100 keeps the alpha of a lossy image exactly, and lower
+    /// values keep fewer levels of it. Default: 100.
+    pub alpha_quality: u8,
+    /// 1 to 10: how many times to go over a lossy image, to refine the
+    /// statistics it is coded with or to reach a target. Default: 1.
+    pub pass: u8,
+    /// Accepted and ignored: this crate does not hand back the picture as the
+    /// decoder will see it. It does not change the file.
+    pub show_compressed: bool,
+    /// 0 to 7, a sum of flags. 1 smooths the division into `segments`. 2
+    /// dithers the colour when converting from RGB. 4 does what
+    /// `use_sharp_yuv` does. Default: 0. Lossy only.
+    pub preprocessing: u8,
+    /// 0 to 3: the number of partitions the coded data is divided into, as a
+    /// power of two. Has an effect only with a `method` below 3 or with
+    /// `low_memory`. Default: 0. Lossy only.
+    pub partitions: u8,
+    /// 0 to 100: how much quality may be lost to keep the first partition
+    /// under the 512 KiB the format allows, which matters for very large
+    /// images. Default: 0. Lossy only.
+    pub partition_limit: u8,
+    /// Adjust the compression so that the file is about the size of a JPEG of
+    /// the same quality. Default: false. Lossy only.
+    pub emulate_jpeg_size: bool,
+    /// Accepted and ignored: everything runs on the calling thread. It does
+    /// not change the file.
+    pub thread_level: bool,
+    /// Use less memory and more time. Default: false. Lossy only.
+    pub low_memory: bool,
+    /// 0 to 100: how closely a lossless image is kept. 100 keeps it exactly,
+    /// and lower values change pixels a little to make the file smaller.
+    /// Default: 100. Lossless only.
+    pub near_lossless: u8,
+    /// Keep the colour of fully transparent pixels, which is otherwise
+    /// changed to make the file smaller. Default: false.
+    pub exact: bool,
+    /// Convert from RGB in a slower way that keeps coloured edges sharp.
+    /// Default: false. Lossy only.
+    pub use_sharp_yuv: bool,
+    /// 0 to 100, at most `qmax`: the lowest quality to use when aiming for a
+    /// target. Default: 0. Lossy only.
+    pub qmin: u8,
+    /// 0 to 100: the highest one. Default: 100. Lossy only.
+    pub qmax: u8,
 }
 
-/// A setting that validation can refuse.
+/// A setting that can be refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
-pub(crate) enum ConfigField {
-    /// `quality`.
+pub enum ConfigField {
+    /// `quality`: 0 to 100.
     Quality,
-    /// `target_psnr`.
+    /// `target_psnr`: 0 or more.
     TargetPsnr,
-    /// `method`.
+    /// `method`: 0 to 6.
     Method,
-    /// `segments`.
+    /// `segments`: 1 to 4.
     Segments,
-    /// `sns_strength`.
+    /// `sns_strength`: 0 to 100.
     SnsStrength,
-    /// `filter_strength`.
+    /// `filter_strength`: 0 to 100.
     FilterStrength,
-    /// `filter_sharpness`.
+    /// `filter_sharpness`: 0 to 7.
     FilterSharpness,
-    /// `pass`.
+    /// `pass`: 1 to 10.
     Pass,
-    /// `qmin` and `qmax`.
+    /// `qmin` and `qmax`: 0 to 100, with `qmin` at most `qmax`.
     QualityRange,
-    /// `preprocessing`.
+    /// `preprocessing`: 0 to 7.
     Preprocessing,
-    /// `partitions`.
+    /// `partitions`: 0 to 3.
     Partitions,
-    /// `partition_limit`.
+    /// `partition_limit`: 0 to 100.
     PartitionLimit,
-    /// `alpha_quality`.
+    /// `alpha_quality`: 0 to 100.
     AlphaQuality,
-    /// `near_lossless`.
+    /// `near_lossless`: 0 to 100.
     NearLossless,
-    /// The level given to [`Config::lossless_preset`].
+    /// The level given to
+    /// [`lossless_preset`](crate::EncoderConfig::lossless_preset): 0 to 9.
     LosslessLevel,
 }
 
-/// A configuration that libwebp's `WebPValidateConfig` would refuse, and the
-/// first setting found out of range.
+impl fmt::Display for ConfigField {
+    /// The setting's name and range.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            ConfigField::Quality => "quality must be 0 to 100",
+            ConfigField::TargetPsnr => "target_psnr must be 0 or more",
+            ConfigField::Method => "method must be 0 to 6",
+            ConfigField::Segments => "segments must be 1 to 4",
+            ConfigField::SnsStrength => "sns_strength must be 0 to 100",
+            ConfigField::FilterStrength => "filter_strength must be 0 to 100",
+            ConfigField::FilterSharpness => "filter_sharpness must be 0 to 7",
+            ConfigField::Pass => "pass must be 1 to 10",
+            ConfigField::QualityRange => "qmin and qmax must be 0 to 100 and in order",
+            ConfigField::Preprocessing => "preprocessing must be 0 to 7",
+            ConfigField::Partitions => "partitions must be 0 to 3",
+            ConfigField::PartitionLimit => "partition_limit must be 0 to 100",
+            ConfigField::AlphaQuality => "alpha_quality must be 0 to 100",
+            ConfigField::NearLossless => "near_lossless must be 0 to 100",
+            ConfigField::LosslessLevel => "the lossless level must be 0 to 9",
+        })
+    }
+}
+
+/// A configuration was refused because a setting is out of its range.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct InvalidConfig(pub(crate) ConfigField);
+pub struct InvalidConfig(pub(crate) ConfigField);
+
+impl InvalidConfig {
+    /// The first setting found out of range.
+    #[must_use]
+    pub fn field(&self) -> ConfigField {
+        self.0
+    }
+}
+
+impl fmt::Display for InvalidConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::error::Error for InvalidConfig {}
 
 impl Default for Config {
-    /// `WebPConfigInit`: the default preset at quality 75.
+    /// Lossy at quality 75 and method 4: libwebp's `WebPConfigInit`.
     fn default() -> Self {
         Config {
             lossless: false,
@@ -217,8 +311,13 @@ const LOSSLESS_PRESETS: [(u8, u8); 10] = [
 ];
 
 impl Config {
-    /// `WebPConfigPreset`: the settings of `preset` at `quality`.
-    pub(crate) fn preset(preset: Preset, quality: f32) -> Result<Config, InvalidConfig> {
+    /// The settings libwebp recommends for a kind of lossy image, at
+    /// `quality`: its `WebPConfigPreset`.
+    ///
+    /// # Errors
+    ///
+    /// When `quality` is not 0 to 100.
+    pub fn preset(preset: Preset, quality: f32) -> Result<Config, InvalidConfig> {
         let mut config = Config {
             quality,
             ..Config::default()
@@ -258,9 +357,14 @@ impl Config {
         Ok(config)
     }
 
-    /// `WebPConfigLosslessPreset`: switches to lossless at `level`, 0 being
-    /// the fastest and 9 the smallest.
-    pub(crate) fn lossless_preset(&mut self, level: u8) -> Result<(), InvalidConfig> {
+    /// Switches to lossless and sets `method` and `quality` for a `level` of
+    /// effort, from 0, the fastest, to 9, which gives the smallest file:
+    /// libwebp's `WebPConfigLosslessPreset`. The other settings are kept.
+    ///
+    /// # Errors
+    ///
+    /// When `level` is above 9; nothing is changed then.
+    pub fn lossless_preset(&mut self, level: u8) -> Result<(), InvalidConfig> {
         let &(method, quality) = LOSSLESS_PRESETS
             .get(usize::from(level))
             .ok_or(InvalidConfig(ConfigField::LosslessLevel))?;
@@ -270,9 +374,13 @@ impl Config {
         Ok(())
     }
 
-    /// `WebPValidateConfig`: the checks libwebp makes, in its order, less the
-    /// ones the field types already make.
-    pub(crate) fn validate(&self) -> Result<(), InvalidConfig> {
+    /// Checks that every setting is in its range: libwebp's
+    /// `WebPValidateConfig`. Encoding does this too.
+    ///
+    /// # Errors
+    ///
+    /// Names the first setting found out of range.
+    pub fn validate(&self) -> Result<(), InvalidConfig> {
         let check = |ok: bool, field: ConfigField| {
             if ok {
                 Ok(())
@@ -308,52 +416,7 @@ mod tests {
     use libwebp_oracle::sys;
 
     use super::*;
-
-    /// The same settings as libwebp's own struct.
-    fn to_libwebp(config: &Config) -> sys::WebPConfig {
-        let mut c = libwebp_oracle::config();
-        c.lossless = config.lossless.into();
-        c.quality = config.quality;
-        c.method = config.method.into();
-        c.image_hint = match config.image_hint {
-            ImageHint::Default => sys::WebPImageHint::WEBP_HINT_DEFAULT,
-            ImageHint::Picture => sys::WebPImageHint::WEBP_HINT_PICTURE,
-            ImageHint::Photo => sys::WebPImageHint::WEBP_HINT_PHOTO,
-            ImageHint::Graph => sys::WebPImageHint::WEBP_HINT_GRAPH,
-        };
-        c.target_size = config.target_size as i32;
-        c.target_PSNR = config.target_psnr;
-        c.segments = config.segments.into();
-        c.sns_strength = config.sns_strength.into();
-        c.filter_strength = config.filter_strength.into();
-        c.filter_sharpness = config.filter_sharpness.into();
-        c.filter_type = match config.filter_type {
-            FilterType::Simple => 0,
-            FilterType::Strong => 1,
-        };
-        c.autofilter = config.autofilter.into();
-        c.alpha_compression = config.alpha_compression.into();
-        c.alpha_filtering = match config.alpha_filtering {
-            AlphaFiltering::None => 0,
-            AlphaFiltering::Fast => 1,
-            AlphaFiltering::Best => 2,
-        };
-        c.alpha_quality = config.alpha_quality.into();
-        c.pass = config.pass.into();
-        c.show_compressed = config.show_compressed.into();
-        c.preprocessing = config.preprocessing.into();
-        c.partitions = config.partitions.into();
-        c.partition_limit = config.partition_limit.into();
-        c.emulate_jpeg_size = config.emulate_jpeg_size.into();
-        c.thread_level = config.thread_level.into();
-        c.low_memory = config.low_memory.into();
-        c.near_lossless = config.near_lossless.into();
-        c.exact = config.exact.into();
-        c.use_sharp_yuv = config.use_sharp_yuv.into();
-        c.qmin = config.qmin.into();
-        c.qmax = config.qmax.into();
-        c
-    }
+    use crate::enc::test_util::to_libwebp;
 
     /// Every setting, as a comparable tuple of what libwebp holds.
     fn fields(c: &sys::WebPConfig) -> [i64; 28] {

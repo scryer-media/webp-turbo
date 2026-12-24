@@ -11,10 +11,19 @@
 extern crate test;
 
 pub use decoder::{DecodingError, LoopCount, UpsamplingMethod, WebPDecodeOptions, WebPDecoder};
+pub use enc::{
+    AlphaFiltering, Config as EncoderConfig, ConfigField, FilterType, ImageHint, InvalidConfig,
+    Preset,
+};
 pub use encoder::{ColorType, EncodingError, WebPEncoder};
 pub use lossless::EncoderParams;
+// The module itself keeps its internal animation encoder under the names of
+// the public one.
+pub use container::api as mux;
 
 mod alpha_blending;
+#[path = "mux/mod.rs"]
+mod container;
 mod decoder;
 mod dsp;
 mod enc;
@@ -22,8 +31,13 @@ mod encoder;
 mod extended;
 mod lossless;
 mod lossy;
-mod mux;
 mod sharpyuv;
+
+/// What the targets in `fuzz/` run.
+#[cfg(fuzzing)]
+#[doc(hidden)]
+#[path = "mux/fuzzing.rs"]
+pub mod fuzzing;
 
 /// An implementation of the VP8 Video Codec
 ///

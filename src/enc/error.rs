@@ -1,6 +1,7 @@
 //! Why an encode stopped.
 
 use super::InvalidConfig;
+use crate::encoder::EncodingError;
 
 /// Why an encode stopped. The variants are libwebp's `WebPEncodingError`
 /// codes, less the ones a Rust caller cannot cause.
@@ -25,5 +26,20 @@ pub(crate) enum EncodeError {
 impl From<InvalidConfig> for EncodeError {
     fn from(_: InvalidConfig) -> Self {
         EncodeError::InvalidConfiguration
+    }
+}
+
+impl From<EncodeError> for EncodingError {
+    fn from(error: EncodeError) -> Self {
+        match error {
+            EncodeError::OutOfMemory => EncodingError::OutOfMemory,
+            // The public API checks the settings first, to name the one that
+            // is out of range, so this is one that cannot be carried out.
+            EncodeError::InvalidConfiguration => EncodingError::Unsupported,
+            EncodeError::BadDimension => EncodingError::InvalidDimensions,
+            EncodeError::Partition0Overflow => EncodingError::Partition0Overflow,
+            EncodeError::PartitionOverflow => EncodingError::PartitionOverflow,
+            EncodeError::FileTooBig => EncodingError::FileTooBig,
+        }
     }
 }

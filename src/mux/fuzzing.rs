@@ -6,9 +6,9 @@
 
 use std::io::Cursor;
 
+use crate::container::{AnimEncoder, AnimEncoderOptions, AnimParams, Mux};
 use crate::decoder::WebPDecoder;
-use crate::enc::{AlphaFiltering, Config, EncodeError, FilterType, ImageHint, Picture, vp8, vp8l};
-use crate::mux::{AnimEncoder, AnimEncoderOptions, AnimParams, Mux};
+use crate::enc::{self, AlphaFiltering, Config, FilterType, ImageHint, Picture};
 
 /// Takes settings and pixels from the input, and zeros once it runs out.
 struct Bytes<'a>(&'a [u8]);
@@ -157,7 +157,7 @@ pub fn encode_lossy(input: &[u8]) {
         a_stride: if has_alpha { width } else { 0 },
         ..Picture::default()
     };
-    let file = vp8::encode(&config, &picture).expect("a small picture encodes");
+    let file = enc::encode(&config, &picture).expect("a small picture encodes");
     decode_still(&file, width, height);
 }
 
@@ -168,7 +168,7 @@ pub fn encode_lossless(input: &[u8]) {
     let config = bytes.config(true);
     let (width, height) = (bytes.side(64), bytes.side(64));
     let picture = bytes.argb(width, height);
-    let file = vp8l::encode(&config, &picture).expect("a small picture encodes");
+    let file = enc::encode(&config, &picture).expect("a small picture encodes");
     let decoded = decode_still(&file, width, height);
     if config.near_lossless == 100 {
         for (&before, &after) in picture.argb.iter().zip(&decoded) {
@@ -218,7 +218,7 @@ pub fn anim_encode(input: &[u8]) {
         allow_mixed: bytes.flag(),
     };
     let mut encoder =
-        AnimEncoder::new(width, height, options, encode_frame).expect("a small canvas");
+        AnimEncoder::new(width, height, options, enc::encode).expect("a small canvas");
     let mut timestamp = bytes.u32();
     for _ in 0..bytes.side(8) {
         let lossless = bytes.flag();
@@ -250,37 +250,4 @@ pub fn anim_encode(input: &[u8]) {
             .read_image(&mut pixels)
             .expect("an encoded file decodes");
     }
-}
-
-/// The still encoder for a frame. A lossy one takes its planes straight from
-/// the colour channels: what they show does not matter here.
-fn encode_frame(config: &Config, picture: &Picture) -> Result<Vec<u8>, EncodeError> {
-    if config.lossless {
-        return vp8l::encode(config, picture);
-    }
-    let (width, height) = (picture.width, picture.height);
-    let (uv_width, uv_height) = (picture.uv_width(), picture.uv_height());
-    let plane =
-        |shift: u32| -> Vec<u8> { picture.argb.iter().map(|p| (p >> shift) as u8).collect() };
-    let chroma = |shift: u32| -> Vec<u8> {
-        (0..uv_width * uv_height)
-            .map(|i| picture.argb[i / uv_width * 2 * width + i % uv_width * 2])
-            .map(|p| (p >> shift) as u8)
-            .collect()
-    };
-    let has_alpha = picture.argb.iter().any(|p| p >> 24 != 0xff);
-    let picture = Picture {
-        use_argb: false,
-        width,
-        height,
-        y: plane(8),
-        u: chroma(0),
-        v: chroma(16),
-        y_stride: width,
-        uv_stride: uv_width,
-        a: if has_alpha { plane(24) } else { Vec::new() },
-        a_stride: if has_alpha { width } else { 0 },
-        ..Picture::default()
-    };
-    vp8::encode(config, &picture)
 }
