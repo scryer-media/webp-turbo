@@ -368,3 +368,4 @@ sums up blocks of pixels weighted by alpha.
 | `sse41.rs`, `rows_sse41.rs`, `alpha_x86.rs` | SSE4.1 | The same | `portable.rs` | As above |
 | `avx2.rs`, `rows_avx2.rs` | AVX2 | The same without `accumulate_rgba`, which is that of SSE4.1 | `portable.rs` | As above |
 | `avx512.rs`, `rows_avx512.rs` | AVX-512 | The same without `accumulate_rgba`, which is that of SSE4.1 | `portable.rs` | As above |
+| `wasm.rs` | WebAssembly `simd128` | `convert_rows` | `portable.rs` | `pairs_of_rows_match_single_kernels` |
