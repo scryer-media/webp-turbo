@@ -672,6 +672,11 @@ compile_again!(disto4x4 = sse41(a: &[u8], b: &[u8], w: &[u16; 16]) -> i32);
 compile_again!(get_residual_cost = sse2(c: usize, r: &Vp8Residual) -> i32);
 compile_again!(last_non_zero = sse2(c: &[i16; 16]) -> i32);
 
+//------------------------------------------------------------------------------
+// All predictions of a 4x4 block
+
+intra4_trials!(#[target_feature(enable = "avx2")]);
+
 /// The kernels. They need AVX2, and with it SSE4.1 and SSE2.
 pub(super) const TABLE: EncDsp = EncDsp {
     itransform: kernel!(itransform(r: &[u8], i: &[i16], d: &mut [u8], two: bool)),
@@ -691,6 +696,10 @@ pub(super) const TABLE: EncDsp = EncDsp {
     quantize_block: kernel!(quantize_block(i: &mut [i16; 16], o: &mut [i16; 16], m: &Vp8Matrix) -> bool),
     quantize2_blocks: kernel!(quantize2_blocks(i: &mut [i16; 32], o: &mut [i16; 32], m: &Vp8Matrix) -> u32),
     quantize_block_wht: kernel!(quantize_block_wht(i: &mut [i16; 16], o: &mut [i16; 16], m: &Vp8Matrix) -> bool),
+    transform_modes: kernel!(transform_modes(s: &[u8], p: &[u8], o: &mut I4Coeffs)),
+    quantize_modes: kernel!(quantize_modes(c: &mut I4Coeffs, l: &mut I4Coeffs, m: &Vp8Matrix) -> [u8; NUM_BMODES]),
+    score_modes: kernel!(score_modes(s: &[u8], p: &[u8], c: &I4Coeffs, w: Option<&[u16; 16]>, o: &mut I4Scores)),
+    sse_modes: kernel!(sse_modes(s: &[u8], p: &[u8]) -> [i32; NUM_BMODES]),
     collect_histogram: kernel!(collect_histogram(r: &[u8], p: &[u8], s: usize, e: usize) -> Vp8Histogram),
     get_residual_cost: kernel!(get_residual_cost(c: usize, r: &Vp8Residual) -> i32),
     last_non_zero: kernel!(last_non_zero(c: &[i16; 16]) -> i32),

@@ -576,3 +576,8 @@ pub(super) fn quantize2_blocks(input: &mut [i16; 32], out: &mut [i16; 32], mtx: 
     }
     nz
 }
+
+//------------------------------------------------------------------------------
+// All predictions of a 4x4 block
+
+intra4_trials!();

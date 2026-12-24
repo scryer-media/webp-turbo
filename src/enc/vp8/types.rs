@@ -32,7 +32,6 @@ pub(super) const MAX_COST: Score = 0x7f_ffff_ffff_ffff;
 
 // intra prediction modes
 pub(super) const B_DC_PRED: u8 = 0;
-pub(super) const NUM_BMODES: usize = 10;
 pub(super) const DC_PRED: u8 = 0;
 pub(super) const TM_PRED: u8 = 1;
 pub(super) const V_PRED: u8 = 2;

@@ -10,7 +10,7 @@
 
 //! The coding loops: statistics, multi-pass convergence and coefficients.
 
-use super::bit_writer::BitWriter;
+use super::bit_writer::{BitWriter, Run};
 use super::cost::{Levels, calculate_level_costs, record_coeffs};
 use super::filter::{adjust_filter_strength, init_filter, store_filter_stats};
 use super::iterator::Iterator;
@@ -236,7 +236,8 @@ fn set_segment_probas(enc: &mut Encoder) {
 //------------------------------------------------------------------------------
 // Coefficient coding
 
-fn put_coeffs(bw: &mut BitWriter, ctx: u32, res: &Levels, prob: &ProbaArray) -> bool {
+#[inline(always)]
+fn put_coeffs(bw: &mut Run, ctx: u32, res: &Levels, prob: &ProbaArray) -> bool {
     let mut n = res.first;
     // should be prob[ENC_BANDS[n]], but it's equivalent for n=0 or 1
     let mut p = &prob[n][ctx as usize];
@@ -353,7 +354,7 @@ fn code_residuals(it: &mut Iterator, enc: &mut Encoder, rd: &ModeScore) {
     let part = it.bw;
     for_each_residual(it, enc, rd, |enc, ctx, res| {
         let prob = &enc.proba.coeffs[res.coeff_type];
-        put_coeffs(&mut enc.parts[part], ctx, res, prob)
+        enc.parts[part].run(|bw| put_coeffs(bw, ctx, res, prob))
     });
 }
 

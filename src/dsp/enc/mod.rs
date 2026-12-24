@@ -7,7 +7,8 @@
 // the root of this crate.
 //
 // Changes from the original: translated to Rust; the global function pointers
-// are the fields of one table that is filled once; pointers became slices.
+// are the fields of one table that is filled once; pointers became slices; the
+// ten predictions of a 4x4 block are tried in one call of a kernel.
 
 //! Encoder kernels for lossy images: the forward and inverse transforms,
 //! intra prediction, distortion metrics, quantisation and coefficient costs.
@@ -30,6 +31,68 @@ macro_rules! kernel {
         }
         entry
     }};
+}
+
+/// The kernels that try the ten predictions of a 4x4 block, made of the kernels
+/// for one and two blocks that are in scope, and compiled for the same
+/// instructions as those.
+#[allow(unused_macros)]
+macro_rules! intra4_trials {
+    ($(#[$attr:meta])*) => {
+        $(#[$attr])*
+        pub(super) fn transform_modes(src: &[u8], preds: &[u8], out: &mut I4Coeffs) {
+            // The source next to itself, as two predictions are next to each other.
+            let mut twice = [0; 3 * BPS + 8];
+            for (src, twice) in src.chunks(BPS).zip(twice.chunks_mut(BPS)) {
+                twice[..4].copy_from_slice(&src[..4]);
+                twice[4..8].copy_from_slice(&src[..4]);
+            }
+            for (out, pair) in out.as_chunks_mut::<2>().0.iter_mut().zip(I4_PAIRS) {
+                ftransform2(&twice, &preds[pair..], out.as_flattened_mut());
+            }
+        }
+
+        $(#[$attr])*
+        pub(super) fn quantize_modes(coeffs: &mut I4Coeffs, levels: &mut I4Coeffs, mtx: &Vp8Matrix) -> [u8; NUM_BMODES] {
+            for (coeffs, levels) in coeffs.iter_mut().zip(levels.iter_mut()) {
+                quantize_block(coeffs, levels, mtx);
+            }
+            levels.map(|levels| levels.iter().map(|&level| u8::from(level != 0)).sum())
+        }
+
+        $(#[$attr])*
+        pub(super) fn score_modes(
+            src: &[u8],
+            preds: &[u8],
+            coeffs: &I4Coeffs,
+            weights: Option<&[u16; 16]>,
+            out: &mut I4Scores,
+        ) {
+            for (n, coeffs) in coeffs.as_chunks::<2>().0.iter().enumerate() {
+                let mut dst = [0; 3 * BPS + 8];
+                itransform(&preds[I4_PAIRS[n]..], coeffs.as_flattened(), &mut dst, true);
+                for (mode, dst) in [(2 * n, &dst[..]), (2 * n + 1, &dst[4..])] {
+                    out.sse[mode] = sse4x4(src, dst);
+                    out.disto[mode] = weights.map_or(0, |w| disto4x4(src, dst, w));
+                    for (row, dst) in out.samples[mode].iter_mut().zip(dst.chunks(BPS)) {
+                        row.copy_from_slice(&dst[..4]);
+                    }
+                }
+            }
+        }
+
+        $(#[$attr])*
+        pub(super) fn sse_modes(src: &[u8], preds: &[u8]) -> [i32; NUM_BMODES] {
+            let mut sse = [0; NUM_BMODES];
+            for (sse, pair) in sse.as_chunks_mut::<2>().0.iter_mut().zip(I4_PAIRS) {
+                *sse = [
+                    sse4x4(src, &preds[pair..]),
+                    sse4x4(src, &preds[pair + 4..]),
+                ];
+            }
+            sse
+        }
+    };
 }
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
@@ -76,6 +139,17 @@ pub(crate) const I4LD4: usize = I4DC4 + 24;
 pub(crate) const I4VL4: usize = I4DC4 + 28;
 pub(crate) const I4HD4: usize = 3 * 16 * BPS + 4 * BPS;
 pub(crate) const I4HU4: usize = I4HD4 + 4;
+/// The number of 4x4 luma predictions.
+pub(crate) const NUM_BMODES: usize = 10;
+/// Where each two of them that are next to each other start, from the first one
+/// on, in the order of the modes.
+const I4_PAIRS: [usize; NUM_BMODES / 2] = [
+    I4DC4 - I4DC4,
+    I4VE4 - I4DC4,
+    I4RD4 - I4DC4,
+    I4LD4 - I4DC4,
+    I4HD4 - I4DC4,
+];
 /// The size of the prediction buffer.
 pub(crate) const PRED_SIZE_ENC: usize = 32 * BPS + 16 * BPS + 8 * BPS;
 /// The size of a buffer that holds one macroblock.
@@ -137,6 +211,20 @@ pub(crate) struct Vp8Matrix {
     pub(crate) sharpen: [u16; 16],
 }
 
+/// The coefficients or levels of a 4x4 block with each prediction.
+pub(crate) type I4Coeffs = [[i16; 16]; NUM_BMODES];
+
+/// What a 4x4 block becomes with each prediction.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct I4Scores {
+    /// The rows of the reconstructed block.
+    pub(crate) samples: [[[u8; 4]; 4]; NUM_BMODES],
+    /// Its squared errors.
+    pub(crate) sse: [i32; NUM_BMODES],
+    /// Its weighted spectral distortion.
+    pub(crate) disto: [i32; NUM_BMODES],
+}
+
 /// Summary of a coefficient histogram.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Vp8Histogram {
@@ -180,6 +268,18 @@ pub(crate) type MeanMetricFn = fn(&[u8], &mut [u32; 4]);
 pub(crate) type QuantizeBlockFn = fn(&mut [i16; 16], &mut [i16; 16], &Vp8Matrix) -> bool;
 /// The same for two blocks; the result has one bit for each.
 pub(crate) type Quantize2BlocksFn = fn(&mut [i16; 32], &mut [i16; 32], &Vp8Matrix) -> u32;
+/// `(src, preds, out)`: transforms the difference of a block and each of its
+/// predictions, which start at `I4DC4`.
+pub(crate) type TransformModesFn = fn(&[u8], &[u8], &mut I4Coeffs);
+/// Quantises like `QuantizeBlockFn`; returns the numbers of levels that are not
+/// zero.
+pub(crate) type QuantizeModesFn = fn(&mut I4Coeffs, &mut I4Coeffs, &Vp8Matrix) -> [u8; NUM_BMODES];
+/// `(src, preds, coeffs, weights, out)`: adds the inverse transforms to the
+/// predictions and measures the results. Without weights there is no spectral
+/// distortion, and it is 0.
+pub(crate) type ScoreModesFn = fn(&[u8], &[u8], &I4Coeffs, Option<&[u16; 16]>, &mut I4Scores);
+/// `(src, preds)`: the squared errors of the predictions.
+pub(crate) type SseModesFn = fn(&[u8], &[u8]) -> [i32; NUM_BMODES];
 /// `(ref, pred, start_block, end_block)`.
 pub(crate) type CHistoFn = fn(&[u8], &[u8], usize, usize) -> Vp8Histogram;
 /// `(ctx0, residual)`: the cost of a block's coefficients.
@@ -206,7 +306,11 @@ pub(crate) struct EncDsp {
     // Nothing outside the tests reads it.
     #[allow(dead_code)]
     pub(crate) sse8x8: MetricFn,
+    // Nothing outside the tests reads it.
+    #[allow(dead_code)]
     pub(crate) sse4x4: MetricFn,
+    // Nothing outside the tests reads it.
+    #[allow(dead_code)]
     pub(crate) tdisto4x4: WMetricFn,
     pub(crate) tdisto16x16: WMetricFn,
     pub(crate) mean16x4: MeanMetricFn,
@@ -214,6 +318,10 @@ pub(crate) struct EncDsp {
     pub(crate) quantize2_blocks: Quantize2BlocksFn,
     /// For the second-order luma block, whose `sharpen` must be zero.
     pub(crate) quantize_block_wht: QuantizeBlockFn,
+    pub(crate) transform_modes: TransformModesFn,
+    pub(crate) quantize_modes: QuantizeModesFn,
+    pub(crate) score_modes: ScoreModesFn,
+    pub(crate) sse_modes: SseModesFn,
     pub(crate) collect_histogram: CHistoFn,
     pub(crate) get_residual_cost: ResidualCostFn,
     pub(crate) last_non_zero: LastNonZeroFn,
@@ -244,6 +352,10 @@ pub(crate) const PORTABLE: EncDsp = EncDsp {
     quantize_block: portable::quantize_block,
     quantize2_blocks: portable::quantize2_blocks,
     quantize_block_wht: portable::quantize_block,
+    transform_modes: portable::transform_modes,
+    quantize_modes: portable::quantize_modes,
+    score_modes: portable::score_modes,
+    sse_modes: portable::sse_modes,
     collect_histogram: portable::collect_histogram,
     get_residual_cost: cost::get_residual_cost,
     last_non_zero: cost::last_non_zero,

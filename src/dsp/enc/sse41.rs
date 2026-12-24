@@ -20,7 +20,8 @@ use std::arch::x86_64::*;
 
 use super::sse2::{
     Counters, abs_sums, any_non_zero, ftransform, ftransform2, hadamard_pass, horizontal_add32b,
-    load_s16, load_u16, load4, load16, next_blocks, quantdiv8, store_s16, transpose_2_4x4_16b,
+    itransform, load_s16, load_u16, load4, load16, next_blocks, quantdiv8, sse4x4, store_s16,
+    transpose_2_4x4_16b,
 };
 use super::*;
 
@@ -231,6 +232,11 @@ fn quantize2_blocks(input: &mut [i16; 32], out: &mut [i16; 32], mtx: &Vp8Matrix)
 }
 
 //------------------------------------------------------------------------------
+// All predictions of a 4x4 block
+
+intra4_trials!(#[target_feature(enable = "sse4.1")]);
+
+//------------------------------------------------------------------------------
 
 /// The kernels. They need SSE4.1, and with it SSE2.
 pub(super) const TABLE: EncDsp = EncDsp {
@@ -239,6 +245,10 @@ pub(super) const TABLE: EncDsp = EncDsp {
     quantize_block: kernel!(quantize_block(i: &mut [i16; 16], o: &mut [i16; 16], m: &Vp8Matrix) -> bool),
     quantize2_blocks: kernel!(quantize2_blocks(i: &mut [i16; 32], o: &mut [i16; 32], m: &Vp8Matrix) -> u32),
     quantize_block_wht: kernel!(quantize_block_wht(i: &mut [i16; 16], o: &mut [i16; 16], m: &Vp8Matrix) -> bool),
+    transform_modes: kernel!(transform_modes(s: &[u8], p: &[u8], o: &mut I4Coeffs)),
+    quantize_modes: kernel!(quantize_modes(c: &mut I4Coeffs, l: &mut I4Coeffs, m: &Vp8Matrix) -> [u8; NUM_BMODES]),
+    score_modes: kernel!(score_modes(s: &[u8], p: &[u8], c: &I4Coeffs, w: Option<&[u16; 16]>, o: &mut I4Scores)),
+    sse_modes: kernel!(sse_modes(s: &[u8], p: &[u8]) -> [i32; NUM_BMODES]),
     collect_histogram: kernel!(collect_histogram(r: &[u8], p: &[u8], s: usize, e: usize) -> Vp8Histogram),
     ..super::sse2::TABLE
 };

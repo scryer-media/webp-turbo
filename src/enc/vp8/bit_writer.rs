@@ -7,50 +7,50 @@
 //
 // Changes from the original: translated to Rust; the buffer is a Vec, so there is no
 // error state for a failed allocation; the bits gather in a 64-bit word and are
-// written several bytes at a time, with a carry that goes back through the buffer.
+// written several bytes at a time, with a carry that goes back through the buffer; many bits
+// in a row are written with the state in local values.
 
 //! The boolean encoder of VP8.
 
 /// Bytes are written this many at a time.
 const FLUSH_BYTES: u32 = 6;
 
-/// Writes bits with given probabilities.
-#[derive(Clone, Debug)]
-pub(crate) struct BitWriter {
+/// The arithmetic of the coder.
+#[derive(Clone, Copy, Debug)]
+struct State {
     range: u32, // in [128..255]
     /// The low `pending + 8` bits are to be written, and there may be a carry
     /// above them.
     value: u64,
     pending: u32,
+}
+
+/// Writes bits with given probabilities.
+#[derive(Clone, Debug)]
+pub(crate) struct BitWriter {
+    state: State,
     buf: Vec<u8>,
 }
 
-impl BitWriter {
-    pub(crate) fn new(expected_size: usize) -> Self {
-        BitWriter {
-            range: 255,
-            value: 0,
-            pending: 0,
-            buf: Vec::with_capacity(expected_size),
-        }
-    }
+/// A `BitWriter` while many bits are written: its state is a local value, which
+/// can stay in registers.
+pub(crate) struct Run<'a> {
+    state: State,
+    buf: &'a mut Vec<u8>,
+}
 
+impl Run<'_> {
     /// Moves the highest `N` bytes of `value` to the buffer.
-    #[inline]
+    #[inline(always)]
     fn flush<const N: u32>(&mut self) {
-        debug_assert!(self.pending >= 8 * N);
-        self.pending -= 8 * N;
-        let s = self.pending + 8;
-        let bits = self.value >> s;
-        self.value &= (1 << s) - 1;
+        let state = &mut self.state;
+        debug_assert!(state.pending >= 8 * N);
+        state.pending -= 8 * N;
+        let s = state.pending + 8;
+        let bits = state.value >> s;
+        state.value &= (1 << s) - 1;
         if bits >> (8 * N) != 0 {
-            // overflow -> propagate the carry
-            for byte in self.buf.iter_mut().rev() {
-                *byte = byte.wrapping_add(1);
-                if *byte != 0 {
-                    break;
-                }
-            }
+            carry(self.buf);
         }
         let bytes = (bits << (64 - 8 * N)).to_be_bytes();
         self.buf.extend_from_slice(&bytes[..N as usize]);
@@ -59,22 +59,71 @@ impl BitWriter {
     /// Writes `bit`, whose probability of being zero is `prob / 256`.
     #[inline(always)]
     pub(crate) fn put_bit(&mut self, bit: bool, prob: u8) -> bool {
-        let split = (((self.range - 1) * u32::from(prob)) >> 8) + 1;
+        let state = &mut self.state;
+        let split = (((state.range - 1) * u32::from(prob)) >> 8) + 1;
         let (low, range) = if bit {
-            (split, self.range - split)
+            (split, state.range - split)
         } else {
             (0, split)
         };
         // renormalize: at most 7 bits
         let shift = range.leading_zeros() - 24;
-        self.range = range << shift;
-        self.value = (self.value + u64::from(low)) << shift;
-        self.pending += shift;
+        state.range = range << shift;
+        state.value = (state.value + u64::from(low)) << shift;
+        state.pending += shift;
         // Between 1 and 8 bits must remain for `finish`, as in libwebp.
-        if self.pending > 8 * FLUSH_BYTES {
+        if state.pending > 8 * FLUSH_BYTES {
             self.flush::<FLUSH_BYTES>();
         }
         bit
+    }
+
+    /// Writes `bit` with even odds.
+    #[inline(always)]
+    pub(crate) fn put_bit_uniform(&mut self, bit: bool) -> bool {
+        self.put_bit(bit, 128)
+    }
+}
+
+/// Adds one to the number that the bytes are.
+#[cold]
+fn carry(buf: &mut [u8]) {
+    for byte in buf.iter_mut().rev() {
+        *byte = byte.wrapping_add(1);
+        if *byte != 0 {
+            break;
+        }
+    }
+}
+
+impl BitWriter {
+    pub(crate) fn new(expected_size: usize) -> Self {
+        BitWriter {
+            state: State {
+                range: 255,
+                value: 0,
+                pending: 0,
+            },
+            buf: Vec::with_capacity(expected_size),
+        }
+    }
+
+    /// Writes the bits that `write` writes.
+    #[inline(always)]
+    pub(crate) fn run<R>(&mut self, write: impl FnOnce(&mut Run) -> R) -> R {
+        let mut run = Run {
+            state: self.state,
+            buf: &mut self.buf,
+        };
+        let result = write(&mut run);
+        self.state = run.state;
+        result
+    }
+
+    /// Writes `bit`, whose probability of being zero is `prob / 256`.
+    #[inline(always)]
+    pub(crate) fn put_bit(&mut self, bit: bool, prob: u8) -> bool {
+        self.run(|run| run.put_bit(bit, prob))
     }
 
     /// Writes `bit` with even odds.
@@ -104,15 +153,15 @@ impl BitWriter {
     pub(crate) fn finish(&mut self) {
         // libwebp writes a byte as soon as more than 8 bits are pending.
         let write_all = |bw: &mut Self| {
-            while bw.pending > 8 {
-                bw.flush::<1>();
+            while bw.state.pending > 8 {
+                bw.run(|run| run.flush::<1>());
             }
         };
         write_all(self);
-        self.put_bits(0, 17 - self.pending);
+        self.put_bits(0, 17 - self.state.pending);
         write_all(self);
-        self.pending = 8; // pad with zeroes
-        self.flush::<1>();
+        self.state.pending = 8; // pad with zeroes
+        self.run(|run| run.flush::<1>());
         // It also delays bytes of 0xff until it knows whether a carry follows,
         // so that it never writes the last ones.
         while self.buf.last() == Some(&0xff) {
@@ -122,6 +171,10 @@ impl BitWriter {
 
     pub(crate) fn as_bytes(&self) -> &[u8] {
         &self.buf
+    }
+
+    pub(crate) fn into_bytes(self) -> Vec<u8> {
+        self.buf
     }
 
     pub(crate) fn len(&self) -> usize {

@@ -126,12 +126,15 @@ impl<'a> BitReader<'a> {
             self.load_new_bytes();
         }
         let pos = self.bits as u32;
-        let range = self.range >> RANGE_SHIFT;
-        let split = (range + 1) >> 1;
+        // Half of the range, rounded up if the bit is zero and down if not, and
+        // moved by one place: the range rounded to an even number.
+        const ONE: u32 = 1 << RANGE_SHIFT;
+        let range_up = self.range.wrapping_add(ONE) & !ONE;
+        let split = range_up >> (RANGE_SHIFT + 1);
         let bit = (self.value >> pos) >= u64::from(split);
         let above = self.value.wrapping_sub(u64::from(split) << pos);
         self.value = select_unpredictable(bit, above, self.value);
-        self.range = select_unpredictable(bit, range - split, split) << (RANGE_SHIFT + 1);
+        self.range = select_unpredictable(bit, self.range & !ONE, range_up);
         self.bits -= 1;
         select_unpredictable(bit, -v, v)
     }

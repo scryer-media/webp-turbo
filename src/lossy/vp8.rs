@@ -338,17 +338,15 @@ fn get_large_value(br: &mut BitReader<'_>, p: &[u8; 11]) -> i32 {
 }
 
 /// Returns the position of the last non-zero coeff plus one.
-#[inline]
+#[inline(always)]
 fn get_coeffs(
-    token_br: &mut BitReader<'_>,
+    br: &mut BitReader<'_>,
     prob: &[BandProbas; 16 + 1],
     ctx: usize,
     dq: [i32; 2],
     mut n: usize,
     out: &mut [i16; 16],
 ) -> usize {
-    // A copy, so that it can stay in registers.
-    let mut br = *token_br;
     let mut p = &prob[n][ctx];
     while n < 16 {
         if !br.get_bit(p[0]) {
@@ -359,7 +357,6 @@ fn get_coeffs(
             n += 1;
             p = &prob[n][0];
             if n == 16 {
-                *token_br = br;
                 return 16;
             }
         }
@@ -369,7 +366,7 @@ fn get_coeffs(
             p = &p_ctx[1];
             1
         } else {
-            let v = get_large_value(&mut br, p);
+            let v = get_large_value(br, p);
             p = &p_ctx[2];
             v
         };
@@ -378,7 +375,6 @@ fn get_coeffs(
         out[usize::from(ZIGZAG[n] & 15)] = (br.get_signed(v) * dq[usize::from(n > 0)]) as i16;
         n += 1;
     }
-    *token_br = br;
     n
 }
 
@@ -406,6 +402,9 @@ fn parse_residuals(
     token_br: &mut BitReader<'_>,
 ) -> bool {
     let bands = &proba.bands;
+    // A copy, so that it can stay in registers.
+    let mut reader = *token_br;
+    let br = &mut reader;
     coeffs.y = [0; 256];
     coeffs.uv = [[0; 64]; 2];
 
@@ -413,7 +412,7 @@ fn parse_residuals(
         // parse DC
         let mut dc = [0_i16; 16];
         let ctx = usize::from(mb.nz_dc + left_mb.nz_dc);
-        let nz = get_coeffs(token_br, &bands[1], ctx, q.y2_mat, 0, &mut dc);
+        let nz = get_coeffs(br, &bands[1], ctx, q.y2_mat, 0, &mut dc);
         mb.nz_dc = u8::from(nz > 0);
         left_mb.nz_dc = mb.nz_dc;
         if nz > 1 {
@@ -439,7 +438,7 @@ fn parse_residuals(
         let mut nz_coeffs = 0;
         for dst in row.as_chunks_mut::<16>().0 {
             let ctx = usize::from(l + (tnz & 1));
-            let nz = get_coeffs(token_br, ac_proba, ctx, q.y1_mat, first, dst);
+            let nz = get_coeffs(br, ac_proba, ctx, q.y1_mat, first, dst);
             l = u8::from(nz > first);
             tnz = (tnz >> 1) | (l << 7);
             nz_coeffs = nz_code_bits(nz_coeffs, nz, dst[0] != 0);
@@ -460,7 +459,7 @@ fn parse_residuals(
             let mut l = lnz & 1;
             for dst in row.as_chunks_mut::<16>().0 {
                 let ctx = usize::from(l + (tnz & 1));
-                let nz = get_coeffs(token_br, &bands[2], ctx, q.uv_mat, 0, dst);
+                let nz = get_coeffs(br, &bands[2], ctx, q.uv_mat, 0, dst);
                 l = u8::from(nz > 0);
                 tnz = (tnz >> 1) | (l << 3);
                 nz_coeffs = nz_code_bits(nz_coeffs, nz, dst[0] != 0);
@@ -473,6 +472,7 @@ fn parse_residuals(
         out_t_nz |= (tnz << 4) << ch;
         out_l_nz |= (lnz & 0xf0) << ch;
     }
+    *token_br = reader;
     mb.nz = out_t_nz;
     left_mb.nz = out_l_nz;
 
