@@ -106,7 +106,10 @@ impl Level {
             name.starts_with(|c: char| c.is_ascii_lowercase()) && !name.contains(['<', ' '])
         });
         modules
-            .any(|name| ["sse2", "sse41", "x86"].iter().any(|of| name.contains(of)))
+            .any(|name| {
+                let modules = ["sse2", "sse41", "wasm", "x86"];
+                modules.iter().any(|of| name.contains(of))
+            })
             .then_some(Level::Simd128)
     }
 
@@ -750,7 +753,11 @@ mod tests {
 
     #[test]
     fn kernels_of_wasm_are_known_by_their_module() {
-        for path in ["dec::sse41::he16", "picture::yuv::rows_sse2::convert::<3>"] {
+        for path in [
+            "dec::sse41::he16",
+            "enc::wasm::itransform",
+            "picture::yuv::rows_sse2::convert::<3>",
+        ] {
             assert_eq!(Level::in_wasm(path), Some(Level::Simd128));
         }
         assert_eq!(Level::in_wasm("dec::portable::he16"), None);

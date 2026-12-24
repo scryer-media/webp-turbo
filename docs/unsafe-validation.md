@@ -76,8 +76,10 @@ the kernels for `simd128`, and without it the portable ones. The setting is for 
 whole crate, so nothing that a kernel calls is compiled without the instructions,
 and the kernels carry no `#[target_feature]` there.
 
-The kernels are those for SSE2, SSSE3 and SSE4.1, compiled for WebAssembly.
-`src/dsp/sse_on_wasm.rs` defines the `_mm_` functions that they use with the
+The kernels that take the most time are written for WebAssembly, in the files named
+`wasm.rs` in the [inventory](#kernel-inventory). The others are those for SSE2, SSSE3
+and SSE4.1, compiled for WebAssembly: a table takes what its `wasm.rs` does not have
+from its `sse41.rs` or `sse2.rs`. `src/dsp/sse_on_wasm.rs` defines the `_mm_` functions that they use with the
 instructions of `simd128`, by the same names and with the same results. Kernels use
 these functions by way of `dsp::sse`, which is `std::arch` on x86. Two results differ,
 and are described at the functions:
@@ -105,8 +107,9 @@ the targets with the C library also compare the data itself with libwebp's.
 
 Miri does not run the instructions of WebAssembly, and AddressSanitizer is not
 available for it. The portable kernels are run by Miri. The SSE kernels are the same
-code on x86-64, where AddressSanitizer checks their loads and stores, and the tests
-under Wasmtime require the output of the portable kernels from them.
+code on x86-64, where AddressSanitizer checks their loads and stores. Those of a
+`wasm.rs` load and store through a few functions that take slices and check their
+length. The tests under Wasmtime require the output of the portable kernels from both.
 
 ## What checks what
 
@@ -212,9 +215,9 @@ names the file or function whose output it must match, and **Test** the tests
 that show it. A test named after libwebp runs the portable kernels and the
 vector ones the CPU has on the same input and requires libwebp's output from
 each. File names are relative to the directory in the heading. AVX-512 means
-its F, BW, DQ and VL extensions. A file for SSE2 or SSE4.1 is also the kernel file
+its F, BW, DQ and VL extensions. A file for SSE2 or SSE4.1 is also a kernel file
 for WebAssembly's `simd128`, by way of `src/dsp/sse_on_wasm.rs`, and is checked there
-by the same tests.
+by the same tests, but for the kernels that a `wasm.rs` beside it has.
 
 The `mod.rs` of each directory builds the table of kernels for the detected
 CPU. Its `unsafe` calls the kernels it has selected, after the length checks.
@@ -280,6 +283,7 @@ damaged stream has, to the portable kernel.
 | `sse2.rs` | SSE2 | What `neon.rs` has, with `mean16x4`, `ssim_get` and `accumulate_sse` | As for `neon.rs`; `ssim_get` and `accumulate_sse` in `ssim.rs` | As for `neon.rs` |
 | `sse41.rs` | SSE4.1 | 4x4 prediction (`intra4_preds`); spectral distortion; quantisation; `trellis_quantize_block`; `quantize_modes` and `score_modes`; coefficient histogram. `bound_modes` is the portable one compiled for SSE4.1 | `portable.rs`; `trellis_quantize_block` in `trellis.rs` | `predictions_match_libwebp`, `metrics_match_libwebp`, `quantisation_matches_libwebp`, `trellis_quantisation_matches_the_reference`, `trials_of_4x4_predictions_match_libwebp`, `kernels_stay_within_the_smallest_slices` |
 | `avx2.rs` | AVX2 | What `sse2.rs` has, but for `quantize_modes` and `collect_histogram`, which are those of `sse41.rs`; the bounds of the scores of the 4x4 modes (`bound_modes`); the other kernels that gain nothing from the width, `intra4_preds` among them, are those of `sse2.rs` and `sse41.rs` compiled for AVX2 | As for `sse2.rs` | As for `sse2.rs`, `avx2_quantises_the_full_range`, `bounds_of_4x4_modes_match_a_plain_loop` |
+| `wasm.rs` | WebAssembly `simd128` | Transforms of two blocks (`itransform`, `ftransform2`); chroma prediction; `sse16x16`, `sse16x8`; `tdisto16x16`; quantisation; the trials of all 4x4 predictions (`transform_modes`, `quantize_modes`, `score_modes`, `sse_modes`); coefficient histogram | `portable.rs` | `transforms_match_libwebp`, `forward_transforms_round_like_libwebp`, `predictions_match_libwebp`, `metrics_match_libwebp`, `quantisation_matches_libwebp`, `trials_of_4x4_predictions_match_libwebp`, `kernels_stay_within_the_smallest_slices` |
 
 ### `src/dsp/lossless`
 

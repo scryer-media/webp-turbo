@@ -59,6 +59,8 @@ pub(crate) mod ssim;
 #[cfg(test)]
 pub(crate) mod tests;
 mod trellis;
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+mod wasm;
 
 pub(crate) use cost_tables::{ENTROPY_COST, LEVEL_FIXED_COSTS};
 pub(crate) use trellis::{Trellis, TrellisCosts};
@@ -399,7 +401,7 @@ pub(crate) fn dsp() -> &'static EncDsp {
         }
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
         if features.simd128 {
-            return sse41::TABLE;
+            return wasm::TABLE;
         }
         let _ = features;
         PORTABLE
