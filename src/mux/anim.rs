@@ -26,6 +26,7 @@ use std::io::Cursor;
 
 use super::internal::{MAX_DURATION, MAX_IMAGE_AREA};
 use super::{AnimParams, Blend, Dispose, Frame, Mux, MuxError};
+use crate::contraction::mul_add_f64;
 use crate::decoder::WebPDecoder;
 use crate::enc::picture::replace_transparent_pixels;
 use crate::enc::{self, Config, EncodeError, Picture, vp8l};
@@ -1083,7 +1084,7 @@ fn last_change(src: &[u32], dst: &[u32], same: impl Fn(u32, u32) -> bool) -> Opt
 /// `QualityToMaxDiff`: 31 at quality 0, 1 at quality 100.
 fn quality_to_max_diff(quality: f32) -> u32 {
     let val = (f64::from(quality) / 100.0).powf(0.5);
-    let max_diff = 31.0 * (1.0 - val) + 1.0 * val;
+    let max_diff = mul_add_f64(31.0, 1.0 - val, val);
     (max_diff + 0.5) as u32
 }
 

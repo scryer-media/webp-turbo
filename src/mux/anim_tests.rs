@@ -483,6 +483,24 @@ fn refined_rectangles_match_libwebp() {
     }
 }
 
+/// The largest difference that counts as none, at qualities among which are two
+/// (2.25 and 30.25) where it depends on how often `31 * (1 - val) + val` is
+/// rounded.
+#[test]
+fn the_allowed_difference_matches_libwebp() {
+    for quality in [0.0, 0.25, 2.25, 6.25, 30.25, 75.0, 100.0] {
+        for difference in 0..=40 {
+            let prev = [0xff00_0000; 4];
+            let curr = [0xff00_0000 + difference; 4];
+            let theirs = oracle::refine_rect((2, 2), &prev, &curr, false, quality, (0, 0, 2, 2));
+            let [prev, curr] = [prev, curr].map(|argb| argb_picture(2, 2, &argb));
+            let ours = refine_rect(&prev, &curr, false, quality, (0, 0, 2, 2));
+            let ours = ours.map(|(x, y, w, h)| (x as i32, y as i32, w as i32, h as i32));
+            assert_eq!(ours, theirs, "{difference} at quality {quality}");
+        }
+    }
+}
+
 #[test]
 fn misuse_is_an_error() {
     let options = AnimEncoderOptions::default();
