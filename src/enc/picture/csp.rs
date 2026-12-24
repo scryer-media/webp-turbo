@@ -243,6 +243,25 @@ fn accumulate_rgb<const STEP: usize>(
     row1: &[u8],
     dst: &mut [u16],
 ) {
+    // Most of them as opaque pixels.
+    const PIXELS: usize = 32;
+    let sums = yuv::kernels().accumulate_rgba;
+    let mut opaque = [[[0; 4]; PIXELS]; 2];
+    let parts = [row0, row1].map(|row| row.as_chunks::<STEP>().0.as_chunks::<PIXELS>().0);
+    // The rest can still have as many blocks as a part, with an odd width.
+    let (dst_parts, dst) = dst.split_at_mut(parts[0].len() * 2 * PIXELS);
+    let dst_parts = dst_parts.chunks_exact_mut(2 * PIXELS);
+    for ((part0, part1), dst) in parts[0].iter().zip(parts[1]).zip(dst_parts) {
+        for (opaque, part) in opaque.iter_mut().zip([part0, part1]) {
+            for (opaque, p) in opaque.iter_mut().zip(part) {
+                *opaque = [p[r], p[g], p[b], 0xFF];
+            }
+        }
+        let rows = opaque.each_ref().map(|row| row.as_flattened());
+        sums(rows, [0, 1, 2, 3], gamma, dst);
+    }
+    let done = parts[0].len() * PIXELS * STEP;
+    let (row0, row1) = (&row0[done..], &row1[done..]);
     accumulate::<STEP>(row0, row1, dst, |block| {
         let sum = |offset: usize| gamma.sum_4(block.channel(offset));
         [sum(r), sum(g), sum(b), 0]
