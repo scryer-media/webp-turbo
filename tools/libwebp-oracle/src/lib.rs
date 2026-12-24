@@ -12,6 +12,7 @@ pub use libwebp_sys as sys;
 
 // One module per port lane, for calls into libwebp that only that lane's
 // tests need. Each is that lane's to fill.
+pub mod alloc;
 pub mod lossless_dec;
 pub mod lossless_enc;
 pub mod lossy_dec;
