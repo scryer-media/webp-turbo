@@ -835,18 +835,19 @@ fn rate_limit(limit: Score, distortion: Score, lambda: i32) -> Score {
 /// The modes, a bit each, less those whose prediction is that of a mode with a
 /// cheaper header, or with one that costs the same and comes first. All else that they
 /// cost is the same, so that they cannot be better. `errors` has what the predictions
-/// differ from the source by, and `size` the width and height of them.
+/// differ from the source by. Those are 16 pixels wide: U and V go together.
 fn distinct_modes(
     preds: &[u8],
     offsets: &[usize; NUM_PRED_MODES],
-    size: [usize; 2],
+    height: usize,
     errors: &[i32; NUM_PRED_MODES],
     headers: &[u16; NUM_PRED_MODES],
 ) -> u32 {
     let is_same = |a: usize, b: usize| {
-        let rows = |mode: usize| preds[offsets[mode]..].chunks(BPS).take(size[1]);
-        let mut rows = rows(a).zip(rows(b));
-        rows.all(|(a, b)| a[..size[0]] == b[..size[0]])
+        // A row as a number: no target calls a function to compare those.
+        let row = |row: &[u8]| row.first_chunk().map(|row| u128::from_ne_bytes(*row));
+        let rows = |mode: usize| preds[offsets[mode]..].chunks(BPS).take(height).map(row);
+        rows(a).eq(rows(b))
     };
     let mut modes = 0;
     for mode in 0..NUM_PRED_MODES {
@@ -891,7 +892,7 @@ fn pick_best_intra16(it: &mut Iterator, enc: &mut Encoder, rd: &mut ModeScore) {
         (enc.dsp.sse16x16)(&it.yuv_in[Y_OFF_ENC..], pred)
     });
     let headers = &FIXED_COSTS_I16;
-    let mut modes = distinct_modes(&it.yuv_p[..], &I16_MODE_OFFSETS, [16, 16], &errors, headers);
+    let mut modes = distinct_modes(&it.yuv_p[..], &I16_MODE_OFFSETS, 16, &errors, headers);
     let order = if flat {
         // Whether a mode counts as flat depends on the ones before it, so they only
         // are the same if all of them are.
@@ -1360,7 +1361,7 @@ fn pick_best_uv(it: &mut Iterator, enc: &mut Encoder, rd: &mut ModeScore) {
     let headers = &FIXED_COSTS_UV;
     // The penalty is the same for all modes but the first, which has the cheapest
     // header.
-    let modes = distinct_modes(&it.yuv_p[..], &UV_MODE_OFFSETS, [16, 8], &errors, headers);
+    let modes = distinct_modes(&it.yuv_p[..], &UV_MODE_OFFSETS, 8, &errors, headers);
     let order = first_guess(std::array::from_fn(|mode| {
         Score::from(errors[mode]) * RD_DISTO_MULT + Score::from(headers[mode]) * Score::from(lambda)
     }));

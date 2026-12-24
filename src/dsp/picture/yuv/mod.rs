@@ -46,6 +46,8 @@ mod sse2;
     all(target_arch = "wasm32", target_feature = "simd128")
 ))]
 mod sse41;
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+mod wasm;
 
 pub(crate) use gamma::GammaTables;
 pub(crate) use portable::{rgb_to_u, rgb_to_v, rgb_to_y};
@@ -136,7 +138,7 @@ fn select(features: CpuFeatures) -> &'static YuvKernels {
     }
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     if features.simd128 {
-        return &sse41::KERNELS;
+        return &wasm::KERNELS;
     }
     let _ = features;
     &portable::KERNELS

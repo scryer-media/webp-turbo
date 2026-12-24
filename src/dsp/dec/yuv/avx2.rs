@@ -10,8 +10,7 @@ use std::arch::x86::*;
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
 
-use super::portable::{self, Format};
-use super::sse2::{first_pixels, last_block};
+use super::portable::{self, Format, first_pixels, last_block};
 use super::{ChromaRows, RowPair, YuvDsp};
 
 //------------------------------------------------------------------------------
