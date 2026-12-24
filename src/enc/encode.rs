@@ -1,0 +1,379 @@
+// Ported from libwebp 1.6.0 (4fa2191): src/enc/webp_enc.c
+//
+// Copyright 2011 Google Inc. All Rights Reserved.
+// SPDX-License-Identifier: BSD-3-Clause
+// The licence is in LICENSE-BSD-3-Clause and the patent grant in PATENTS, at
+// the root of this crate.
+//
+// Changes from the original: translated to Rust; the file is returned instead
+// of written through a callback; the caller's picture is never changed; a
+// picture whose buffers are too short for its size is refused.
+
+//! Encoding a picture in either form with any configuration.
+
+use std::borrow::Cow;
+
+use super::picture::YuvConversion;
+use super::{Config, EncodeError, Picture, vp8, vp8l};
+
+/// The largest width and height: `WEBP_MAX_DIMENSION`.
+const MAX_DIMENSION: usize = 16383;
+
+/// `WebPEncode`: the complete WebP file of a picture. It is converted first
+/// when it is not in the form the configuration needs.
+pub(crate) fn encode(config: &Config, picture: &Picture) -> Result<Vec<u8>, EncodeError> {
+    encode_cow(config, Cow::Borrowed(picture))
+}
+
+/// [`encode`] for a picture that is not needed afterwards, which spares a
+/// copy when it has to change first.
+pub(crate) fn encode_owned(config: &Config, picture: Picture) -> Result<Vec<u8>, EncodeError> {
+    encode_cow(config, Cow::Owned(picture))
+}
+
+fn encode_cow(config: &Config, mut picture: Cow<'_, Picture>) -> Result<Vec<u8>, EncodeError> {
+    config.validate()?;
+    if !(1..=MAX_DIMENSION).contains(&picture.width)
+        || !(1..=MAX_DIMENSION).contains(&picture.height)
+    {
+        return Err(EncodeError::BadDimension);
+    }
+    picture.validate()?;
+
+    if config.lossless {
+        if !picture.use_argb {
+            picture.to_mut().yuva_to_argb()?;
+        }
+        if !config.exact && picture.has_transparency() {
+            picture.to_mut().replace_transparent_pixels(0);
+        }
+        vp8l::encode(config, &picture)
+    } else {
+        if picture.use_argb {
+            picture.to_mut().argb_to_yuva(yuv_conversion(config))?;
+        }
+        // This cleans up transparent areas unless `exact` is set.
+        vp8::encode(config, &picture)
+    }
+}
+
+/// How a lossy encode with this configuration converts ARGB to YUV.
+fn yuv_conversion(config: &Config) -> YuvConversion {
+    if config.use_sharp_yuv || config.preprocessing & 4 != 0 {
+        YuvConversion::Sharp
+    } else if config.preprocessing & 2 != 0 {
+        let x = config.quality / 100.0;
+        let x2 = x * x;
+        // Slowly decreasing from max dithering at low quality (q->0)
+        // to 0.5 dithering amplitude at high quality (q->100)
+        YuvConversion::Dithered(1.0 + (0.5 - 1.0) * x2 * x2)
+    } else {
+        YuvConversion::Plain
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use libwebp_oracle::{Source, Yuva, mux::encode_argb, sys};
+
+    use super::*;
+    use crate::enc::picture::PixelLayout;
+    use crate::enc::test_util::{Alpha, SIZES, rgb, rgba, to_libwebp};
+    use crate::enc::{AlphaFiltering, FilterType, Preset};
+
+    fn assert_same(ours: &[u8], theirs: &[u8], name: &str) {
+        let first = ours.iter().zip(theirs).position(|(a, b)| a != b);
+        assert!(
+            ours == theirs,
+            "{name}: {} bytes, not {}, differing first at {first:?}",
+            ours.len(),
+            theirs.len()
+        );
+    }
+
+    /// Encodes the pixels as `cwebp` would without conversion settings, and
+    /// again from ARGB, where those settings apply.
+    fn check(config: &Config, size: (u32, u32), pixels: &[u8], layout: PixelLayout, name: &str) {
+        let (width, height) = size;
+        let (w, h) = (width as usize, height as usize);
+        let name = format!("{name} {width}x{height} {layout:?}");
+        let theirs = to_libwebp(config);
+        let import = |use_argb| {
+            let stride = w * layout.step();
+            Picture::import(w, h, pixels, stride, layout, use_argb).unwrap()
+        };
+
+        let source = match layout {
+            PixelLayout::Rgb => Source::Rgb(pixels),
+            _ => Source::Rgba(pixels),
+        };
+        let expected = libwebp_oracle::encode(&theirs, width, height, source).unwrap();
+        let picture = import(config.lossless);
+        assert_same(&encode(config, &picture).unwrap(), &expected, &name);
+
+        let picture = import(true);
+        let expected = encode_argb(&theirs, width, height, &picture.argb).unwrap();
+        let before = picture.clone();
+        let ours = encode(config, &picture).unwrap();
+        assert_same(&ours, &expected, &format!("{name} from ARGB"));
+        assert_eq!(picture, before, "{name}: the picture changed");
+        let owned = encode_owned(config, picture).unwrap();
+        assert_same(&owned, &expected, &format!("{name} from owned ARGB"));
+    }
+
+    /// Every size, opaque, as RGB and as RGBA.
+    fn check_opaque(config: &Config, name: &str) {
+        for size in SIZES {
+            check(config, size, &rgb(size), PixelLayout::Rgb, name);
+            let pixels = rgba(size, Alpha::Opaque);
+            check(config, size, &pixels, PixelLayout::Rgba, name);
+        }
+    }
+
+    /// Every size, with every kind of transparency.
+    fn check_transparent(config: &Config, name: &str) {
+        for size in SIZES {
+            for alpha in [Alpha::Translucent, Alpha::Holes] {
+                let name = format!("{name} {alpha:?}");
+                check(config, size, &rgba(size, alpha), PixelLayout::Rgba, &name);
+            }
+        }
+    }
+
+    /// Lossy, with alpha stored as it is.
+    fn raw_alpha() -> Config {
+        Config {
+            alpha_compression: false,
+            ..Config::default()
+        }
+    }
+
+    const PRESETS: [Preset; 6] = [
+        Preset::Default,
+        Preset::Picture,
+        Preset::Photo,
+        Preset::Drawing,
+        Preset::Icon,
+        Preset::Text,
+    ];
+
+    #[test]
+    fn lossy_presets_match_libwebp() {
+        for preset in PRESETS {
+            for quality in [10.0, 75.0, 100.0] {
+                let config = Config::preset(preset, quality).unwrap();
+                check_opaque(&config, &format!("{preset:?} at {quality}"));
+            }
+            let config = Config {
+                alpha_compression: false,
+                ..Config::preset(preset, 75.0).unwrap()
+            };
+            check_transparent(&config, &format!("{preset:?}"));
+        }
+    }
+
+    #[test]
+    fn conversion_settings_match_libwebp() {
+        for quality in [20.0, 90.0] {
+            for preprocessing in 0..=7 {
+                let config = Config {
+                    quality,
+                    preprocessing,
+                    ..raw_alpha()
+                };
+                let name = format!("preprocessing {preprocessing} at {quality}");
+                check_opaque(&config, &name);
+                check_transparent(&config, &name);
+            }
+            let config = Config {
+                quality,
+                use_sharp_yuv: true,
+                ..raw_alpha()
+            };
+            check_opaque(&config, "sharp");
+            check_transparent(&config, "sharp");
+        }
+    }
+
+    #[test]
+    fn raw_alpha_matches_libwebp() {
+        for exact in [false, true] {
+            for alpha_filtering in [
+                AlphaFiltering::None,
+                AlphaFiltering::Fast,
+                AlphaFiltering::Best,
+            ] {
+                for alpha_quality in [30, 100] {
+                    let config = Config {
+                        exact,
+                        alpha_filtering,
+                        alpha_quality,
+                        ..raw_alpha()
+                    };
+                    let name = format!("exact {exact} {alpha_filtering:?} {alpha_quality}");
+                    check_transparent(&config, &name);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn other_lossy_settings_match_libwebp() {
+        let edits: [fn(&mut Config); 8] = [
+            |c| c.method = 0,
+            |c| c.method = 6,
+            |c| (c.target_size, c.pass) = (900, 6),
+            |c| (c.target_psnr, c.pass) = (38.0, 6),
+            |c| (c.filter_type, c.autofilter) = (FilterType::Simple, true),
+            |c| (c.partitions, c.low_memory) = (3, true),
+            |c| c.emulate_jpeg_size = true,
+            // Accepted, and without effect on the file.
+            |c| (c.thread_level, c.show_compressed) = (true, true),
+        ];
+        for (index, edit) in edits.iter().enumerate() {
+            let mut config = Config::default();
+            edit(&mut config);
+            check_opaque(&config, &format!("edit {index}"));
+        }
+    }
+
+    #[test]
+    #[ignore = "needs the lossless encoder"]
+    fn compressed_alpha_matches_libwebp() {
+        for exact in [false, true] {
+            for alpha_filtering in [
+                AlphaFiltering::None,
+                AlphaFiltering::Fast,
+                AlphaFiltering::Best,
+            ] {
+                for (method, alpha_quality) in [(0, 100), (4, 100), (4, 30), (6, 100)] {
+                    let config = Config {
+                        exact,
+                        alpha_filtering,
+                        method,
+                        alpha_quality,
+                        ..Config::default()
+                    };
+                    let name = format!(
+                        "exact {exact} {alpha_filtering:?} {alpha_quality} method {method}"
+                    );
+                    check_transparent(&config, &name);
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "needs the lossless encoder"]
+    fn lossless_matches_libwebp() {
+        for level in 0..=9 {
+            for (exact, near_lossless) in [(false, 100), (true, 100), (false, 60)] {
+                let mut config = Config {
+                    exact,
+                    near_lossless,
+                    ..Config::default()
+                };
+                config.lossless_preset(level).unwrap();
+                let name = format!("level {level} exact {exact} near {near_lossless}");
+                check_opaque(&config, &name);
+                check_transparent(&config, &name);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "needs the lossless encoder"]
+    fn lossless_from_planes_matches_libwebp() {
+        let config = Config {
+            lossless: true,
+            ..Config::default()
+        };
+        for size in SIZES {
+            for alpha in [Alpha::Opaque, Alpha::Holes] {
+                let (width, height) = size;
+                let (w, h) = (width as usize, height as usize);
+                let pixels = rgba(size, alpha);
+                let layout = PixelLayout::Rgba;
+                let picture = Picture::import(w, h, &pixels, 4 * w, layout, false).unwrap();
+                let planes = Yuva {
+                    width,
+                    height,
+                    y: picture.y.clone(),
+                    u: picture.u.clone(),
+                    v: picture.v.clone(),
+                    a: picture.has_alpha_plane().then(|| picture.a.clone()),
+                };
+                let source = Source::Yuva(&planes);
+                let theirs = to_libwebp(&config);
+                let expected = libwebp_oracle::encode(&theirs, width, height, source).unwrap();
+                let name = format!("{width}x{height} {alpha:?}");
+                assert_same(&encode(&config, &picture).unwrap(), &expected, &name);
+            }
+        }
+    }
+
+    #[test]
+    fn refusals_match_libwebp() {
+        type Code = sys::WebPEncodingError;
+        let bad_quality = Config {
+            quality: 101.0,
+            ..Config::default()
+        };
+        let lossy = Config::default();
+        let lossless = Config {
+            lossless: true,
+            ..Config::default()
+        };
+        for (config, width, height, error, code) in [
+            (
+                &bad_quality,
+                1,
+                16384,
+                EncodeError::InvalidConfiguration,
+                Code::VP8_ENC_ERROR_INVALID_CONFIGURATION,
+            ),
+            (
+                &lossy,
+                16384,
+                1,
+                EncodeError::BadDimension,
+                Code::VP8_ENC_ERROR_BAD_DIMENSION,
+            ),
+            (
+                &lossy,
+                1,
+                16384,
+                EncodeError::BadDimension,
+                Code::VP8_ENC_ERROR_BAD_DIMENSION,
+            ),
+            (
+                &lossless,
+                16384,
+                1,
+                EncodeError::BadDimension,
+                Code::VP8_ENC_ERROR_BAD_DIMENSION,
+            ),
+        ] {
+            let picture = Picture::alloc_argb(width, height).unwrap();
+            assert_eq!(encode(config, &picture), Err(error));
+            let theirs = to_libwebp(config);
+            let theirs = encode_argb(&theirs, width as u32, height as u32, &picture.argb);
+            assert_eq!(theirs, Err(code));
+        }
+        // libwebp cannot be asked for these.
+        let empty = Picture::default();
+        assert_eq!(encode(&lossy, &empty), Err(EncodeError::BadDimension));
+        let mut short = Picture::alloc_argb(4, 4).unwrap();
+        short.argb.pop();
+        let error = Err(EncodeError::InvalidConfiguration);
+        assert_eq!(encode(&lossy, &short), error);
+    }
+
+    #[test]
+    fn the_longest_sides_match_libwebp() {
+        for size in [(16383, 1), (1, 16383)] {
+            let config = Config::default();
+            check(&config, size, &rgb(size), PixelLayout::Rgb, "longest");
+        }
+    }
+}

@@ -28,7 +28,7 @@ use super::read::vp8l_check_signature;
 /// file with [`Mux::assemble`]. Data passed in as a borrowed slice is not
 /// copied until then.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct Mux<'a> {
+pub struct Mux<'a> {
     pub(super) images: Vec<MuxImage<'a>>,
     pub(super) iccp: Vec<Chunk<'a>>,
     pub(super) exif: Vec<Chunk<'a>>,
@@ -106,7 +106,7 @@ fn create_frame_data(width: u32, height: u32, frame: &Frame<'_>) -> [u8; ANMF_CH
 
 impl<'a> Mux<'a> {
     /// A container with nothing in it: `WebPMuxNew`.
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Mux::default()
     }
 
@@ -138,7 +138,7 @@ impl<'a> Mux<'a> {
     /// kind of chunk the format does not define can be set. Image chunks are
     /// set with [`set_image`](Self::set_image) and
     /// [`push_frame`](Self::push_frame) and are refused here.
-    pub(crate) fn set_chunk(
+    pub fn set_chunk(
         &mut self,
         fourcc: [u8; 4],
         data: impl Into<Cow<'a, [u8]>>,
@@ -160,7 +160,7 @@ impl<'a> Mux<'a> {
     }
 
     /// Removes every chunk with this tag: `WebPMuxDeleteChunk`.
-    pub(crate) fn delete_chunk(&mut self, fourcc: [u8; 4]) -> Result<(), MuxError> {
+    pub fn delete_chunk(&mut self, fourcc: [u8; 4]) -> Result<(), MuxError> {
         let id = ChunkId::from_tag(fourcc);
         if id.is_image_part() {
             return Err(MuxError::InvalidArgument);
@@ -177,10 +177,7 @@ impl<'a> Mux<'a> {
     /// Makes this a still image, dropping any images it has:
     /// `WebPMuxSetImage`. `bitstream` is a WebP file, whose first image is
     /// taken, or the payload of a `VP8 ` or `VP8L` chunk.
-    pub(crate) fn set_image(
-        &mut self,
-        bitstream: impl Into<Cow<'a, [u8]>>,
-    ) -> Result<(), MuxError> {
+    pub fn set_image(&mut self, bitstream: impl Into<Cow<'a, [u8]>>) -> Result<(), MuxError> {
         let bitstream = bitstream.into();
         if bitstream.len() > MAX_CHUNK_PAYLOAD {
             return Err(MuxError::InvalidArgument);
@@ -192,7 +189,7 @@ impl<'a> Mux<'a> {
 
     /// Adds a frame to the animation: `WebPMuxPushFrame`. Refused when the
     /// container holds a still image.
-    pub(crate) fn push_frame(&mut self, mut frame: Frame<'a>) -> Result<(), MuxError> {
+    pub fn push_frame(&mut self, mut frame: Frame<'a>) -> Result<(), MuxError> {
         if self.images.first().is_some_and(|i| i.header.is_none()) {
             return Err(MuxError::InvalidArgument);
         }
@@ -216,7 +213,7 @@ impl<'a> Mux<'a> {
     }
 
     /// Removes an image or frame, counting from 0: `WebPMuxDeleteFrame`.
-    pub(crate) fn delete_frame(&mut self, index: usize) -> Result<(), MuxError> {
+    pub fn delete_frame(&mut self, index: usize) -> Result<(), MuxError> {
         if index >= self.images.len() {
             return Err(MuxError::NotFound);
         }
@@ -226,7 +223,7 @@ impl<'a> Mux<'a> {
 
     /// Sets the background colour and the loop count:
     /// `WebPMuxSetAnimationParams`.
-    pub(crate) fn set_animation_params(&mut self, params: AnimParams) {
+    pub fn set_animation_params(&mut self, params: AnimParams) {
         let mut data = Vec::with_capacity(ANIM_CHUNK_SIZE);
         data.extend_from_slice(&params.bgcolor.to_le_bytes());
         data.extend_from_slice(&params.loop_count.to_le_bytes());
@@ -239,7 +236,7 @@ impl<'a> Mux<'a> {
 
     /// Sets the canvas size: `WebPMuxSetCanvasSize`. Zero for both, the
     /// default, sizes the canvas to fit its images.
-    pub(crate) fn set_canvas_size(&mut self, width: u32, height: u32) -> Result<(), MuxError> {
+    pub fn set_canvas_size(&mut self, width: u32, height: u32) -> Result<(), MuxError> {
         if width > MAX_CANVAS_SIZE
             || height > MAX_CANVAS_SIZE
             || u64::from(width) * u64::from(height) >= MAX_IMAGE_AREA
@@ -348,7 +345,7 @@ impl<'a> Mux<'a> {
     /// A single frame that covers the canvas is written as a still image, and
     /// the extended format is used only when the parts need it. This is what
     /// the container then holds.
-    pub(crate) fn assemble(&mut self) -> Result<Vec<u8>, MuxError> {
+    pub fn assemble(&mut self) -> Result<Vec<u8>, MuxError> {
         self.cleanup();
         self.create_vp8x_chunk()?;
         self.validate()?;

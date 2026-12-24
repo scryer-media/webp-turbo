@@ -5,11 +5,11 @@
 //! cargo run --release --locked -p webp-bench -- [options] <directory>
 //! ```
 //!
-//! Each still image is decoded, then its pixels are encoded, by both. Both
-//! work in memory on one thread, and decode to RGB, or to RGBA when the file
-//! has alpha. Speeds are in millions of pixels per second, from the median
-//! run. A ratio above 1 favours this crate: it is faster, or its file is
-//! smaller.
+//! Each still image is decoded, then its pixels are encoded, by both, with the
+//! same settings. Both work in memory on one thread, and decode to RGB, or to
+//! RGBA when the file has alpha. Speeds are in millions of pixels per second,
+//! from the median run. A ratio above 1 favours this crate: it is faster, or
+//! its file is smaller.
 //!
 //! `WEBP_TURBO_CPU` limits the kernels of this crate and not those of
 //! libwebp.
@@ -21,16 +21,18 @@ use std::time::{Duration, Instant};
 use std::{env, fs, io};
 
 use libwebp_oracle::Source;
-use webp_turbo::{ColorType, EncoderParams, WebPDecoder, WebPEncoder};
+use webp_turbo::{ColorType, EncoderConfig, WebPDecoder, WebPEncoder};
 
 const USAGE: &str = "\
 webp-bench [options] <directory>
 
   --runs N       runs of each operation; the median counts (default 5)
   --quality Q    encoding quality, 0 to 100 (default 75)
-  --method M     libwebp's encoding method, 0 to 6 (default 4)
+  --method M     encoding method, 0 to 6 (default 4)
   --lossless     encode losslessly
-  --decode-only  do not time encoding";
+  --sharp-yuv    convert to YUV the slower, sharper way
+  --decode-only  do not time encoding
+  --encode-only  do not time decoding";
 
 struct Options {
     directory: PathBuf,
@@ -38,6 +40,8 @@ struct Options {
     quality: u8,
     method: u8,
     lossless: bool,
+    sharp_yuv: bool,
+    decode: bool,
     encode: bool,
 }
 
@@ -55,6 +59,8 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Options, Stri
         quality: 75,
         method: 4,
         lossless: false,
+        sharp_yuv: false,
+        decode: true,
         encode: true,
     };
     while let Some(arg) = args.next() {
@@ -63,7 +69,9 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Options, Stri
             "--quality" => options.quality = number(&arg, args.next(), 100)? as u8,
             "--method" => options.method = number(&arg, args.next(), 6)? as u8,
             "--lossless" => options.lossless = true,
+            "--sharp-yuv" => options.sharp_yuv = true,
             "--decode-only" => options.encode = false,
+            "--encode-only" => options.decode = false,
             _ if arg.starts_with('-') => return Err(format!("unknown option {arg}")),
             _ if options.directory.as_os_str().is_empty() => options.directory = arg.into(),
             _ => return Err("one directory at a time".into()),
@@ -71,6 +79,9 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Options, Stri
     }
     if options.directory.as_os_str().is_empty() {
         return Err("no directory given".into());
+    }
+    if !options.decode && !options.encode {
+        return Err("--decode-only and --encode-only leave nothing to time".into());
     }
     Ok(options)
 }
@@ -129,9 +140,13 @@ fn libwebp_decode(file: &[u8], image: &Image) -> Result<Vec<u8>, String> {
 }
 
 fn encode(image: &Image, options: &Options) -> Result<Vec<u8>, String> {
-    let mut params = EncoderParams::default();
-    params.use_lossy = !options.lossless;
-    params.lossy_quality = options.quality;
+    let config = EncoderConfig {
+        lossless: options.lossless,
+        quality: options.quality.into(),
+        method: options.method,
+        use_sharp_yuv: options.sharp_yuv,
+        ..EncoderConfig::default()
+    };
     let color = if image.has_alpha {
         ColorType::Rgba8
     } else {
@@ -139,7 +154,7 @@ fn encode(image: &Image, options: &Options) -> Result<Vec<u8>, String> {
     };
     let mut file = Vec::new();
     let mut encoder = WebPEncoder::new(&mut file);
-    encoder.set_params(params);
+    encoder.set_config(config);
     encoder
         .encode(&image.data, image.width, image.height, color)
         .map_err(|e| e.to_string())?;
@@ -151,13 +166,24 @@ fn libwebp_encode(image: &Image, options: &Options) -> Result<Vec<u8>, String> {
     config.lossless = options.lossless.into();
     config.quality = options.quality.into();
     config.method = options.method.into();
+    config.use_sharp_yuv = options.sharp_yuv.into();
+    let error = |e| format!("libwebp cannot encode it: {e:?}");
+    if options.sharp_yuv {
+        // The conversion is part of encoding only when it starts from ARGB,
+        // which is how `cwebp` calls it.
+        let pixels = image.data.chunks_exact(if image.has_alpha { 4 } else { 3 });
+        let argb: Vec<u32> = pixels
+            .map(|p| u32::from_be_bytes([p.get(3).copied().unwrap_or(0xff), p[0], p[1], p[2]]))
+            .collect();
+        return libwebp_oracle::mux::encode_argb(&config, image.width, image.height, &argb)
+            .map_err(error);
+    }
     let source = if image.has_alpha {
         Source::Rgba(&image.data)
     } else {
         Source::Rgb(&image.data)
     };
-    libwebp_oracle::encode(&config, image.width, image.height, source)
-        .map_err(|e| format!("libwebp cannot encode it: {e:?}"))
+    libwebp_oracle::encode(&config, image.width, image.height, source).map_err(error)
 }
 
 /// The result of an operation, and the median time of `runs` runs of it.
@@ -216,31 +242,39 @@ impl Tally {
     }
 }
 
-/// Times one file. `None` for an animation; no second tally without encoding.
-fn bench(file: &[u8], options: &Options) -> Result<Option<(Tally, Option<Tally>)>, String> {
+/// What was timed for one file: decoding, then encoding.
+type Timed = (Option<Tally>, Option<Tally>);
+
+/// Times one file. `None` for an animation.
+fn bench(file: &[u8], options: &Options) -> Result<Option<Timed>, String> {
     // Outside the timing, for the layout of the pixels.
     let Some(image) = decode(file)? else {
         return Ok(None);
     };
     let pixels = u64::from(image.width) * u64::from(image.height);
-    let (_, ours) = time(options.runs, || decode(file))?;
-    let (_, theirs) = time(options.runs, || libwebp_decode(file, &image))?;
-    let decoding = Tally {
-        pixels,
-        times: [ours, theirs],
-        sizes: [0; 2],
+    let decoding = if options.decode {
+        let (_, ours) = time(options.runs, || decode(file))?;
+        let (_, theirs) = time(options.runs, || libwebp_decode(file, &image))?;
+        Some(Tally {
+            pixels,
+            times: [ours, theirs],
+            sizes: [0; 2],
+        })
+    } else {
+        None
     };
-    if !options.encode {
-        return Ok(Some((decoding, None)));
-    }
-    let (our_file, ours) = time(options.runs, || encode(&image, options))?;
-    let (their_file, theirs) = time(options.runs, || libwebp_encode(&image, options))?;
-    let encoding = Tally {
-        pixels,
-        times: [ours, theirs],
-        sizes: [our_file.len() as u64, their_file.len() as u64],
+    let encoding = if options.encode {
+        let (our_file, ours) = time(options.runs, || encode(&image, options))?;
+        let (their_file, theirs) = time(options.runs, || libwebp_encode(&image, options))?;
+        Some(Tally {
+            pixels,
+            times: [ours, theirs],
+            sizes: [our_file.len() as u64, their_file.len() as u64],
+        })
+    } else {
+        None
     };
-    Ok(Some((decoding, Some(encoding))))
+    Ok(Some((decoding, encoding)))
 }
 
 fn run(options: &Options) -> Result<bool, String> {
@@ -268,8 +302,10 @@ fn run(options: &Options) -> Result<bool, String> {
             .and_then(|file| bench(&file, options));
         match result {
             Ok(Some((decoded, encoded))) => {
-                decoded.print("decode", &name);
-                decoding.add(&decoded);
+                if let Some(decoded) = decoded {
+                    decoded.print("decode", &name);
+                    decoding.add(&decoded);
+                }
                 if let Some(encoded) = encoded {
                     encoded.print("encode", &name);
                     encoding.add(&encoded);

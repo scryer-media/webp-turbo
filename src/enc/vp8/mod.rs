@@ -1,4 +1,4 @@
-// Ported from libwebp 1.6.0 (4fa2191): src/enc/webp_enc.c, src/enc/picture_tools_enc.c
+// Ported from libwebp 1.6.0 (4fa2191): src/enc/webp_enc.c
 //
 // Copyright 2011 Google Inc. All Rights Reserved.
 // SPDX-License-Identifier: BSD-3-Clause
@@ -18,7 +18,7 @@
 //! Two settings are accepted and ignored: `thread_level`, as everything runs
 //! on the calling thread, and `show_compressed`, as the reconstructed picture
 //! is not handed back. Neither changes the file. The settings of the
-//! conversion from RGB do not apply to a YUV picture.
+//! conversion from RGB apply in [`encode`](super::encode), before this.
 
 mod analysis;
 mod bit_writer;
@@ -133,93 +133,6 @@ fn new_encoder<'a>(config: &'a Config, pic: &'a Picture) -> Encoder<'a> {
     }
 }
 
-//------------------------------------------------------------------------------
-// Samples under transparent pixels
-
-// LANE-SEAM: duplicates src/enc/ (WebPCleanupTransparentArea is shared with the
-// lossless encoder).
-
-const SIZE: usize = 8;
-const SIZE2: usize = SIZE / 2;
-
-fn flatten(ptr: &mut [u8], v: u8, stride: usize, size: usize) {
-    for row in ptr.chunks_mut(stride).take(size) {
-        row[..size].fill(v);
-    }
-}
-
-// Smoothen the luma components of transparent pixels. Return true if the whole
-// block is transparent.
-fn smoothen_block(
-    a_ptr: &[u8],
-    a_stride: usize,
-    y_ptr: &mut [u8],
-    y_stride: usize,
-    width: usize,
-    height: usize,
-) -> bool {
-    let (mut sum, mut count) = (0, 0);
-    let rows = a_ptr.chunks(a_stride).zip(y_ptr.chunks(y_stride));
-    for (a, y) in rows.take(height) {
-        for (&a, &y) in a[..width].iter().zip(&y[..width]) {
-            if a != 0 {
-                count += 1;
-                sum += usize::from(y);
-            }
-        }
-    }
-    if count > 0 && count < width * height {
-        let avg = (sum / count) as u8;
-        let rows = a_ptr.chunks(a_stride).zip(y_ptr.chunks_mut(y_stride));
-        for (a, y) in rows.take(height) {
-            for (&a, y) in a[..width].iter().zip(&mut y[..width]) {
-                if a == 0 {
-                    *y = avg;
-                }
-            }
-        }
-    }
-    count == 0
-}
-
-/// Makes the samples under transparent pixels cheaper to code.
-fn cleanup_transparent_area(pic: &mut Picture) {
-    let (width, height) = (pic.width, pic.height);
-    let (y_stride, uv_stride, a_stride) = (pic.y_stride, pic.uv_stride, pic.a_stride);
-    for y in (0..height).step_by(SIZE) {
-        let block_h = SIZE.min(height - y);
-        let mut values = None;
-        for x in (0..width).step_by(SIZE) {
-            let block_w = SIZE.min(width - x);
-            let y_off = y * y_stride + x;
-            let transparent = smoothen_block(
-                &pic.a[y * a_stride + x..],
-                a_stride,
-                &mut pic.y[y_off..],
-                y_stride,
-                block_w,
-                block_h,
-            );
-            // note: only whole blocks are flattened.
-            if block_w < SIZE || block_h < SIZE {
-                continue;
-            }
-            if transparent {
-                let uv_off = (y >> 1) * uv_stride + (x >> 1);
-                let [luma, u, v] =
-                    *values.get_or_insert([pic.y[y_off], pic.u[uv_off], pic.v[uv_off]]);
-                flatten(&mut pic.y[y_off..], luma, y_stride, SIZE);
-                flatten(&mut pic.u[uv_off..], u, uv_stride, SIZE2);
-                flatten(&mut pic.v[uv_off..], v, uv_stride, SIZE2);
-            } else {
-                values = None;
-            }
-        }
-    }
-}
-
-//------------------------------------------------------------------------------
-
 /// Whether a plane holds `height` rows of `width` samples.
 fn is_plane_valid(plane: &[u8], stride: usize, width: usize, height: usize) -> bool {
     stride >= width
@@ -227,16 +140,6 @@ fn is_plane_valid(plane: &[u8], stride: usize, width: usize, height: usize) -> b
             .checked_mul(height - 1)
             .and_then(|size| size.checked_add(width))
             .is_some_and(|size| plane.len() >= size)
-}
-
-/// Whether any pixel is not opaque.
-fn has_transparency(pic: &Picture) -> bool {
-    pic.has_alpha_plane()
-        && pic
-            .a
-            .chunks(pic.a_stride)
-            .take(pic.height)
-            .any(|row| row[..pic.width].iter().any(|&a| a != 0xff))
 }
 
 /// Encodes a YUV picture to a complete WebP file.
@@ -268,10 +171,10 @@ fn encode_with(
         return Err(EncodeError::BadDimension);
     }
 
-    let has_alpha = has_transparency(picture);
+    let has_alpha = picture.has_transparency();
     let mut picture = Cow::Borrowed(picture);
     if has_alpha && !config.exact {
-        cleanup_transparent_area(picture.to_mut());
+        picture.to_mut().cleanup_transparent_area();
     }
 
     let mut enc = new_encoder(config, &picture);

@@ -3,10 +3,10 @@ use std::io::{self, Write};
 
 use quick_error::quick_error;
 
-use crate::{
-    lossless::{EncoderParams, encode_frame_lossless},
-    lossy::encoder::encode_frame_lossy,
-};
+use crate::container::{Mux, MuxError};
+use crate::enc::picture::PixelLayout;
+use crate::enc::{self, Config, InvalidConfig, Picture};
+use crate::lossless::{EncoderParams, encode_frame_lossless};
 
 /// Color type of the image.
 ///
@@ -26,8 +26,15 @@ pub enum ColorType {
 }
 
 impl ColorType {
-    fn has_alpha(self) -> bool {
-        self == ColorType::La8 || self == ColorType::Rgba8
+    /// The number of bytes in the data of an image of this size.
+    pub(crate) fn data_len(self, width: u32, height: u32) -> u64 {
+        let bytes_per_pixel = match self {
+            ColorType::L8 => 1,
+            ColorType::La8 => 2,
+            ColorType::Rgb8 => 3,
+            ColorType::Rgba8 => 4,
+        };
+        (u64::from(width) * u64::from(height)).saturating_mul(bytes_per_pixel)
     }
 }
 
@@ -47,82 +54,144 @@ quick_error! {
         InvalidDimensions {
             display("Invalid dimensions")
         }
+
+        /// A setting of the [`EncoderConfig`](crate::EncoderConfig) is out of
+        /// its range.
+        InvalidConfig(err: InvalidConfig) {
+            from()
+            display("Invalid configuration: {}", err)
+            source(err)
+        }
+
+        /// The settings are valid, but this version of the crate cannot do
+        /// what they ask for.
+        Unsupported {
+            display("The configuration is not supported")
+        }
+
+        /// There is not enough memory.
+        OutOfMemory {
+            display("Out of memory")
+        }
+
+        /// The first partition of a lossy image is over the 512 KiB the
+        /// format allows. Raising `partition_limit` or lowering the quality
+        /// can bring it under.
+        Partition0Overflow {
+            display("The first partition is over 512 KiB")
+        }
+
+        /// A partition of a lossy image is over the 16 MiB the format allows.
+        /// Raising `partitions` or lowering the quality can bring it under.
+        PartitionOverflow {
+            display("A partition is over 16 MiB")
+        }
+
+        /// The file would be over 4 GiB.
+        FileTooBig {
+            display("The file would be over 4 GiB")
+        }
+
+        /// The metadata could not be added to the file.
+        Container(err: MuxError) {
+            from()
+            display("Container error: {}", err)
+            source(err)
+        }
     }
 }
 
-/// Encodes the alpha part of the image data losslessly.
-/// Used for lossy images that include transparency.
-///
-/// # Panics
-///
-/// Panics if the image data is not of the indicated dimensions.
-fn encode_alpha_lossless<W: Write>(
-    mut writer: W,
+/// Imports an image. `data` has the length `color` gives it.
+pub(crate) fn import(
     data: &[u8],
     width: u32,
     height: u32,
     color: ColorType,
-) -> Result<(), EncodingError> {
-    let bytes_per_pixel = match color {
-        ColorType::La8 => 2,
-        ColorType::Rgba8 => 4,
-        _ => unreachable!(),
+    use_argb: bool,
+) -> Result<Picture, EncodingError> {
+    let expanded: Vec<u8>;
+    let (pixels, layout) = match color {
+        ColorType::L8 => {
+            expanded = data.iter().flat_map(|&p| [p, p, p]).collect();
+            (&expanded[..], PixelLayout::Rgb)
+        }
+        ColorType::La8 => {
+            let pixels = data.chunks_exact(2);
+            expanded = pixels.flat_map(|p| [p[0], p[0], p[0], p[1]]).collect();
+            (&expanded[..], PixelLayout::Rgba)
+        }
+        ColorType::Rgb8 => (data, PixelLayout::Rgb),
+        ColorType::Rgba8 => (data, PixelLayout::Rgba),
     };
-    if width == 0 || width > 16384 || height == 0 || height > 16384 {
-        return Err(EncodingError::InvalidDimensions);
-    }
-
-    let preprocessing = 0u8;
-    let filtering_method = 0u8;
-    // 0 is raw alpha data
-    // 1 is using the lossless format to encode alpha data
-    let compression_method = 1u8;
-
-    let initial_byte = preprocessing << 4 | filtering_method << 2 | compression_method;
-
-    writer.write_all(&[initial_byte])?;
-
-    // uncompressed raw alpha data
-    let alpha_data: Vec<u8> = data
-        .iter()
-        .skip(bytes_per_pixel - 1)
-        .step_by(bytes_per_pixel)
-        .copied()
-        .collect();
-
-    debug_assert_eq!(alpha_data.len(), (width * height) as usize);
-
-    encode_frame_lossless(
-        writer,
-        &alpha_data,
-        width,
-        height,
-        ColorType::L8,
-        EncoderParams::default(),
-        true,
-    )?;
-
-    Ok(())
+    let side = |side| usize::try_from(side).map_err(|_| EncodingError::InvalidDimensions);
+    let (width, height) = (side(width)?, side(height)?);
+    let stride = width
+        .checked_mul(layout.step())
+        .ok_or(EncodingError::InvalidDimensions)?;
+    let picture = Picture::import(width, height, pixels, stride, layout, use_argb)?;
+    Ok(picture)
 }
 
-const fn chunk_size(inner_bytes: usize) -> u32 {
-    if inner_bytes % 2 == 1 {
-        (inner_bytes + 1) as u32 + 8
+/// Encodes an image to a complete WebP file without metadata.
+fn encode_with_config(
+    config: &Config,
+    data: &[u8],
+    width: u32,
+    height: u32,
+    color: ColorType,
+) -> Result<Vec<u8>, EncodingError> {
+    config.validate()?;
+    // The settings of the conversion to YUV apply to an ARGB picture. Without
+    // any, importing straight to YUV gives the same planes.
+    let use_argb = config.lossless || config.use_sharp_yuv || config.preprocessing & 6 != 0;
+    let picture = import(data, width, height, color, use_argb)?;
+    Ok(enc::encode_owned(config, picture)?)
+}
+
+/// Whether [`enc::encode`] can encode losslessly. While it cannot,
+/// [`EncoderParams`] encode losslessly with the older encoder in
+/// `src/lossless/encoder/`, and store the alpha of a lossy image as it is.
+const HAS_LOSSLESS_ENCODER: bool = false;
+
+/// The configuration that does what `params` ask for.
+fn config_for(params: &EncoderParams) -> Config {
+    if params.use_lossy {
+        Config {
+            quality: params.lossy_quality.into(),
+            alpha_compression: HAS_LOSSLESS_ENCODER,
+            ..Config::default()
+        }
     } else {
-        inner_bytes as u32 + 8
+        Config {
+            lossless: true,
+            // These parameters have always kept every pixel as it is.
+            exact: true,
+            ..Config::default()
+        }
     }
 }
 
-fn write_chunk<W: Write>(mut w: W, name: &[u8], data: &[u8]) -> io::Result<()> {
-    debug_assert!(name.len() == 4);
-
-    w.write_all(name)?;
-    w.write_all(&(data.len() as u32).to_le_bytes())?;
-    w.write_all(data)?;
-    if data.len() % 2 == 1 {
-        w.write_all(&[0])?;
+/// Encodes an image as `params` say, to what [`Mux::set_image`] takes: a WebP
+/// file or the payload of a `VP8L` chunk.
+fn encode_with_params(
+    params: EncoderParams,
+    data: &[u8],
+    width: u32,
+    height: u32,
+    color: ColorType,
+) -> Result<Vec<u8>, EncodingError> {
+    if params.use_lossy || HAS_LOSSLESS_ENCODER {
+        return encode_with_config(&config_for(&params), data, width, height, color);
     }
-    Ok(())
+    let mut frame = Vec::new();
+    encode_frame_lossless(&mut frame, data, width, height, color, params, false)?;
+    Ok(frame)
+}
+
+/// What [`WebPEncoder`] was last told to use.
+enum Settings {
+    Params(EncoderParams),
+    Config(Config),
 }
 
 /// WebP Encoder.
@@ -131,7 +200,7 @@ pub struct WebPEncoder<W> {
     icc_profile: Vec<u8>,
     exif_metadata: Vec<u8>,
     xmp_metadata: Vec<u8>,
-    params: EncoderParams,
+    settings: Settings,
 }
 
 impl<W: Write> WebPEncoder<W> {
@@ -142,7 +211,7 @@ impl<W: Write> WebPEncoder<W> {
             icc_profile: Vec::new(),
             exif_metadata: Vec::new(),
             xmp_metadata: Vec::new(),
-            params: EncoderParams::default(),
+            settings: Settings::Params(EncoderParams::default()),
         }
     }
 
@@ -161,12 +230,25 @@ impl<W: Write> WebPEncoder<W> {
         self.xmp_metadata = xmp_metadata;
     }
 
-    /// Set the `EncoderParams` to use.
+    /// Set the `EncoderParams` to use, in place of any configuration.
+    ///
+    /// Lossy parameters stand for an [`EncoderConfig`](crate::EncoderConfig)
+    /// with `lossy_quality` as its `quality` and defaults for the rest. In
+    /// earlier versions they selected a simpler encoder, whose files differ.
     pub fn set_params(&mut self, params: EncoderParams) {
-        self.params = params;
+        self.settings = Settings::Params(params);
+    }
+
+    /// Set the configuration to use, in place of any `EncoderParams`. The
+    /// file is then the one libwebp writes with the same settings.
+    pub fn set_config(&mut self, config: Config) {
+        self.settings = Settings::Config(config);
     }
 
     /// Encode image data with the indicated color type.
+    ///
+    /// The file uses the extended format only when it has metadata, or is
+    /// lossy with transparency.
     ///
     /// # Panics
     ///
@@ -178,104 +260,36 @@ impl<W: Write> WebPEncoder<W> {
         height: u32,
         color: ColorType,
     ) -> Result<(), EncodingError> {
-        let mut frame = Vec::new();
+        assert_eq!(
+            color.data_len(width, height),
+            data.len() as u64,
+            "width/height doesn't match data length of {} for the color type {:?}",
+            data.len(),
+            color
+        );
 
-        let lossy_with_alpha = self.params.use_lossy && color.has_alpha();
-
-        let frame_chunk = if self.params.use_lossy {
-            encode_frame_lossy(
-                &mut frame,
-                data,
-                width,
-                height,
-                color,
-                self.params.lossy_quality,
-            )?;
-            b"VP8 "
-        } else {
-            encode_frame_lossless(&mut frame, data, width, height, color, self.params, false)?;
-            b"VP8L"
+        let image = match self.settings {
+            Settings::Params(params) => encode_with_params(params, data, width, height, color)?,
+            Settings::Config(config) => encode_with_config(&config, data, width, height, color)?,
         };
-
-        // If the image has no metadata and isn't lossy with alpha,
-        // it can be encoded with the "simple" WebP container format.
-        let use_simple_container = self.icc_profile.is_empty()
-            && self.exif_metadata.is_empty()
-            && self.xmp_metadata.is_empty()
-            && !lossy_with_alpha;
-
-        if use_simple_container {
-            self.writer.write_all(b"RIFF")?;
-            self.writer
-                .write_all(&(chunk_size(frame.len()) + 4).to_le_bytes())?;
-            self.writer.write_all(b"WEBP")?;
-            write_chunk(&mut self.writer, frame_chunk, &frame)?;
+        let metadata = [
+            (*b"ICCP", &self.icc_profile),
+            (*b"EXIF", &self.exif_metadata),
+            (*b"XMP ", &self.xmp_metadata),
+        ];
+        let file = if image.starts_with(b"RIFF") && metadata.iter().all(|(_, m)| m.is_empty()) {
+            image
         } else {
-            let mut total_bytes = 22 + chunk_size(frame.len());
-            if !self.icc_profile.is_empty() {
-                total_bytes += chunk_size(self.icc_profile.len());
+            let mut mux = Mux::new();
+            mux.set_image(&image[..])?;
+            for (fourcc, metadata) in metadata {
+                if !metadata.is_empty() {
+                    mux.set_chunk(fourcc, &metadata[..])?;
+                }
             }
-            if !self.exif_metadata.is_empty() {
-                total_bytes += chunk_size(self.exif_metadata.len());
-            }
-            if !self.xmp_metadata.is_empty() {
-                total_bytes += chunk_size(self.xmp_metadata.len());
-            }
-
-            let alpha_chunk_data = if lossy_with_alpha {
-                let mut alpha_chunk = Vec::new();
-                encode_alpha_lossless(&mut alpha_chunk, data, width, height, color)?;
-
-                total_bytes += chunk_size(alpha_chunk.len());
-                Some(alpha_chunk)
-            } else {
-                None
-            };
-
-            let mut flags = 0;
-            if !self.xmp_metadata.is_empty() {
-                flags |= 1 << 2;
-            }
-            if !self.exif_metadata.is_empty() {
-                flags |= 1 << 3;
-            }
-            if color.has_alpha() {
-                flags |= 1 << 4;
-            }
-            if !self.icc_profile.is_empty() {
-                flags |= 1 << 5;
-            }
-
-            self.writer.write_all(b"RIFF")?;
-            self.writer.write_all(&total_bytes.to_le_bytes())?;
-            self.writer.write_all(b"WEBP")?;
-
-            let mut vp8x = Vec::new();
-            vp8x.write_all(&[flags])?; // flags
-            vp8x.write_all(&[0; 3])?; // reserved
-            vp8x.write_all(&(width - 1).to_le_bytes()[..3])?; // canvas width
-            vp8x.write_all(&(height - 1).to_le_bytes()[..3])?; // canvas height
-            write_chunk(&mut self.writer, b"VP8X", &vp8x)?;
-
-            if !self.icc_profile.is_empty() {
-                write_chunk(&mut self.writer, b"ICCP", &self.icc_profile)?;
-            }
-
-            if let Some(alpha_chunk) = alpha_chunk_data {
-                write_chunk(&mut self.writer, b"ALPH", &alpha_chunk)?;
-            }
-
-            write_chunk(&mut self.writer, frame_chunk, &frame)?;
-
-            if !self.exif_metadata.is_empty() {
-                write_chunk(&mut self.writer, b"EXIF", &self.exif_metadata)?;
-            }
-
-            if !self.xmp_metadata.is_empty() {
-                write_chunk(&mut self.writer, b"XMP ", &self.xmp_metadata)?;
-            }
-        }
-
+            mux.assemble()?
+        };
+        self.writer.write_all(&file)?;
         Ok(())
     }
 }
@@ -284,7 +298,179 @@ impl<W: Write> WebPEncoder<W> {
 mod tests {
     use rand::RngCore;
 
+    use libwebp_oracle::Source;
+    use libwebp_oracle::mux::{self as oracle, Parts};
+
     use super::*;
+    use crate::enc::ConfigField;
+    use crate::enc::test_util::{Alpha, rgb, rgba, to_libwebp};
+
+    const SIZE: (u32, u32) = (64, 48);
+
+    fn encode(
+        data: &[u8],
+        color: ColorType,
+        set_up: impl FnOnce(&mut WebPEncoder<&mut Vec<u8>>),
+    ) -> Result<Vec<u8>, EncodingError> {
+        let mut file = Vec::new();
+        let mut encoder = WebPEncoder::new(&mut file);
+        set_up(&mut encoder);
+        encoder.encode(data, SIZE.0, SIZE.1, color)?;
+        Ok(file)
+    }
+
+    fn libwebp(config: &Config, source: Source<'_>) -> Vec<u8> {
+        libwebp_oracle::encode(&to_libwebp(config), SIZE.0, SIZE.1, source).unwrap()
+    }
+
+    /// Lossy, with alpha that needs no lossless encoder.
+    fn lossy(quality: f32) -> Config {
+        Config {
+            quality,
+            alpha_compression: false,
+            ..Config::default()
+        }
+    }
+
+    #[test]
+    fn a_configuration_gives_the_file_of_libwebp() {
+        let config = lossy(60.0);
+        let ours = |data: &[u8], color| {
+            encode(data, color, |encoder| encoder.set_config(config.clone())).unwrap()
+        };
+        let rgb = rgb(SIZE);
+        let expected = libwebp(&config, Source::Rgb(&rgb));
+        assert!(ours(&rgb, ColorType::Rgb8) == expected);
+
+        let rgba = rgba(SIZE, Alpha::Holes);
+        let expected = libwebp(&config, Source::Rgba(&rgba));
+        assert!(ours(&rgba, ColorType::Rgba8) == expected);
+
+        let grey: Vec<u8> = rgb.chunks_exact(3).map(|p| p[1]).collect();
+        let expanded: Vec<u8> = grey.iter().flat_map(|&p| [p; 3]).collect();
+        let expected = libwebp(&config, Source::Rgb(&expanded));
+        assert!(ours(&grey, ColorType::L8) == expected);
+
+        let grey: Vec<u8> = rgba.chunks_exact(4).flat_map(|p| [p[1], p[3]]).collect();
+        let expanded = grey.chunks_exact(2).flat_map(|p| [p[0], p[0], p[0], p[1]]);
+        let expanded: Vec<u8> = expanded.collect();
+        let expected = libwebp(&config, Source::Rgba(&expanded));
+        assert!(ours(&grey, ColorType::La8) == expected);
+    }
+
+    #[test]
+    #[ignore = "needs the lossless encoder"]
+    fn default_and_lossless_configurations_give_the_file_of_libwebp() {
+        let lossless = Config {
+            lossless: true,
+            ..Config::default()
+        };
+        let rgba = rgba(SIZE, Alpha::Holes);
+        for config in [Config::default(), lossless] {
+            let expected = libwebp(&config, Source::Rgba(&rgba));
+            let ours = encode(&rgba, ColorType::Rgba8, |e| e.set_config(config)).unwrap();
+            assert!(ours == expected);
+        }
+    }
+
+    #[test]
+    fn conversion_settings_apply() {
+        let rgb = rgb(SIZE);
+        let argb = rgb.chunks_exact(3);
+        let argb = argb.map(|p| u32::from_be_bytes([255, p[0], p[1], p[2]]));
+        let argb: Vec<u32> = argb.collect();
+        let edits: [fn(&mut Config); 4] = [
+            |c| c.use_sharp_yuv = true,
+            |c| c.preprocessing = 2,
+            |c| c.preprocessing = 4,
+            |c| c.preprocessing = 1,
+        ];
+        for (index, edit) in edits.iter().enumerate() {
+            let mut config = Config::default();
+            edit(&mut config);
+            let theirs = oracle::encode_argb(&to_libwebp(&config), SIZE.0, SIZE.1, &argb);
+            let ours = encode(&rgb, ColorType::Rgb8, |encoder| encoder.set_config(config));
+            assert!(ours.unwrap() == theirs.unwrap(), "edit {index}");
+        }
+    }
+
+    #[test]
+    fn metadata_is_laid_out_as_libwebp_does() {
+        let (icc, exif, xmp) = (&b"profile"[..], &b"exif"[..], &b"xmp data!"[..]);
+        for alpha in [Alpha::Opaque, Alpha::Holes] {
+            let data = rgba(SIZE, alpha);
+            let config = lossy(75.0);
+            let ours = encode(&data, ColorType::Rgba8, |encoder| {
+                encoder.set_config(config.clone());
+                encoder.set_xmp_metadata(xmp.to_vec());
+                encoder.set_exif_metadata(exif.to_vec());
+                encoder.set_icc_profile(icc.to_vec());
+            });
+            let theirs = oracle::assemble(&Parts {
+                image: Some(libwebp(&config, Source::Rgba(&data))),
+                chunks: vec![
+                    (*b"ICCP", icc.to_vec()),
+                    (*b"EXIF", exif.to_vec()),
+                    (*b"XMP ", xmp.to_vec()),
+                ],
+                ..Parts::default()
+            });
+            assert!(ours.unwrap() == theirs.unwrap(), "{alpha:?}");
+        }
+    }
+
+    #[test]
+    fn lossy_params_stand_for_a_configuration() {
+        let params = EncoderParams {
+            use_lossy: true,
+            lossy_quality: 80,
+            ..EncoderParams::default()
+        };
+        let data = rgb(SIZE);
+        let config = Config {
+            quality: 80.0,
+            ..Config::default()
+        };
+        let ours = encode(&data, ColorType::Rgb8, |e| e.set_params(params.clone()));
+        assert!(ours.unwrap() == libwebp(&config, Source::Rgb(&data)));
+
+        // Transparency survives.
+        let data = rgba(SIZE, Alpha::Holes);
+        let ours = encode(&data, ColorType::Rgba8, |e| e.set_params(params)).unwrap();
+        let decoded = libwebp_oracle::decode_rgba(&ours).unwrap().data;
+        let alpha = |data: &[u8]| data.iter().skip(3).step_by(4).copied().collect::<Vec<_>>();
+        assert_eq!(alpha(&decoded), alpha(&data));
+    }
+
+    #[test]
+    fn errors_are_typed() {
+        let data = rgb(SIZE);
+        let bad = |config: Config| encode(&data, ColorType::Rgb8, |e| e.set_config(config));
+        let config = Config {
+            segments: 0,
+            ..Config::default()
+        };
+        assert!(matches!(
+            bad(config),
+            Err(EncodingError::InvalidConfig(error)) if error.field() == ConfigField::Segments
+        ));
+        let params = EncoderParams {
+            use_lossy: true,
+            lossy_quality: 101,
+            ..EncoderParams::default()
+        };
+        assert!(matches!(
+            encode(&data, ColorType::Rgb8, |e| e.set_params(params)),
+            Err(EncodingError::InvalidConfig(error)) if error.field() == ConfigField::Quality
+        ));
+        for (width, height) in [(16384, 1), (0, 0)] {
+            let mut encoder = WebPEncoder::new(Vec::new());
+            encoder.set_config(Config::default());
+            let data = vec![0; (width * height) as usize];
+            let result = encoder.encode(&data, width, height, ColorType::L8);
+            assert!(matches!(result, Err(EncodingError::InvalidDimensions)));
+        }
+    }
 
     #[test]
     fn write_webp() {

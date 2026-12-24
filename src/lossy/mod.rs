@@ -7,18 +7,13 @@ use crate::dsp::dec::yuv::PixelFormat;
 
 #[cfg(test)]
 mod arithmetic_decoder;
-mod arithmetic_encoder;
 mod bit_reader;
 mod common;
-pub(crate) mod encoder;
 mod frame;
 mod io;
-mod prediction;
 mod quant;
-mod transform;
 mod tree;
 mod vp8;
-mod yuv;
 
 /// A Representation of the last decoded video frame
 #[derive(Default, Debug, Clone)]
@@ -38,8 +33,6 @@ pub struct Frame {
     /// The red plane of the frame
     pub vbuf: Vec<u8>,
 
-    pub(crate) version: u8,
-
     /// Indicates whether this frame is a keyframe
     // TODO: Remove in the next API breaking release
     pub keyframe: bool,
@@ -51,11 +44,6 @@ pub struct Frame {
     /// The pixel type of the frame as defined by Section 9.2
     /// of the VP8 Specification
     pub pixel_type: u8,
-
-    // Section 9.4 and 15
-    pub(crate) filter_type: bool, //if true uses simple filter // if false uses normal filter
-    pub(crate) filter_level: u8,
-    pub(crate) sharpness_level: u8,
 }
 
 impl Frame {
@@ -81,13 +69,9 @@ impl<R: Read> Vp8Decoder<R> {
         let mut frame = Frame {
             width: headers.width,
             height: headers.height,
-            version: headers.profile,
             keyframe: true,
             for_display: true,
             pixel_type: u8::from(headers.clamp_type),
-            filter_type: headers.filter_hdr.simple,
-            filter_level: headers.filter_hdr.level as u8,
-            sharpness_level: headers.filter_hdr.sharpness as u8,
             ..Frame::default()
         };
         let mut planes = io::PlaneSink::default();
