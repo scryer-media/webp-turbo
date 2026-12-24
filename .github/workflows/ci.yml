@@ -77,8 +77,6 @@ jobs:
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           components: clippy
-      # `_benchmarks` needs a nightly compiler, so the stable lanes build the
-      # default features, which are every other one.
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
   docs:

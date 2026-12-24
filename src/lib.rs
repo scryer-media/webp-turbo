@@ -5,18 +5,13 @@
 #![deny(missing_docs)]
 // Increase recursion limit for the `quick_error!` macro.
 #![recursion_limit = "256"]
-// Enable nightly benchmark functionality if "_benchmarks" feature is enabled.
-#![cfg_attr(all(test, feature = "_benchmarks"), feature(test))]
-#[cfg(all(test, feature = "_benchmarks"))]
-extern crate test;
 
 pub use decoder::{DecodingError, LoopCount, UpsamplingMethod, WebPDecodeOptions, WebPDecoder};
 pub use enc::{
     AlphaFiltering, Config as EncoderConfig, ConfigField, FilterType, ImageHint, InvalidConfig,
     Preset,
 };
-pub use encoder::{ColorType, EncodingError, WebPEncoder};
-pub use lossless::EncoderParams;
+pub use encoder::{ColorType, EncoderParams, EncodingError, WebPEncoder};
 // The module itself keeps its internal animation encoder under the names of
 // the public one.
 pub use container::api as mux;
