@@ -7,13 +7,15 @@
 //
 // Changes from the original: translated to Rust; only the AArch64
 // variants; pointers became slices; the zigzag reordering looks up 16 bytes at
-// a time.
+// a time; the transforms of two blocks, the texture distortion of a macroblock
+// and the indices of the level costs are computed 8 values at a time; bounds are
+// checked once for a block.
 
 //! The lossy encoder's kernels for AArch64 NEON.
 
 use std::arch::aarch64::*;
 
-use super::cost::residual_cost_from_levels;
+use super::cost::{bit_cost, level_cost};
 use super::*;
 
 //------------------------------------------------------------------------------
@@ -77,6 +79,14 @@ fn load_u16(src: &[u16]) -> uint16x8_t {
 
 #[inline]
 #[target_feature(enable = "neon")]
+fn store_u16(dst: &mut [u16], v: uint16x8_t) {
+    let dst = &mut dst[..8];
+    // SAFETY: `dst` is 8 writable values.
+    unsafe { vst1q_u16(dst.as_mut_ptr(), v) }
+}
+
+#[inline]
+#[target_feature(enable = "neon")]
 fn load_u32(src: &[u32]) -> uint32x4_t {
     let src = &src[..4];
     // SAFETY: `src` is 4 values.
@@ -93,6 +103,7 @@ fn row4(src: &[u8], y: usize) -> u32 {
 #[inline]
 #[target_feature(enable = "neon")]
 fn load4x4(src: &[u8]) -> uint8x16_t {
+    let src = &src[..3 * BPS + 4];
     let out = vdupq_n_u32(row4(src, 0));
     let out = vsetq_lane_u32::<1>(row4(src, 1), out);
     let out = vsetq_lane_u32::<2>(row4(src, 2), out);
@@ -116,6 +127,7 @@ fn saturate_and_store4x4(dst: &mut [u8], dst01: int16x8_t, dst23: int16x8_t) {
     let dst23 = vreinterpret_u32_u8(vqmovun_s16(dst23));
 
     // Store the results.
+    let dst = &mut dst[..3 * BPS + 4];
     let mut store = |y: usize, v: u32| dst[y * BPS..][..4].copy_from_slice(&v.to_ne_bytes());
     store(0, vget_lane_u32::<0>(dst01));
     store(1, vget_lane_u32::<1>(dst01));
@@ -136,6 +148,20 @@ fn add4x4(row01: int16x8_t, row23: int16x8_t, reference: &[u8], dst: &mut [u8]) 
     let out23 = vrsraq_n_s16::<3>(dst23, row23);
     // Add the inverse transform.
     saturate_and_store4x4(dst, out01, out23);
+}
+
+/// The low halves of both.
+#[inline]
+#[target_feature(enable = "neon")]
+fn zip_low(a: int16x8_t, b: int16x8_t) -> int16x8_t {
+    vcombine_s16(vget_low_s16(a), vget_low_s16(b))
+}
+
+/// The high halves of both.
+#[inline]
+#[target_feature(enable = "neon")]
+fn zip_high(a: int16x8_t, b: int16x8_t) -> int16x8_t {
+    vcombine_s16(vget_high_s16(a), vget_high_s16(b))
 }
 
 #[inline]
@@ -181,11 +207,53 @@ fn itransform_one(reference: &[u8], input: &[i16], dst: &mut [u8]) {
     add4x4(rows.0, rows.1, reference, dst);
 }
 
+// Two 4x4 matrices side by side.
+#[inline]
+#[target_feature(enable = "neon")]
+fn transform_pass_two(rows: [int16x8_t; 4]) -> [int16x8_t; 4] {
+    let mul1 = |v: int16x8_t| vsraq_n_s16::<1>(v, vqdmulhq_n_s16(v, C1));
+    let mul2 = |v: int16x8_t| vqdmulhq_n_s16(v, C2);
+    let a = vqaddq_s16(rows[0], rows[2]);
+    let b = vqsubq_s16(rows[0], rows[2]);
+    let c = vqsubq_s16(mul2(rows[1]), mul1(rows[3]));
+    let d = vqaddq_s16(mul1(rows[1]), mul2(rows[3]));
+    disto_transpose4x4([
+        vqaddq_s16(a, d),
+        vqaddq_s16(b, c),
+        vqsubq_s16(b, c),
+        vqsubq_s16(a, d),
+    ])
+}
+
+#[inline]
+#[target_feature(enable = "neon")]
+fn itransform_two(reference: &[u8], input: &[i16], dst: &mut [u8]) {
+    let input = &input[..32];
+    let reference = &reference[..3 * BPS + 8];
+    let dst = &mut dst[..3 * BPS + 8];
+    let (a01, a23) = (load_s16(input), load_s16(&input[8..]));
+    let (b01, b23) = (load_s16(&input[16..]), load_s16(&input[24..]));
+    let rows = transform_pass_two([
+        zip_low(a01, b01),
+        zip_high(a01, b01),
+        zip_low(a23, b23),
+        zip_high(a23, b23),
+    ]);
+    let rows = transform_pass_two(rows);
+    for (y, row) in rows.into_iter().enumerate() {
+        // Convert to 16b, descale with rounding and add.
+        let samples = vreinterpretq_s16_u16(vmovl_u8(load8(&reference[y * BPS..])));
+        let out = vrsraq_n_s16::<3>(samples, row);
+        store8(&mut dst[y * BPS..], vqmovun_s16(out));
+    }
+}
+
 #[target_feature(enable = "neon")]
 fn itransform(reference: &[u8], input: &[i16], dst: &mut [u8], do_two: bool) {
-    itransform_one(reference, input, dst);
     if do_two {
-        itransform_one(&reference[4..], &input[16..], &mut dst[4..]);
+        itransform_two(reference, input, dst);
+    } else {
+        itransform_one(reference, input, dst);
     }
 }
 
@@ -258,10 +326,70 @@ fn ftransform(src: &[u8], reference: &[u8], out: &mut [i16]) {
     store_s16(&mut out[8..], vcombine_s16(out2, out3));
 }
 
+#[inline]
 #[target_feature(enable = "neon")]
 fn ftransform2(src: &[u8], reference: &[u8], out: &mut [i16]) {
-    ftransform(src, reference, out);
-    ftransform(&src[4..], &reference[4..], &mut out[16..]);
+    let src = &src[..3 * BPS + 8];
+    let reference = &reference[..3 * BPS + 8];
+    let out = &mut out[..32];
+    let row = |y: usize| {
+        let diff = vsubl_u8(load8(&src[y * BPS..]), load8(&reference[y * BPS..]));
+        vreinterpretq_s16_u16(diff)
+    };
+    // a * 2217 + b * 5352 and a * 2217 - b * 5352, as low and high halves
+    let mul_add = |a: int16x8_t, b: int16x8_t| {
+        (
+            vmlal_n_s16(vmull_n_s16(vget_low_s16(a), 2217), vget_low_s16(b), 5352),
+            vmlal_high_n_s16(vmull_high_n_s16(a, 2217), b, 5352),
+        )
+    };
+    let mul_sub = |a: int16x8_t, b: int16x8_t| {
+        (
+            vmlsl_n_s16(vmull_n_s16(vget_low_s16(a), 2217), vget_low_s16(b), 5352),
+            vmlsl_high_n_s16(vmull_high_n_s16(a, 2217), b, 5352),
+        )
+    };
+    let butterfly = |d: [int16x8_t; 4]| {
+        [
+            vaddq_s16(d[0], d[3]),
+            vaddq_s16(d[1], d[2]),
+            vsubq_s16(d[1], d[2]),
+            vsubq_s16(d[0], d[3]),
+        ]
+    };
+
+    // 1rst pass
+    let d = disto_transpose4x4([row(0), row(1), row(2), row(3)]);
+    let [a0, a1, a2, a3] = butterfly(d);
+    let descale = |v: (int32x4_t, int32x4_t), rounding: i32| {
+        let rounding = vdupq_n_s32(rounding);
+        let low = vshrn_n_s32::<9>(vaddq_s32(v.0, rounding));
+        vshrn_high_n_s32::<9>(low, vaddq_s32(v.1, rounding))
+    };
+    let d = disto_transpose4x4([
+        vshlq_n_s16::<3>(vaddq_s16(a0, a1)),
+        descale(mul_add(a2, a3), 1812),
+        vshlq_n_s16::<3>(vsubq_s16(a0, a1)),
+        descale(mul_sub(a3, a2), 937),
+    ]);
+
+    // 2nd pass
+    let [a0, a1, a2, a3] = butterfly(d);
+    let descale = |v: (int32x4_t, int32x4_t), rounding: i32| {
+        let rounding = vdupq_n_s32(rounding);
+        vaddhn_high_s32(vaddhn_s32(v.0, rounding), v.1, rounding)
+    };
+    let a0_k7 = vaddq_s16(a0, vdupq_n_s16(7));
+    let out0 = vshrq_n_s16::<4>(vaddq_s16(a0_k7, a1));
+    let out2 = vshrq_n_s16::<4>(vsubq_s16(a0_k7, a1));
+    // the (1<<16) addition is for the replacement: a3!=0  <-> 1-(a3==0)
+    let a3_eq_0 = vreinterpretq_s16_u16(vceqzq_s16(a3));
+    let out1 = vaddq_s16(descale(mul_add(a2, a3), 12000 + (1 << 16)), a3_eq_0);
+    let out3 = descale(mul_sub(a3, a2), 51000);
+    store_s16(out, zip_low(out0, out1));
+    store_s16(&mut out[8..], zip_low(out2, out3));
+    store_s16(&mut out[16..], zip_high(out0, out1));
+    store_s16(&mut out[24..], zip_high(out2, out3));
 }
 
 #[inline]
@@ -401,25 +529,20 @@ fn disto_load_w(w: &[u16; 16]) -> [int16x4_t; 4] {
     ]
 }
 
+/// The four products of a row of weights, without the final sum, for the
+/// low and the high half of `v`.
 #[inline]
 #[target_feature(enable = "neon")]
-fn disto_sum(v: [int16x8_t; 4], w: [int16x4_t; 4]) -> i32 {
-    // sum += w[ 0] * abs(b0);
-    // sum += w[ 4] * abs(b1);
-    // sum += w[ 8] * abs(b2);
-    // sum += w[12] * abs(b3);
-    let sum0 = vmull_s16(w[0], vget_low_s16(v[0]));
-    let sum1 = vmull_s16(w[1], vget_low_s16(v[1]));
-    let sum2 = vmull_s16(w[2], vget_low_s16(v[2]));
-    let sum3 = vmull_s16(w[3], vget_low_s16(v[3]));
-    let sum0 = vmlsl_s16(sum0, w[0], vget_high_s16(v[0]));
-    let sum1 = vmlsl_s16(sum1, w[1], vget_high_s16(v[1]));
-    let sum2 = vmlsl_s16(sum2, w[2], vget_high_s16(v[2]));
-    let sum3 = vmlsl_s16(sum3, w[3], vget_high_s16(v[3]));
-
-    let sum0 = vaddq_s32(sum0, sum1);
-    let sum2 = vaddq_s32(sum2, sum3);
-    vaddvq_s32(vaddq_s32(sum0, sum2))
+fn disto_sum(v: [int16x8_t; 4], w: [int16x4_t; 4]) -> [int32x4_t; 2] {
+    let low = vmull_s16(w[0], vget_low_s16(v[0]));
+    let low = vmlal_s16(low, w[1], vget_low_s16(v[1]));
+    let low = vmlal_s16(low, w[2], vget_low_s16(v[2]));
+    let low = vmlal_s16(low, w[3], vget_low_s16(v[3]));
+    let high = vmull_s16(w[0], vget_high_s16(v[0]));
+    let high = vmlal_s16(high, w[1], vget_high_s16(v[1]));
+    let high = vmlal_s16(high, w[2], vget_high_s16(v[2]));
+    let high = vmlal_s16(high, w[3], vget_high_s16(v[3]));
+    [low, high]
 }
 
 // Hadamard transform
@@ -429,6 +552,7 @@ fn disto_sum(v: [int16x8_t; 4], w: [int16x4_t; 4]) -> i32 {
 #[target_feature(enable = "neon")]
 fn disto4x4(a: &[u8], b: &[u8], w: &[u16; 16]) -> i32 {
     // load data a, b
+    let (a, b) = (&a[..3 * BPS + 4], &b[..3 * BPS + 4]);
     let row = |y: usize| {
         let v = vset_lane_u32::<1>(row4(b, y), vdup_n_u32(row4(a, y)));
         vreinterpret_u8_u32(v)
@@ -442,18 +566,41 @@ fn disto4x4(a: &[u8], b: &[u8], w: &[u16; 16]) -> i32 {
     let w = disto_load_w(w);
     // horizontal pass
     let h = disto_horizontal_pass(disto_transpose4x4(v));
-    disto_sum(h, w).abs() >> 5
+    let [a, b] = disto_sum(h, w);
+    vaddvq_s32(vsubq_s32(a, b)).abs() >> 5
 }
 
+// The sum of the distortions of 16 blocks, four at a time.
 #[target_feature(enable = "neon")]
 fn disto16x16(a: &[u8], b: &[u8], w: &[u16; 16]) -> i32 {
-    let mut d = 0;
-    for y in (0..16 * BPS).step_by(4 * BPS) {
-        for x in (0..16).step_by(4) {
-            d += disto4x4(&a[x + y..], &b[x + y..], w);
-        }
+    let (a, b) = (&a[..15 * BPS + 16], &b[..15 * BPS + 16]);
+    let w = disto_load_w(w);
+    let mut sum = vdupq_n_s32(0);
+    for y in 0..4 {
+        let load = |p: &[u8], i: usize| load16(&p[(4 * y + i) * BPS..]);
+        let a = [load(a, 0), load(a, 1), load(a, 2), load(a, 3)];
+        let b = [load(b, 0), load(b, 1), load(b, 2), load(b, 3)];
+        let transform = |rows: [uint8x8_t; 4]| {
+            disto_horizontal_pass(disto_transpose4x4(disto_vertical_pass(rows)))
+        };
+        // Two blocks of a and of b give the difference of their weighted sums.
+        let two = |a: [uint8x8_t; 4], b: [uint8x8_t; 4]| {
+            let (a, b) = (transform(a), transform(b));
+            let diff = [
+                vsubq_s16(a[0], b[0]),
+                vsubq_s16(a[1], b[1]),
+                vsubq_s16(a[2], b[2]),
+                vsubq_s16(a[3], b[3]),
+            ];
+            let [first, second] = disto_sum(diff, w);
+            vpaddq_s32(first, second)
+        };
+        let low = two(a.map(|v| vget_low_u8(v)), b.map(|v| vget_low_u8(v)));
+        let high = two(a.map(|v| vget_high_u8(v)), b.map(|v| vget_high_u8(v)));
+        let blocks = vabsq_s32(vpaddq_s32(low, high));
+        sum = vsraq_n_s32::<5>(sum, blocks);
     }
-    d
+    vaddvq_s32(sum)
 }
 
 //------------------------------------------------------------------------------
@@ -466,18 +613,42 @@ fn collect_histogram(
     end_block: usize,
 ) -> Vp8Histogram {
     let max_coeff_thresh = vdupq_n_u16(MAX_COEFF_THRESH as u16);
-    let mut distribution = [0i32; MAX_COEFF_THRESH + 1];
-    for &scan in &DSP_SCAN[start_block..end_block] {
-        let mut out = [0i16; 16];
-        ftransform(&reference[scan..], &pred[scan..], &mut out);
+    // Most coefficients fall in one bin, so they take turns on several counters.
+    let mut distributions = [[0i32; MAX_COEFF_THRESH + 1]; 4];
+    let mut count = |out: &mut [i16; 16]| {
         for out in out.as_chunks_mut::<8>().0 {
             let a = vreinterpretq_u16_s16(vabsq_s16(load_s16(out)));
             let a = vminq_u16(vshrq_n_u16::<3>(a), max_coeff_thresh);
             store_s16(out, vreinterpretq_s16_u16(a));
         }
         // Convert coefficients to bin.
-        for &k in &out {
-            distribution[k as usize] += 1;
+        for out in out.as_chunks::<4>().0 {
+            for (&k, distribution) in out.iter().zip(&mut distributions) {
+                distribution[k as usize % (MAX_COEFF_THRESH + 1)] += 1;
+            }
+        }
+    };
+    let mut blocks = &DSP_SCAN[start_block..end_block];
+    while let [scan, rest @ ..] = blocks {
+        blocks = rest;
+        let (reference, pred) = (&reference[*scan..], &pred[*scan..]);
+        if let [next, rest @ ..] = blocks
+            && *next == scan + 4
+        {
+            blocks = rest;
+            let mut out = [0i16; 32];
+            ftransform2(reference, pred, &mut out);
+            out.as_chunks_mut().0.iter_mut().for_each(&mut count);
+        } else {
+            let mut out = [0i16; 16];
+            ftransform(reference, pred, &mut out);
+            count(&mut out);
+        }
+    }
+    let [mut distribution, others @ ..] = distributions;
+    for other in &others {
+        for (sum, &n) in distribution.iter_mut().zip(other) {
+            *sum += n;
         }
     }
     set_histogram_data(&distribution)
@@ -499,6 +670,7 @@ fn square_sum(a: uint8x16_t, b: uint8x16_t) -> uint32x4_t {
 #[inline]
 #[target_feature(enable = "neon")]
 fn sse16(a: &[u8], b: &[u8], height: usize) -> i32 {
+    let (a, b) = (&a[..(height - 1) * BPS + 16], &b[..(height - 1) * BPS + 16]);
     let mut sum = vdupq_n_u32(0);
     for y in 0..height {
         let (a, b) = (load16(&a[y * BPS..]), load16(&b[y * BPS..]));
@@ -519,6 +691,7 @@ fn sse16x8(a: &[u8], b: &[u8]) -> i32 {
 
 #[target_feature(enable = "neon")]
 fn sse8x8(a: &[u8], b: &[u8]) -> i32 {
+    let (a, b) = (&a[..7 * BPS + 8], &b[..7 * BPS + 8]);
     let mut sum = vdupq_n_u32(0);
     for y in 0..8 {
         let abs_diff = vabd_u8(load8(&a[y * BPS..]), load8(&b[y * BPS..]));
@@ -624,6 +797,8 @@ fn intra4_preds(dst: &mut [u8], edge: &[u8]) {
         [30, 30, 30, 30,  0,  0,  0,  0, 21, 22, 23, 24, 16, 16, 16, 16],
     ];
 
+    let edge = &edge[..16];
+    let dst = &mut dst[..I4HD4 + 3 * BPS + 8];
     let preload = load16(edge);
 
     let a = vqtbl1q_u8(preload, load16(&LOOKUP_TBL1[0]));
@@ -683,6 +858,7 @@ fn intra4_preds(dst: &mut [u8], edge: &[u8]) {
 #[inline]
 #[target_feature(enable = "neon")]
 fn fill(dst: &mut [u8], v: uint8x16_t) {
+    let dst = &mut dst[..15 * BPS + 16];
     for y in 0..16 {
         store16(&mut dst[BPS * y..], v);
     }
@@ -694,6 +870,7 @@ fn horizontal_pred16(dst: &mut [u8], left: Option<&[u8]>) {
     let Some(left) = left else {
         return fill(dst, vdupq_n_u8(129));
     };
+    let dst = &mut dst[..15 * BPS + 16];
     for (y, &v) in left[1..17].iter().enumerate() {
         store16(&mut dst[BPS * y..], vdupq_n_u8(v));
     }
@@ -741,6 +918,7 @@ fn true_motion(dst: &mut [u8], left: Option<&[u8]>, top: Option<&[u8]>) {
     // Neither left nor top are missing.
     let a = vdupq_n_u16(left[0].into());
     let inner = load16(top);
+    let dst = &mut dst[..15 * BPS + 16];
     for (y, &outer) in left[1..17].iter().enumerate() {
         let outer = vdup_n_u8(outer);
         let r1 = vqsubq_u16(vaddl_u8(outer, vget_low_u8(inner)), a);
@@ -775,22 +953,80 @@ fn last_non_zero(coeffs: &[i16; 16]) -> i32 {
 
 #[target_feature(enable = "neon")]
 fn get_residual_cost(ctx0: usize, res: &Vp8Residual) -> i32 {
-    // precompute clamped levels and contexts, packed to 8b.
-    let e0 = vreinterpretq_u16_s16(vabsq_s16(load_s16(res.coeffs)));
-    let e1 = vreinterpretq_u16_s16(vabsq_s16(load_s16(&res.coeffs[8..])));
-    let f = vcombine_u8(vqmovn_u16(e0), vqmovn_u16(e1));
-    let mut ctxs = [0u8; 16];
-    let mut levels = [0u8; 16];
-    let mut abs_levels = [0i16; 16];
-    store16(&mut ctxs, vminq_u8(f, vdupq_n_u8(2))); // context = 0,1,2
-    // clamp_level in [0..67]
-    store16(
-        &mut levels,
-        vminq_u8(f, vdupq_n_u8(MAX_VARIABLE_LEVEL as u8)),
-    );
-    store_s16(&mut abs_levels, vreinterpretq_s16_u16(e0));
-    store_s16(&mut abs_levels[8..], vreinterpretq_s16_u16(e1));
-    residual_cost_from_levels(ctx0, res, &ctxs, &levels, &abs_levels)
+    const TABLE_SIZE: usize = MAX_VARIABLE_LEVEL + 1;
+    const NUM_COSTS: usize = NUM_BANDS * NUM_CTX * TABLE_SIZE;
+    const { assert!(NUM_COSTS == 7 * 3 * 68 + 2 * 68 + 67 + 1) };
+    const { assert!(LEVEL_FIXED_COSTS.len() == MAX_LEVEL as usize + 1) };
+    const { assert!(LEVEL_FIXED_COSTS.len().is_power_of_two()) };
+    /// Where the costs of the band of each coefficient start.
+    const BAND_START: [u16; 16] = {
+        let mut start = [0; 16];
+        let mut n = 0;
+        while n < 16 {
+            start[n] = ENC_BANDS[n] as u16 * (NUM_CTX * TABLE_SIZE) as u16;
+            n += 1;
+        }
+        start
+    };
+
+    let first = res.first;
+    // should be prob[ENC_BANDS[n]], but it's equivalent for n=0 or 1
+    let p0 = res.prob[first][ctx0][0];
+    if res.last < 0 {
+        return bit_cost(false, p0);
+    }
+    let last = res.last as usize;
+
+    // The context of a coefficient is the previous level, clamped to [0..2].
+    // The clamped levels and contexts give the index of the cost at once.
+    let abs = |n: usize| vreinterpretq_u16_s16(vabsq_s16(load_s16(&res.coeffs[n..])));
+    let (e0, e1) = (abs(0), abs(8));
+    let two = vdupq_n_u16(2);
+    let (c0, c1) = (vminq_u16(e0, two), vminq_u16(e1, two));
+    let index = |e: uint16x8_t, ctx: uint16x8_t, n: usize| {
+        let level = vminq_u16(e, vdupq_n_u16(MAX_VARIABLE_LEVEL as u16));
+        let level = vaddq_u16(level, load_u16(&BAND_START[n..]));
+        vmlaq_n_u16(level, ctx, TABLE_SIZE as u16)
+    };
+    let mut indices = [0u16; 16];
+    let mut levels = [0u16; 16];
+    let mask = vdupq_n_u16(MAX_LEVEL as u16);
+    store_u16(&mut indices, index(e0, vextq_u16::<7>(c0, c0), 0));
+    store_u16(&mut indices[8..], index(e1, vextq_u16::<7>(c0, c1), 8));
+    store_u16(&mut levels, vandq_u16(e0, mask));
+    store_u16(&mut levels[8..], vandq_u16(e1, mask));
+
+    // bit_cost(1, p0) is already incorporated in the tables, but only if ctx != 0
+    // (as required by the syntax). For ctx0 == 0, we need to add it here or it'll
+    // be missing.
+    let mut cost = if ctx0 == 0 { bit_cost(true, p0) } else { 0 };
+    // The context of the first coefficient is not in the block.
+    let table = &res.costs[usize::from(ENC_BANDS[first])][ctx0];
+    cost += level_cost(table, usize::from(levels[first]));
+
+    let costs = res.costs.as_flattened().as_flattened();
+    let costs: &[u16; NUM_COSTS] = costs.first_chunk().unwrap_or_else(|| unreachable!());
+    for (&index, &level) in indices[..=last]
+        .iter()
+        .zip(&levels[..=last])
+        .skip(first + 1)
+    {
+        // SAFETY: an index is at most 204 * 7 for the band, 68 * 2 for the
+        // context and 67 for the level, which is the last of the `NUM_COSTS`
+        // costs. A level was masked with `MAX_LEVEL`, the last index of
+        // `LEVEL_FIXED_COSTS`, which has a power of two values.
+        unsafe {
+            cost += i32::from(*costs.get_unchecked(usize::from(index)));
+            cost += i32::from(*LEVEL_FIXED_COSTS.get_unchecked(usize::from(level)));
+        }
+    }
+
+    if last < 15 {
+        let ctx = usize::from(res.coeffs[last].unsigned_abs().min(2));
+        let band = usize::from(ENC_BANDS[last + 1]);
+        cost += bit_cost(false, res.prob[band][ctx][0]);
+    }
+    cost
 }
 
 //------------------------------------------------------------------------------
