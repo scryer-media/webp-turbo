@@ -119,7 +119,7 @@ CPU. Its `unsafe` calls the kernels it has selected, after the length checks.
 | Kernel file | Instruction set | Implements | Equals | Test |
 | --- | --- | --- | --- | --- |
 | `neon.rs` | NEON | All transforms and loop filters; 16x16 and chroma prediction; 4x4 prediction modes 0, 1, 2, 4 and 6 | `portable.rs` | `vector_kernels_match_the_portable_ones`, `transforms_match_libwebp`, `predictors_match_libwebp`, `loop_filters_match_libwebp`, `kernels_stay_within_the_smallest_buffers` |
-| `sse2.rs` | SSE2 | `transform_one`, `transform_two`; all loop filters; 16x16 prediction; chroma prediction but for mode 3; 4x4 prediction modes 1, 2 and 4 to 7 | `portable.rs` | As above |
+| `sse2.rs` | SSE2 | All transforms (`transform_one`, `transform_two`, `transform_ac3`, `transform_dc`, `transform_wht`) and loop filters; 16x16 and chroma prediction, `he8uv` included; 4x4 prediction modes 0 (`dc4`) to 2 and 4 to 7 | `portable.rs` | As above |
 | `sse41.rs` | SSE4.1 | 16x16 prediction mode 3 (`he16`) | `portable.rs` | `vector_kernels_match_the_portable_ones`, `predictors_match_libwebp`, `kernels_stay_within_the_smallest_buffers` |
 | `avx2.rs` | AVX2 | `transform_two`; 16x16 prediction modes 1 and 3. `transform_one`, all loop filters and prediction mode 1 for 4x4 and chroma are the kernels of `sse2.rs` compiled for AVX2 | `portable.rs` | As for `sse2.rs` |
 
@@ -137,12 +137,12 @@ CPU. Its `unsafe` calls the kernels it has selected, after the length checks.
 
 | Kernel file | Instruction set | Implements | Equals | Test |
 | --- | --- | --- | --- | --- |
-| `neon.rs` | NEON | Transforms; 4x4 and 16x16 prediction; squared error; spectral distortion; quantisation; the trials of all 4x4 predictions (`transform_modes`, `quantize_modes`, `score_modes`, `sse_modes`); coefficient histogram; residual cost and last non-zero coefficient | `portable.rs`; `get_residual_cost` and `last_non_zero` in `cost.rs` | `transforms_match_libwebp`, `predictions_match_libwebp`, `metrics_match_libwebp`, `quantisation_matches_libwebp`, `trials_of_4x4_predictions_match_libwebp`, `residual_costs_match_libwebp`, `kernels_stay_within_the_smallest_slices` |
+| `neon.rs` | NEON | Transforms; 4x4 and 16x16 prediction; squared error; spectral distortion; quantisation; what is around the trellis search (`trellis_quantize_block`); the trials of all 4x4 predictions (`transform_modes`, `quantize_modes`, `score_modes`, `sse_modes`); coefficient histogram; residual cost and last non-zero coefficient | `portable.rs`; `trellis_quantize_block` in `trellis.rs`; `get_residual_cost` and `last_non_zero` in `cost.rs` | `transforms_match_libwebp`, `forward_transforms_round_like_libwebp`, `predictions_match_libwebp`, `metrics_match_libwebp`, `quantisation_matches_libwebp`, `trellis_quantisation_matches_the_reference`, `trials_of_4x4_predictions_match_libwebp`, `residual_costs_match_libwebp`, `kernels_stay_within_the_smallest_slices` |
 | `neon_dotprod.rs` | NEON with dot product, in assembly | `sse16x16`, `sse16x8`, `sse4x4`, `mean16x4` | `portable.rs` | `dotprod_kernels_match_plain_code`, `metrics_match_libwebp`, `kernels_stay_within_the_smallest_slices` |
 | `sve2.rs` | SVE2, in assembly | The same, with `collect_histogram` | `portable.rs` | `sve2_kernels_match_plain_code`, `metrics_match_libwebp`, `kernels_stay_within_the_smallest_slices` |
 | `sse2.rs` | SSE2 | What `neon.rs` has, with chroma prediction, `mean16x4`, `ssim_get` and `accumulate_sse` | As for `neon.rs`; `ssim_get` and `accumulate_sse` in `ssim.rs` | As for `neon.rs` |
-| `sse41.rs` | SSE4.1 | Spectral distortion, quantisation, the trials of all 4x4 predictions, coefficient histogram | `portable.rs` | `metrics_match_libwebp`, `quantisation_matches_libwebp`, `trials_of_4x4_predictions_match_libwebp`, `kernels_stay_within_the_smallest_slices` |
-| `avx2.rs` | AVX2 | What `sse2.rs` has; the kernels that gain nothing from the width are those of `sse2.rs` compiled for AVX2 | As for `sse2.rs` | As for `sse2.rs`, `avx2_quantises_the_full_range` |
+| `sse41.rs` | SSE4.1 | 4x4 prediction (`intra4_preds`); spectral distortion; quantisation; `trellis_quantize_block`; `quantize_modes` and `score_modes`; coefficient histogram | `portable.rs`; `trellis_quantize_block` in `trellis.rs` | `predictions_match_libwebp`, `metrics_match_libwebp`, `quantisation_matches_libwebp`, `trellis_quantisation_matches_the_reference`, `trials_of_4x4_predictions_match_libwebp`, `kernels_stay_within_the_smallest_slices` |
+| `avx2.rs` | AVX2 | What `sse2.rs` has; the kernels that gain nothing from the width, `intra4_preds` among them, are those of `sse2.rs` and `sse41.rs` compiled for AVX2 | As for `sse2.rs` | As for `sse2.rs`, `avx2_quantises_the_full_range` |
 
 ### `src/dsp/lossless`
 
@@ -151,9 +151,9 @@ CPU. Its `unsafe` calls the kernels it has selected, after the length checks.
 | `mod.rs` | None | The loops over rows and tiles of the inverse transforms, colour indexing among them, through pointers | libwebp | `row_transforms_match_libwebp`, `color_indexing_matches_libwebp`, `the_portable_kernels_give_known_pixels` |
 | `portable.rs` | None | Predictors 0 to 13, subtract-green and colour transform inverses, RGB and RGBA output, all through pointers | libwebp | `predictors_match_libwebp`, `pixel_kernels_match_libwebp`, `row_transforms_match_libwebp`, `the_portable_kernels_give_known_pixels` |
 | `neon.rs` | NEON | What `portable.rs` has | `portable.rs` | `predictors_match_libwebp`, `pixel_kernels_match_libwebp`, `row_transforms_match_libwebp` |
-| `sse2.rs` | SSE2 | What `portable.rs` has | `portable.rs` | As above, `predictors_12_and_13_work_on_bytes` |
+| `sse2.rs` | SSE2 | What `portable.rs` has. Predictors 5 to 7 and 10 to 13 are used at every x86 level | `portable.rs` | As above, `predictors_12_and_13_work_on_bytes`, `averages_work_on_inverted_bytes` |
 | `sse41.rs` | SSE4.1 | Colour transform inverse, RGB output | `portable.rs` | `pixel_kernels_match_libwebp`, `row_transforms_match_libwebp` |
-| `avx2.rs` | AVX2 | Predictors 0 to 4 and 8 to 11, subtract-green and colour transform inverses, RGBA output | `portable.rs` | `predictors_match_libwebp`, `pixel_kernels_match_libwebp`, `row_transforms_match_libwebp` |
+| `avx2.rs` | AVX2 | Predictors 0 to 4, 8 and 9, subtract-green and colour transform inverses, RGBA output | `portable.rs` | `predictors_match_libwebp`, `pixel_kernels_match_libwebp`, `row_transforms_match_libwebp` |
 | `avx512.rs` | AVX-512 | Predictors 0 to 4, 8 and 9, subtract-green and colour transform inverses, RGB and RGBA output | `portable.rs` | As above |
 
 ### `src/dsp/lossless_enc`
@@ -181,9 +181,9 @@ CPU. Its `unsafe` calls the kernels it has selected, after the length checks.
 | Kernel file | Instruction set | Implements | Equals | Test |
 | --- | --- | --- | --- | --- |
 | `neon.rs` | NEON | `apply_alpha_multiply`, `dispatch_alpha`, `dispatch_alpha_to_green`, `extract_alpha`, `extract_green`, `has_alpha_8b`, `has_alpha_32b`, `alpha_replace`, `pack_rgb24` | `portable.rs` | `every_value_and_alpha_is_multiplied_alike`, `premultiplied_output_modes_match_libwebp`, `alpha_moves_as_in_libwebp`, `green_is_extracted_as_in_libwebp`, `transparent_pixels_are_replaced_as_in_libwebp`, `packed_pixels_are_opaque_and_in_order` |
-| `sse2.rs` | SSE2 | The same but for `pack_rgb24`, with `mult_argb_row` and `mult_row` | `portable.rs` | As above, `premultiplication_matches_libwebp` |
+| `sse2.rs` | SSE2 | The same, with `mult_argb_row` and `mult_row` | `portable.rs` | As above, `premultiplication_matches_libwebp` |
 | `sse41.rs` | SSE4.1 | `extract_alpha`, `pack_rgb24` | `portable.rs` | `alpha_moves_as_in_libwebp`, `packed_pixels_are_opaque_and_in_order` |
-| `avx2.rs` | AVX2 | What `sse2.rs` has, with `pack_rgb24` | `portable.rs` | As for `sse2.rs` |
+| `avx2.rs` | AVX2 | What `sse2.rs` has | `portable.rs` | As for `sse2.rs` |
 | `avx512.rs` | AVX-512 | What `avx2.rs` has | `portable.rs` | As for `sse2.rs` |
 
 ### `src/dsp/picture/filters`
