@@ -6,7 +6,8 @@
 // the root of this crate.
 //
 // Changes from the original: translated to Rust; the iterator no longer points back
-// to the encoder; the progress and statistics fields are left out.
+// to the encoder; the progress and statistics fields are left out; the
+// lowest costs of blocks are new.
 
 //! The state of the lossy encoder.
 
@@ -67,6 +68,10 @@ pub(super) struct SegmentHeader {
 /// Counts of zeros (low 16 bits: ones, high 16 bits: total) by context.
 pub(super) type StatsArray = [[[u32; NUM_PROBAS]; NUM_CTX]; NUM_BANDS];
 
+/// The least that a block costs, by context and the number of levels that are not
+/// zero; and in the last row whatever the context is.
+pub(super) type MinCosts = [[u16; 17]; NUM_CTX + 1];
+
 /// All frame-persistent probabilities.
 pub(super) struct Proba {
     /// Probabilities for the segment tree.
@@ -76,6 +81,8 @@ pub(super) struct Proba {
     pub(super) coeffs: [ProbaArray; NUM_TYPES],
     pub(super) stats: [StatsArray; NUM_TYPES],
     pub(super) level_cost: [CostArray; NUM_TYPES],
+    /// The least that blocks cost.
+    pub(super) min_costs: [MinCosts; NUM_TYPES],
     pub(super) trellis_costs: [TrellisCosts; NUM_TYPES],
     /// If true, the costs have to be computed again.
     pub(super) dirty: bool,
@@ -92,6 +99,7 @@ impl Proba {
             coeffs: [[[[0; NUM_PROBAS]; NUM_CTX]; NUM_BANDS]; NUM_TYPES],
             stats: [[[[0; NUM_PROBAS]; NUM_CTX]; NUM_BANDS]; NUM_TYPES],
             level_cost: [[[[0; MAX_VARIABLE_LEVEL + 1]; NUM_CTX]; NUM_BANDS]; NUM_TYPES],
+            min_costs: [[[0; 17]; NUM_CTX + 1]; NUM_TYPES],
             trellis_costs: [TrellisCosts::EMPTY; NUM_TYPES],
             dirty: true,
             use_skip_proba: false,

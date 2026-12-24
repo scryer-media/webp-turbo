@@ -7,17 +7,19 @@
 //
 // Changes from the original: translated to Rust; the tables are in tables.rs; the
 // statistics are not part of the residual; the level costs include the fixed cost of
-// the levels that have an entry of their own.
+// the levels that have an entry of their own; the least that a block costs is
+// computed with them; the cost of a macroblock is only added up as far as it
+// matters.
 
 //! Costs of levels, blocks and modes, and the recording of token statistics.
 
 use super::iterator::Iterator;
 use super::tables::LEVEL_CODES;
-use super::types::{Encoder, ModeScore, Proba, StatsArray};
+use super::types::{Encoder, MinCosts, ModeScore, Proba, Score, StatsArray};
 use crate::dsp::enc::cost::bit_cost;
 use crate::dsp::enc::{
-    ENC_BANDS, EncDsp, LEVEL_FIXED_COSTS, MAX_VARIABLE_LEVEL, NUM_BANDS, NUM_CTX, NUM_PROBAS,
-    TrellisCosts, Vp8Residual,
+    CostArray, ENC_BANDS, EncDsp, LEVEL_FIXED_COSTS, MAX_VARIABLE_LEVEL, NUM_BANDS, NUM_CTX,
+    NUM_PROBAS, ProbaArray, TrellisCosts, Vp8Residual,
 };
 
 /// The coefficients of one block.
@@ -88,6 +90,53 @@ fn variable_level_cost(level: usize, probas: &[u8; NUM_PROBAS]) -> i32 {
     cost
 }
 
+/// The least that a block costs that starts with the coefficient `first`, by its
+/// context and the number of levels that are not zero. The last row is for when the
+/// context is not known.
+fn min_costs(first: usize, probas: &ProbaArray, costs: &CostArray) -> MinCosts {
+    // More than any block costs, and still far from an overflow.
+    const NEVER: i32 = 1 << 24;
+    // The least it takes to code so many levels from the current position on, by
+    // context. The context is only 0 there after a zero, or for the first one.
+    let mut rest = [[NEVER; 18]; NUM_CTX];
+    for rest in &mut rest {
+        rest[0] = 0;
+    }
+    for n in (first..16).rev() {
+        let band = usize::from(ENC_BANDS[n]);
+        let after = rest;
+        for ctx in 0..NUM_CTX {
+            let table = &costs[band][ctx];
+            let zero = i32::from(table[0]);
+            let one = i32::from(table[1]);
+            let more = table[2..].iter().fold(u16::MAX, |min, &cost| min.min(cost));
+            rest[ctx][0] = bit_cost(false, probas[band][ctx][0]);
+            for count in 1..=16 {
+                rest[ctx][count] = (zero + after[0][count])
+                    .min(one + after[1][count - 1])
+                    .min(i32::from(more) + after[2][count - 1]);
+            }
+        }
+    }
+    let mut res = [[0; 17]; NUM_CTX + 1];
+    // Saying that there are levels is only part of their costs with a context.
+    let start = bit_cost(true, probas[usize::from(ENC_BANDS[first])][0][0]);
+    for count in 0..17 {
+        let mut lowest = MAX_MIN_COST;
+        for ctx in 0..NUM_CTX {
+            let extra = if ctx == 0 && count > 0 { start } else { 0 };
+            let cost = (rest[ctx][count] + extra).min(MAX_MIN_COST);
+            res[ctx][count] = cost as u16;
+            lowest = lowest.min(cost);
+        }
+        res[NUM_CTX][count] = lowest as u16;
+    }
+    res
+}
+
+/// The most that `min_costs` says, so that sums of it stay small.
+const MAX_MIN_COST: i32 = 1 << 15;
+
 /// Computes the level costs if the probabilities have changed.
 #[allow(
     clippy::needless_range_loop,
@@ -124,6 +173,11 @@ pub(super) fn calculate_level_costs(proba: &mut Proba) {
             &proba.coeffs[coeff_type],
             &proba.level_cost[coeff_type],
         );
+        proba.min_costs[coeff_type] = min_costs(
+            first,
+            &proba.coeffs[coeff_type],
+            &proba.level_cost[coeff_type],
+        );
     }
     proba.dirty = false;
 }
@@ -138,15 +192,27 @@ pub(super) fn get_cost_luma4(it: &Iterator, enc: &Encoder, levels: &[i16; 16]) -
     Levels::new(enc.dsp, 0, 3, levels).cost(enc, ctx)
 }
 
-/// The cost of the luma of a macroblock with 16x16 prediction.
-pub(super) fn get_cost_luma16(it: &mut Iterator, enc: &Encoder, rd: &ModeScore) -> i32 {
+/// The cost of the luma of a macroblock with 16x16 prediction, or a part of it that
+/// is at least `limit`.
+pub(super) fn get_cost_luma16(
+    it: &mut Iterator,
+    enc: &Encoder,
+    rd: &ModeScore,
+    min_rates: &[i32; 5],
+    limit: Score,
+) -> i32 {
     it.nz_to_bytes(enc); // re-import the non-zero context
+    let mut left: i32 = min_rates[1..].iter().sum();
 
     // DC
     let mut r = Levels::new(enc.dsp, 0, 1, &rd.y_dc_levels).cost(enc, it.top_nz[8] + it.left_nz[8]);
 
     // AC
     for y in 0..4 {
+        if Score::from(r + left) >= limit {
+            return r + left;
+        }
+        left -= min_rates[1 + y];
         for x in 0..4 {
             let ctx = it.top_nz[x] + it.left_nz[y];
             let res = Levels::new(enc.dsp, 1, 0, &rd.y_ac_levels[x + y * 4]);
@@ -159,12 +225,15 @@ pub(super) fn get_cost_luma16(it: &mut Iterator, enc: &Encoder, rd: &ModeScore) 
     r
 }
 
-/// The cost of the chroma of a macroblock.
-pub(super) fn get_cost_uv(it: &mut Iterator, enc: &Encoder, rd: &ModeScore) -> i32 {
+/// The cost of the chroma of a macroblock, or a part of it that is at least `limit`.
+pub(super) fn get_cost_uv(it: &mut Iterator, enc: &Encoder, rd: &ModeScore, limit: Score) -> i32 {
     it.nz_to_bytes(enc); // re-import the non-zero context
 
     let mut r = 0;
     for ch in [0, 2] {
+        if Score::from(r) >= limit {
+            break;
+        }
         for y in 0..2 {
             for x in 0..2 {
                 let ctx = it.top_nz[4 + ch + x] + it.left_nz[4 + ch + y];
@@ -228,4 +297,59 @@ pub(super) fn record_coeffs(ctx: u32, res: &Levels, stats: &mut StatsArray) -> b
         record_stats(false, &mut s[0]);
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dsp::enc::{NUM_TYPES, PORTABLE};
+
+    #[test]
+    fn no_block_costs_less_than_the_least() {
+        let mut state = 1u32;
+        let mut below = |limit: u32| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state % limit
+        };
+        for _ in 0..if cfg!(miri) { 1 } else { 20 } {
+            let mut proba = Proba::new();
+            let probas = proba.coeffs.as_flattened_mut().as_flattened_mut();
+            for p in probas.as_flattened_mut() {
+                *p = below(256) as u8;
+            }
+            calculate_level_costs(&mut proba);
+            for round in 0..500 {
+                let coeff_type = below(NUM_TYPES as u32) as usize;
+                let first = usize::from(coeff_type == 0);
+                let (density, size) = (1 + round % 8, [2, 4, 12, 2048][round as usize / 8 % 4]);
+                let mut levels = [0i16; 16];
+                for level in &mut levels[first..] {
+                    if below(8) < density {
+                        *level = below(size) as i16 - (size / 2) as i16;
+                    }
+                }
+                let count = levels.iter().filter(|&&level| level != 0).count();
+                let block = Levels::new(&PORTABLE, first, coeff_type, &levels);
+                for ctx in 0..NUM_CTX {
+                    let residual = Vp8Residual {
+                        first,
+                        last: block.last,
+                        coeffs: &levels,
+                        coeff_type,
+                        prob: &proba.coeffs[coeff_type],
+                        costs: &proba.level_cost[coeff_type],
+                    };
+                    let cost = (PORTABLE.get_residual_cost)(ctx, &residual);
+                    let least = &proba.min_costs[coeff_type];
+                    assert!(i32::from(least[ctx][count]) <= cost, "{levels:?} {ctx}");
+                    assert!(least[NUM_CTX][count] <= least[ctx][count]);
+                    if count == 0 {
+                        assert_eq!(i32::from(least[ctx][0]), cost);
+                    }
+                }
+            }
+        }
+    }
 }

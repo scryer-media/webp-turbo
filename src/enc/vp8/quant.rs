@@ -8,8 +8,9 @@
 // Changes from the original: translated to Rust; swapped pointers to scratch
 // blocks became indices of two blocks, or copies of the block that is kept; the
 // trellis search is a kernel, in src/dsp/enc/trellis.rs; the ten predictions of
-// a 4x4 block are tried together; the cost of the levels is only computed for
-// the modes that can still be the best.
+// a 4x4 block are tried together; the mode that seems the best one is tried
+// first, and the others are given up as soon as they cannot be better, for which
+// the least that a number of levels costs is known.
 
 //! Quantisation, trellis search and the choice of the prediction modes.
 
@@ -29,8 +30,8 @@ use crate::contraction::mul_add_f64;
 use crate::dsp::dec::DecDsp;
 use crate::dsp::enc::{
     BPS, C8DC8, C8HE8, C8TM8, C8VE8, DSP_SCAN, I4Coeffs, I4DC4, I4HD4, I4HE4, I4HU4, I4LD4, I4RD4,
-    I4Scores, I4TM4, I4VE4, I4VL4, I4VR4, I16DC16, I16HE16, I16TM16, I16VE16, LEVEL_FIXED_COSTS,
-    NUM_BMODES, QFIX, Trellis, U_OFF_ENC, Vp8Matrix, Y_OFF_ENC, copy4x4, copy16x8, quantdiv,
+    I4Scores, I4TM4, I4VE4, I4VL4, I4VR4, I16DC16, I16HE16, I16TM16, I16VE16, NUM_BMODES, NUM_CTX,
+    QFIX, Trellis, U_OFF_ENC, Vp8Matrix, Y_OFF_ENC, copy4x4, copy16x8, quantdiv,
 };
 use crate::enc::FilterType;
 
@@ -388,23 +389,18 @@ fn is_flat(levels: &[[i16; 16]], thresh: u32) -> bool {
     true
 }
 
-/// The number of levels that are not zero.
+/// The least that blocks with these numbers of levels may cost, whatever is around
+/// them.
 #[inline]
-fn count_nonzero(levels: &[[i16; 16]]) -> u32 {
-    let levels = levels.as_flattened().iter();
-    levels.map(|&v| u16::from(v != 0)).sum::<u16>().into()
+fn min_cost(min_costs: &[[u16; 17]; NUM_CTX + 1], counts: &[u8]) -> i32 {
+    let cost = |&count: &u8| i32::from(min_costs[NUM_CTX][usize::from(count) % 17]);
+    counts.iter().map(cost).sum()
 }
 
-/// The least that so many levels cost: the sign of each of them takes a bit.
-fn min_cost(nonzero: u32) -> Score {
-    const {
-        let mut level = 1;
-        while level < LEVEL_FIXED_COSTS.len() {
-            assert!(LEVEL_FIXED_COSTS[level] >= LEVEL_FIXED_COSTS[1]);
-            level += 1;
-        }
-    }
-    Score::from(nonzero) * Score::from(LEVEL_FIXED_COSTS[1])
+/// The number of levels that are not zero.
+#[inline]
+fn count_nonzero(levels: &[i16; 16]) -> u8 {
+    levels.iter().map(|&v| u16::from(v != 0)).sum::<u16>() as u8
 }
 
 /// Whether all samples of a 16x16 block are the same.
@@ -463,13 +459,18 @@ fn nonzero_bits(counts: [u8; 2]) -> u32 {
     u32::from(counts[0] != 0) | u32::from(counts[1] != 0) << 1
 }
 
+/// Reconstructs the luma with a 16x16 prediction, four 4x4 blocks at a time. After
+/// each four, `stop` gets the levels, the source, the samples and the numbers of
+/// levels that are not zero in the blocks so far.
+/// Returns nothing if it says that the mode is not worth more work.
 fn reconstruct_intra16(
     it: &mut Iterator,
     enc: &Encoder,
     rd: &mut ModeScore,
     target: Target,
     mode: u8,
-) -> u32 {
+    mut stop: impl FnMut(&ModeScore, &[u8], &[u8], &[u8]) -> bool,
+) -> Option<u32> {
     if it.do_trellis {
         it.nz_to_bytes(enc);
     }
@@ -482,6 +483,7 @@ fn reconstruct_intra16(
     let src = &it.yuv_in[Y_OFF_ENC..];
     let dqm = &enc.dqm[usize::from(enc.mb_info[it.mb].segment)];
     let mut tmp = [0i16; 256];
+    let mut dcs = [0i16; 256];
     let mut dc_tmp = [0i16; 16];
 
     for (n, tmp) in pairs(&mut tmp).iter_mut().enumerate() {
@@ -491,44 +493,64 @@ fn reconstruct_intra16(
     (enc.dsp.ftransform_wht)(&tmp, &mut dc_tmp);
     let has_dc = (enc.dsp.quantize_block_wht)(&mut dc_tmp, &mut rd.y_dc_levels, &dqm.y2);
     let mut nz = u32::from(has_dc) << 24;
+    let mut counts = [0; 16];
+    DecDsp::get().transform_wht(&dc_tmp, &mut dcs);
 
-    if it.do_trellis {
-        let blocks = tmp.as_chunks_mut::<16>().0;
-        for (n, (tmp, levels)) in blocks.iter_mut().zip(&mut rd.y_ac_levels).enumerate() {
-            let (x, y) = (n & 3, n >> 2);
-            let ctx = it.top_nz[x] + it.left_nz[y];
-            let non_zero = trellis_quantize_block(
-                enc,
-                tmp,
-                levels,
-                ctx,
-                TYPE_I16_AC,
-                &dqm.y1,
-                dqm.lambda_trellis_i16,
-            );
-            let non_zero = u32::from(non_zero != 0);
-            it.top_nz[x] = non_zero;
-            it.left_nz[y] = non_zero;
-            nz |= non_zero << n;
+    let rows = tmp.as_chunks_mut::<64>().0.iter_mut();
+    for (y, (tmp, dcs)) in rows.zip(dcs.as_chunks::<64>().0).enumerate() {
+        let levels = &mut rd.y_ac_levels.as_chunks_mut::<4>().0[y];
+        if it.do_trellis {
+            let blocks = tmp.as_chunks_mut::<16>().0;
+            for (x, (tmp, levels)) in blocks.iter_mut().zip(levels).enumerate() {
+                let ctx = it.top_nz[x] + it.left_nz[y];
+                let non_zero = trellis_quantize_block(
+                    enc,
+                    tmp,
+                    levels,
+                    ctx,
+                    TYPE_I16_AC,
+                    &dqm.y1,
+                    dqm.lambda_trellis_i16,
+                );
+                counts[4 * y + x] = non_zero as u8;
+                let non_zero = u32::from(non_zero != 0);
+                it.top_nz[x] = non_zero;
+                it.left_nz[y] = non_zero;
+                nz |= non_zero << (4 * y + x);
+            }
+        } else {
+            let levels = pairs(levels.as_flattened_mut());
+            for (x, (tmp, levels)) in pairs(tmp).iter_mut().zip(levels).enumerate() {
+                // Zero-out the first coeff, so that: a) nz is correct below, and
+                // b) finding the last non-zero coeffs is simplified.
+                tmp[0] = 0;
+                tmp[16] = 0;
+                let pair = (enc.dsp.quantize2_blocks)(tmp, levels, &dqm.y1);
+                let n = 4 * y + 2 * x;
+                counts[n..n + 2].copy_from_slice(&pair);
+                nz |= nonzero_bits(pair) << n;
+            }
         }
-    } else {
-        let levels = pairs(rd.y_ac_levels.as_flattened_mut());
-        for (n, (tmp, levels)) in pairs(&mut tmp).iter_mut().zip(levels).enumerate() {
-            // Zero-out the first coeff, so that: a) nz is correct below, and
-            // b) finding the last non-zero coeffs is simplified.
-            tmp[0] = 0;
-            tmp[16] = 0;
-            nz |= nonzero_bits((enc.dsp.quantize2_blocks)(tmp, levels, &dqm.y1)) << (2 * n);
+
+        // Transform back
+        for x in 0..4 {
+            tmp[16 * x] = dcs[16 * x];
+        }
+        for (x, tmp) in pairs(tmp).iter().enumerate() {
+            let scan = DSP_SCAN[4 * y + 2 * x];
+            (enc.dsp.itransform)(&reference[scan..], tmp, &mut yuv_out[scan..], true);
+        }
+        if stop(rd, src, yuv_out, &counts[..4 * y + 4]) {
+            return None;
         }
     }
+    Some(nz)
+}
 
-    // Transform back
-    DecDsp::get().transform_wht(&dc_tmp, &mut tmp);
-    for (n, tmp) in pairs(&mut tmp).iter().enumerate() {
-        let scan = DSP_SCAN[2 * n];
-        (enc.dsp.itransform)(&reference[scan..], tmp, &mut yuv_out[scan..], true);
-    }
-    nz
+/// The same with the mode that was chosen, into `yuv_out`.
+fn reconstruct_intra16_fully(it: &mut Iterator, enc: &Encoder, rd: &mut ModeScore) -> u32 {
+    let mode = enc.preds[it.preds];
+    reconstruct_intra16(it, enc, rd, Target::YuvOut, mode, |_, _, _, _| false).unwrap_or(0)
 }
 
 /// Reconstructs the current 4x4 block into `yuv_out`.
@@ -659,13 +681,16 @@ fn store_diffusion_errors(it: &mut Iterator, enc: &mut Encoder, rd: &ModeScore) 
 
 //------------------------------------------------------------------------------
 
+/// Reconstructs the chroma, unless `stop` says that with these levels, and these
+/// numbers of them that are not zero, the mode is not worth more work.
 fn reconstruct_uv(
     it: &mut Iterator,
     enc: &Encoder,
     rd: &mut ModeScore,
     target: Target,
     mode: u8,
-) -> u32 {
+    stop: impl FnOnce(&ModeScore, &[u8; 8]) -> bool,
+) -> Option<u32> {
     let yuv_out = match target {
         Target::YuvOut => &mut it.yuv_out,
         Target::YuvOut2 => &mut it.yuv_out2,
@@ -675,6 +700,7 @@ fn reconstruct_uv(
     let src = &it.yuv_in[U_OFF_ENC..];
     let dqm = &enc.dqm[usize::from(enc.mb_info[it.mb].segment)];
     let mut nz = 0;
+    let mut counts = [0; 8];
     let mut tmp = [0i16; 128];
 
     for (n, tmp) in pairs(&mut tmp).iter_mut().enumerate() {
@@ -693,14 +719,19 @@ fn reconstruct_uv(
 
     let levels = pairs(rd.uv_levels.as_flattened_mut());
     for (n, (tmp, levels)) in pairs(&mut tmp).iter_mut().zip(levels).enumerate() {
-        nz |= nonzero_bits((enc.dsp.quantize2_blocks)(tmp, levels, &dqm.uv)) << (2 * n);
+        let pair = (enc.dsp.quantize2_blocks)(tmp, levels, &dqm.uv);
+        counts[2 * n..2 * n + 2].copy_from_slice(&pair);
+        nz |= nonzero_bits(pair) << (2 * n);
+    }
+    if stop(rd, &counts) {
+        return None;
     }
 
     for (n, tmp) in pairs(&mut tmp).iter().enumerate() {
         let scan = SCAN_UV[2 * n];
         (enc.dsp.itransform)(&reference[scan..], tmp, &mut yuv_out[scan..], true);
     }
-    nz << 16
+    Some(nz << 16)
 }
 
 //------------------------------------------------------------------------------
@@ -721,38 +752,125 @@ fn swap_out(it: &mut Iterator) {
     std::mem::swap(&mut it.yuv_out, &mut it.yuv_out2);
 }
 
-#[allow(
-    clippy::needless_range_loop,
-    reason = "the index is used for several arrays in step"
-)]
+/// The mode with the best score so far.
+///
+/// A score is the sum of what is lost and of what the bits cost, and neither is
+/// ever negative. So a mode is out as soon as a part of its score is enough to be
+/// no better, and the order in which the modes are tried only matters for how soon
+/// that is.
+#[derive(Clone, Copy)]
+struct Leader {
+    score: Score,
+    mode: usize,
+}
+
+impl Leader {
+    /// The score that `mode` has to be below to be the best one: of several with
+    /// the same score, that is the first.
+    #[inline(always)]
+    fn limit(self, mode: usize) -> Score {
+        self.score + Score::from(mode < self.mode)
+    }
+}
+
+/// The lowest rate, headers included, with which a score reaches `limit`.
+fn rate_limit(limit: Score, distortion: Score, lambda: i32) -> Score {
+    let lambda = Score::from(lambda);
+    (limit - RD_DISTO_MULT * distortion + lambda - 1).div_euclid(lambda)
+}
+
+/// Puts the mode with the lowest guess first.
+fn first_guess(guesses: [Score; NUM_PRED_MODES]) -> [usize; NUM_PRED_MODES] {
+    let mut order = [0, 1, 2, 3];
+    let mut first = 0;
+    for mode in 1..NUM_PRED_MODES {
+        first = select_unpredictable(guesses[mode] < guesses[first], mode, first);
+    }
+    order.swap(0, first);
+    order
+}
+
 fn pick_best_intra16(it: &mut Iterator, enc: &mut Encoder, rd: &mut ModeScore) {
     let segment = usize::from(enc.mb_info[it.mb].segment);
     let dqm = &enc.dqm[segment];
     let lambda = dqm.lambda_i16;
     let tlambda = dqm.tlambda;
     let lambda_mode = dqm.lambda_mode;
+    let min_costs = &enc.proba.min_costs;
     let mut flat = is_flat_source16(&it.yuv_in[Y_OFF_ENC..]);
     let mut scores = [ModeScore::default(); 2];
     let mut best = 1;
+    let mut leader = Leader {
+        score: MAX_COST,
+        mode: 0,
+    };
 
-    for mode in 0..NUM_PRED_MODES {
+    // Whether a mode counts as flat depends on the ones before it.
+    let order = if flat {
+        [0, 1, 2, 3]
+    } else {
+        first_guess(std::array::from_fn(|mode| {
+            let pred = &it.yuv_p[I16_MODE_OFFSETS[mode]..];
+            let d = Score::from((enc.dsp.sse16x16)(&it.yuv_in[Y_OFF_ENC..], pred));
+            d * RD_DISTO_MULT + Score::from(FIXED_COSTS_I16[mode]) * Score::from(lambda)
+        }))
+    };
+    for mode in order {
         let cur = 1 - best;
         let rd_cur = &mut scores[cur];
+        let limit = leader.limit(mode);
+        let header = Score::from(FIXED_COSTS_I16[mode]);
         rd_cur.mode_i16 = mode as u8;
 
         // Reconstruct
-        rd_cur.rd.nz = reconstruct_intra16(it, enc, rd_cur, Target::YuvOut2, mode as u8);
+        let do_trellis = it.do_trellis;
+        let mut least = RdScore {
+            h: header,
+            ..RdScore::default()
+        };
+        // The least that the DC levels and each four blocks may cost.
+        let mut min_rates = [0; 5];
+        let stop = |rd: &ModeScore, src: &[u8], out: &[u8], counts: &[u8]| {
+            let done = counts.len();
+            if done == 4 {
+                min_rates[0] = min_cost(&min_costs[1], &[count_nonzero(&rd.y_dc_levels)]);
+                least.r = min_rates[0].into();
+            }
+            let rate = min_cost(&min_costs[TYPE_I16_AC], &counts[done - 4..]);
+            min_rates[done / 4] = rate;
+            least.r += Score::from(rate);
+            if flat {
+                return false;
+            }
+            if do_trellis {
+                for scan in &DSP_SCAN[done - 4..done] {
+                    least.d += Score::from((enc.dsp.sse4x4)(&src[*scan..], &out[*scan..]));
+                }
+            }
+            least.set_score(lambda);
+            least.score >= limit
+        };
+        let nz = reconstruct_intra16(it, enc, rd_cur, Target::YuvOut2, mode as u8, stop);
+        let Some(nz) = nz else {
+            continue;
+        };
+        rd_cur.rd.nz = nz;
 
         // Measure RD-score
         let src = &it.yuv_in[Y_OFF_ENC..];
         let tmp_dst = &it.yuv_out2[Y_OFF_ENC..];
         rd_cur.rd.d = (enc.dsp.sse16x16)(src, tmp_dst).into();
+        least.d = rd_cur.rd.d;
+        least.set_score(lambda);
+        if !flat && least.score >= limit {
+            continue;
+        }
         rd_cur.rd.sd = if tlambda != 0 {
             mult_8b(tlambda, (enc.dsp.tdisto16x16)(src, tmp_dst, &WEIGHT_Y))
         } else {
             0
         };
-        rd_cur.rd.h = FIXED_COSTS_I16[mode].into();
+        rd_cur.rd.h = header;
         if flat {
             // refine the first impression (which was in pixel space)
             flat = is_flat(&rd_cur.y_ac_levels, FLATNESS_LIMIT_I16);
@@ -763,20 +881,15 @@ fn pick_best_intra16(it: &mut Iterator, enc: &mut Encoder, rd: &mut ModeScore) {
             }
         }
 
-        // The cost of the levels only adds to the score: do without it if the mode
-        // is not better even with the least that they may cost.
-        let nonzero = count_nonzero(&rd_cur.y_ac_levels) + count_nonzero(&[rd_cur.y_dc_levels]);
-        rd_cur.rd.r = min_cost(nonzero);
-        rd_cur.rd.set_score(lambda);
-        if mode > 0 && rd_cur.rd.score >= scores[best].rd.score {
-            continue;
-        }
-
-        // Since we always examine Intra16 first, we can overwrite *rd directly.
         let rd_cur = &mut scores[cur];
-        rd_cur.rd.r = get_cost_luma16(it, enc, rd_cur).into();
+        let max_rate = rate_limit(limit, rd_cur.rd.d + rd_cur.rd.sd, lambda) - header;
+        rd_cur.rd.r = get_cost_luma16(it, enc, rd_cur, &min_rates, max_rate).into();
         rd_cur.rd.set_score(lambda);
-        if mode == 0 || scores[cur].rd.score < scores[best].rd.score {
+        if rd_cur.rd.score < limit {
+            leader = Leader {
+                score: rd_cur.rd.score,
+                mode,
+            };
             best = cur;
             swap_out(it);
         }
@@ -813,29 +926,241 @@ fn get_cost_mode_i4(it: &Iterator, enc: &Encoder, modes: &[u8; 16]) -> &'static 
     &FIXED_COSTS_I4[usize::from(top)][usize::from(left)]
 }
 
-/// Quantizes the current block with each mode. Returns the numbers of levels that
-/// are not zero.
-fn trellis_quantize_modes(
-    it: &Iterator,
-    enc: &Encoder,
-    coeffs: &mut I4Coeffs,
-    levels: &mut I4Coeffs,
-) -> [u8; NUM_BMODES] {
-    let dqm = &enc.dqm[usize::from(enc.mb_info[it.mb].segment)];
-    let ctx = it.top_nz[it.i4 & 3] + it.left_nz[it.i4 >> 2];
-    let mut nonzero = [0; NUM_BMODES];
-    for mode in 0..NUM_BMODES {
-        nonzero[mode] = trellis_quantize_block(
-            enc,
-            &mut coeffs[mode],
-            &mut levels[mode],
-            ctx,
-            TYPE_I4_AC,
-            &dqm.y1,
-            dqm.lambda_trellis_i4,
-        ) as u8;
+/// How much the guesses at the best mode of a 4x4 block add for each level to the
+/// least that it may cost.
+const I4_LEVEL_GUESS: i32 = 256;
+/// How much of the error of a prediction such a guess expects to be left.
+const I4_ERROR_GUESS: i32 = 64;
+
+/// The lowest cost of a mode of a 4x4 block.
+const MIN_COST_I4_MODE: u16 = {
+    let costs = FIXED_COSTS_I4.as_flattened().as_flattened();
+    let (mut min, mut n) = (u16::MAX, 0);
+    while n < costs.len() {
+        if costs[n] < min {
+            min = costs[n];
+        }
+        n += 1;
     }
-    nonzero
+    min
+};
+
+const ALL_BMODES: u32 = (1 << NUM_BMODES) - 1;
+
+/// The coefficients, levels and samples of a 4x4 block with each mode.
+#[derive(Default)]
+struct I4Trials {
+    coeffs: I4Coeffs,
+    levels: I4Coeffs,
+    /// The numbers of levels that are not zero.
+    nonzero: [u8; NUM_BMODES],
+    scores: I4Scores,
+}
+
+impl I4Trials {
+    /// Finds the best mode of the current block, and leaves its samples in
+    /// `yuv_out2`.
+    fn pick(&mut self, it: &mut Iterator, enc: &Encoder, modes: &[u8; 16]) -> (usize, RdScore) {
+        let dqm = &enc.dqm[usize::from(enc.mb_info[it.mb].segment)];
+        let scan = Y_OFF_ENC + DSP_SCAN[it.i4];
+        let src = &it.yuv_in[scan..];
+        let preds = &it.yuv_p[I4DC4..];
+        let mode_costs = get_cost_mode_i4(it, enc, modes);
+
+        // Reconstruct the block with each mode.
+        (enc.dsp.transform_modes)(src, preds, &mut self.coeffs);
+        let modes = if it.do_trellis {
+            self.trellis_quantize(it, enc, mode_costs)
+        } else {
+            self.nonzero = (enc.dsp.quantize_modes)(&mut self.coeffs, &mut self.levels, &dqm.y1);
+            ALL_BMODES
+        };
+        let weights = (dqm.tlambda != 0).then_some(&WEIGHT_Y);
+        (enc.dsp.score_modes)(src, preds, &self.coeffs, weights, &mut self.scores);
+
+        let (best, rd) = self.best_of(it, enc, mode_costs, modes);
+        for (y, row) in self.scores.samples[best].iter().enumerate() {
+            it.yuv_out2[scan + y * BPS..][..4].copy_from_slice(row);
+        }
+        (best, rd)
+    }
+
+    /// The mode with the lowest score, and the first one of those that do. `modes`
+    /// has a bit for each mode to look at.
+    #[inline(always)]
+    fn best_of(
+        &self,
+        it: &Iterator,
+        enc: &Encoder,
+        mode_costs: &[u16; NUM_BMODES],
+        modes: u32,
+    ) -> (usize, RdScore) {
+        let dqm = &enc.dqm[usize::from(enc.mb_info[it.mb].segment)];
+        let (lambda, tlambda) = (dqm.lambda_i4, dqm.tlambda);
+        let min_costs = &enc.proba.min_costs[TYPE_I4_AC][i4_context(it) as usize % NUM_CTX];
+
+        // Compute the RD-scores, with the least that the levels may cost. They fit:
+        // the errors are at most 16 * 255^2, the spectral ones a fraction of that,
+        // and lambda is below 600.
+        let nonzero = self.nonzero.map(i32::from);
+        let min_rates: [i32; NUM_BMODES] =
+            std::array::from_fn(|m| min_costs[usize::from(self.nonzero[m]) % 17].into());
+        let has_dc: [i32; NUM_BMODES] = std::array::from_fn(|m| (self.levels[m][0] != 0).into());
+        let mut penalties = [0; NUM_BMODES];
+        let mut spectral = [0; NUM_BMODES];
+        let mut least = [0; NUM_BMODES];
+        let mut guesses = [0; NUM_BMODES];
+        for mode in 0..NUM_BMODES {
+            // Add flatness penalty, to avoid flat area to be mispredicted
+            // by a complex mode.
+            let is_flat = nonzero[mode] - has_dc[mode] <= FLATNESS_LIMIT_I4 as i32;
+            penalties[mode] = if is_flat { FLATNESS_PENALTY as i32 } else { 0 };
+        }
+        penalties[0] = 0;
+        for mode in 0..NUM_BMODES {
+            let rate = i32::from(mode_costs[mode]) + penalties[mode] + min_rates[mode];
+            spectral[mode] = (tlambda * self.scores.disto[mode] + 128) >> 8;
+            let distortion = self.scores.sse[mode] + spectral[mode];
+            least[mode] = rate * lambda + distortion * RD_DISTO_MULT as i32;
+            guesses[mode] = least[mode] + I4_LEVEL_GUESS * nonzero[mode] * lambda;
+            let is_out = modes >> mode & 1 == 0;
+            guesses[mode] = select_unpredictable(is_out, i32::MAX, guesses[mode]);
+        }
+        // Which mode is ahead cannot be predicted, so there is no branch on it.
+        let mut first = 0;
+        let mut lowest = guesses[0];
+        for (mode, &guess) in guesses.iter().enumerate().skip(1) {
+            let lower = guess < lowest;
+            first = select_unpredictable(lower, mode, first);
+            lowest = select_unpredictable(lower, guess, lowest);
+        }
+
+        // The rest of the cost only adds to a score, so the modes that are already
+        // above the best one need no more work. Starting with the mode that seems to
+        // be ahead leaves few others.
+        let rate = |mode: usize| get_cost_luma4(it, enc, &self.levels[mode]);
+        let finish = |mode: usize, rate: i32| least[mode] + (rate - min_rates[mode]) * lambda;
+        let mut best = first;
+        let mut best_rate = rate(first);
+        let mut best_score = finish(first, best_rate);
+        // The modes that are left, a bit each.
+        let mut others = 0u32;
+        for (mode, &least) in least.iter().enumerate() {
+            others |= u32::from(least < best_score + i32::from(mode < first)) << mode;
+        }
+        others &= modes & !(1 << first);
+        while others != 0 {
+            let mode = others.trailing_zeros() as usize % NUM_BMODES;
+            others &= others - 1;
+            let limit = best_score + i32::from(mode < best);
+            if least[mode] >= limit {
+                continue;
+            }
+            let rate = rate(mode);
+            debug_assert!(rate >= min_rates[mode]);
+            let score = finish(mode, rate);
+            if score < limit {
+                (best, best_rate, best_score) = (mode, rate, score);
+            }
+        }
+        let rd = RdScore {
+            d: self.scores.sse[best].into(),
+            sd: spectral[best].into(),
+            h: mode_costs[best].into(),
+            r: (penalties[best] + best_rate).into(),
+            score: best_score.into(),
+            nz: u32::from(nonzero[best] != 0) << it.i4,
+        };
+        (best, rd)
+    }
+
+    /// Quantizes the current block with the modes that may be the best one. Returns
+    /// a bit for each of them.
+    ///
+    /// The search takes so long that it is worth to have the score of one mode, and
+    /// to leave out those that cannot be better whatever their levels turn out to be.
+    fn trellis_quantize(
+        &mut self,
+        it: &Iterator,
+        enc: &Encoder,
+        mode_costs: &[u16; NUM_BMODES],
+    ) -> u32 {
+        let dqm = &enc.dqm[usize::from(enc.mb_info[it.mb].segment)];
+        let (lambda, tlambda) = (dqm.lambda_i4, dqm.tlambda);
+        let src = &it.yuv_in[Y_OFF_ENC + DSP_SCAN[it.i4]..];
+        let ctx = i4_context(it);
+        let min_costs = &enc.proba.min_costs[TYPE_I4_AC][ctx as usize % NUM_CTX];
+        // With levels, either there are few of them and a penalty, or there are more.
+        let lowest = |costs: &[u16]| costs.iter().fold(u16::MAX, |min, &cost| min.min(cost));
+        let any = i32::from(lowest(&min_costs[1..]));
+        let many = i32::from(lowest(&min_costs[FLATNESS_LIMIT_I4 as usize + 1..]));
+
+        let errors = (enc.dsp.sse_modes)(src, &it.yuv_p[I4DC4..]);
+        let mut first = 0;
+        let mut lowest = i32::MAX;
+        let mut least = [0; NUM_BMODES];
+        for mode in 0..NUM_BMODES {
+            let header = i32::from(mode_costs[mode]);
+            let penalty = if mode > 0 { FLATNESS_PENALTY as i32 } else { 0 };
+            // Without levels, the error is that of the prediction.
+            let without = (header + penalty + i32::from(min_costs[0])) * lambda
+                + errors[mode] * RD_DISTO_MULT as i32;
+            let with = (header + many.min(any + penalty)) * lambda;
+            least[mode] = without.min(with);
+            let guess = header * lambda + errors[mode] * I4_ERROR_GUESS;
+            let lower = guess < lowest;
+            first = select_unpredictable(lower, mode, first);
+            lowest = select_unpredictable(lower, guess, lowest);
+        }
+
+        let quantize = |trials: &mut Self, mode: usize| {
+            let (coeffs, levels) = (&mut trials.coeffs[mode], &mut trials.levels[mode]);
+            let lambda = dqm.lambda_trellis_i4;
+            let count =
+                trellis_quantize_block(enc, coeffs, levels, ctx, TYPE_I4_AC, &dqm.y1, lambda);
+            trials.nonzero[mode] = count as u8;
+            count
+        };
+        let nonzero = quantize(self, first);
+        let (coeffs, levels) = (&self.coeffs[first], &self.levels[first]);
+        let mut block = [0; 4 * BPS];
+        (enc.dsp.itransform)(
+            &it.yuv_p[I4_MODE_OFFSETS[first]..],
+            coeffs,
+            &mut block,
+            false,
+        );
+        let is_flat = first > 0 && nonzero - u32::from(levels[0] != 0) <= FLATNESS_LIMIT_I4;
+        let penalty = if is_flat { FLATNESS_PENALTY } else { 0 };
+        let mut rd = RdScore {
+            d: (enc.dsp.sse4x4)(src, &block).into(),
+            h: mode_costs[first].into(),
+            r: penalty + Score::from(get_cost_luma4(it, enc, levels)),
+            ..RdScore::default()
+        };
+        if tlambda != 0 {
+            rd.sd = mult_8b(tlambda, (enc.dsp.tdisto4x4)(src, &block, &WEIGHT_Y));
+        }
+        rd.set_score(lambda);
+
+        let mut modes = 1 << first;
+        for (mode, &least) in least.iter().enumerate() {
+            let limit = rd.score + Score::from(mode < first);
+            modes |= u32::from(Score::from(least) < limit) << mode;
+        }
+        let mut others = modes & !(1 << first);
+        while others != 0 {
+            let mode = others.trailing_zeros() as usize % NUM_BMODES;
+            others &= others - 1;
+            quantize(self, mode);
+        }
+        modes
+    }
+}
+
+/// The number of neighbours of the current 4x4 block with levels.
+fn i4_context(it: &Iterator) -> u32 {
+    it.top_nz[it.i4 & 3] + it.left_nz[it.i4 >> 2]
 }
 
 #[allow(
@@ -844,8 +1169,6 @@ fn trellis_quantize_modes(
 )]
 fn pick_best_intra4(it: &mut Iterator, enc: &mut Encoder, rd: &mut ModeScore) -> bool {
     let dqm = &enc.dqm[usize::from(enc.mb_info[it.mb].segment)];
-    let lambda = dqm.lambda_i4;
-    let tlambda = dqm.tlambda;
     let lambda_mode = dqm.lambda_mode;
     let mut total_header_bits = 0;
 
@@ -857,94 +1180,19 @@ fn pick_best_intra4(it: &mut Iterator, enc: &mut Encoder, rd: &mut ModeScore) ->
     let mut best_levels = [[0i16; 16]; 16];
     rd_best.h = 211; // '211' is the value of bit_cost(false, 145)
     rd_best.set_score(lambda_mode);
-    // The coefficients, levels and samples of the current block with each mode.
-    let mut coeffs = [[0i16; 16]; NUM_BMODES];
-    let mut levels = [[0i16; 16]; NUM_BMODES];
-    let mut scores = I4Scores::default();
-    let weights = (tlambda != 0).then_some(&WEIGHT_Y);
+    // The least that each block adds to the score.
+    let min_costs = &enc.proba.min_costs[TYPE_I4_AC][NUM_CTX];
+    let min_rate = min_costs.iter().fold(u16::MAX, |min, &cost| min.min(cost));
+    let least = Score::from(min_rate + MIN_COST_I4_MODE) * Score::from(lambda_mode);
+    let mut trials = I4Trials::default();
     it.start_i4(enc);
     loop {
-        let mode_costs = get_cost_mode_i4(it, enc, &rd.modes_i4);
-        let scan = Y_OFF_ENC + DSP_SCAN[it.i4];
-
-        // Reconstruct the block with each mode.
         it.make_intra4_preds(enc);
-        let src = &it.yuv_in[scan..];
-        let preds = &it.yuv_p[I4DC4..];
-        (enc.dsp.transform_modes)(src, preds, &mut coeffs);
-        let nonzero = if it.do_trellis {
-            trellis_quantize_modes(it, enc, &mut coeffs, &mut levels)
-        } else {
-            (enc.dsp.quantize_modes)(&mut coeffs, &mut levels, &dqm.y1)
-        };
-        (enc.dsp.score_modes)(src, preds, &coeffs, weights, &mut scores);
-
-        // Compute the RD-scores, still with the least that the levels may cost.
-        let mut trials = [RdScore::default(); NUM_BMODES];
-        let mut first = 0;
-        for (mode, rd_tmp) in trials.iter_mut().enumerate() {
-            rd_tmp.nz = u32::from(nonzero[mode] != 0) << it.i4;
-            rd_tmp.d = scores.sse[mode].into();
-            rd_tmp.sd = mult_8b(tlambda, scores.disto[mode]);
-            rd_tmp.h = mode_costs[mode].into();
-            // Add flatness penalty, to avoid flat area to be mispredicted
-            // by a complex mode.
-            let num_ac = u32::from(nonzero[mode]) - u32::from(levels[mode][0] != 0);
-            if mode > 0 && num_ac <= FLATNESS_LIMIT_I4 {
-                rd_tmp.r = FLATNESS_PENALTY;
-            }
-            rd_tmp.r += min_cost(nonzero[mode].into());
-            rd_tmp.set_score(lambda);
-        }
-        // Which mode is ahead cannot be predicted, so there is no branch on it.
-        let mut lowest = trials[0].score;
-        for (mode, rd_tmp) in trials.iter().enumerate().skip(1) {
-            let lower = rd_tmp.score < lowest;
-            first = select_unpredictable(lower, mode, first);
-            lowest = select_unpredictable(lower, rd_tmp.score, lowest);
-        }
-
-        // The best mode has the lowest score, and is the first one of those that
-        // do. The cost of the levels only adds to a score, so the modes that are
-        // already above the best one need no more work. Starting with the mode
-        // that is ahead so far leaves few others.
-        let finish = |mode: usize| {
-            let mut rd_tmp = trials[mode];
-            rd_tmp.r -= min_cost(nonzero[mode].into());
-            rd_tmp.r += Score::from(get_cost_luma4(it, enc, &levels[mode]));
-            rd_tmp.set_score(lambda);
-            rd_tmp
-        };
-        let mut best = first;
-        let mut rd_i4 = finish(first);
-        let beats = |mode: usize, score: Score, rd_i4: &RdScore, best: usize| {
-            (score < rd_i4.score) | ((score == rd_i4.score) & (mode < best))
-        };
-        // The modes that are left, a bit each.
-        let mut others = 0u32;
-        for (mode, rd_tmp) in trials.iter().enumerate() {
-            others |= u32::from(beats(mode, rd_tmp.score, &rd_i4, best)) << mode;
-        }
-        others &= !(1 << first);
-        while others != 0 {
-            let mode = others.trailing_zeros() as usize;
-            others &= others - 1;
-            if !beats(mode, trials[mode].score, &rd_i4, best) {
-                continue;
-            }
-            let rd_tmp = finish(mode);
-            if beats(mode, rd_tmp.score, &rd_i4, best) {
-                rd_i4 = rd_tmp;
-                best = mode;
-            }
-        }
-        for (y, row) in scores.samples[best].iter().enumerate() {
-            it.yuv_out2[scan + y * BPS..][..4].copy_from_slice(row);
-        }
-        best_levels[it.i4] = levels[best];
+        let (best, mut rd_i4) = trials.pick(it, enc, &rd.modes_i4);
+        best_levels[it.i4] = trials.levels[best];
         rd_i4.set_score(lambda_mode);
         rd_best.add(&rd_i4);
-        if rd_best.score >= rd.rd.score {
+        if rd_best.score + least * (15 - it.i4 as Score) >= rd.rd.score {
             return false;
         }
         total_header_bits += rd_i4.h as i32; // <- equal to mode_costs[best];
@@ -973,34 +1221,53 @@ fn pick_best_intra4(it: &mut Iterator, enc: &mut Encoder, rd: &mut ModeScore) ->
 fn pick_best_uv(it: &mut Iterator, enc: &mut Encoder, rd: &mut ModeScore) {
     let dqm = &enc.dqm[usize::from(enc.mb_info[it.mb].segment)];
     let lambda = dqm.lambda_uv;
+    let min_costs = &enc.proba.min_costs[2];
     let mut rd_best = RdScore::worst();
     let mut rd_uv = ModeScore::default();
+    let mut leader = Leader {
+        score: MAX_COST,
+        mode: 0,
+    };
 
-    for (mode, &mode_cost) in FIXED_COSTS_UV.iter().enumerate() {
+    let order = first_guess(std::array::from_fn(|mode| {
+        let pred = &it.yuv_p[UV_MODE_OFFSETS[mode]..];
+        let d = Score::from((enc.dsp.sse16x8)(&it.yuv_in[U_OFF_ENC..], pred));
+        d * RD_DISTO_MULT + Score::from(FIXED_COSTS_UV[mode]) * Score::from(lambda)
+    }));
+    for mode in order {
+        let limit = leader.limit(mode);
+        rd_uv.rd.h = FIXED_COSTS_UV[mode].into();
+        let mut penalty = 0;
         // Reconstruct
-        rd_uv.rd.nz = reconstruct_uv(it, enc, &mut rd_uv, Target::YuvOut2, mode as u8);
+        let stop = |rd: &ModeScore, counts: &[u8; 8]| {
+            // omit DC, we're only interested in AC
+            let count: u8 = counts.iter().sum();
+            let dcs: u8 = rd.uv_levels.iter().map(|v| u8::from(v[0] != 0)).sum();
+            if mode > 0 && u32::from(count - dcs) <= FLATNESS_LIMIT_UV {
+                penalty = FLATNESS_PENALTY * 8;
+            }
+            let least = penalty + Score::from(min_cost(min_costs, counts));
+            (least + rd.rd.h) * Score::from(lambda) >= limit
+        };
+        let nz = reconstruct_uv(it, enc, &mut rd_uv, Target::YuvOut2, mode as u8, stop);
+        let Some(nz) = nz else {
+            continue;
+        };
+        rd_uv.rd.nz = nz;
 
         // Compute RD-score
         let src = &it.yuv_in[U_OFF_ENC..];
         rd_uv.rd.d = (enc.dsp.sse16x8)(src, &it.yuv_out2[U_OFF_ENC..]).into();
         rd_uv.rd.sd = 0; // not calling TDisto here: it tends to flatten areas.
-        rd_uv.rd.h = mode_cost.into();
-        let penalty = if mode > 0 && is_flat(&rd_uv.uv_levels, FLATNESS_LIMIT_UV) {
-            FLATNESS_PENALTY * 8
-        } else {
-            0
-        };
-        // The cost of the levels only adds to the score: do without it if the mode
-        // is not better even with the least that they may cost.
-        rd_uv.rd.r = penalty + min_cost(count_nonzero(&rd_uv.uv_levels));
-        rd_uv.rd.set_score(lambda);
-        if mode > 0 && rd_uv.rd.score >= rd_best.score {
-            continue;
-        }
 
-        rd_uv.rd.r = penalty + Score::from(get_cost_uv(it, enc, &rd_uv));
+        let max_rate = rate_limit(limit, rd_uv.rd.d, lambda) - rd_uv.rd.h - penalty;
+        rd_uv.rd.r = penalty + Score::from(get_cost_uv(it, enc, &rd_uv, max_rate));
         rd_uv.rd.set_score(lambda);
-        if mode == 0 || rd_uv.rd.score < rd_best.score {
+        if rd_uv.rd.score < limit {
+            leader = Leader {
+                score: rd_uv.rd.score,
+                mode,
+            };
             rd_best = rd_uv.rd;
             rd.mode_uv = mode as u8;
             rd.uv_levels = rd_uv.uv_levels;
@@ -1022,7 +1289,7 @@ fn simple_quantize(it: &mut Iterator, enc: &Encoder, rd: &mut ModeScore) {
     let mut nz = 0;
 
     if mb.i16 {
-        nz = reconstruct_intra16(it, enc, rd, Target::YuvOut, enc.preds[it.preds]);
+        nz = reconstruct_intra16_fully(it, enc, rd);
     } else {
         it.start_i4(enc);
         loop {
@@ -1036,7 +1303,7 @@ fn simple_quantize(it: &mut Iterator, enc: &Encoder, rd: &mut ModeScore) {
         }
     }
 
-    nz |= reconstruct_uv(it, enc, rd, Target::YuvOut, mb.uv_mode());
+    nz |= reconstruct_uv(it, enc, rd, Target::YuvOut, mb.uv_mode(), |_, _| false).unwrap_or(0);
     rd.rd.nz = nz;
 }
 
@@ -1133,7 +1400,7 @@ fn refine_using_distortion(
         swap_out(it);
         best_score = score_i4;
     } else {
-        nz = reconstruct_intra16(it, enc, rd, Target::YuvOut, enc.preds[it.preds]);
+        nz = reconstruct_intra16_fully(it, enc, rd);
     }
 
     // ... and UV!
@@ -1152,7 +1419,7 @@ fn refine_using_distortion(
         it.set_intra_uv_mode(enc, best_mode);
     }
     let uv_mode = enc.mb_info[it.mb].uv_mode();
-    nz |= reconstruct_uv(it, enc, rd, Target::YuvOut, uv_mode);
+    nz |= reconstruct_uv(it, enc, rd, Target::YuvOut, uv_mode, |_, _| false).unwrap_or(0);
 
     rd.rd.nz = nz;
     rd.rd.score = best_score;
