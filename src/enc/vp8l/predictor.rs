@@ -8,7 +8,8 @@
 // Changes from the original: translated to Rust; the histograms are arrays of
 // their own type; runs that need no change to the source are predicted by the
 // batch kernels even when transparent pixels may be changed; costs leave out
-// what is the same for all choices, and keep what is the same for several.
+// what is the same for all choices, and keep what is the same for several;
+// channels that are constant around a tile are not predicted.
 
 //! Image transform methods for the lossless encoder: the choice of the spatial
 //! predictors and of the cross-colour multipliers, and their application.
@@ -100,22 +101,26 @@ impl Accumulated {
 }
 
 /// The cost of a tile's residuals, up to a value that is the same for all of
-/// its modes.
+/// its modes. The costs of the channels that are not known are filled in.
 fn prediction_cost_spatial_histogram(
     accumulated: &[Accumulated; 4],
     tile: &Histo,
+    channel_costs: &mut [Option<i64>; 4],
     mode: u32,
     left_mode: u32,
     above_mode: u32,
 ) -> i64 {
     const WEIGHTS: [u64; SIGNIFICANT_SYMBOLS] = bias_weights(94);
     let mut retval = 0;
-    for (tile, accumulated) in tile.iter().zip(accumulated) {
-        retval += prediction_cost_bias(tile, 1, &WEIGHTS);
-        // Compute the new cost if 'tile' is added to 'accumulate' but also add
-        // the cost of the current histogram to guide the spatial predictor
-        // selection. Basically, favor low entropy, locally and globally.
-        retval += accumulated.relative_entropy(tile);
+    let channels = tile.iter().zip(accumulated).zip(channel_costs);
+    for ((tile, accumulated), known) in channels {
+        retval += *known.get_or_insert_with(|| {
+            // Compute the new cost if 'tile' is added to 'accumulate' but also
+            // add the cost of the current histogram to guide the spatial
+            // predictor selection. Basically, favor low entropy, locally and
+            // globally.
+            prediction_cost_bias(tile, 1, &WEIGHTS) + accumulated.relative_entropy(tile)
+        });
     }
     // Favor keeping the areas locally similar.
     if mode == left_mode {
@@ -127,12 +132,37 @@ fn prediction_cost_spatial_histogram(
     retval
 }
 
+/// Counts the residuals of some of the channels.
 #[inline]
-fn update_histo(histo: &mut Histo, argb: u32) {
-    histo[0][(argb >> 24) as usize] += 1;
-    histo[1][((argb >> 16) & 0xFF) as usize] += 1;
-    histo[2][((argb >> 8) & 0xFF) as usize] += 1;
-    histo[3][(argb & 0xFF) as usize] += 1;
+fn update_histo(histo: &mut Histo, channels: [bool; 4], residuals: &[u32]) {
+    let [alpha, red, green, blue] = histo;
+    match channels {
+        [with_alpha, true, true, true] => {
+            for &argb in residuals {
+                if with_alpha {
+                    alpha[(argb >> 24) as usize] += 1;
+                }
+                red[((argb >> 16) & 0xFF) as usize] += 1;
+                green[((argb >> 8) & 0xFF) as usize] += 1;
+                blue[(argb & 0xFF) as usize] += 1;
+            }
+        }
+        _ => {
+            for (channel, counts) in histo.iter_mut().enumerate() {
+                if channels[channel] {
+                    for &argb in residuals {
+                        counts[channel_of(argb, channel)] += 1;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The value of a channel, in the order of a [`Histo`].
+#[inline]
+fn channel_of(argb: u32, channel: usize) -> usize {
+    ((argb << (8 * channel)) >> 24) as usize
 }
 
 //------------------------------------------------------------------------------
@@ -527,6 +557,37 @@ struct Search {
     all_pred_histos: Vec<[u32; NUM_PRED_MODES]>,
     /// The mode of every tile of a sampling.
     all_modes: Vec<Vec<u32>>,
+    /// For the current tile of every sampling, the channels whose histograms
+    /// are the same for all modes but the first.
+    all_same: Vec<[bool; 4]>,
+}
+
+/// Which channels have one value in all pixels a prediction of a tile may read,
+/// and so no residual but for the first mode, which predicts [`ARGB_BLACK`].
+///
+/// Those that this mode predicts too are always found. Others are not at the
+/// edges of the image, where it predicts from the neighbours.
+fn constant_channels(
+    argb: &[u32],
+    width: usize,
+    (start_x, start_y): (usize, usize),
+    (max_x, max_y): (usize, usize),
+) -> [bool; 4] {
+    let first = argb[start_y * width + start_x];
+    let mut different = 0;
+    for y in start_y.saturating_sub(1)..start_y + max_y {
+        // With a pixel to the left and one to the right, which is the first of
+        // the next row at the end of a row.
+        let start = y * width + start_x;
+        let end = (start + max_x + 1).min(argb.len());
+        let row = &argb[start.saturating_sub(1)..end];
+        different |= row.iter().fold(0, |bits, &pixel| bits | (pixel ^ first));
+    }
+    let inside = start_x > 0 && start_y > 0;
+    std::array::from_fn(|channel| {
+        channel_of(different, channel) == 0
+            && (inside || channel_of(first ^ ARGB_BLACK, channel) == 0)
+    })
 }
 
 /// The mode in a pixel of the predictor image.
@@ -561,10 +622,18 @@ impl Search {
         };
         let mut best_diff = i64::MAX;
         let mut best_mode = 0;
+        let same = &self.all_same[subsampling_index];
+        let mut channel_costs = [None; 4];
         for (mode, histo_argb) in histos.iter().enumerate() {
+            for (cost, &same) in channel_costs.iter_mut().zip(same) {
+                if mode <= 1 || !same {
+                    *cost = None;
+                }
+            }
             let cur_diff = prediction_cost_spatial_histogram(
                 accumulated_argb,
                 histo_argb,
+                &mut channel_costs,
                 mode as u32,
                 left_mode,
                 above_mode,
@@ -606,14 +675,12 @@ impl Search {
         let context_width = max_x + have_left + usize::from(max_x < width - start_x);
         let mut residuals = [0; 1 << MAX_TRANSFORM_BITS];
         let residuals = &mut residuals[..max_x];
-        let mut update_histos = |mode: usize, residuals: &[u32]| {
-            for subsampling_index in 0..=update_up_to_index {
-                let histo = &mut self.all_argb[subsampling_index * NUM_PRED_MODES + mode];
-                for &residual in residuals {
-                    update_histo(histo, residual);
-                }
-            }
-        };
+        let Search {
+            all_argb, all_same, ..
+        } = self;
+        // The histograms of the samplings that the residuals are counted for.
+        let histos = &mut all_argb[..(update_up_to_index + 1) * NUM_PRED_MODES];
+        let histos = histos.as_chunks_mut::<NUM_PRED_MODES>().0;
         // Where no pixel of the tile changes, the image can stand for the rows
         // of context.
         let mut rows = argb[start_y * width..].chunks(width).take(max_y);
@@ -624,16 +691,42 @@ impl Search {
                     row[start_x..start_x + max_x].iter().fold(true, opaque)
                 }))
         {
+            let start = (start_x, start_y);
+            let constant = constant_channels(argb, width, start, (max_x, max_y));
+            for same in &mut *all_same {
+                for (same, constant) in same.iter_mut().zip(constant) {
+                    *same &= constant;
+                }
+            }
+            let varying = constant.map(|constant| !constant);
+            if constant != [false; 4] {
+                let first = sub_pixels(argb[start_y * width + start_x], ARGB_BLACK);
+                let count = (max_x * max_y) as u32;
+                for histos in &mut *histos {
+                    for (mode, histo) in histos.iter_mut().enumerate() {
+                        let residual = if mode == 0 { first } else { 0 };
+                        for channel in (0..4).filter(|&channel| constant[channel]) {
+                            histo[channel][channel_of(residual, channel)] += count;
+                        }
+                    }
+                }
+                if constant == [true; 4] {
+                    return;
+                }
+            }
             for y in start_y..start_y + max_y {
                 let current = &argb[y * width..];
                 let upper = if y > 0 { &argb[(y - 1) * width..] } else { &[] };
                 for mode in 0..NUM_PRED_MODES {
                     predict_batch(mode, start_x, y, current, upper, residuals);
-                    update_histos(mode, residuals);
+                    for histos in &mut *histos {
+                        update_histo(&mut histos[mode], varying, residuals);
+                    }
                 }
             }
             return;
         }
+        all_same.fill([false; 4]);
         for mode in 0..NUM_PRED_MODES {
             if start_y > 0 {
                 // Read the row above the tile which will become the first
@@ -667,7 +760,9 @@ impl Search {
                 }
 
                 get_residual(params, scratch, mode, start_x, y, residuals);
-                update_histos(mode, residuals);
+                for histos in &mut *histos {
+                    update_histo(&mut histos[mode], [true; 4], residuals);
+                }
             }
         }
     }
@@ -838,6 +933,7 @@ fn get_best_predictors_and_sub_sampling(
                 )
             })
             .collect::<Result<_, _>>()?,
+        all_same: vec![[true; 4]; num_samplings],
     };
     let max_tile_size = 1 << max_subsampling_index; // in tile size
     // When using the residuals of a tile for its super-tiles, you can either:
@@ -906,6 +1002,7 @@ fn get_best_predictors_and_sub_sampling(
         }
         // Reset all the histograms belonging to finished tiles.
         search.all_argb[..NUM_PRED_MODES * (subsampling_index + 1)].fill([[0; 256]; 4]);
+        search.all_same[..=subsampling_index].fill([true; 4]);
 
         if subsampling_index == max_subsampling_index {
             // If a new max-tile is started.

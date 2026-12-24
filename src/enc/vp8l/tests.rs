@@ -386,17 +386,18 @@ fn pictures_that_cannot_be_coded_are_refused() {
     }
 }
 
+/// The part of an image of a transform that is coded, and its bits.
+fn used((mut image, bits): (Vec<u32>, u32), width: usize, height: usize) -> (Vec<u32>, u32) {
+    image.truncate(width.div_ceil(1 << bits) * height.div_ceil(1 << bits));
+    (image, bits)
+}
+
 #[test]
 fn transforms_match_libwebp() {
     use super::predictor;
     use crate::dsp::lossless_enc::dsp;
     use libwebp_oracle::lossless_enc as oracle;
 
-    // The part of an image of a transform that is coded.
-    let used = |(mut image, bits): (Vec<u32>, u32), width: usize, height: usize| {
-        image.truncate(width.div_ceil(1 << bits) * height.div_ceil(1 << bits));
-        (image, bits)
-    };
     for content in [Content::Photo, Content::Translucent, Content::Gradient] {
         for (width, height) in [(1, 9), (66, 40), (64, 64), (300, 70)] {
             let mut source = Image::new(content, width, height).argb;
@@ -457,6 +458,58 @@ fn transforms_match_libwebp() {
                         );
                         assert_eq!(ours, theirs, "colours at quality {quality} of {case}");
                     }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn predictors_of_constant_channels_match_libwebp() {
+    use super::predictor;
+    use libwebp_oracle::lossless_enc as oracle;
+
+    for (keep, set) in [
+        // An alpha plane, a grey image without its green, and one colour that
+        // the first mode does not predict.
+        (0x0000_FF00, 0xFF00_0000),
+        (0xFF00_FF00, 0),
+        (0x0000_00FF, 0x8012_3400),
+        (0, 0xFF12_3456),
+        (0, 0x0012_3456),
+    ] {
+        for (width, height) in [(1, 9), (66, 40), (131, 70)] {
+            let mut source = Image::new(Content::Translucent, width, height).argb;
+            for pixel in &mut source {
+                *pixel = *pixel & keep | set;
+            }
+            // A tile that is not like the others.
+            source[width * height / 2] ^= 0x0101_0101;
+            for (min_bits, max_bits) in [(2, 2), (2, 5), (4, 5)] {
+                for exact in [false, true] {
+                    let case = format!(
+                        "{keep:x} {set:x} {width}x{height}, bits {min_bits} to {max_bits}, \
+                         exact {exact}"
+                    );
+                    let mut ours = source.clone();
+                    let mut theirs = source.clone();
+                    let modes = predictor::residual_image(
+                        width, height, min_bits, max_bits, false, &mut ours, 100, exact, true,
+                    )
+                    .unwrap();
+                    let expected = oracle::residual_image(
+                        width,
+                        height,
+                        min_bits,
+                        max_bits,
+                        false,
+                        &mut theirs,
+                        100,
+                        exact,
+                        true,
+                    );
+                    assert_eq!(used(modes, width, height), expected, "predictors of {case}");
+                    assert_eq!(ours, theirs, "residuals of {case}");
                 }
             }
         }
