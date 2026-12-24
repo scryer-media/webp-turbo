@@ -548,35 +548,3 @@ pub(super) unsafe fn convert_bgra_to_rgba(src: *const u32, num_pixels: usize, ds
         portable::convert_bgra_to_rgba(src.add(i), num_pixels - i, dst.add(4 * i));
     }
 }
-
-/// # Safety
-///
-/// As for [`super::Convert`], with one byte per pixel.
-// LANE-SEAM: duplicates src/dsp/picture (WebPExtractGreen).
-#[target_feature(enable = "sse2")]
-pub(super) unsafe fn extract_green(argb: *const u32, size: usize, alpha: *mut u8) {
-    let mask = _mm_set1_epi32(0xff);
-    let mut i = 0;
-    // SAFETY: a block is 16 or 8 pixels from `i` that end at or before `size`:
-    // as many registers of `argb`, and as many bytes of `alpha` as pixels. The
-    // portable version gets what is left.
-    unsafe {
-        while i + 16 <= size {
-            let c0 = _mm_and_si128(_mm_srli_epi32::<8>(load(argb.add(i))), mask);
-            let c1 = _mm_and_si128(_mm_srli_epi32::<8>(load(argb.add(i + 4))), mask);
-            let c2 = _mm_and_si128(_mm_srli_epi32::<8>(load(argb.add(i + 8))), mask);
-            let c3 = _mm_and_si128(_mm_srli_epi32::<8>(load(argb.add(i + 12))), mask);
-            let e = _mm_packus_epi16(_mm_packs_epi32(c0, c1), _mm_packs_epi32(c2, c3));
-            _mm_storeu_si128(alpha.add(i).cast(), e);
-            i += 16;
-        }
-        if i + 8 <= size {
-            let c0 = _mm_and_si128(_mm_srli_epi32::<8>(load(argb.add(i))), mask);
-            let c1 = _mm_and_si128(_mm_srli_epi32::<8>(load(argb.add(i + 4))), mask);
-            let d = _mm_packs_epi32(c0, c1);
-            _mm_storel_epi64(alpha.add(i).cast(), _mm_packus_epi16(d, d));
-            i += 8;
-        }
-        portable::extract_green(argb.add(i), size - i, alpha.add(i));
-    }
-}

@@ -281,6 +281,20 @@ mod tests {
     }
 
     #[test]
+    fn green_is_extracted_as_in_libwebp() {
+        let mut random = Random::new(5);
+        for &width in WIDTHS {
+            let argb = random.argb(width);
+            let expected = libwebp_oracle::lossless_dec::extract_green(&argb);
+            for table in tables() {
+                let mut out = vec![0; width];
+                (table.extract_green)(&argb, &mut out);
+                assert_eq!(out, expected, "width {width}");
+            }
+        }
+    }
+
+    #[test]
     fn transparent_pixels_are_replaced_as_in_libwebp() {
         let mut random = Random::new(4);
         for &width in WIDTHS {

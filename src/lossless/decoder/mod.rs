@@ -25,6 +25,7 @@ use std::io::Read;
 use super::{CODE_LENGTH_CODE_ORDER, CODE_LENGTH_CODES};
 use crate::decoder::DecodingError;
 use crate::dsp::lossless::{self as dsp, Kernels, Source, Transform, TransformType};
+use crate::dsp::picture::alpha;
 use bit_reader::BitReader;
 use color_cache::{ColorCache, MAX_CACHE_BITS};
 use huffman::{
@@ -160,10 +161,11 @@ impl<R: Read> LosslessDecoder<R> {
         {
             decode_paletted_alpha(&mut dec.br, &dec.hdr, transform, dec.width, height, alpha)
         } else {
-            let kernels = dsp::kernels();
+            // Alpha is stored in the green channel.
+            let extract_green = alpha::kernels().extract_green;
             dec.decode_rows(width, height, &mut |first_row, rows| {
-                let out = &mut alpha[first_row * width..];
-                dsp::extract_green(kernels, rows, out);
+                let out = &mut alpha[first_row * width..][..rows.len()];
+                extract_green(rows, out);
             })
         }
     }

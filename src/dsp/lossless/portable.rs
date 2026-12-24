@@ -235,17 +235,3 @@ pub(super) unsafe fn convert_bgra_to_rgba(src: *const u32, num_pixels: usize, ds
         }
     }
 }
-
-/// Keeps the green byte of each pixel, which is where alpha is stored.
-///
-/// # Safety
-///
-/// `argb[..size]` is readable, `alpha[..size]` writable, and the two do not
-/// overlap.
-// LANE-SEAM: duplicates src/dsp/picture (WebPExtractGreen).
-pub(super) unsafe fn extract_green(argb: *const u32, size: usize, alpha: *mut u8) {
-    for i in 0..size {
-        // SAFETY: `i < size`, which the caller vouches for.
-        unsafe { *alpha.add(i) = (*argb.add(i) >> 8) as u8 };
-    }
-}
