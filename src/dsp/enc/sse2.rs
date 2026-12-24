@@ -1624,8 +1624,7 @@ macro_rules! trellis_quantizer {
             }
 
             // The positions of the path.
-            let last = path >> 16;
-            let coded = (last | (last - 1)) & (0xffff << params.first);
+            let coded = (path >> 16) & (0xffff << params.first);
             let finish = |half: usize, level: __m128i| {
                 let bits = load_u16(&POSITION_BITS[8 * half..]);
                 // -1 in the positions of a set.

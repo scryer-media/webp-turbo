@@ -35,6 +35,12 @@ fn opaque(mut v: int16x8_t) -> int16x8_t {
     v
 }
 
+#[inline]
+#[target_feature(enable = "neon")]
+fn opaque_u8(v: uint8x16_t) -> uint8x16_t {
+    vreinterpretq_u8_s16(opaque(vreinterpretq_s16_u8(v)))
+}
+
 //------------------------------------------------------------------------------
 // Loads and stores
 
@@ -910,6 +916,8 @@ fn zigzag(low: uint16x8_t, high: uint16x8_t) -> [uint16x8_t; 2] {
 /// The same as the portable version.
 #[target_feature(enable = "neon")]
 fn trellis_quantize_block(input: &mut [i16; 16], out: &mut [i16; 16], params: &Trellis) -> u32 {
+    /// A bit for each position in its byte of a mask.
+    const BYTE_BITS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
     /// A bit for each position.
     const BITS: [u16; 16] = {
         let mut bits = [0; 16];
@@ -955,20 +963,31 @@ fn trellis_quantize_block(input: &mut [i16; 16], out: &mut [i16; 16], params: &T
         let level = vminq_u16(level, vdupq_n_u16(MAX_TWICE_LEVEL));
         store_u16(&mut block.coeffs[8 * half..], coeff);
         store_u16(&mut block.levels[8 * half..], level);
-        let nonzero = vandq_u16(vtstq_u16(level, level), bits[half]);
-        let interesting = vandq_u16(vcgtq_u16(v, thresh), bits[half]);
-        (level, [nonzero, interesting])
+        (level, vcgtq_u16(v, thresh))
     };
-    let ((level0, sums0), (level1, sums1)) = (prepare(0), prepare(1));
-    // The bits of the two halves are not the same ones.
-    let sums = vpaddq_u16(vorrq_u16(sums0[0], sums1[0]), vorrq_u16(sums0[1], sums1[1]));
-    let sums = vpaddq_u16(sums, sums);
-    let sums = vgetq_lane_u32::<0>(vreinterpretq_u32_u16(vpaddq_u16(sums, sums)));
-    let (nonzero, interesting) = if cfg!(target_endian = "little") {
-        (sums & 0xffff, sums >> 16)
-    } else {
-        (sums >> 16, sums & 0xffff)
+    let ((level0, interesting0), (level1, interesting1)) = (prepare(0), prepare(1));
+    // A byte for each position.
+    let zero = vceqzq_u8(vqmovn_high_u16(vqmovn_u16(level0), level1));
+    let interesting = vuzp1q_u8(
+        vreinterpretq_u8_u16(interesting0),
+        vreinterpretq_u8_u16(interesting1),
+    );
+    // Both masks, two bytes each.
+    let byte_bits = load16(&BYTE_BITS);
+    let add = |a: uint8x16_t, b: uint8x16_t| {
+        // The compiler makes more of an addition of bits that it knows.
+        let sums = vpaddq_u8(opaque_u8(a), opaque_u8(b));
+        opaque_u8(sums)
     };
+    let sums = add(vbicq_u8(byte_bits, zero), vandq_u8(byte_bits, interesting));
+    let sums = add(sums, sums);
+    let sums = add(sums, sums);
+    let nonzero = vgetq_lane_u16::<0>(vreinterpretq_u16_u8(sums))
+        .to_le()
+        .into();
+    let interesting = vgetq_lane_u16::<1>(vreinterpretq_u16_u8(sums))
+        .to_le()
+        .into();
 
     let path = search(
         params,
@@ -982,8 +1001,7 @@ fn trellis_quantize_block(input: &mut [i16; 16], out: &mut [i16; 16], params: &T
     }
 
     // The positions of the path.
-    let last = path >> 16;
-    let coded = vdupq_n_u16((last | (last - 1)) as u16 & (0xffff << params.first));
+    let coded = vdupq_n_u16((path >> 16) as u16 & (0xffff << params.first));
     let path = vdupq_n_u16(path as u16);
     let finish = |half: usize, level: uint16x8_t| {
         let level = vsubq_u16(vshrq_n_u16::<1>(level), vtstq_u16(path, bits[half])); // + 1 if set

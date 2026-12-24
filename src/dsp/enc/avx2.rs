@@ -875,8 +875,7 @@ fn trellis_quantize_block(input: &mut [i16; 16], out: &mut [i16; 16], params: &T
     }
 
     // The positions of the path.
-    let last = path >> 16;
-    let coded = (last | (last - 1)) & (0xffff << params.first);
+    let coded = (path >> 16) & (0xffff << params.first);
     let bits = load_u16x16(&POSITION_BITS);
     // -1 in the positions of a set.
     let mask = |positions: u32| {
