@@ -6,7 +6,7 @@ use std::arch::x86::*;
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
 
-use super::AnimKernels;
+use super::{AnimKernels, portable};
 
 /// Only for CPUs with AVX-512: `select` hands this out after checking.
 pub(super) static KERNELS: AnimKernels = AnimKernels {
