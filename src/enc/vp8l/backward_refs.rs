@@ -15,7 +15,8 @@
 // pixels at a time; small images have a small table of hashes; at high
 // qualities, where a sample of the image shows many positions with the same
 // hash, they are sorted into buckets, and tags tell which of them has the
-// longest match.
+// longest match; where only the green differs, that is compared several pixels
+// at a time from bytes of its own.
 
 //! Finds the backward references of an image, and the size of its colour
 //! cache.
@@ -1255,6 +1256,178 @@ impl Finder for Links {
     fn pass(&mut self, _: &[u32], _: &mut [u32], _: usize) {}
 }
 
+/// The hash chain for an image whose pixels only differ in the green channel, as
+/// the indices of a palette and alpha planes do, and those bytes.
+///
+/// Eight of them are compared at a time, which gives the length of most matches
+/// without branches that are hard to predict.
+struct GreenLinks {
+    window_size: usize,
+    /// The first position that `green` has.
+    start: usize,
+    /// The green of the pixels of a window and the longest match after it, of as
+    /// many more before them as [`GreenLinks::STEP`] tells, and
+    /// [`GreenLinks::AT_ONCE`] zeros.
+    green: Vec<u8>,
+}
+
+impl GreenLinks {
+    const AT_ONCE: usize = 8;
+    /// How many positions there are until the next window is needed.
+    const STEP: usize = 1 << 18;
+
+    /// Returns nothing if there is more than the green channel.
+    fn new(
+        argb: &[u32],
+        chain: &mut [u32],
+        window_size: usize,
+    ) -> Result<Option<GreenLinks>, EncodeError> {
+        const OTHERS: u32 = 0xFFFF_00FF;
+        let first = argb[0];
+        let is_green = |pixels: &[u32]| {
+            pixels.iter().fold(0, |bits, &pixel| bits | pixel ^ first) & OTHERS == 0
+        };
+        if !argb.chunks(256).all(is_green) {
+            return Ok(None);
+        }
+        Links::new(argb, chain)?;
+        let len = argb.len().min(window_size + MAX_LENGTH + GreenLinks::STEP);
+        let mut links = GreenLinks {
+            window_size,
+            start: argb.len(),
+            green: try_vec(len + GreenLinks::AT_ONCE, 0)?,
+        };
+        links.advance(argb, argb.len());
+        Ok(Some(links))
+    }
+
+    /// Gets the pixels for the positions before `end`.
+    #[cold]
+    #[inline(never)]
+    fn advance(&mut self, argb: &[u32], end: usize) {
+        let len = self.green.len() - GreenLinks::AT_ONCE;
+        self.start = end.max(len) - len;
+        let pixels = &argb[self.start..][..len];
+        for (green, &pixel) in self.green.iter_mut().zip(pixels) {
+            *green = (pixel >> 8) as u8;
+        }
+    }
+
+    /// How many bytes are the same from the first on, `max_len` at most.
+    #[inline]
+    fn match_len(green1: &[u8], green2: &[u8], max_len: usize) -> usize {
+        let (first, second) = (&green1[..max_len], &green2[..max_len]);
+        let (chunks1, chunks2) = (first.as_chunks::<8>().0, second.as_chunks::<8>().0);
+        for (i, (&chunk1, &chunk2)) in chunks1.iter().zip(chunks2).enumerate() {
+            let different = u64::from_le_bytes(chunk1) ^ u64::from_le_bytes(chunk2);
+            if different != 0 {
+                return 8 * i + different.trailing_zeros() as usize / 8;
+            }
+        }
+        let start = 8 * chunks1.len();
+        let rest = first[start..].iter().zip(&second[start..]);
+        start + rest.take_while(|(a, b)| a == b).count()
+    }
+}
+
+impl Finder for GreenLinks {
+    #[inline]
+    fn find(
+        &self,
+        _: &[u32],
+        chain: &[u32],
+        &Search {
+            base_position,
+            min_pos,
+            max_len,
+            max_candidates,
+        }: &Search,
+        (mut best_length, mut best_distance): (usize, usize),
+    ) -> (usize, usize) {
+        const AT_ONCE: usize = GreenLinks::AT_ONCE;
+        let length_max = max_len.min(GOOD_LENGTH);
+        // What is in the window, so that a position before it, or none, is out
+        // of bounds. Those of the candidates count from its start.
+        let links = &chain[min_pos..base_position];
+        let green = &self.green[min_pos - self.start..];
+        let word = |pos: usize| Some(u64::from_le_bytes(*green.get(pos..)?.first_chunk()?));
+        let next = |link: u32| (link as usize).wrapping_sub(min_pos);
+        let base = base_position - min_pos;
+        let mut candidate = next(chain[base_position]);
+        let mut left = max_candidates;
+
+        // While the best match is short, the next pixels tell the length of any
+        // other, unless they are all the same.
+        // Near the end of the image a match may not be that long.
+        let is_near_end = max_len < AT_ONCE;
+        if best_length < AT_ONCE && left > 0 && !is_near_end {
+            let base_word = word(base).unwrap_or(0);
+            // As long as `links` where it matters, to have one check for both.
+            let words = &green[..links.len() + AT_ONCE];
+            let mut best = base - best_distance.min(base);
+            while let Some(&link) = links.get(candidate)
+                && let Some(word) = words.get(candidate..candidate + AT_ONCE)
+                && let Some(word) = word.first_chunk()
+            {
+                let different = u64::from_le_bytes(*word) ^ base_word;
+                if different == 0 {
+                    break;
+                }
+                let length = different.trailing_zeros() as usize / 8;
+                let is_longer = length > best_length;
+                best_length = std::hint::select_unpredictable(is_longer, length, best_length);
+                best = std::hint::select_unpredictable(is_longer, candidate, best);
+                candidate = next(link);
+                left -= 1;
+                if left == 0 {
+                    break;
+                }
+            }
+            best_distance = base - best;
+        }
+
+        // Any that is longer than a long one is the same up to the pixel after.
+        let end = |length: usize| (length + 1).saturating_sub(AT_ONCE);
+        let mut offset = end(best_length);
+        let mut base_word = word(base + offset);
+        while left > 0
+            && let Some(&link) = links.get(candidate)
+        {
+            left -= 1;
+            let position = candidate;
+            candidate = next(link);
+            if word(position + offset) != base_word && !is_near_end {
+                continue;
+            }
+            let length = GreenLinks::match_len(&green[position..], &green[base..], max_len);
+            if best_length < length {
+                best_length = length;
+                best_distance = base - position;
+                // Stop if we have reached a good enough length.
+                if best_length >= length_max {
+                    break;
+                }
+                offset = end(best_length);
+                base_word = word(base + offset);
+            }
+        }
+        (best_length, best_distance)
+    }
+
+    #[inline]
+    fn reach(&mut self, argb: &[u32], chain: &mut [u32], position: usize) {
+        self.pass(argb, chain, position);
+    }
+
+    #[inline]
+    fn pass(&mut self, argb: &[u32], _: &mut [u32], position: usize) {
+        if position < self.start + self.window_size && self.start != 0 {
+            // A match may go on for as long as that after the position.
+            self.advance(argb, (position + MAX_LENGTH).min(argb.len()));
+        }
+    }
+}
+
 impl HashChain {
     /// A chain for images of up to `size` pixels. The memory for them is only
     /// used as far as an image needs it: with a palette, several pixels are
@@ -1325,6 +1498,8 @@ impl HashChain {
             let len = window_size.max(HASH_SIZE).min(size - 1);
             let buckets = Buckets::new(argb, chain, len)?;
             find_matches(argb, chain, settings, buckets);
+        } else if let Some(links) = GreenLinks::new(argb, chain, window_size)? {
+            find_matches(argb, chain, settings, links);
         } else {
             let links = Links::new(argb, chain)?;
             find_matches(argb, chain, settings, links);
@@ -2185,6 +2360,58 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn green_pixels_have_the_matches_of_others() {
+        let mut state = 1u32;
+        let mut random = |n: u32| {
+            state = state.wrapping_mul(0x915F_77F5).wrapping_add(0x2545_F491);
+            (state >> 8) % n
+        };
+        let check = |argb: &[u32], xsize: usize, iter_max: usize, window_size: usize| {
+            for low_effort in [false, true] {
+                let settings = (xsize, iter_max, window_size, low_effort);
+                let mut expected = vec![0; argb.len()];
+                let links = Links::new(argb, &mut expected).unwrap();
+                find_matches(argb, &mut expected, settings, links);
+                let mut chain = vec![0; argb.len()];
+                let links = GreenLinks::new(argb, &mut chain, window_size)
+                    .unwrap()
+                    .unwrap();
+                find_matches(argb, &mut chain, settings, links);
+                assert!(chain == expected, "{} pixels, {settings:?}", argb.len());
+            }
+        };
+        // Few values give matches of all lengths. The other channels are as in
+        // the indices of a palette.
+        for values in [2, 3, 8, 256] {
+            for size in [3, 7, 12, 40, 900, 12_000] {
+                let mut argb: Vec<u32> = (0..size)
+                    .map(|_| 0xFF00_0000 | random(values) << 8)
+                    .collect();
+                if size > 10_000 {
+                    argb.copy_within(1000..2500, 3500);
+                    argb.copy_within(1000..2000, 10_900);
+                    argb[5000..10_500].fill(0xFF00_0100);
+                }
+                for (iter_max, window_size) in [(8, 100_000), (30, 700), (86, 5000)] {
+                    check(&argb, 100, iter_max, window_size);
+                }
+            }
+        }
+        // More than there are bytes for at once.
+        let size = 2 * GreenLinks::STEP + MAX_LENGTH + 5000;
+        let mut argb: Vec<u32> = (0..size).map(|_| random(40) << 8).collect();
+        for end in [GreenLinks::STEP, size - GreenLinks::STEP] {
+            argb[end - 9000..end + 3000].fill(0x700);
+            argb.copy_within(end - 3000..end + 3000, end + 3000);
+        }
+        check(&argb, 640, 8, 2000);
+        // What differs in another channel is not for this.
+        argb[size / 2] ^= 1;
+        let links = GreenLinks::new(&argb, &mut vec![0; size], 2000).unwrap();
+        assert!(links.is_none());
     }
 
     /// What [`find_matches`] finds, with one pixel at a time.
