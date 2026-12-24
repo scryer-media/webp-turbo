@@ -3,7 +3,8 @@
 //!
 //! Both have vectors of 128 bits, and most instructions of the one are an
 //! instruction of the other. So the SSE2 and SSE4.1 kernels are also those for
-//! WebAssembly, and only what has a better way there has a kernel of its own.
+//! WebAssembly, but for those that take the most time, which files named `wasm.rs`
+//! have in a form of their own.
 //! Each function here has the name and the result of the one in
 //! `std::arch::x86_64`, for all arguments but those that its documentation
 //! names.

@@ -185,6 +185,8 @@ Speed:
  - The portable loop filters and conversion from YUV have a form that the compiler
    turns into vector instructions on the targets that have them.
  - Added `cpu_level`, which names the instruction set in use, for diagnosis.
+ - The lossy encoder compares the rows of two predictions as numbers, which is
+   faster on targets without a fast `memcmp`, such as WebAssembly.
  - Added the environment variable `WEBP_TURBO_CPU`, which limits the kernels to
    an instruction set, or to `portable` for none.
 

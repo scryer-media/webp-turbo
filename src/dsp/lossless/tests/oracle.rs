@@ -51,7 +51,7 @@ pub(super) fn convert_from_bgra(src: &[u32], mode: Mode) -> Vec<u8> {
     let convert = |pixel: &u32| {
         let [mut b, mut g, mut r, a] = pixel.to_le_bytes();
         if premultiplied {
-            [b, g, r] = [b, g, r].map(|v| (u32::from(v) * u32::from(a) * 32897 >> 23) as u8);
+            [b, g, r] = [b, g, r].map(|v| ((u32::from(v) * u32::from(a) * 32897) >> 23) as u8);
         }
         match mode {
             Mode::Rgb => vec![r, g, b],
