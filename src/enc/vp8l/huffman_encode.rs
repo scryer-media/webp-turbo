@@ -288,10 +288,10 @@ pub(super) fn create_compressed_huffman_tree(
 // -----------------------------------------------------------------------------
 
 /// Gets the actual bit values for a tree of bit depths.
-fn convert_bit_depths_to_symbols(tree: &mut HuffmanTreeCode) {
+fn convert_bit_depths_to_symbols(code_lengths: &[u8], codes: &mut [u16]) {
     // 0 bit-depth means that the symbol does not exist.
     let mut depth_count = [0u32; MAX_ALLOWED_CODE_LENGTH + 1];
-    for &code_length in &tree.code_lengths {
+    for &code_length in code_lengths {
         depth_count[usize::from(code_length)] += 1;
     }
     depth_count[0] = 0; // ignore unused symbol
@@ -301,7 +301,7 @@ fn convert_bit_depths_to_symbols(tree: &mut HuffmanTreeCode) {
         code = (code + depth_count[i - 1]) << 1;
         next_code[i] = code;
     }
-    for (code, &code_length) in tree.codes.iter_mut().zip(&tree.code_lengths) {
+    for (code, &code_length) in codes.iter_mut().zip(code_lengths) {
         if code_length == 0 {
             *code = 0;
             continue;
@@ -326,6 +326,18 @@ pub(super) fn create_huffman_tree(
         code_lengths: vec![0; histogram.len()],
         codes: vec![0; histogram.len()],
     };
+    // What follows the last symbol that is used stays as it is.
+    let Some(last) = histogram.iter().rposition(|&count| count != 0) else {
+        return code;
+    };
+    let histogram = &mut histogram[..=last];
+    // Many histograms have one symbol. Its count is not mistaken for one of the
+    // zeros before it if it is not small, and the bits of its code are zero.
+    if (4..1 << 31).contains(&histogram[last]) && histogram[..last].iter().all(|&count| count == 0)
+    {
+        code.code_lengths[last] = 1;
+        return code;
+    }
     let good_for_rle = &mut scratch.good_for_rle;
     good_for_rle.clear();
     good_for_rle.resize(histogram.len(), false);
@@ -335,10 +347,10 @@ pub(super) fn create_huffman_tree(
         &mut scratch.tree,
         &mut scratch.pool,
         tree_depth_limit,
-        &mut code.code_lengths,
+        &mut code.code_lengths[..=last],
     );
     // Create the actual bit codes for the bit lengths.
-    convert_bit_depths_to_symbols(&mut code);
+    convert_bit_depths_to_symbols(&code.code_lengths[..=last], &mut code.codes);
     code
 }
 

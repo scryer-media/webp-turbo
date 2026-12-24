@@ -185,30 +185,36 @@ struct CostCacheInterval {
     end: usize,
 }
 
-/// The cost of every length, and the runs of lengths that cost the same.
+/// If an interval is shorter than this, no need to deal with the heavy interval
+/// logic, just serialize it right away. This constant is empirical.
+const SKIP_DISTANCE: usize = 10;
+
+/// The costs of the shortest lengths, and the runs of lengths that cost the
+/// same.
 struct LengthCosts {
     cache_intervals: Vec<CostCacheInterval>,
-    cost_cache: Vec<i64>,
+    cost_cache: [i64; SKIP_DISTANCE],
 }
 
 impl LengthCosts {
     fn new(pix_count: usize, cost_model: &CostModel) -> LengthCosts {
-        let cost_cache: Vec<i64> = (0..pix_count.min(MAX_LENGTH))
-            .map(|length| cost_model.length_cost(length))
-            .collect();
-        // Consecutive values in 'cost_cache' are compared and if a difference
-        // is found, a new interval is created and bounded.
+        let cost_cache = std::array::from_fn(|length| cost_model.length_cost(length));
+        // Consecutive lengths are compared and if a difference in cost is
+        // found, a new interval is created and bounded. All lengths with the
+        // same prefix code cost the same.
         // With the current cost model, we usually have below 20 intervals.
         let mut cache_intervals = Vec::<CostCacheInterval>::new();
-        for (i, &cost) in cost_cache.iter().enumerate() {
+        let size = pix_count.min(MAX_LENGTH);
+        let mut start = 0;
+        while start < size {
+            let cost = cost_model.length_cost(start);
+            let (_, extra_bits) = prefix_encode_bits(start as u32);
+            let end = (start + (1 << extra_bits)).min(size);
             match cache_intervals.last_mut() {
-                Some(cur) if cur.cost == cost => cur.end = i + 1,
-                _ => cache_intervals.push(CostCacheInterval {
-                    cost,
-                    start: i,
-                    end: i + 1,
-                }),
+                Some(cur) if cur.cost == cost => cur.end = end,
+                _ => cache_intervals.push(CostCacheInterval { cost, start, end }),
             }
+            start = end;
         }
         LengthCosts {
             cache_intervals,
@@ -457,11 +463,6 @@ impl CostManager<'_> {
         position: usize,
         len: usize,
     ) {
-        /// If the interval is small enough, no need to deal with the heavy
-        /// interval logic, just serialize it right away. This constant is
-        /// empirical.
-        const SKIP_DISTANCE: usize = 10;
-
         if len < SKIP_DISTANCE {
             let codes = &mut self.dist_array[position..position + len];
             for ((k, code), length_cost) in (1..).zip(codes).zip(&lengths.cost_cache[..len]) {

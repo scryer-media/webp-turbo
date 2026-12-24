@@ -375,6 +375,58 @@ pub(super) struct HashChain {
     offset_length: Vec<u32>,
 }
 
+/// A number for each hash of a small image, zero at first. It is far smaller
+/// than a table of all hashes.
+struct FewHashes {
+    /// Each has a hash and below it its number, or is zero. A hash is in the
+    /// first free one from the one its lowest bits tell on.
+    slots: Vec<u32>,
+}
+
+impl FewHashes {
+    const VALUE_BITS: u32 = 32 - HASH_BITS;
+    /// The most hashes there can be, which is one more than the largest number.
+    const MAX_SIZE: usize = 1 << FewHashes::VALUE_BITS;
+
+    /// Room for `size` hashes at most.
+    fn new(size: usize) -> Result<FewHashes, EncodeError> {
+        debug_assert!(size <= FewHashes::MAX_SIZE);
+        // At least half of them stay free.
+        Ok(FewHashes {
+            slots: try_vec((2 * size).next_power_of_two(), 0)?,
+        })
+    }
+
+    /// The index of the slot of a hash.
+    #[inline]
+    fn find(&self, hash: usize) -> usize {
+        let mask = self.slots.len() - 1;
+        let mut index = hash & mask;
+        while self.slots[index] != 0 && self.slots[index] >> FewHashes::VALUE_BITS != hash as u32 {
+            index = (index + 1) & mask;
+        }
+        index
+    }
+
+    #[inline]
+    fn get(&self, hash: usize) -> u32 {
+        self.slots[self.find(hash)] & (FewHashes::MAX_SIZE as u32 - 1)
+    }
+
+    /// Changes the number of a hash to one that is not zero, and returns what it
+    /// was.
+    #[inline]
+    fn replace(&mut self, hash: usize, new: impl FnOnce(u32) -> u32) -> u32 {
+        let index = self.find(hash);
+        let slot = &mut self.slots[index];
+        let old = *slot & (FewHashes::MAX_SIZE as u32 - 1);
+        let new = new(old);
+        debug_assert!((1..FewHashes::MAX_SIZE as u32).contains(&new));
+        *slot = (hash as u32) << FewHashes::VALUE_BITS | new;
+        old
+    }
+}
+
 /// How far the pixels match those at a fixed distance before them, for
 /// positions that only go down. What was found for a position is used for those
 /// before it.
@@ -505,7 +557,7 @@ fn has_many_candidates(
     let len = (size / (16 * PARTS)).min(MAX_PART);
     // How many more positions there are in the window than in a part.
     let scale = (window_size.min(size / 2) / len).max(1);
-    let mut numbers = try_vec(HASH_SIZE, 0_u16)?;
+    let mut numbers = FewHashes::new(len)?;
     let mut matches = [0; MAX_PART];
     let matches = &mut matches[..len];
     let mut visits = 0;
@@ -515,10 +567,10 @@ fn has_many_candidates(
         let links = Links::new(pixels, matches)?;
         find_matches(pixels, matches, (xsize, 8, len, false), links);
         // How many positions have each hash.
-        numbers.fill(0);
+        numbers.slots.fill(0);
         let hash = |pair: &[u32]| get_pix_pair_hash64(pair[0], pair[1]);
         for pair in pixels.windows(2) {
-            numbers[hash(pair)] += 1;
+            numbers.replace(hash(pair), |number| number + 1);
         }
         let above = &argb[start - xsize..];
         for (i, pair) in pixels.windows(2).enumerate().skip(1) {
@@ -531,7 +583,7 @@ fn has_many_candidates(
             {
                 continue;
             }
-            let others = usize::from(numbers[hash(pair)]) - 1;
+            let others = numbers.get(hash(pair)) as usize - 1;
             visits += (others * scale).min(max_candidates);
         }
     }
@@ -973,12 +1025,29 @@ impl Links {
     const NONE: u32 = u32::MAX;
 
     fn new(argb: &[u32], chain: &mut [u32]) -> Result<Links, EncodeError> {
+        if argb.len() <= FewHashes::MAX_SIZE {
+            let mut latest = FewHashes::new(argb.len())?;
+            Links::link(argb, chain, |hash, pos| {
+                // One more, as zero stands for no position.
+                latest.replace(hash, |_| pos + 1).wrapping_sub(1)
+            });
+        } else {
+            let mut latest = try_vec(HASH_SIZE, Links::NONE)?;
+            Links::link(argb, chain, |hash, pos| {
+                std::mem::replace(&mut latest[hash], pos)
+            });
+        }
+        Ok(Links)
+    }
+
+    /// Fills the chain. `latest` replaces the last position that had a hash, and
+    /// returns it.
+    #[inline(always)]
+    fn link(argb: &[u32], chain: &mut [u32], mut latest: impl FnMut(usize, u32) -> u32) {
         const NONE: u32 = Links::NONE;
         let size = argb.len();
-        let mut hash_to_first_index = try_vec(HASH_SIZE, NONE)?;
         let mut link = |chain: &mut [u32], pos: usize, hash_code: usize| {
-            chain[pos] = hash_to_first_index[hash_code];
-            hash_to_first_index[hash_code] = pos as u32;
+            chain[pos] = latest(hash_code, pos as u32);
         };
 
         // Fill the chain linking pixels with the same hash.
@@ -1026,7 +1095,6 @@ impl Links {
         }
         // Process the penultimate pixel.
         link(chain, pos, get_pix_pair_hash64(argb[pos], argb[pos + 1]));
-        Ok(Links)
     }
 }
 
@@ -1446,10 +1514,11 @@ fn backward_references_lz77_box(
     // counts[i] counts how many times a pixel is repeated starting at position
     // i, up to MAX_LENGTH.
     let mut counts = try_vec(pix_count, 1u16)?;
-    for i in (0..pix_count - 1).rev() {
-        if argb[i] == argb[i + 1] {
-            counts[i] = (counts[i + 1] + 1).min(MAX_LENGTH as u16);
-        }
+    let mut repeated = 1;
+    for (count, pixels) in counts.iter_mut().zip(argb.windows(2)).rev() {
+        let longer = (repeated + 1).min(MAX_LENGTH as u16);
+        repeated = if pixels[0] == pixels[1] { longer } else { 1 };
+        *count = repeated;
     }
 
     // Figure out the window offsets around a pixel. They are stored in a
@@ -1753,7 +1822,7 @@ fn calculate_best_cache_size(
 
     let max = cache_bits_max;
     let CacheCounts {
-        literals,
+        mut literals,
         mut hits,
         lengths,
     } = if max == MAX_COLOR_CACHE_BITS {
@@ -1761,6 +1830,20 @@ fn calculate_best_cache_size(
     } else {
         count_with_caches(argb, refs, max)?
     };
+
+    // From here on the literals of each size are those that no cache of less
+    // than that size has.
+    for size in (1..literals.len() - 1).rev() {
+        if let [counts, larger] = &mut literals[size..size + 2] {
+            for (count, &larger) in counts
+                .as_flattened_mut()
+                .iter_mut()
+                .zip(larger.as_flattened())
+            {
+                *count += larger;
+            }
+        }
+    }
 
     // Find the cache_bits giving the lowest entropy. The search is done in a
     // brute-force way as the function (entropy w.r.t cache_bits) can be
@@ -1772,12 +1855,9 @@ fn calculate_best_cache_size(
     for cache_bits in 0..=max {
         let mut histo = Histogram::new(cache_bits)?;
         // The literals are the pixels that this cache does not have.
-        for counts in &literals[cache_bits as usize + 1..] {
-            for (index, counts) in [LITERAL, RED, BLUE, ALPHA].into_iter().zip(counts) {
-                for (total, &count) in histo.population_mut(index).iter_mut().zip(counts) {
-                    *total += count;
-                }
-            }
+        let counts = &literals[cache_bits as usize + 1];
+        for (index, counts) in [LITERAL, RED, BLUE, ALPHA].into_iter().zip(counts) {
+            histo.population_mut(index)[..NUM_LITERAL_CODES].copy_from_slice(counts);
         }
         let codes = &mut histo.population_mut(LITERAL)[NUM_LITERAL_CODES..];
         let (length_codes, slots) = codes.split_at_mut(NUM_LENGTH_CODES);
