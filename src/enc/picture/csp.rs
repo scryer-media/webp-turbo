@@ -10,7 +10,7 @@
 
 //! Importing pixels and converting between ARGB and YUV 4:2:0.
 
-use std::{borrow::Cow, sync::LazyLock};
+use std::borrow::Cow;
 
 use super::{
     alloc::{plane_fits, validate_size, zeroed},
@@ -21,7 +21,7 @@ use crate::{
         dec::yuv::{ChromaRows, PixelFormat, RowPair, YuvDsp},
         picture::{
             ARGB_ALPHA_OFFSET, alpha, argb_as_bytes, argb_as_bytes_mut,
-            yuv::{self, YUV_FIX, YUV_HALF, rgb_to_u, rgb_to_v, rgb_to_y},
+            yuv::{self, GammaTables, PixelBytes, YUV_FIX, YUV_HALF, rgb_to_u, rgb_to_v, rgb_to_y},
         },
     },
     enc::{EncodeError, Picture},
@@ -99,88 +99,6 @@ pub(crate) enum YuvConversion {
     Sharp,
 }
 
-// Gamma correction makes up for the loss of resolution of chroma subsampling.
-
-const GAMMA: f64 = 0.80;
-/// Fixed-point precision of linear values.
-const GAMMA_FIX: u32 = 12;
-/// Fractional bits of a table position.
-const GAMMA_TAB_FIX: u32 = 7;
-const GAMMA_TAB_SIZE: usize = 1 << (GAMMA_FIX - GAMMA_TAB_FIX);
-const GAMMA_SCALE: f64 = ((1 << GAMMA_FIX) - 1) as f64;
-const GAMMA_TAB_SCALE: u32 = 1 << GAMMA_TAB_FIX;
-
-struct GammaTables {
-    linear_to_gamma: [u32; GAMMA_TAB_SIZE + 1],
-    gamma_to_linear: [u16; 256],
-}
-
-static GAMMA_TABLES: LazyLock<GammaTables> = LazyLock::new(|| {
-    let scale = f64::from(GAMMA_TAB_SCALE) / GAMMA_SCALE;
-    let norm = 1. / 255.;
-    GammaTables {
-        linear_to_gamma: std::array::from_fn(|v| {
-            (255. * (scale * v as f64).powf(1. / GAMMA) + 0.5) as u32
-        }),
-        gamma_to_linear: std::array::from_fn(|v| {
-            ((norm * v as f64).powf(GAMMA) * GAMMA_SCALE + 0.5) as u16
-        }),
-    }
-});
-
-impl GammaTables {
-    #[inline]
-    fn to_linear(&self, v: u8) -> u32 {
-        self.gamma_to_linear[usize::from(v)].into()
-    }
-
-    /// Converts the sum of four linear values to the sum of four 8-bit ones,
-    /// which is what the chroma kernels take.
-    #[inline]
-    fn from_linear(&self, v: u32) -> u16 {
-        let position = (v >> (GAMMA_TAB_FIX + 2)) as usize;
-        let x = v & ((GAMMA_TAB_SCALE << 2) - 1);
-        let v0 = self.linear_to_gamma[position];
-        let v1 = self.linear_to_gamma[position + 1];
-        let y = v1 * x + v0 * ((GAMMA_TAB_SCALE << 2) - x);
-        ((y + (GAMMA_TAB_SCALE >> 1)) >> GAMMA_TAB_FIX) as u16
-    }
-
-    /// The gamma-corrected sum of a 2x2 block of one channel.
-    #[inline]
-    fn sum_4(&self, block: [u8; 4]) -> u16 {
-        let [a, b, c, d] = block.map(|v| self.to_linear(v));
-        self.from_linear(a + b + c + d)
-    }
-
-    /// The same with each value weighted by its alpha. `total_a` is the sum
-    /// of the four, and not zero.
-    #[inline]
-    fn sum_4_weighted(&self, block: [u8; 4], alpha: [u8; 4], total_a: u32) -> u16 {
-        let mut sum = 0;
-        for (v, a) in block.into_iter().zip(alpha) {
-            sum += u32::from(a) * self.to_linear(v);
-        }
-        // The result is four times the average, so the shift is two less.
-        self.from_linear((sum * INV_ALPHA[total_a as usize]) >> (ALPHA_FIX - 2))
-    }
-}
-
-/// Fixed-point precision of [`INV_ALPHA`]. With the sums that are divided by
-/// alpha, this just fits 32 bits.
-const ALPHA_FIX: u32 = 19;
-
-/// `(1 << ALPHA_FIX) / alpha` for a sum of four alpha values.
-static INV_ALPHA: [u32; 4 * 0xFF + 1] = {
-    let mut table = [0; 4 * 0xFF + 1];
-    let mut alpha = 1;
-    while alpha < table.len() {
-        table[alpha] = (1 << ALPHA_FIX) / alpha as u32;
-        alpha += 1;
-    }
-    table
-};
-
 /// Interleaved pixels to convert, with the position of each channel in one.
 struct Source<'a> {
     pixels: &'a [u8],
@@ -197,10 +115,20 @@ impl Source<'_> {
         &self.pixels[y * self.stride..][..width * self.step]
     }
 
-    /// `ConvertRowToY`, or the kernel that does the same.
-    fn luma(&self, y: usize, random: Option<&mut Random>, dst: &mut [u8]) {
+    fn pixel_bytes(&self) -> Option<PixelBytes> {
+        match (self.step, self.rgb) {
+            (3, [0, 1, 2]) => Some(PixelBytes::Rgb),
+            (3, [2, 1, 0]) => Some(PixelBytes::Bgr),
+            (4, [0, 1, 2]) => Some(PixelBytes::Rgbx),
+            (4, [2, 1, 0]) => Some(PixelBytes::Bgrx),
+            _ => None,
+        }
+    }
+
+    /// `ConvertRowToY`, or the kernel that does the same, from column `x` on.
+    fn luma(&self, y: usize, x: usize, random: Option<&mut Random>, dst: &mut [u8]) {
         let kernels = yuv::kernels();
-        let row = self.row(y, dst.len());
+        let row = &self.row(y, x + dst.len())[x * self.step..];
         let [r, g, b] = self.rgb;
         let pixels = row.chunks_exact(self.step).zip(&mut *dst);
         if let Some(random) = random {
@@ -208,7 +136,7 @@ impl Source<'_> {
                 *dst = rgb_to_y(p[r].into(), p[g].into(), p[b].into(), random.bits(YUV_FIX));
             }
         } else if let Some((argb, stride)) = self.argb {
-            (kernels.argb_to_y)(&argb[y * stride..][..dst.len()], dst);
+            (kernels.argb_to_y)(&argb[y * stride + x..][..dst.len()], dst);
         } else if self.step == 3 && r < b {
             (kernels.rgb24_to_y)(row, dst);
         } else if self.step == 3 {
@@ -382,8 +310,14 @@ fn import_yuva(
         YuvConversion::Dithered(dithering) if dithering > 0. => Some(Random::new(dithering)),
         _ => None,
     };
-    let gamma = &*GAMMA_TABLES;
-    let rgba32_to_uv = yuv::kernels().rgba32_to_uv;
+    let gamma = GammaTables::get();
+    let yuv::YuvKernels {
+        rgba32_to_uv,
+        convert_rows,
+        ..
+    } = *yuv::kernels();
+    // Dithering needs the pixels one by one.
+    let pixel_bytes = source.pixel_bytes().filter(|_| random.is_none());
     let uv_width = picture.uv_width();
     let mut sums = zeroed::<u16>(uv_width.checked_mul(4))?;
 
@@ -394,28 +328,64 @@ fn import_yuva(
     for ((pair, luma), (u, v)) in picture.y.chunks_mut(2 * width).enumerate().zip(chroma_rows) {
         let y = 2 * pair;
         let rows = luma.len() / width;
-        for (row, luma) in luma.chunks_exact_mut(width).enumerate() {
-            source.luma(y + row, random.as_mut(), luma);
-        }
+        // The last row of an odd height counts twice.
+        let row0 = source.row(y, width);
+        let row1 = source.row(y + rows - 1, width);
+
+        // Most of the width at once, as if it were opaque.
+        let done = match pixel_bytes {
+            Some(bytes) if rows == 2 => {
+                let (y0, y1) = luma.split_at_mut(width);
+                convert_rows([row0, row1], bytes, gamma, [y0, y1], u, v)
+            }
+            _ => 0,
+        };
         let rows_alpha = alpha_offset.filter(|&offset| {
             let argb = &source.pixels[y * source.stride + offset..];
             let alpha = &mut picture.a[y * width..][..rows * width];
             !extract_alpha(argb, source.stride, width, rows, alpha, width)
         });
-
-        // The last row of an odd height counts twice.
-        let row0 = source.row(y, width);
-        let row1 = source.row(y + rows - 1, width);
         if let Some(offset) = rows_alpha {
-            accumulate_rgba(gamma, source.rgb, offset, row0, row1, &mut sums);
+            // Chroma changes where the alpha of a block is neither all 0 nor
+            // all 255.
+            const COLUMNS: usize = 16;
+            let (a0, a1) = picture.a[y * width..][..rows * width].split_at(width);
+            for x in (0..done).step_by(COLUMNS) {
+                let (a0, a1) = (&a0[x..][..COLUMNS], &a1[x..][..COLUMNS]);
+                let (mut any, mut all) = (0, 0xFF);
+                for (&a0, &a1) in a0.iter().zip(a1) {
+                    any |= a0 | a1;
+                    all &= a0 & a1;
+                }
+                if any != 0 && all != 0xFF {
+                    let [row0, row1] = [row0, row1].map(|row| &row[4 * x..][..4 * COLUMNS]);
+                    let sums = &mut sums[..2 * COLUMNS];
+                    accumulate_rgba(gamma, source.rgb, offset, row0, row1, sums);
+                    let uv = x / 2..(x + COLUMNS) / 2;
+                    rgba32_to_uv(sums, &mut u[uv.clone()], &mut v[uv]);
+                }
+            }
+        }
+        if done == width {
+            continue;
+        }
+
+        for (row, luma) in luma.chunks_exact_mut(width).enumerate() {
+            source.luma(y + row, done, random.as_mut(), &mut luma[done..]);
+        }
+        let [row0, row1] = [row0, row1].map(|row| &row[done * source.step..]);
+        let (u, v) = (&mut u[done / 2..], &mut v[done / 2..]);
+        let sums = &mut sums[..4 * u.len()];
+        if let Some(offset) = rows_alpha {
+            accumulate_rgba(gamma, source.rgb, offset, row0, row1, sums);
         } else if source.step == 3 {
-            accumulate_rgb::<3>(gamma, source.rgb, row0, row1, &mut sums);
+            accumulate_rgb::<3>(gamma, source.rgb, row0, row1, sums);
         } else {
-            accumulate_rgb::<4>(gamma, source.rgb, row0, row1, &mut sums);
+            accumulate_rgb::<4>(gamma, source.rgb, row0, row1, sums);
         }
         match &mut random {
-            Some(random) => convert_rows_to_uv(&sums, u, v, random),
-            None => rgba32_to_uv(&sums, u, v),
+            Some(random) => convert_rows_to_uv(sums, u, v, random),
+            None => rgba32_to_uv(sums, u, v),
         }
     }
     Ok(picture)

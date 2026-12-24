@@ -33,6 +33,8 @@ load!(load_u8x8, u8, 8, uint8x8_t, vld1_u8, u8);
 load!(load_u8x16, u8, 16, uint8x16_t, vld1q_u8, u8);
 load!(load_u8x8x3, u8, 24, uint8x8x3_t, vld3_u8, u8);
 load!(load_u8x8x4, u8, 32, uint8x8x4_t, vld4_u8, u8);
+load!(load_u8x16x3, u8, 48, uint8x16x3_t, vld3q_u8, u8);
+load!(load_u8x16x4, u8, 64, uint8x16x4_t, vld4q_u8, u8);
 load!(load_argb_x8, u32, 8, uint8x8x4_t, vld4_u8, u8);
 load!(load_argb_x16, u32, 16, uint8x16x4_t, vld4q_u8, u8);
 load!(load_u16x8, u16, 8, uint16x8_t, vld1q_u16, u16);
