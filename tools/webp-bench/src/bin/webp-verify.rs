@@ -1507,12 +1507,39 @@ fn check_still(report: &mut Report, name: &str, file: &[u8]) {
             if size != (theirs.width, theirs.height) {
                 return Err(format!("{size:?}"));
             }
-            for (plane, ours, theirs, width) in [
-                ("Y", &ours.ybuf, &theirs.y, width),
-                ("U", &ours.ubuf, &theirs.u, width.div_ceil(2)),
-                ("V", &ours.vbuf, &theirs.v, width.div_ceil(2)),
+            // The planes of a frame hold whole macroblocks, those of libwebp
+            // only the pixels of the image.
+            let (stride, rows) = (width.next_multiple_of(16), height.next_multiple_of(16));
+            let (uv_width, uv_height) = (width.div_ceil(2), height.div_ceil(2));
+            for (plane, ours, theirs, (stride, rows), (width, height)) in [
+                ("Y", ours.ybuf, &theirs.y, (stride, rows), (width, height)),
+                (
+                    "U",
+                    ours.ubuf,
+                    &theirs.u,
+                    (stride / 2, rows / 2),
+                    (uv_width, uv_height),
+                ),
+                (
+                    "V",
+                    ours.vbuf,
+                    &theirs.v,
+                    (stride / 2, rows / 2),
+                    (uv_width, uv_height),
+                ),
             ] {
-                same_pixels(ours, theirs, width, 1).map_err(|e| format!("{plane}: {e}"))?;
+                let (stride, rows) = (stride as usize, rows as usize);
+                if ours.len() != stride * rows {
+                    return Err(format!("{plane}: {} bytes, not whole blocks", ours.len()));
+                }
+                let ours = Image {
+                    width: stride,
+                    height: rows,
+                    channels: 1,
+                    data: ours,
+                }
+                .crop(0, 0, width as usize, height as usize);
+                same_pixels(&ours.data, theirs, width, 1).map_err(|e| format!("{plane}: {e}"))?;
             }
             Ok(())
         });
