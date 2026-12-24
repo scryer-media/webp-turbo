@@ -106,8 +106,9 @@ impl<'a> RowEncoder<'a> {
     ///
     /// [`RowLength`](EncodeError::RowLength) if the last row is not whole and
     /// [`RowCount`](EncodeError::RowCount) if there are more than the picture has. None
-    /// of them is taken then, and the encoder goes on as if they had not been pushed. After [`OutOfMemory`](EncodeError::OutOfMemory) the
-    /// picture cannot be finished.
+    /// of them is taken then, and the encoder goes on as if they had not been pushed.
+    ///
+    /// After [`OutOfMemory`](EncodeError::OutOfMemory) the picture cannot be finished.
     pub fn push_rows(&mut self, rows: &[u8]) -> Result<(), EncodeError> {
         if let Some(error) = self.failed {
             return Err(error);

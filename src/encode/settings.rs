@@ -203,7 +203,8 @@ impl Lossy {
         }
     }
 
-    /// [`new`](Self::new) with what libwebp recommends for a kind of picture.
+    /// The settings of [`new`](Self::new), changed to what libwebp recommends for a kind
+    /// of picture.
     ///
     /// That is another noise shaping and loop filter, and for some kinds dithering
     /// or fewer segments. Each can be set again afterwards.
@@ -309,7 +310,8 @@ impl Lossy {
     }
 
     /// Makes the colours from RGB in a slower way that keeps the edges between them
-    /// sharp. It makes no difference to [planes](crate::encode_planes).
+    /// sharp. The file can be a little larger, and much larger for drawings in flat
+    /// colours. It makes no difference to [planes](crate::encode_planes).
     pub const fn with_sharp_yuv(mut self, sharp: bool) -> Self {
         self.sharp_yuv = sharp;
         self
@@ -340,6 +342,10 @@ impl Lossy {
     }
 
     /// Takes less memory and more time. The file can be a little larger.
+    ///
+    /// At the default [method](Self::with_method), an opaque picture takes about half as
+    /// much memory beside its pixels. It makes no difference to the peak of a picture with
+    /// alpha, most of which is for compressing the alpha.
     pub const fn with_low_memory(mut self, low_memory: bool) -> Self {
         self.low_memory = low_memory;
         self
@@ -467,6 +473,9 @@ impl Lossless {
     /// How closely the pixels are kept, from 0 to 100. 100, the default, keeps them
     /// as they are, and lower values change them a little to make the file smaller.
     /// 60 is hard to tell from the original.
+    ///
+    /// It is for photographs and smooth gradients. Text and flat colours gain little or
+    /// nothing, and can get larger.
     pub const fn with_near_lossless(mut self, level: u8) -> Self {
         self.near_lossless = level;
         self
