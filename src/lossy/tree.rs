@@ -7,7 +7,8 @@
 //
 // Changes from the original: translated to Rust; the default coefficient probabilities
 // are those the rest of the crate has; the probabilities are copied for each
-// of the seventeen positions, padded, instead of being reached through pointers.
+// of the seventeen positions, padded, instead of being reached through pointers;
+// flags of probabilities that do not change are read many at a time.
 
 //! Coding trees and probabilities (Sections 8, 9.9, 11 and 13 of RFC 6386).
 
@@ -56,35 +57,96 @@ pub(super) struct Proba {
     skip_p: Option<u8>,
 }
 
+/// The default token-probas, by type of block and then position.
+static DEFAULT_BANDS: [[BandProbas; 16 + 1]; 4] = {
+    let mut bands = [[[[0; 16]; 4]; 16 + 1]; 4];
+    let mut i = 0;
+    while i < NUM_COEFF_PROBS {
+        let (t, band, ctx, p) = coeff_position(i);
+        let mut n = 0;
+        while n < BANDS.len() {
+            if BANDS[n] == band {
+                bands[t][n][ctx][p] = COEFF_PROBS[t][band][ctx][p];
+            }
+            n += 1;
+        }
+        i += 1;
+    }
+    bands
+};
+
+/// How many probabilities of coefficients a frame has.
+const NUM_COEFF_PROBS: usize = 4 * 8 * 3 * 11;
+
+/// The type of block, band, context and place in the token's tree that a
+/// probability is for, given its place in the file.
+const fn coeff_position(i: usize) -> (usize, usize, usize, usize) {
+    (i / (8 * 3 * 11), i / (3 * 11) % 8, i / 11 % 3, i % 11)
+}
+
+/// A flag that says whether a probability changes, and those after it that
+/// have a probability of 255 themselves.
+#[derive(Clone, Copy)]
+struct UpdateFlags {
+    prob: u8,
+    num_255: u8,
+}
+
+/// All the flags of a frame. Most of them have a probability of 255.
+static UPDATE_FLAGS: [UpdateFlags; NUM_UPDATE_FLAGS] = update_flags().0;
+const NUM_UPDATE_FLAGS: usize = update_flags::<0>().1;
+
+/// The groups of flags, and how many of them are used.
+const fn update_flags<const N: usize>() -> ([UpdateFlags; N], usize) {
+    let mut flags = [UpdateFlags {
+        prob: 255,
+        num_255: 0,
+    }; N];
+    let mut used = 0;
+    let mut i = 0;
+    while i < NUM_COEFF_PROBS {
+        let (t, band, ctx, p) = coeff_position(i);
+        let prob = COEFF_UPDATE_PROBS[t][band][ctx][p];
+        if prob != 255 || used == 0 {
+            if used < N {
+                flags[used].prob = prob;
+            }
+            used += 1;
+        } else if used <= N {
+            flags[used - 1].num_255 += 1;
+        }
+        i += 1;
+    }
+    (flags, used)
+}
+
 /// Reads the probabilities at the end of the frame header.
 pub(super) fn parse_proba(br: &mut BitReader<'_>) -> Proba {
-    let mut probas = COEFF_PROBS;
-    let updates = COEFF_UPDATE_PROBS.as_flattened().as_flattened();
-    let probas_flat = probas.as_flattened_mut().as_flattened_mut();
+    let mut bands = DEFAULT_BANDS;
     // A copy, so that it can stay in registers.
     let mut reader = *br;
-    for (proba, &update) in probas_flat
-        .as_flattened_mut()
-        .iter_mut()
-        .zip(updates.as_flattened())
-    {
-        if reader.get_bit(update) {
-            *br = reader;
-            *proba = br.get_proba();
-            reader = *br;
+    let mut start = 0;
+    for flags in &UPDATE_FLAGS {
+        let end = start + 1 + usize::from(flags.num_255);
+        // Hardly any probability changes, so whole groups are passed over.
+        if !reader.skip_zeros(flags.prob, flags.num_255) {
+            let mut prob = flags.prob;
+            for i in start..end {
+                if reader.get_bit(prob) {
+                    *br = reader;
+                    let value = br.get_proba();
+                    reader = *br;
+                    let (t, band, ctx, p) = coeff_position(i);
+                    for (probas, _) in bands[t].iter_mut().zip(BANDS).filter(|(_, b)| *b == band) {
+                        probas[ctx][p] = value;
+                    }
+                }
+                prob = 255;
+            }
         }
+        start = end;
     }
     *br = reader;
-    let padded = probas.map(|by_band| {
-        by_band.map(|by_ctx| {
-            let mut res: BandProbas = [[0; 16]; 4];
-            for (dst, src) in res.iter_mut().zip(&by_ctx) {
-                dst[..src.len()].copy_from_slice(src);
-            }
-            res
-        })
-    });
-    let bands = padded.map(|by_band| BANDS.map(|band| by_band[band]));
     let skip_p = br.get().then(|| br.get_proba());
     Proba { bands, skip_p }
 }
@@ -333,3 +395,60 @@ const BMODES_PROBA: [[[u8; 9]; 10]; 10] = [
         [112, 19, 12, 61, 195, 128, 48, 4, 24],
     ],
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The probabilities read one after the other, in the order of the format.
+    fn read_one_by_one(br: &mut BitReader<'_>) -> [[BandProbas; 16 + 1]; 4] {
+        let mut probas = COEFF_PROBS;
+        for (probas, updates) in probas.iter_mut().zip(&COEFF_UPDATE_PROBS) {
+            for (probas, updates) in probas.iter_mut().zip(updates) {
+                for (probas, updates) in probas.iter_mut().zip(updates) {
+                    for (proba, &update) in probas.iter_mut().zip(updates) {
+                        if br.get_bit(update) {
+                            *proba = br.get_proba();
+                        }
+                    }
+                }
+            }
+        }
+        probas.map(|by_band| {
+            BANDS.map(|band| {
+                let mut padded = [[0; 16]; 4];
+                for (padded, probas) in padded.iter_mut().zip(&by_band[band]) {
+                    padded[..11].copy_from_slice(probas);
+                }
+                padded
+            })
+        })
+    }
+
+    #[test]
+    fn probabilities_are_read_in_order() {
+        let mut x = 1_u32;
+        // From data where hardly any changes to data where most do.
+        for sparse in 0..64 {
+            for len in [0, 1, 9, 40, 400, 3000] {
+                let data: Vec<u8> = (0..len)
+                    .map(|_| {
+                        x ^= x << 13;
+                        x ^= x >> 17;
+                        x ^= x << 5;
+                        let byte = (x >> 11) as u8;
+                        if x >> 26 < sparse { 0 } else { byte }
+                    })
+                    .collect();
+                let mut br = BitReader::new(&data);
+                let mut expected = br;
+                let proba = parse_proba(&mut br);
+                assert_eq!(proba.bands, read_one_by_one(&mut expected));
+                let skip_p = expected.get().then(|| expected.get_proba());
+                assert_eq!(proba.skip_p, skip_p);
+                assert_eq!(br.eof(), expected.eof());
+                assert_eq!(br.get_value(31), expected.get_value(31));
+            }
+        }
+    }
+}

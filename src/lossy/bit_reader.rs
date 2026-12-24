@@ -9,7 +9,8 @@
 // Changes from the original: translated to Rust; bytes come from a slice that is
 // shortened as they are read; only the variant with 56 bits at a time is here;
 // the range that follows a bit is worked out from the one before by one
-// multiply-add of 32 bits, for either bit.
+// multiply-add of 32 bits, for either bit; a run of zeros that are all but
+// certain is read at once.
 
 //! The boolean decoder (Section 7 of RFC 6386).
 
@@ -176,6 +177,30 @@ impl<'a> BitReader<'a> {
         u8::from(bit)
     }
 
+    /// Reads a bit of probability `prob` and `num_255` more, at most 127, of
+    /// probability 255, if all of them are zero. Otherwise, or if that takes
+    /// more data than is loaded, nothing is read and the result is false.
+    #[inline(always)]
+    pub(super) fn skip_zeros(&mut self, prob: u8, num_255: u8) -> bool {
+        debug_assert!(num_255 <= 127);
+        let mut next = *self;
+        next.normalize(self.split(prob).1);
+        // With a probability of 255, a zero takes one from the range. Going
+        // from 128 to 127 it is moved up to 254, which happens once at most.
+        let num_255 = u32::from(num_255);
+        let wraps = next.range < 128 + num_255;
+        next.range = next.range - num_255 + if wraps { 127 } else { 0 };
+        next.bits -= i32::from(wraps);
+        // The ranges of zeros start where the first one does, each within the
+        // one before. So the value is in all of them if it is in the last.
+        // `bits` goes down only: it was not negative before either.
+        let zeros = next.bits >= 0 && self.value >> (next.bits as u32 & 63) < u64::from(next.range);
+        if zeros {
+            *self = next;
+        }
+        zeros
+    }
+
     /// Simplified version of `get_bit()` for prob=0x80, giving `v` or `-v`.
     /// Cannot be used for the very first bit: only after another one is the
     /// range below 255 and moves by one place here.
@@ -306,6 +331,47 @@ mod tests {
                     let shift = kept.leading_zeros() - 24;
                     assert_eq!(next.range, kept << shift);
                     assert_eq!(next.bits, -(shift as i32));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_run_of_zeros_is_read_as_one_by_one() {
+        let buf = [0; 8];
+        for range in 128..=255_u32 {
+            for prob in [1, 2, 127, 128, 200, 254, 255] {
+                for num_255 in 0..=127 {
+                    // In the last range or not, by little, with and without
+                    // enough bits.
+                    let reader = |value, bits| BitReader {
+                        value,
+                        range,
+                        bits,
+                        eof: false,
+                        buf: &buf,
+                    };
+                    let mut last = reader(0, 40);
+                    last.get_bit(prob);
+                    (0..num_255).for_each(|_| _ = last.get_bit(255));
+                    let end = u64::from(last.range) << last.bits;
+                    for value in [0, end - 1, end, (u64::from(range) << 40) - 1, 255 << 40] {
+                        for dropped in [0, 40 - last.bits, 41 - last.bits, 41] {
+                            let mut br = reader(value >> dropped, 40 - dropped);
+                            let mut expected = br;
+                            if !br.skip_zeros(prob, num_255) {
+                                assert!(value >= end || dropped > 40 - last.bits);
+                                assert_eq!((br.value, br.bits), (value >> dropped, 40 - dropped));
+                                assert_eq!(br.range, range);
+                                continue;
+                            }
+                            assert!(!expected.get_bit(prob));
+                            assert!((0..num_255).all(|_| !expected.get_bit(255)));
+                            assert_eq!(br.value, expected.value);
+                            assert_eq!((br.range, br.bits), (expected.range, expected.bits));
+                            assert_eq!(br.buf.len(), expected.buf.len());
+                        }
+                    }
                 }
             }
         }

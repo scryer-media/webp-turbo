@@ -75,6 +75,8 @@ Containers:
 Decoding:
  - The blocks of a lossy macroblock are reconstructed together, and its
    vertical edges are filtered together.
+ - The flags for unchanged coefficient probabilities in a lossy frame header
+   are read in runs, which matters most for very small images.
  - Lossless predictors that need the pixel to the left work on several rows at
    once, and a literal pixel is read with one table lookup where the codes of
    the image allow it.
