@@ -222,11 +222,11 @@ const CASES: &[Case] = &[
         ],
     ),
     case(
-        "lossless, most effort",
+        "lossless, method 6",
         Look::Photo,
-        |c| (c.lossless, c.method, c.quality) = (true, 6, 100.0),
+        |c| (c.lossless, c.method) = (true, 6),
         [
-            0x0d9c_72fd_0fd6_530e,
+            0xbb27_ed15_0ffa_1061,
             0x3fdf_e121_7d8f_cb24,
             0x3fdf_e121_7d8f_cb24,
         ],
@@ -242,11 +242,11 @@ const CASES: &[Case] = &[
         ],
     ),
     case(
-        "lossless drawing, most effort",
+        "lossless drawing, method 6",
         Look::Drawing,
-        |c| (c.lossless, c.method, c.quality) = (true, 6, 100.0),
+        |c| (c.lossless, c.method) = (true, 6),
         [
-            0x3021_8f0c_43d3_2cf7,
+            0x256d_74d0_52a3_50a6,
             0x4d87_2a9b_2a68_04c7,
             0x4d87_2a9b_2a68_04c7,
         ],
