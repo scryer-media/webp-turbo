@@ -6,7 +6,9 @@
 // the root of this crate.
 //
 // Changes from the original: translated to Rust; the sample types are type
-// parameters, and strides and steps count samples rather than bytes.
+// parameters, and strides and steps count samples rather than bytes; the rows can come a
+// few at a time, and the iterations go over them together, with a window of rows in
+// place of whole planes.
 
 //! Sharp RGB to YUV 4:2:0 conversion, which reduces the artefacts of chroma
 //! subsampling by adjusting luma and chroma over a few iterations until the
@@ -17,6 +19,8 @@
 
 mod csp;
 mod gamma;
+
+use std::ops::Range;
 
 pub(crate) use csp::{ConversionMatrix, MatrixType};
 pub(crate) use gamma::TransferFunction;
@@ -142,15 +146,13 @@ pub(crate) struct RgbSource<'a, S> {
     pub(crate) bit_depth: u32,
 }
 
-/// The planes to fill.
-pub(crate) struct YuvPlanes<'a, D> {
-    pub(crate) y: &'a mut [D],
-    pub(crate) u: &'a mut [D],
-    pub(crate) v: &'a mut [D],
-    pub(crate) y_stride: usize,
-    pub(crate) uv_stride: usize,
-    /// 8, 10 or 12.
-    pub(crate) bit_depth: u32,
+/// The planes of an image, whose rows have nothing between them. U and V have half
+/// the width and height, rounded up.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct YuvPlanes<D> {
+    pub(crate) y: Vec<D>,
+    pub(crate) u: Vec<D>,
+    pub(crate) v: Vec<D>,
 }
 
 /// Why a conversion was not done.
@@ -346,203 +348,315 @@ fn interpolate_two_rows(
     }
 }
 
-#[allow(clippy::too_many_arguments, reason = "the signature is libwebp's")]
-fn convert_wrgb_to_yuv<D: Sample>(
-    kernels: &SharpYuvKernels,
-    best_y: &[u16],
-    best_uv: &[i16],
-    yuv: &mut YuvPlanes<'_, D>,
-    rgb_bit_depth: u32,
-    width: usize,
-    height: usize,
-    matrix: &ConversionMatrix,
-) {
-    let w = width.next_multiple_of(2);
-    let uv_w = w / 2;
-    let descale = (YUV_FIX as i32 + precision_shift(rgb_bit_depth)) as u32;
-    let bit_depth = yuv.bit_depth;
-
-    for (j, best_y) in best_y.chunks_exact(w).take(height).enumerate() {
-        let (r, g, b) = channels(&best_uv[(j / 2) * 3 * uv_w..][..3 * uv_w]);
-        let dst = &mut yuv.y[j * yuv.y_stride..][..width];
-        let coeffs = &matrix.rgb_to_y;
-        D::store_luma(kernels, best_y, [r, g, b], coeffs, descale, dst, bit_depth);
-    }
-
-    for (j, best_uv) in best_uv.chunks_exact(3 * uv_w).enumerate() {
-        // These are off by the luma, but a constant added to all three does
-        // not change U and V with a YCbCr matrix.
-        let (r, g, b) = channels(best_uv);
-        let dst_u = &mut yuv.u[j * yuv.uv_stride..][..uv_w];
-        let dst_v = &mut yuv.v[j * yuv.uv_stride..][..uv_w];
-        let coeffs = [&matrix.rgb_to_u, &matrix.rgb_to_v];
-        let dst = [dst_u, dst_v];
-        D::store_chroma(kernels, [r, g, b], coeffs, descale, dst, bit_depth);
-    }
-}
-
 fn zeroed<T: Zeroable>(a: usize, b: usize) -> Result<Vec<T>, SharpYuvError> {
     a.checked_mul(b)
         .and_then(picture::zeroed)
         .ok_or(SharpYuvError::OutOfMemory)
 }
 
-fn do_sharp_argb_to_yuv<S: Sample, D: Sample>(
-    rgb: &RgbSource<'_, S>,
-    yuv: &mut YuvPlanes<'_, D>,
-    width: usize,
-    height: usize,
-    matrix: &ConversionMatrix,
-    transfer: TransferFunction,
-) -> Result<(), SharpYuvError> {
-    // The right and bottom borders are expanded if needed.
-    let w = width.next_multiple_of(2);
-    let h = height.next_multiple_of(2);
-    let uv_w = w / 2;
-    let uv_h = h / 2;
-    let y_bit_depth = (rgb.bit_depth as i32 + precision_shift(rgb.bit_depth)) as u32;
-    let kernels = dsp::kernels();
-    let mut updater = RowUpdater::new(kernels, Gamma::new(transfer, y_bit_depth), w)?;
+/// How many pairs of rows the iterations have to have at once: each is a pair behind
+/// the one before it, reads the chroma of the pairs around its own, and the first
+/// one is a pair behind the source.
+const WINDOW: usize = NUM_ITERATIONS + 2;
 
-    let mut tmp_buffer = zeroed::<u16>(w * 3, 2)?;
-    let mut best_y = zeroed::<u16>(w, h)?;
-    let mut target_y = zeroed::<u16>(w, h)?;
-    let mut best_rgb_y = zeroed::<u16>(w, 2)?;
-    let mut best_uv = zeroed::<i16>(uv_w * 3, uv_h)?;
-    let mut target_uv = zeroed::<i16>(uv_w * 3, uv_h)?;
-    let mut best_rgb_uv = zeroed::<i16>(uv_w * 3, 1)?;
-    let diff_y_threshold = (3.0 * w as f64 * h as f64) as u64;
-
-    // Import RGB samples to luma and the channels' differences from it.
-    for (j, ((best_y, target_y), target_uv)) in best_y
-        .chunks_exact_mut(2 * w)
-        .zip(target_y.chunks_exact_mut(2 * w))
-        .zip(target_uv.chunks_exact_mut(3 * uv_w))
-        .enumerate()
-    {
-        let (src1, src2) = tmp_buffer.split_at_mut(3 * w);
-        import_one_row(kernels, rgb, 2 * j, width, src1);
-        if 2 * j + 1 < height {
-            import_one_row(kernels, rgb, 2 * j + 1, width, src2);
-        } else {
-            src2.copy_from_slice(src1);
-        }
-        (kernels.gray)(src1, &mut best_y[..w]);
-        (kernels.gray)(src2, &mut best_y[w..]);
-        updater.update(&tmp_buffer, target_y, target_uv);
-    }
-    best_uv.copy_from_slice(&target_uv);
-
-    // Iterate and resolve clipping conflicts.
-    let mut prev_diff_y_sum = u64::MAX;
-    for iter in 0..NUM_ITERATIONS {
-        let mut diff_y_sum = 0;
-        for j in 0..uv_h {
-            let row = |j: usize| j * 3 * uv_w..(j + 1) * 3 * uv_w;
-            let best_y = &mut best_y[j * 2 * w..][..2 * w];
-            // The row above has been updated in this iteration already.
-            let uv = [j.saturating_sub(1), j, (j + 1).min(uv_h - 1)].map(|j| &best_uv[row(j)]);
-            interpolate_two_rows(kernels, best_y, uv, &mut tmp_buffer, y_bit_depth);
-
-            updater.update(&tmp_buffer, &mut best_rgb_y, &mut best_rgb_uv);
-
-            // Update two rows of Y and one row of RGB.
-            let target_y = &target_y[j * 2 * w..][..2 * w];
-            diff_y_sum += (kernels.update_y)(target_y, &best_rgb_y, best_y, y_bit_depth);
-            (kernels.update_rgb)(&target_uv[row(j)], &best_rgb_uv, &mut best_uv[row(j)]);
-        }
-        if iter > 0 && (diff_y_sum < diff_y_threshold || diff_y_sum > prev_diff_y_sum) {
-            break;
-        }
-        prev_diff_y_sum = diff_y_sum;
-    }
-
-    convert_wrgb_to_yuv(
-        kernels,
-        &best_y,
-        &best_uv,
-        yuv,
-        rgb.bit_depth,
-        width,
-        height,
-        matrix,
-    );
-    Ok(())
+/// The last [`WINDOW`] pairs of rows, in the places of those before them.
+struct Window<T> {
+    pairs: Vec<T>,
+    /// The values of a pair.
+    len: usize,
 }
 
-/// Whether `len` samples hold `rows` rows of `width`, `step` apart.
-fn fits(len: usize, width: usize, rows: usize, step: usize, stride: usize) -> bool {
-    let Some(row) = (width - 1).checked_mul(step) else {
-        return false;
-    };
-    let last = (rows - 1).checked_mul(stride);
-    let end = last.and_then(|last| last.checked_add(row)?.checked_add(1));
-    step > 0 && row < stride && end.is_some_and(|end| end <= len)
+impl<T: Zeroable> Window<T> {
+    fn new(len: usize) -> Result<Self, SharpYuvError> {
+        let pairs = zeroed(len, WINDOW)?;
+        Ok(Self { pairs, len })
+    }
+
+    fn pair(&self, index: usize) -> &[T] {
+        &self.pairs[index % WINDOW * self.len..][..self.len]
+    }
+
+    fn pair_mut(&mut self, index: usize) -> &mut [T] {
+        &mut self.pairs[index % WINDOW * self.len..][..self.len]
+    }
 }
 
-/// Converts an image, with `matrix` giving YUV from RGB and `transfer` saying
-/// how the source's values relate to light.
-pub(crate) fn convert_with_options<S: Sample, D: Sample>(
-    rgb: &RgbSource<'_, S>,
-    yuv: &mut YuvPlanes<'_, D>,
+/// Converts an image whose rows come from the top down, a few at a time:
+/// `DoSharpArgbToYuv`.
+///
+/// libwebp goes over the whole image up to [`NUM_ITERATIONS`] times. A pair of rows
+/// depends on those around it only, so that here all iterations go over it together,
+/// one behind the other, with a few rows of the values in between. How many of them
+/// count is known only at the end, so that the result has to be kept for each number of
+/// them that there can be, which is two or more.
+pub(crate) struct Converter<D> {
+    kernels: &'static SharpYuvKernels,
+    updater: RowUpdater,
+    /// It also scales from the bit depth of the source to that of the result.
+    matrix: ConversionMatrix,
     width: usize,
     height: usize,
-    matrix: &ConversionMatrix,
-    transfer: TransferFunction,
-) -> Result<(), SharpYuvError> {
-    let max = i32::MAX as usize - 1;
-    if !(1..=max).contains(&width)
-        || !(1..=max).contains(&height)
-        || !matches!(rgb.bit_depth, 8 | 10 | 12 | 16)
-        || !matches!(yuv.bit_depth, 8 | 10 | 12)
-        || !S::holds(rgb.bit_depth)
-        || !D::holds(yuv.bit_depth)
-    {
-        return Err(SharpYuvError::InvalidArgument);
-    }
-    let (uv_width, uv_height) = (width.div_ceil(2), height.div_ceil(2));
-    let sources = [rgb.r.len(), rgb.g.len(), rgb.b.len()];
-    if !sources
-        .iter()
-        .all(|&len| fits(len, width, height, rgb.step, rgb.stride))
-        || !fits(yuv.y.len(), width, height, 1, yuv.y_stride)
-        || !fits(yuv.u.len(), uv_width, uv_height, 1, yuv.uv_stride)
-        || !fits(yuv.v.len(), uv_width, uv_height, 1, yuv.uv_stride)
-    {
-        return Err(SharpYuvError::InvalidArgument);
+    rgb_bit_depth: u32,
+    yuv_bit_depth: u32,
+    /// How many pairs of rows there were.
+    num_pairs: usize,
+    best_y: Window<u16>,
+    target_y: Window<u16>,
+    best_uv: Window<i16>,
+    target_uv: Window<i16>,
+    tmp_buffer: Vec<u16>,
+    best_rgb_y: Vec<u16>,
+    best_rgb_uv: Vec<i16>,
+    /// How much each iteration changed luma.
+    diff_y_sums: [u64; NUM_ITERATIONS],
+    /// The iterations whose results are kept. Later ones are not done.
+    kept: Range<usize>,
+    results: Vec<YuvPlanes<D>>,
+}
+
+impl<D: Sample + Zeroable> Converter<D> {
+    /// All iterations that can be the last one.
+    pub(crate) const ALL: Range<usize> = 1..NUM_ITERATIONS;
+
+    /// For an image of `width` by `height` with samples of `rgb_bit_depth` bits, 8, 10,
+    /// 12 or 16. `matrix` gives YUV of `yuv_bit_depth` bits, 8, 10 or 12, from RGB, and
+    /// `transfer` says how the source's values relate to light. The results of the
+    /// iterations in `kept` are, of which [`Self::ALL`] has any that can be the last.
+    pub(crate) fn new(
+        width: usize,
+        height: usize,
+        [rgb_bit_depth, yuv_bit_depth]: [u32; 2],
+        matrix: &ConversionMatrix,
+        transfer: TransferFunction,
+        kept: Range<usize>,
+    ) -> Result<Self, SharpYuvError> {
+        let max = i32::MAX as usize - 1;
+        if !(1..=max).contains(&width)
+            || !(1..=max).contains(&height)
+            || !matches!(rgb_bit_depth, 8 | 10 | 12 | 16)
+            || !matches!(yuv_bit_depth, 8 | 10 | 12)
+            || !D::holds(yuv_bit_depth)
+        {
+            return Err(SharpYuvError::InvalidArgument);
+        }
+
+        // The offsets of the matrix take the extra bits of precision.
+        let mut matrix = *matrix;
+        let sfix = precision_shift(rgb_bit_depth);
+        let rgb_max = (1 << rgb_bit_depth) - 1;
+        let rgb_round = 1 << (rgb_bit_depth - 1);
+        let yuv_max = (1 << yuv_bit_depth) - 1;
+        for row in [
+            &mut matrix.rgb_to_y,
+            &mut matrix.rgb_to_u,
+            &mut matrix.rgb_to_v,
+        ] {
+            if rgb_bit_depth != yuv_bit_depth {
+                for coeff in &mut row[..3] {
+                    *coeff = (*coeff * yuv_max + rgb_round) / rgb_max;
+                }
+            }
+            row[3] = shift(row[3], sfix);
+        }
+
+        // The right and bottom borders are expanded if needed.
+        let w = width.next_multiple_of(2);
+        let (uv_w, uv_h) = (w / 2, height.div_ceil(2));
+        let kernels = dsp::kernels();
+        let y_bit_depth = (rgb_bit_depth as i32 + sfix) as u32;
+        let planes = || {
+            Ok(YuvPlanes {
+                y: zeroed(width, height)?,
+                u: zeroed(uv_w, uv_h)?,
+                v: zeroed(uv_w, uv_h)?,
+            })
+        };
+        Ok(Self {
+            kernels,
+            updater: RowUpdater::new(kernels, Gamma::new(transfer, y_bit_depth), w)?,
+            matrix,
+            width,
+            height,
+            rgb_bit_depth,
+            yuv_bit_depth,
+            num_pairs: 0,
+            best_y: Window::new(2 * w)?,
+            target_y: Window::new(2 * w)?,
+            best_uv: Window::new(3 * uv_w)?,
+            target_uv: Window::new(3 * uv_w)?,
+            tmp_buffer: zeroed(w * 3, 2)?,
+            best_rgb_y: zeroed(w, 2)?,
+            best_rgb_uv: zeroed(uv_w * 3, 1)?,
+            diff_y_sums: [0; NUM_ITERATIONS],
+            results: kept.clone().map(|_| planes()).collect::<Result<_, _>>()?,
+            kept,
+        })
     }
 
-    // The matrix also scales from the source's bit depth to the result's, and
-    // its offsets take the extra bits of precision.
-    let mut scaled = *matrix;
-    let sfix = precision_shift(rgb.bit_depth);
-    let rgb_max = (1 << rgb.bit_depth) - 1;
-    let rgb_round = 1 << (rgb.bit_depth - 1);
-    let yuv_max = (1 << yuv.bit_depth) - 1;
-    for row in [
-        &mut scaled.rgb_to_y,
-        &mut scaled.rgb_to_u,
-        &mut scaled.rgb_to_v,
-    ] {
-        if rgb.bit_depth != yuv.bit_depth {
-            for coeff in &mut row[..3] {
-                *coeff = (*coeff * yuv_max + rgb_round) / rgb_max;
+    /// Takes the next `rows` rows of the image, which are those of `rgb`: an even
+    /// number, except at the end of an image of an odd height.
+    pub(crate) fn push<S: Sample>(
+        &mut self,
+        rgb: &RgbSource<'_, S>,
+        rows: usize,
+    ) -> Result<(), SharpYuvError> {
+        let first = 2 * self.num_pairs;
+        let sources = [rgb.r.len(), rgb.g.len(), rgb.b.len()];
+        if rows > self.height.saturating_sub(first)
+            || (!rows.is_multiple_of(2) && first + rows != self.height)
+            || rgb.bit_depth != self.rgb_bit_depth
+            || !S::holds(rgb.bit_depth)
+            || (rows > 0 && !sources.iter().all(|&len| rgb.fits(len, self.width, rows)))
+        {
+            return Err(SharpYuvError::InvalidArgument);
+        }
+        for y in (0..rows).step_by(2) {
+            // Import RGB samples to luma and the channels' differences from it.
+            let (src1, src2) = self.tmp_buffer.split_at_mut(self.best_y.len / 2 * 3);
+            import_one_row(self.kernels, rgb, y, self.width, src1);
+            if y + 1 < rows {
+                import_one_row(self.kernels, rgb, y + 1, self.width, src2);
+            } else {
+                src2.copy_from_slice(src1);
+            }
+            let pair = self.num_pairs;
+            let (best_y1, best_y2) = self.best_y.pair_mut(pair).split_at_mut(src1.len() / 3);
+            (self.kernels.gray)(src1, best_y1);
+            (self.kernels.gray)(src2, best_y2);
+            let target_uv = self.target_uv.pair_mut(pair);
+            self.updater
+                .update(&self.tmp_buffer, self.target_y.pair_mut(pair), target_uv);
+            self.best_uv.pair_mut(pair).copy_from_slice(target_uv);
+            self.num_pairs += 1;
+            self.iterate_before(pair);
+        }
+        Ok(())
+    }
+
+    /// Does the first iteration of the pair of rows before `pair`, the second one of
+    /// that before it, and so on.
+    fn iterate_before(&mut self, pair: usize) {
+        for iteration in 0..self.kept.end {
+            let pair = pair.checked_sub(iteration + 1);
+            if let Some(pair) = pair.filter(|&pair| pair < self.height.div_ceil(2)) {
+                self.iterate(iteration, pair);
             }
         }
-        row[3] = shift(row[3], sfix);
     }
-    do_sharp_argb_to_yuv(rgb, yuv, width, height, &scaled, transfer)
+
+    /// Resolves clipping conflicts of a pair of rows. The one above it has been updated
+    /// in this iteration already, and the one below in the last.
+    fn iterate(&mut self, iteration: usize, pair: usize) {
+        let kernels = self.kernels;
+        let y_bit_depth = (self.rgb_bit_depth as i32 + precision_shift(self.rgb_bit_depth)) as u32;
+        let last = self.height.div_ceil(2) - 1;
+        let uv = [pair.saturating_sub(1), pair, (pair + 1).min(last)];
+        let uv = uv.map(|pair| self.best_uv.pair(pair));
+        let best_y = self.best_y.pair_mut(pair);
+        interpolate_two_rows(kernels, best_y, uv, &mut self.tmp_buffer, y_bit_depth);
+
+        let (best_rgb_y, best_rgb_uv) = (&mut self.best_rgb_y, &mut self.best_rgb_uv);
+        self.updater
+            .update(&self.tmp_buffer, best_rgb_y, best_rgb_uv);
+
+        // Update two rows of Y and one row of RGB.
+        let target_y = self.target_y.pair(pair);
+        self.diff_y_sums[iteration] +=
+            (kernels.update_y)(target_y, best_rgb_y, best_y, y_bit_depth);
+        let best_uv = self.best_uv.pair_mut(pair);
+        (kernels.update_rgb)(self.target_uv.pair(pair), best_rgb_uv, best_uv);
+
+        if let Some(result) = iteration.checked_sub(self.kept.start) {
+            self.store(result, pair);
+        }
+    }
+
+    /// `ConvertWRGBToYUV` for a pair of rows.
+    fn store(&mut self, result: usize, pair: usize) {
+        let (kernels, bit_depth) = (self.kernels, self.yuv_bit_depth);
+        let descale = (YUV_FIX as i32 + precision_shift(self.rgb_bit_depth)) as u32;
+        let yuv = &mut self.results[result];
+        // These are off by the luma, but a constant added to all three does not
+        // change U and V with a YCbCr matrix.
+        let (r, g, b) = channels(self.best_uv.pair(pair));
+        let uv_w = r.len();
+
+        let best_y = self.best_y.pair(pair).chunks_exact(2 * uv_w);
+        let rows = yuv.y[2 * pair * self.width..].chunks_exact_mut(self.width);
+        for (best_y, dst) in best_y.zip(rows) {
+            let coeffs = &self.matrix.rgb_to_y;
+            D::store_luma(kernels, best_y, [r, g, b], coeffs, descale, dst, bit_depth);
+        }
+
+        let dst_u = &mut yuv.u[pair * uv_w..][..uv_w];
+        let dst_v = &mut yuv.v[pair * uv_w..][..uv_w];
+        let coeffs = [&self.matrix.rgb_to_u, &self.matrix.rgb_to_v];
+        let dst = [dst_u, dst_v];
+        D::store_chroma(kernels, [r, g, b], coeffs, descale, dst, bit_depth);
+    }
+
+    /// The planes, once all rows were given. `None` if they are the result of an
+    /// iteration that was not kept.
+    pub(crate) fn finish(mut self) -> Result<Option<YuvPlanes<D>>, SharpYuvError> {
+        let uv_h = self.height.div_ceil(2);
+        if self.num_pairs != uv_h {
+            return Err(SharpYuvError::InvalidArgument);
+        }
+        for pair in uv_h..uv_h + NUM_ITERATIONS {
+            self.iterate_before(pair);
+        }
+        let (w, h) = (2 * self.width.div_ceil(2), 2 * uv_h);
+        let diff_y_threshold = (3.0 * w as f64 * h as f64) as u64;
+        // libwebp stops after the first of these.
+        let is_last = |&iteration: &usize| {
+            let sum = self.diff_y_sums[iteration];
+            sum < diff_y_threshold || sum > self.diff_y_sums[iteration - 1]
+        };
+        let last = (1..self.kept.end)
+            .find(is_last)
+            .unwrap_or(NUM_ITERATIONS - 1);
+        let kept = last.checked_sub(self.kept.start);
+        let mut results = self.results;
+        Ok(kept
+            .filter(|&kept| kept < results.len())
+            .map(|kept| results.swap_remove(kept)))
+    }
 }
 
-/// Converts an image whose values are sRGB.
-pub(crate) fn convert<S: Sample, D: Sample>(
+/// Converts an image that is there as a whole.
+///
+/// Mostly two iterations are enough. Then the others are not done, and their results do
+/// not take memory. When they are not, all are done, from the start.
+pub(crate) fn convert<S: Sample, D: Sample + Zeroable>(
     rgb: &RgbSource<'_, S>,
-    yuv: &mut YuvPlanes<'_, D>,
     width: usize,
     height: usize,
+    yuv_bit_depth: u32,
     matrix: &ConversionMatrix,
-) -> Result<(), SharpYuvError> {
-    convert_with_options(rgb, yuv, width, height, matrix, TransferFunction::Srgb)
+    transfer: TransferFunction,
+) -> Result<YuvPlanes<D>, SharpYuvError> {
+    let bit_depths = [rgb.bit_depth, yuv_bit_depth];
+    let run = |kept| {
+        let mut converter = Converter::new(width, height, bit_depths, matrix, transfer, kept)?;
+        converter.push(rgb, height)?;
+        converter.finish()
+    };
+    if let Some(planes) = run(1..2)? {
+        return Ok(planes);
+    }
+    run(2..NUM_ITERATIONS)?.ok_or(SharpYuvError::InvalidArgument)
+}
+
+impl<S> RgbSource<'_, S> {
+    /// Whether `len` samples of a channel hold `rows` rows of `width`.
+    fn fits(&self, len: usize, width: usize, rows: usize) -> bool {
+        let Some(row) = (width - 1).checked_mul(self.step) else {
+            return false;
+        };
+        let last = (rows - 1).checked_mul(self.stride);
+        let end = last.and_then(|last| last.checked_add(row)?.checked_add(1));
+        self.step > 0 && row < self.stride && end.is_some_and(|end| end <= len)
+    }
 }
 
 #[cfg(all(test, not(target_family = "wasm")))]
@@ -552,42 +666,69 @@ mod tests {
     use super::*;
     use crate::dsp::picture::test_util::Random;
 
+    /// Converts an image, a number of pairs of rows at a time that `pairs` gives.
+    fn convert_pairs<S: Sample, D: Sample + Zeroable>(
+        rgb: &RgbSource<'_, S>,
+        (width, height): (usize, usize),
+        yuv_bit_depth: u32,
+        matrix: &ConversionMatrix,
+        transfer: TransferFunction,
+        mut pairs: impl FnMut() -> usize,
+    ) -> Result<YuvPlanes<D>, SharpYuvError> {
+        let bit_depths = [rgb.bit_depth, yuv_bit_depth];
+        let kept = Converter::<D>::ALL;
+        let mut converter = Converter::new(width, height, bit_depths, matrix, transfer, kept)?;
+        let mut y = 0;
+        while y < height {
+            let rows = pairs().saturating_mul(2).min(height - y);
+            let [r, g, b] = [rgb.r, rgb.g, rgb.b].map(|channel| &channel[y * rgb.stride..]);
+            converter.push(&RgbSource { r, g, b, ..*rgb }, rows)?;
+            y += rows;
+        }
+        Ok(converter.finish()?.expect("all are kept"))
+    }
+
     #[test]
     fn eight_bits_match_libwebp() {
         let mut random = Random::new(1);
-        for (width, height) in [(1, 1), (2, 1), (1, 2), (3, 3), (16, 16), (37, 21)] {
-            let rgb = random.bytes(3 * width * height);
-            for matrix_type in MatrixType::ALL {
-                let matrix = matrix_type.matrix();
-                let expected =
-                    oracle::sharp_yuv_convert_8(&rgb, width, height, &matrix.coefficients());
-                let (uv_width, uv_height) = (width.div_ceil(2), height.div_ceil(2));
-                let mut y = vec![0; width * height];
-                let mut u = vec![0; uv_width * uv_height];
-                let mut v = u.clone();
-                convert(
-                    &RgbSource {
+        let mut noise = Random::new(3);
+        for (width, height) in [
+            (1, 1),
+            (2, 1),
+            (1, 2),
+            (3, 3),
+            (9, 5),
+            (16, 16),
+            (37, 21),
+            (64, 64),
+        ] {
+            let random = random.bytes(3 * width * height);
+            // Iterations stop at different ones for these.
+            let flat = vec![90; 3 * width * height];
+            let smooth = |i: usize| (i % (3 * width) + i / width) as u8 / 2;
+            let smooth: Vec<u8> = (0..3 * width * height).map(smooth).collect();
+            for rgb in [random, flat, smooth] {
+                for matrix_type in MatrixType::ALL {
+                    let matrix = matrix_type.matrix();
+                    let expected =
+                        oracle::sharp_yuv_convert_8(&rgb, width, height, &matrix.coefficients());
+                    let source = RgbSource {
                         r: &rgb,
                         g: &rgb[1..],
                         b: &rgb[2..],
                         step: 3,
                         stride: 3 * width,
                         bit_depth: 8,
-                    },
-                    &mut YuvPlanes {
-                        y: &mut y,
-                        u: &mut u,
-                        v: &mut v,
-                        y_stride: width,
-                        uv_stride: uv_width,
-                        bit_depth: 8,
-                    },
-                    width,
-                    height,
-                    matrix,
-                )
-                .unwrap();
-                assert!([y, u, v] == expected, "{width}x{height} {matrix_type:?}");
+                    };
+                    let transfer = TransferFunction::Srgb;
+                    let whole = convert(&source, width, height, 8, matrix, transfer).unwrap();
+                    let pairs = || 1 + noise.below(3) as usize;
+                    let size = (width, height);
+                    let pairs = convert_pairs(&source, size, 8, matrix, transfer, pairs).unwrap();
+                    for YuvPlanes::<u8> { y, u, v } in [whole, pairs] {
+                        assert!([y, u, v] == expected, "{width}x{height} {matrix_type:?}");
+                    }
+                }
             }
         }
     }
@@ -596,7 +737,6 @@ mod tests {
     fn high_bit_depths_match_libwebp() {
         let mut random = Random::new(2);
         let (width, height) = (19_usize, 10_usize);
-        let uv_width = width.div_ceil(2);
         for rgb_bit_depth in [10, 12, 16] {
             let max = (1_u32 << rgb_bit_depth) - 1;
             let rgb: Vec<u16> = (0..3 * width * height)
@@ -613,32 +753,16 @@ mod tests {
                         &matrix.coefficients(),
                         transfer as i32,
                     );
-                    let mut y = vec![0; width * height];
-                    let mut u = vec![0; uv_width * height.div_ceil(2)];
-                    let mut v = u.clone();
-                    convert_with_options(
-                        &RgbSource {
-                            r: &rgb,
-                            g: &rgb[1..],
-                            b: &rgb[2..],
-                            step: 3,
-                            stride: 3 * width,
-                            bit_depth: rgb_bit_depth,
-                        },
-                        &mut YuvPlanes {
-                            y: &mut y,
-                            u: &mut u,
-                            v: &mut v,
-                            y_stride: width,
-                            uv_stride: uv_width,
-                            bit_depth: yuv_bit_depth,
-                        },
-                        width,
-                        height,
-                        matrix,
-                        transfer,
-                    )
-                    .unwrap();
+                    let source = RgbSource {
+                        r: &rgb,
+                        g: &rgb[1..],
+                        b: &rgb[2..],
+                        step: 3,
+                        stride: 3 * width,
+                        bit_depth: rgb_bit_depth,
+                    };
+                    let YuvPlanes::<u16> { y, u, v } =
+                        convert(&source, width, height, yuv_bit_depth, matrix, transfer).unwrap();
                     assert!(
                         [y, u, v] == expected,
                         "{rgb_bit_depth} to {yuv_bit_depth} bits, {transfer:?}"
@@ -649,35 +773,31 @@ mod tests {
     }
 
     #[test]
-    fn buffers_that_do_not_fit_are_refused() {
-        let rgb = [0_u8; 3 * 4 * 4];
-        let convert_to = |y_len: usize, stride: usize| {
-            let (mut y, mut u, mut v) = (vec![0_u8; y_len], [0; 4], [0; 4]);
-            convert(
-                &RgbSource {
-                    r: &rgb,
-                    g: &rgb[1..],
-                    b: &rgb[2..],
-                    step: 3,
-                    stride,
-                    bit_depth: 8,
-                },
-                &mut YuvPlanes {
-                    y: &mut y,
-                    u: &mut u,
-                    v: &mut v,
-                    y_stride: 4,
-                    uv_stride: 2,
-                    bit_depth: 8,
-                },
-                4,
-                4,
-                MatrixType::WebP.matrix(),
-            )
+    fn rows_that_do_not_fit_are_refused() {
+        let rgb = [0_u8; 3 * 4 * 5];
+        let new = || {
+            let matrix = MatrixType::WebP.matrix();
+            let kept = Converter::<u8>::ALL;
+            Converter::<u8>::new(4, 5, [8, 8], matrix, TransferFunction::Srgb, kept).unwrap()
         };
-        assert_eq!(convert_to(16, 12), Ok(()));
-        assert_eq!(convert_to(15, 12), Err(SharpYuvError::InvalidArgument));
-        assert_eq!(convert_to(16, 13), Err(SharpYuvError::InvalidArgument));
-        assert_eq!(convert_to(16, 0), Err(SharpYuvError::InvalidArgument));
+        let source = |len: usize, stride: usize| RgbSource {
+            r: &rgb[..len - 2],
+            g: &rgb[1..len - 1],
+            b: &rgb[2..len],
+            step: 3,
+            stride,
+            bit_depth: 8,
+        };
+        let refused = Err(SharpYuvError::InvalidArgument);
+        assert_eq!(new().push(&source(60, 12), 5), Ok(()));
+        assert_eq!(new().push(&source(59, 12), 5), refused);
+        assert_eq!(new().push(&source(60, 13), 5), refused);
+        assert_eq!(new().push(&source(60, 0), 5), refused);
+        // Too many, an odd number before the end, and too few.
+        assert_eq!(new().push(&source(60, 1), 6), refused);
+        assert_eq!(new().push(&source(60, 12), 3), refused);
+        let mut converter = new();
+        assert_eq!(converter.push(&source(60, 12), 4), Ok(()));
+        assert_eq!(converter.finish().map(|_| ()), refused);
     }
 }

@@ -29,6 +29,7 @@ at the commit it was taken from, `9a82a7f` (just after v0.2.5).
   `decode_from` does so from a reader. `read_from` reads a whole file.
 - A picture can be decoded a few rows at a time (`decode_pixel_rows`), and a lossy one
   to its planes (`decode_rows`, `decode_planes`).
+- A picture can be encoded from rows that come a few at a time (`RowEncoder`).
 - `AnimationEncoder` encodes animations, and the `mux` module edits containers.
 - On WebAssembly, a build with `simd128` has vector kernels.
 - The `_benchmarks` feature is gone. The crate has no features, and no
@@ -56,6 +57,11 @@ Encoding:
  - Added `encode_rgba8`, for pixels in the common layout, `encode`, for `Pixels` in
    any layout with or without padding, and `encode_planes`, for a `PlanarImage` of
    YUV 4:2:0, which is read in place. They return the bytes of the file.
+ - Added `RowEncoder`, which takes the RGBA8 or RGB8 rows of a picture a few at a time
+   and converts them as they come, so that its pixels are never held as a whole. The
+   file is that of `encode_rgba8`.
+ - The sharp YUV conversion holds the planes it makes and a few rows, instead of
+   planes of its own of 7 bytes a pixel.
  - Added `EncodeOptions`, which has the coding, the threads and the metadata. The
    settings of `Lossy` and `Lossless` coding are types of their own, so that a
    setting that has no effect cannot be given. `Preset` has libwebp's presets, and

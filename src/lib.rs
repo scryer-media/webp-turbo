@@ -14,8 +14,8 @@ pub use dsp::cpu::cpu_level;
 pub use enc::{AlphaFilter, Preset};
 pub use encode::{
     AnimationEncoder, AnimationOptions, Coding, EncodeError, EncodeOptions, InputPlane, LoopFilter,
-    Lossless, Lossy, MAX_DIMENSION, Pixels, PlanarImage, Setting, Target, encode, encode_planes,
-    encode_rgba8,
+    Lossless, Lossy, MAX_DIMENSION, Pixels, PlanarImage, RowEncoder, Setting, Target, encode,
+    encode_planes, encode_rgba8,
 };
 pub use error::{DecodeError, FourCc, LosslessError, Malformed, ReadError, Unsupported, Vp8Error};
 pub use pixel::{AlphaOutput, Channel, PixelFormat, Rgba};
