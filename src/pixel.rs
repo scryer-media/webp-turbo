@@ -76,8 +76,9 @@ pub enum AlphaOutput {
 }
 
 /// One plane of a picture.
+///
+/// Nothing will be added: the lossy format has these planes and no others.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[non_exhaustive]
 pub enum Channel {
     /// Luma, Y.
     Luma,

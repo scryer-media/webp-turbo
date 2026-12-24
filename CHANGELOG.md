@@ -21,7 +21,7 @@ at the commit it was taken from, `9a82a7f` (just after v0.2.5).
 - A file is taken as a slice, with limits (`DecodeLimits`) for its size and for
   memory that every caller states.
 - Errors are values that can be compared, without strings or `std::io::Error`
-  (`DecodeError`, `EncodeError`, `mux::MuxError`). Only `ReadError`, of the two
+  (`DecodeError`, `EncodeError`, `mux::MuxError`). Only `ReadError`, of the
   functions that take a reader, has the error of that.
 - The decoder writes other layouts than RGB and RGBA, premultiplied ones among
   them, rows with padding, and a part of an image.
