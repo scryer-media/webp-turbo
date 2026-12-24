@@ -18,13 +18,15 @@ at the commit it was taken from, `9a82a7f` (just after v0.2.5).
 - The public API is another one: `read` and `decode` in place of `WebPDecoder`,
   `encode_rgba8` and `encode` in place of `WebPEncoder`. "Moving from image-webp"
   below has the calls side by side.
-- A file is taken as a slice, not from a reader, with limits (`DecodeLimits`) for
-  its size and for memory that every caller states.
+- A file is taken as a slice, with limits (`DecodeLimits`) for its size and for
+  memory that every caller states.
 - Errors are values that can be compared, without strings or `std::io::Error`
-  (`DecodeError`, `EncodeError`, `mux::MuxError`).
+  (`DecodeError`, `EncodeError`, `mux::MuxError`). Only `ReadError`, of the two
+  functions that take a reader, has the error of that.
 - The decoder writes other layouts than RGB and RGBA, premultiplied ones among
   them, rows with padding, and a part of an image.
-- `IncrementalDecoder` decodes a still image while its file arrives.
+- `IncrementalDecoder` decodes a still image while its file arrives, and
+  `decode_from` does so from a reader. `read_from` reads a whole file.
 - `AnimationEncoder` encodes animations, and the `mux` module edits containers.
 - On WebAssembly, a build with `simd128` has vector kernels.
 - The `_benchmarks` feature is gone. The crate has no features, and no
@@ -101,6 +103,11 @@ Decoding:
    file arrives, in pieces (`push`) or in a buffer that grows (`update`), and the
    rows that are finished can be used at once. It takes the limits and options of
    an `Image`, and gives the same pixels. Animations are refused.
+ - Added `decode_from`, which decodes from any `std::io::Read`: a still image while
+   it is read, in pieces of 16 KiB, and an animation to its first frame once all of
+   it is there. `read_from` reads a whole file and gives an `OwnedImage`, for the
+   frames of an animation and metadata. Both hold what they read to the limit for
+   memory. `ReadError` keeps the errors of the reader apart from those of the decoder.
  - The blocks of a lossy macroblock are reconstructed together, and its
    vertical edges are filtered together.
  - The flags for unchanged coefficient probabilities in a lossy frame header

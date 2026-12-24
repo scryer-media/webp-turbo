@@ -9,7 +9,7 @@ use webp_turbo::mux::{Mux, MuxFrame};
 use webp_turbo::{
     AlphaOutput, AnimationEncoder, AnimationOptions, Coding, Compression, Crop, DecodeError,
     DecodeLimits, DecodeOptions, EncodeOptions, IncrementalDecoder, Lossless, LosslessError, Lossy,
-    Malformed, PixelFormat, Pixels, encode_rgba8, read,
+    Malformed, PixelFormat, Pixels, ReadError, decode_from, encode_rgba8, read, read_from,
 };
 
 #[global_allocator]
@@ -352,6 +352,117 @@ fn a_refused_image_can_be_read_with_a_higher_limit() {
             assert!(!lossless || pixels.iter().all(|&v| v == 1));
         }
         assert!(decode(&file, usize::MAX).0.unwrap() == expected);
+    }
+}
+
+/// What is read at a time counts like the rest.
+#[test]
+fn a_limit_covers_what_reading_takes() {
+    let files = [
+        encoded(300, 200, false, true),
+        encoded(300, 200, false, false),
+        encoded(300, 200, true, false),
+    ];
+    for file in files {
+        let options = DecodeOptions::new(read(&file, limits(0)).unwrap().native_format());
+        let decode = |limit| peak(|| decode_from(&file[..], limits(limit), &options));
+        let (picture, most) = decode(usize::MAX);
+        let picture = picture.unwrap();
+        assert!(most > picture.pixels.len() + 16 * 1024);
+        assert!(
+            most < picture.pixels.len() + 3 * file.len() + 600_000,
+            "{most}"
+        );
+        let mut accepted = 0;
+        for step in 0..=40 {
+            let limit = 2 * most * step / 40;
+            let (result, memory) = decode(limit);
+            assert!(memory <= limit, "{memory} bytes, limit {limit}");
+            match result {
+                Ok(again) => {
+                    assert!(again == picture);
+                    accepted += 1;
+                }
+                Err(ReadError::Decode(DecodeError::TooMuchMemory { needed, limits })) => {
+                    assert!(needed > limit as u64);
+                    assert_eq!(limits.max_memory(), limit as u64);
+                    assert_eq!(accepted, 0, "a lower limit was enough");
+                }
+                Err(error) => panic!("{error:?}"),
+            }
+        }
+        assert!(accepted > 10, "{accepted}");
+    }
+}
+
+/// So do the bytes of an animation, which are all kept.
+#[test]
+fn a_limit_covers_the_bytes_of_an_animation() {
+    let mut encoder = AnimationEncoder::new(200, 120, &AnimationOptions::new()).unwrap();
+    for n in 0..4 {
+        let pixels: Vec<u8> = (0..200 * 120 * 4u32)
+            .map(|i| {
+                let i = (i + (n << 20)).wrapping_mul(0x9e37_79b1);
+                ((i ^ (i >> 15)).wrapping_mul(0x85eb_ca77) >> 24) as u8
+            })
+            .collect();
+        let pixels = Pixels::new(&pixels, 200, 120, PixelFormat::Rgba8);
+        encoder.add_frame(pixels, n * 100, Lossless::new()).unwrap();
+    }
+    let file = encoder.finish(None).unwrap();
+    assert!(file.len() > 200_000);
+    let options = DecodeOptions::new(PixelFormat::Rgba8);
+    let first = read(&file, limits(usize::MAX)).unwrap();
+    let first = first.to_pixels(&options).unwrap();
+    let mut canvas = vec![0; first.len()];
+
+    let mut decode = |all: bool, limit| {
+        peak(|| -> Result<(), ReadError> {
+            if all {
+                let image = read_from(&file[..], limits(limit))?;
+                let mut animation = image.image().animation(&options)?;
+                while animation.next_frame(&mut canvas)?.is_some() {}
+                Ok(())
+            } else {
+                let picture = decode_from(&file[..], limits(limit), &options)?;
+                assert!(picture.pixels == first);
+                Ok(())
+            }
+        })
+    };
+    for all in [false, true] {
+        let (result, most) = decode(all, usize::MAX);
+        result.unwrap();
+        assert!(most > file.len());
+        // Refused before it is read.
+        let (result, memory) = decode(all, file.len() - 1);
+        assert!(memory <= 16 * 1024, "{memory}");
+        let Err(ReadError::Decode(DecodeError::TooMuchMemory { needed, .. })) = result else {
+            panic!("{result:?}")
+        };
+        assert_eq!(needed, file.len() as u64);
+
+        // The least that is enough.
+        let (mut below, mut enough) = (0, 4 * most);
+        while enough - below > 1 {
+            let limit = below + (enough - below) / 2;
+            let (result, memory) = decode(all, limit);
+            assert!(memory <= limit, "{memory} bytes, limit {limit}");
+            match result {
+                Ok(()) => enough = limit,
+                Err(ReadError::Decode(DecodeError::TooMuchMemory { needed, .. })) => {
+                    assert!(needed > limit as u64);
+                    below = limit;
+                }
+                Err(error) => panic!("{error:?}"),
+            }
+        }
+        assert!(enough >= most, "{enough} is enough, {most} are used");
+        assert!(
+            enough < most + file.len(),
+            "{enough} are needed, {most} are used"
+        );
+        assert!(decode(all, enough + 1000).0.is_ok());
     }
 }
 

@@ -284,6 +284,48 @@ impl std::error::Error for Malformed {
 }
 
 impl std::error::Error for Vp8Error {}
+
+/// Why [`decode_from`](crate::decode_from) or [`read_from`](crate::read_from) gave nothing.
+///
+/// Nothing will be added: either the reader failed or the decoder did.
+#[derive(Debug)]
+pub enum ReadError {
+    /// The error that the reader gave.
+    Io(std::io::Error),
+    /// What is wrong with the file, or with the limits or options for it.
+    Decode(DecodeError),
+}
+
+impl From<std::io::Error> for ReadError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+impl From<DecodeError> for ReadError {
+    fn from(error: DecodeError) -> Self {
+        Self::Decode(error)
+    }
+}
+
+impl fmt::Display for ReadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Io(_) => "the WebP file cannot be read",
+            Self::Decode(_) => "the WebP file cannot be decoded",
+        })
+    }
+}
+
+impl std::error::Error for ReadError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(match self {
+            Self::Io(error) => error,
+            Self::Decode(error) => error,
+        })
+    }
+}
+
 impl std::error::Error for LosslessError {}
 impl std::error::Error for Unsupported {}
 

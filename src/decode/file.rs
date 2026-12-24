@@ -26,16 +26,22 @@ pub(super) const VP8X_CHUNK_SIZE: u64 = 10;
 /// The bytes of an ANMF chunk before the image.
 const ANMF_CHUNK_SIZE: usize = 16;
 
-/// The data of a chunk, or as much as there is.
+/// Where the data of a chunk is in the file, or as much as there is.
 #[derive(Clone, Copy)]
-pub(super) struct Chunk<'a> {
+pub(super) struct Chunk {
     pub(super) kind: FourCc,
-    pub(super) data: &'a [u8],
+    start: usize,
+    end: usize,
     /// Whether the file ends before the chunk.
     pub(super) is_cut: bool,
 }
 
-impl Chunk<'_> {
+impl Chunk {
+    /// The data, from the bytes that the headers were read from.
+    pub(super) fn data<'a>(&self, file: &'a [u8]) -> &'a [u8] {
+        file.get(self.start..self.end).unwrap_or_default()
+    }
+
     /// The error for the chunk that decoding its data gave.
     pub(super) fn error(&self, error: DecodeError) -> DecodeError {
         if self.is_cut {
@@ -127,13 +133,14 @@ impl<'a> Bytes<'a> {
         }))
     }
 
-    fn chunk(&self, header: &Header) -> Chunk<'a> {
+    fn chunk(&self, header: &Header) -> Chunk {
         let place = |position| usize::try_from(position).unwrap_or(usize::MAX);
         let end = place(header.start + header.size);
         let last = end.min(self.bytes.len());
         Chunk {
             kind: header.kind,
-            data: &self.bytes[place(header.start).min(last)..last],
+            start: place(header.start).min(last),
+            end: last,
             is_cut: end > last,
         }
     }
@@ -141,16 +148,16 @@ impl<'a> Bytes<'a> {
 
 /// Chunks beside those of images: the first of each kind.
 #[derive(Clone, Copy, Default)]
-pub(super) struct Extras<'a> {
-    pub(super) icc_profile: Option<Chunk<'a>>,
-    pub(super) exif: Option<Chunk<'a>>,
-    pub(super) xmp: Option<Chunk<'a>>,
+pub(super) struct Extras {
+    pub(super) icc_profile: Option<Chunk>,
+    pub(super) exif: Option<Chunk>,
+    pub(super) xmp: Option<Chunk>,
     /// Where the data of the ANIM chunk is.
     anim: Option<u64>,
 }
 
-impl<'a> Extras<'a> {
-    fn note(&mut self, bytes: &Bytes<'a>, header: &Header) {
+impl Extras {
+    fn note(&mut self, bytes: &Bytes<'_>, header: &Header) {
         let place = match header.kind {
             ICCP => &mut self.icc_profile,
             EXIF => &mut self.exif,
@@ -165,37 +172,38 @@ impl<'a> Extras<'a> {
     }
 }
 
-/// What the headers of a file say.
+/// What the headers of a file say. It holds places in the file, not its bytes.
 #[derive(Clone, Copy)]
-pub(super) struct File<'a> {
+pub(super) struct File {
     pub(super) width: u32,
     pub(super) height: u32,
     pub(super) has_alpha: bool,
     pub(super) compression: Compression,
-    pub(super) extras: Extras<'a>,
-    pub(super) content: Content<'a>,
+    pub(super) extras: Extras,
+    pub(super) content: Content,
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum Content<'a> {
-    Still(Still<'a>),
-    Animation(Frames<'a>),
+pub(super) enum Content {
+    Still(Still),
+    Animation(Frames),
 }
 
 /// The chunks of an image.
 #[derive(Clone, Copy)]
-pub(super) struct Still<'a> {
+pub(super) struct Still {
     /// VP8 or VP8L.
-    pub(super) image: Chunk<'a>,
+    pub(super) image: Chunk,
     /// Alpha for a VP8 chunk.
-    pub(super) alpha: Option<Chunk<'a>>,
+    pub(super) alpha: Option<Chunk>,
 }
 
 /// The frames of an animation, and what the file says about all of them.
 #[derive(Clone, Copy)]
-pub(super) struct Frames<'a> {
-    bytes: Bytes<'a>,
-    extras: Extras<'a>,
+pub(super) struct Frames {
+    /// Where the file says it ends.
+    file_end: u64,
+    extras: Extras,
     /// Where to look for the first frame.
     pub(super) start: u64,
     pub(super) num_frames: u32,
@@ -207,7 +215,7 @@ pub(super) struct Frames<'a> {
 }
 
 /// A frame, as it is in the file.
-pub(super) struct Frame<'a> {
+pub(super) struct Frame {
     pub(super) x: u32,
     pub(super) y: u32,
     pub(super) width: u32,
@@ -215,9 +223,9 @@ pub(super) struct Frame<'a> {
     pub(super) duration_ms: u32,
     pub(super) blend: bool,
     pub(super) dispose: bool,
-    pub(super) alpha: Option<Chunk<'a>>,
+    pub(super) alpha: Option<Chunk>,
     /// The chunk of the image, or what is wrong with the frame.
-    pub(super) image: Result<Chunk<'a>, DecodeError>,
+    pub(super) image: Result<Chunk, DecodeError>,
     /// Whether there is an ALPH chunk, or the header of a VP8L image says that
     /// its alpha is used. That does not change the pixels.
     pub(super) uses_alpha: bool,
@@ -296,9 +304,33 @@ pub(super) fn riff_end(bytes: &[u8]) -> Result<Option<u64>, DecodeError> {
     Ok(Some(8 + size))
 }
 
+/// Whether the first bytes of a file are enough for [`canvas`], or show that there
+/// is no VP8X chunk or something wrong with the file.
+pub(super) fn has_canvas_header(bytes: &[u8]) -> bool {
+    match riff_end(bytes) {
+        Err(_) => true,
+        Ok(end) => {
+            bytes.len() >= (FIRST_CHUNK + 8 + VP8X_CHUNK_SIZE) as usize
+                || end.is_some_and(|end| bytes.len() as u64 >= end)
+                || (bytes.get(12..16)).is_some_and(|kind| kind != VP8X.0)
+        }
+    }
+}
+
+/// What the VP8X chunk at the start of a file says, if there is a valid one.
+pub(super) fn canvas(bytes: &[u8]) -> Option<Canvas> {
+    let end = riff_end(bytes).ok()??;
+    let bytes = Bytes { bytes, end };
+    let header = bytes.header(FIRST_CHUNK).ok()??;
+    if header.kind != VP8X || header.size != VP8X_CHUNK_SIZE {
+        return None;
+    }
+    Canvas::new(bytes.get(header.start)?).ok()
+}
+
 /// Reads all headers. Those inside a frame are looked at, but what is wrong with
 /// them is an error only when the frame is decoded.
-pub(super) fn parse(bytes: &[u8]) -> Result<File<'_>, DecodeError> {
+pub(super) fn parse(bytes: &[u8]) -> Result<File, DecodeError> {
     const CUT: DecodeError = DecodeError::Truncated { within: None };
     let end = riff_end(bytes)?.ok_or(CUT)?;
     let bytes = Bytes { bytes, end };
@@ -317,12 +349,13 @@ pub(super) fn parse(bytes: &[u8]) -> Result<File<'_>, DecodeError> {
     };
     match chunk.kind {
         VP8 => {
-            let (width, height) = lossy::frame_size(chunk.data).map_err(|e| chunk.error(e))?;
+            let (width, height) =
+                lossy::frame_size(chunk.data(bytes.bytes)).map_err(|e| chunk.error(e))?;
             Ok(still(width, height, false, Compression::Lossy))
         }
         VP8L => {
             let (width, height, has_alpha) =
-                lossless_header(chunk.data).map_err(|e| chunk.error(e))?;
+                lossless_header(chunk.data(bytes.bytes)).map_err(|e| chunk.error(e))?;
             Ok(still(width, height, has_alpha, Compression::Lossless))
         }
         VP8X => {
@@ -349,13 +382,9 @@ pub(super) fn parse(bytes: &[u8]) -> Result<File<'_>, DecodeError> {
 ///
 /// The image is the first chunk of its kind, whatever follows, and its alpha is
 /// in the last ALPH chunk before it.
-fn parse_still<'a>(
-    bytes: Bytes<'a>,
-    mut position: u64,
-    canvas: &Canvas,
-) -> Result<File<'a>, DecodeError> {
+fn parse_still(bytes: Bytes<'_>, mut position: u64, canvas: &Canvas) -> Result<File, DecodeError> {
     let mut extras = Extras::default();
-    let (mut image, mut alpha) = (None::<Chunk<'a>>, None);
+    let (mut image, mut alpha) = (None::<Chunk>, None);
     while position < bytes.end {
         let header = match bytes.header(position) {
             Ok(Some(header)) => header,
@@ -374,8 +403,9 @@ fn parse_still<'a>(
     }
     let image = image.ok_or(Malformed::MissingImage)?;
     let is_lossy = image.kind == VP8;
-    let has_alpha =
-        canvas.has_alpha || alpha.is_some() || (!is_lossy && lossless_uses_alpha(image.data));
+    let has_alpha = canvas.has_alpha
+        || alpha.is_some()
+        || (!is_lossy && lossless_uses_alpha(image.data(bytes.bytes)));
     Ok(File {
         width: canvas.width,
         height: canvas.height,
@@ -395,14 +425,10 @@ fn parse_still<'a>(
 }
 
 /// Finds the chunks of an animation, from `position` on, and counts its frames.
-fn parse_animation<'a>(
-    bytes: Bytes<'a>,
-    position: u64,
-    canvas: &Canvas,
-) -> Result<File<'a>, DecodeError> {
+fn parse_animation(bytes: Bytes<'_>, position: u64, canvas: &Canvas) -> Result<File, DecodeError> {
     let mut extras = Extras::default();
     let mut frames = Frames {
-        bytes,
+        file_end: bytes.end,
         extras,
         start: position,
         num_frames: 0,
@@ -455,20 +481,24 @@ fn parse_animation<'a>(
     })
 }
 
-impl<'a> Frames<'a> {
-    /// The first frame from `position` on.
-    pub(super) fn find(&self, position: u64) -> Result<Option<Frame<'a>>, DecodeError> {
-        find_frame(&self.bytes, position, &mut { self.extras })
+impl Frames {
+    /// The first frame from `position` on, in the bytes of the file.
+    pub(super) fn find(&self, file: &[u8], position: u64) -> Result<Option<Frame>, DecodeError> {
+        let bytes = Bytes {
+            bytes: file,
+            end: self.file_end,
+        };
+        find_frame(&bytes, position, &mut { self.extras })
     }
 }
 
 /// Finds the first frame from `position` on, and notes the chunks before it.
 /// `None` if there are no more frames.
-fn find_frame<'a>(
-    bytes: &Bytes<'a>,
+fn find_frame(
+    bytes: &Bytes<'_>,
     mut position: u64,
-    extras: &mut Extras<'a>,
-) -> Result<Option<Frame<'a>>, DecodeError> {
+    extras: &mut Extras,
+) -> Result<Option<Frame>, DecodeError> {
     while position < bytes.end {
         let Some(header) = bytes.header(position)? else {
             break;
@@ -502,7 +532,7 @@ fn find_frame<'a>(
 
 /// Reads the fields of the frame whose data is from `start` to `end`, and finds
 /// its image. `None` if it has neither an image nor alpha.
-fn parse_frame<'a>(bytes: &Bytes<'a>, start: u64, end: u64) -> Option<Frame<'a>> {
+fn parse_frame(bytes: &Bytes<'_>, start: u64, end: u64) -> Option<Frame> {
     let mut frame = Frame {
         x: 0,
         y: 0,
@@ -553,7 +583,7 @@ fn parse_frame<'a>(bytes: &Bytes<'a>, start: u64, end: u64) -> Option<Frame<'a>>
             }
             // It has its own alpha.
             VP8L if position <= end && frame.alpha.is_none() => {
-                frame.uses_alpha = lossless_uses_alpha(chunk.data);
+                frame.uses_alpha = lossless_uses_alpha(chunk.data(bytes.bytes));
                 frame.image = Ok(chunk);
                 frame.end = position;
                 return Some(frame);

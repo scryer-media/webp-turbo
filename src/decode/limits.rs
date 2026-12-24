@@ -65,8 +65,9 @@ impl DecodeLimits {
     /// allocated is counted, and one that takes too much is refused at that point.
     ///
     /// The pixels count where they are allocated here. A buffer that the caller
-    /// provides does not, and neither does the file. [`u64::MAX`], the default, is
-    /// no limit.
+    /// provides does not, and neither does the file, unless it is read here, by
+    /// [`decode_from`](crate::decode_from) or [`read_from`](crate::read_from).
+    /// [`u64::MAX`], the default, is no limit.
     pub const fn with_max_memory(mut self, max_memory: u64) -> Self {
         self.max_memory = max_memory;
         self

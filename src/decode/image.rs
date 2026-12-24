@@ -38,8 +38,12 @@ use super::{Animation, Compression, DecodeLimits, DecodeOptions, OutputSize, Ups
 /// as its headers show it, and [`TooLarge`](DecodeError::TooLarge) if the picture is
 /// over the limits.
 pub fn read(file: &[u8], limits: impl Into<DecodeLimits>) -> Result<Image<'_>, DecodeError> {
-    let limits = limits.into();
-    let file = file::parse(file)?;
+    Image::new(file, 0, limits.into())
+}
+
+/// The headers of a file whose picture is within the limits.
+pub(super) fn headers(bytes: &[u8], limits: DecodeLimits) -> Result<File, DecodeError> {
+    let file = file::parse(bytes)?;
     let (width, height) = (file.width, file.height);
     if !limits.allow(width, height) {
         return Err(DecodeError::TooLarge {
@@ -48,7 +52,7 @@ pub fn read(file: &[u8], limits: impl Into<DecodeLimits>) -> Result<Image<'_>, D
             limits,
         });
     }
-    Ok(Image { file, limits })
+    Ok(file)
 }
 
 /// Decodes a WebP file to RGBA. This is [`read`] and [`Image::to_rgba8`] in one.
@@ -105,8 +109,11 @@ impl fmt::Debug for RgbaImage {
 /// a transparent canvas. (libwebp's `WebPDecode` refuses animations.)
 #[derive(Clone)]
 pub struct Image<'a> {
-    pub(super) file: File<'a>,
-    pub(super) limits: DecodeLimits,
+    bytes: &'a [u8],
+    /// What `bytes` count for in the limit for memory.
+    held: u64,
+    file: File,
+    limits: DecodeLimits,
 }
 
 impl fmt::Debug for Image<'_> {
@@ -122,6 +129,30 @@ impl fmt::Debug for Image<'_> {
 }
 
 impl<'a> Image<'a> {
+    pub(super) fn new(
+        bytes: &'a [u8],
+        held: u64,
+        limits: DecodeLimits,
+    ) -> Result<Self, DecodeError> {
+        let file = headers(bytes, limits)?;
+        Ok(Self::with_headers(bytes, held, file, limits))
+    }
+
+    /// `file` is what [`headers`] gave for `bytes`.
+    pub(super) const fn with_headers(
+        bytes: &'a [u8],
+        held: u64,
+        file: File,
+        limits: DecodeLimits,
+    ) -> Self {
+        Self {
+            bytes,
+            held,
+            file,
+            limits,
+        }
+    }
+
     /// The width in pixels.
     #[must_use]
     pub fn width(&self) -> u32 {
@@ -171,7 +202,7 @@ impl<'a> Image<'a> {
     /// they stand for.
     #[must_use]
     pub fn icc_profile(&self) -> Option<&'a [u8]> {
-        metadata(self.file.extras.icc_profile)
+        self.metadata(self.file.extras.icc_profile)
     }
 
     /// The Exif metadata, which begins with its TIFF header. `None` as for
@@ -180,13 +211,13 @@ impl<'a> Image<'a> {
     /// An orientation in it is not applied to the pixels.
     #[must_use]
     pub fn exif(&self) -> Option<&'a [u8]> {
-        metadata(self.file.extras.exif)
+        self.metadata(self.file.extras.exif)
     }
 
     /// The XMP metadata. `None` as for [`icc_profile`](Self::icc_profile).
     #[must_use]
     pub fn xmp(&self) -> Option<&'a [u8]> {
-        metadata(self.file.extras.xmp)
+        self.metadata(self.file.extras.xmp)
     }
 
     /// Decodes to red, green, blue and alpha, in rows without padding.
@@ -239,9 +270,10 @@ impl<'a> Image<'a> {
     pub fn to_pixels(&self, options: &DecodeOptions) -> Result<Vec<u8>, DecodeError> {
         let output = self.output(options)?;
         let len = output.len()?;
-        memory::budget(self.limits, len as u64, 0)?;
+        let held = self.held.saturating_add(len as u64);
+        memory::budget(self.limits, held, 0)?;
         let mut pixels = memory::zeros(len)?;
-        self.decode_to(&output, options, &mut pixels, len as u64)?;
+        self.decode_to(&output, options, &mut pixels, held)?;
         Ok(pixels)
     }
 
@@ -275,7 +307,7 @@ impl<'a> Image<'a> {
     /// [`OutOfMemory`](DecodeError::OutOfMemory). Some rows can have been written.
     pub fn write_pixels(&self, out: &mut [u8], options: &DecodeOptions) -> Result<(), DecodeError> {
         let output = self.output(options)?;
-        self.decode_to(&output, options, output.part_of(out)?, 0)
+        self.decode_to(&output, options, output.part_of(out)?, self.held)
     }
 
     /// The memory that decoding takes, in bytes, beside the pixels, whose size is the
@@ -305,14 +337,14 @@ impl<'a> Image<'a> {
         let output = self.output(options)?;
         let (width, height) = (self.width(), self.height());
         let frames = match &self.file.content {
-            Content::Still(still) => return Ok(estimate(still, width, &output)),
+            Content::Still(still) => return Ok(self.estimate(still, width, &output)),
             Content::Animation(frames) => frames,
         };
         let has_alpha = frames.use_alpha || output.layout.bytes() == 4;
         let canvas = u64::from(width) * u64::from(height) * if has_alpha { 4 } else { 3 };
         let mut most = 0;
         let mut next = frames.start;
-        while let Some(frame) = frames.find(next)? {
+        while let Some(frame) = frames.find(self.bytes, next)? {
             next = frame.end;
             let Ok(image) = frame.image else {
                 continue;
@@ -334,7 +366,7 @@ impl<'a> Image<'a> {
             } else {
                 0
             };
-            most = most.max(apart + estimate(&still, frame.width, &frame_output));
+            most = most.max(apart + self.estimate(&still, frame.width, &frame_output));
         }
         Ok(canvas + most)
     }
@@ -364,7 +396,15 @@ impl<'a> Image<'a> {
             Content::Still(_) => Err(Unsupported::NotAnimated.into()),
             Content::Animation(frames) => {
                 let size = (self.width(), self.height());
-                Animation::new(frames, size, output, options.upsampling(), self.limits)
+                let file = (self.bytes, self.held);
+                Animation::new(
+                    file,
+                    frames,
+                    size,
+                    output,
+                    options.upsampling(),
+                    self.limits,
+                )
             }
         }
     }
@@ -372,18 +412,7 @@ impl<'a> Image<'a> {
     /// What comes out with `options`.
     fn output(&self, options: &DecodeOptions) -> Result<Output, DecodeError> {
         if self.is_animated() {
-            let refused = if options.crop().is_some() {
-                Some(Unsupported::CropOfAnimation)
-            } else if options.stride().is_some() {
-                Some(Unsupported::StrideOfAnimation)
-            } else if options.format() == PixelFormat::Argb8 {
-                Some(Unsupported::AlphaFirstAnimation)
-            } else {
-                None
-            };
-            if let Some(what) = refused {
-                return Err(what.into());
-            }
+            check_animation_options(options)?;
         }
         let is_lossy = self.compression() == Compression::Lossy;
         options.output(self.width(), self.height(), is_lossy)
@@ -398,15 +427,78 @@ impl<'a> Image<'a> {
         out: &mut [u8],
         held: u64,
     ) -> Result<(), DecodeError> {
-        let (size, upsampling) = ((self.width(), self.height()), options.upsampling());
+        let upsampling = options.upsampling();
         match self.file.content {
-            Content::Still(still) => {
-                decode_still(&still, size, output, upsampling, out, self.limits, held)
-            }
+            Content::Still(still) => self.decode_still(&still, output, upsampling, out, held),
             Content::Animation(frames) => {
-                Animation::new(frames, size, *output, upsampling, self.limits)?
+                let size = (self.width(), self.height());
+                let file = (self.bytes, self.held);
+                Animation::new(file, frames, size, *output, upsampling, self.limits)?
                     .decode_first(out, held)
             }
+        }
+    }
+
+    fn metadata(&self, chunk: Option<Chunk>) -> Option<&'a [u8]> {
+        let chunk = chunk?;
+        let data = chunk.data(self.bytes);
+        (!chunk.is_cut && !data.is_empty()).then_some(data)
+    }
+
+    /// Decodes an image to `out`, which has the length of the output.
+    fn decode_still(
+        &self,
+        still: &Still,
+        output: &Output,
+        upsampling: Upsampling,
+        out: &mut [u8],
+        held: u64,
+    ) -> Result<(), DecodeError> {
+        let Still { image, alpha } = still;
+        let (file, limits) = (self.bytes, self.limits);
+        let (width, height) = (self.width(), self.height());
+        let window = output.window;
+        let rows = window.bottom() as u32;
+        if image.kind == VP8L {
+            let memory = memory::budget(limits, held, memory::lossless(width, rows))?;
+            return LosslessDecoder::new(image.data(file), memory)
+                .decode_frame(width, height, *output, out)
+                .map_err(|e| image.error(e));
+        }
+        // The two are decoded in turn.
+        memory::budget(limits, held, memory::lossy(width, window.width as u32))?;
+        // The file can say that there is alpha and have none. The image is opaque then.
+        let alpha = match alpha.filter(|_| output.layout.bytes() == 4) {
+            Some(alpha) => {
+                let info = alpha.data(file).first().copied().unwrap_or(0);
+                let least = memory::alpha(width, rows, info);
+                Some((alpha, memory::budget(limits, held, least)?))
+            }
+            None => None,
+        };
+        lossy::decode_pixels_into(image.data(file), width, height, output, upsampling, out)
+            .map_err(|e| image.error(e))?;
+        if let Some((alpha, memory)) = alpha {
+            decode_alpha_chunk(alpha.data(file), width, height, *output, out, memory)
+                .map_err(|e| alpha.error(e))?;
+        }
+        Ok(())
+    }
+
+    /// The memory that decoding an image of this width takes.
+    fn estimate(&self, still: &Still, width: u32, output: &Output) -> u64 {
+        let rows = output.window.bottom() as u32;
+        if still.image.kind == VP8L {
+            return memory::lossless_estimate(width, rows);
+        }
+        let colors = memory::lossy(width, output.window.width as u32);
+        // The two are decoded in turn.
+        match still.alpha.filter(|_| output.layout.bytes() == 4) {
+            Some(alpha) => {
+                let info = alpha.data(self.bytes).first().copied().unwrap_or(0);
+                colors.max(memory::alpha_estimate(width, rows, info))
+            }
+            None => colors,
         }
     }
 }
@@ -415,63 +507,15 @@ const fn rgba8(alpha: AlphaOutput) -> DecodeOptions {
     DecodeOptions::new(PixelFormat::Rgba8).with_alpha(alpha)
 }
 
-fn metadata(chunk: Option<Chunk<'_>>) -> Option<&[u8]> {
-    let chunk = chunk?;
-    (!chunk.is_cut && !chunk.data.is_empty()).then_some(chunk.data)
-}
-
-/// Decodes an image to `out`, which has the length of the output.
-fn decode_still(
-    still: &Still<'_>,
-    (width, height): (u32, u32),
-    output: &Output,
-    upsampling: Upsampling,
-    out: &mut [u8],
-    limits: DecodeLimits,
-    held: u64,
-) -> Result<(), DecodeError> {
-    let Still { image, alpha } = still;
-    let window = output.window;
-    let rows = window.bottom() as u32;
-    if image.kind == VP8L {
-        let memory = memory::budget(limits, held, memory::lossless(width, rows))?;
-        return LosslessDecoder::new(image.data, memory)
-            .decode_frame(width, height, *output, out)
-            .map_err(|e| image.error(e));
-    }
-    // The two are decoded in turn.
-    memory::budget(limits, held, memory::lossy(width, window.width as u32))?;
-    // The file can say that there is alpha and have none. The image is opaque then.
-    let alpha = match alpha.filter(|_| output.layout.bytes() == 4) {
-        Some(alpha) => {
-            let info = alpha.data.first().copied().unwrap_or(0);
-            let least = memory::alpha(width, rows, info);
-            Some((alpha, memory::budget(limits, held, least)?))
-        }
-        None => None,
-    };
-    lossy::decode_pixels_into(image.data, width, height, output, upsampling, out)
-        .map_err(|e| image.error(e))?;
-    if let Some((alpha, memory)) = alpha {
-        decode_alpha_chunk(alpha.data, width, height, *output, out, memory)
-            .map_err(|e| alpha.error(e))?;
-    }
-    Ok(())
-}
-
-/// The memory that decoding an image of this width takes.
-fn estimate(still: &Still<'_>, width: u32, output: &Output) -> u64 {
-    let rows = output.window.bottom() as u32;
-    if still.image.kind == VP8L {
-        return memory::lossless_estimate(width, rows);
-    }
-    let colors = memory::lossy(width, output.window.width as u32);
-    // The two are decoded in turn.
-    match still.alpha.filter(|_| output.layout.bytes() == 4) {
-        Some(alpha) => {
-            let info = alpha.data.first().copied().unwrap_or(0);
-            colors.max(memory::alpha_estimate(width, rows, info))
-        }
-        None => colors,
-    }
+/// Refuses what an animation cannot be decoded with.
+pub(super) fn check_animation_options(options: &DecodeOptions) -> Result<(), DecodeError> {
+    Err(if options.crop().is_some() {
+        Unsupported::CropOfAnimation.into()
+    } else if options.stride().is_some() {
+        Unsupported::StrideOfAnimation.into()
+    } else if options.format() == PixelFormat::Argb8 {
+        Unsupported::AlphaFirstAnimation.into()
+    } else {
+        return Ok(());
+    })
 }

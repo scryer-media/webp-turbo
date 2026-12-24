@@ -5,8 +5,9 @@
 #![deny(missing_docs)]
 
 pub use decode::{
-    Animation, Compression, Crop, DecodeLimits, DecodeOptions, FrameInfo, Image,
-    IncrementalDecoder, LoopCount, OutputSize, Progress, RgbaImage, Upsampling, decode, read,
+    Animation, Compression, Crop, DecodeLimits, DecodeOptions, DecodedPixels, FrameInfo, Image,
+    IncrementalDecoder, LoopCount, OutputSize, OwnedImage, Progress, RgbaImage, Upsampling, decode,
+    decode_from, read, read_from,
 };
 pub use dsp::cpu::cpu_level;
 pub use enc::{AlphaFilter, Preset};
@@ -15,7 +16,7 @@ pub use encode::{
     Lossless, Lossy, MAX_DIMENSION, Pixels, PlanarImage, Setting, Target, encode, encode_planes,
     encode_rgba8,
 };
-pub use error::{DecodeError, FourCc, LosslessError, Malformed, Unsupported, Vp8Error};
+pub use error::{DecodeError, FourCc, LosslessError, Malformed, ReadError, Unsupported, Vp8Error};
 pub use pixel::{AlphaOutput, Channel, PixelFormat, Rgba};
 // The module itself has the container and the animation encoder that the public
 // ones are made of.

@@ -47,6 +47,9 @@ pub enum Progress {
 /// Animations are [`Unsupported::IncrementalAnimation`], as they are for libwebp's
 /// incremental decoder. Metadata is passed over.
 ///
+/// [`decode_from`](crate::decode_from) does the reading for a source that is a
+/// [`Read`](std::io::Read), if the rows are not needed before the picture is complete.
+///
 /// ```
 /// use std::io::Read;
 /// use webp_turbo::{DecodeLimits, DecodeOptions, IncrementalDecoder, PixelFormat, Progress};
@@ -99,6 +102,8 @@ pub struct IncrementalDecoder {
     /// All the pixels of the output, once there are any.
     pixels: Vec<u8>,
     num_rows: usize,
+    /// Memory that the caller holds and that counts towards the limit.
+    beside: usize,
     /// What went wrong, after which nothing more is decoded.
     error: Option<DecodeError>,
 }
@@ -286,8 +291,15 @@ impl IncrementalDecoder {
             output: None,
             pixels: Vec::new(),
             num_rows: 0,
+            beside: 0,
             error: None,
         }
+    }
+
+    /// Counts `memory` that the caller holds towards the limit.
+    pub(super) fn beside(mut self, memory: usize) -> Self {
+        self.beside = memory;
+        self
     }
 
     /// Takes the next piece of the file and decodes as far as possible.
@@ -538,7 +550,7 @@ impl IncrementalDecoder {
         Ok(())
     }
 
-    /// The memory that is taken now, or was promised to a decoder, but for what
+    /// The memory that is taken now, also by the caller, or was promised to a decoder, but for what
     /// a stage has that is not in its place at the moment.
     fn memory_held(&self) -> usize {
         let alpha = |alpha: &Option<Alpha>| alpha.as_ref().map_or(0, Alpha::memory);
@@ -549,8 +561,8 @@ impl IncrementalDecoder {
             Stage::Image(chunk, _) => chunk.memory,
             Stage::Start | Stage::Complete | Stage::Stopped => 0,
         };
-        self.input
-            .capacity()
+        self.beside
+            .saturating_add(self.input.capacity())
             .saturating_add(self.pixels.capacity())
             .saturating_add(decoding)
     }

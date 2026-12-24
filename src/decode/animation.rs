@@ -29,7 +29,10 @@ const MAX_IMAGE_SIZE: u32 = 1 << 14;
 /// [`with_background`](Self::with_background) is used. Browsers do the same.
 #[derive(Clone)]
 pub struct Animation<'a> {
-    frames: Frames<'a>,
+    file: &'a [u8],
+    /// Memory that `file` takes, if it counts.
+    held: u64,
+    frames: Frames,
     width: u32,
     height: u32,
     output: Output,
@@ -106,15 +109,19 @@ impl fmt::Debug for Animation<'_> {
 }
 
 impl<'a> Animation<'a> {
-    /// `output` is all of the canvas, in rows without padding.
+    /// `output` is all of the canvas, in rows without padding. `held` is what
+    /// `file` counts for in the limit for memory.
     pub(super) fn new(
-        frames: Frames<'a>,
+        (file, held): (&'a [u8], u64),
+        frames: Frames,
         (width, height): (u32, u32),
         output: Output,
         upsampling: Upsampling,
         limits: DecodeLimits,
     ) -> Result<Self, DecodeError> {
         let mut animation = Self {
+            file,
+            held,
             frames,
             width,
             height,
@@ -211,7 +218,7 @@ impl<'a> Animation<'a> {
             return Ok(None);
         }
         let out = self.output.part_of(out)?;
-        let frame = self.read_frame(out, Keep::IfNeeded, 0)?;
+        let frame = self.read_frame(out, Keep::IfNeeded, self.held)?;
         self.num_read += 1;
         Ok(Some(frame))
     }
@@ -223,7 +230,7 @@ impl<'a> Animation<'a> {
     }
 
     /// Decodes the first frame of a new animation to `out`, while `held` bytes are
-    /// in use.
+    /// in use, with those of the file.
     pub(super) fn decode_first(mut self, out: &mut [u8], held: u64) -> Result<(), DecodeError> {
         self.read_frame(out, Keep::No, held).map(|_| ())
     }
@@ -284,7 +291,7 @@ impl<'a> Animation<'a> {
     }
 
     /// Whether an image takes the place of the whole canvas.
-    fn replaces_canvas(&self, frame: &Frame<'_>, canvas_color: [u8; 4]) -> bool {
+    fn replaces_canvas(&self, frame: &Frame, canvas_color: [u8; 4]) -> bool {
         let is_vp8 = matches!(frame.image, Ok(image) if image.kind == VP8);
         let is_opaque = !self.canvas_has_alpha || (is_vp8 && !frame.uses_alpha);
         (frame.width, frame.height) == (self.width, self.height)
@@ -293,7 +300,7 @@ impl<'a> Animation<'a> {
 
     /// Whether the frame at `position` shows anything of the canvas before it.
     fn needs_canvas(&self, position: u64, canvas_color: [u8; 4]) -> bool {
-        match self.frames.find(position) {
+        match self.frames.find(self.file, position) {
             Ok(Some(frame)) if frame.image.is_ok() => !self.replaces_canvas(&frame, canvas_color),
             // It will not be read, or could be after all.
             _ => true,
@@ -301,8 +308,8 @@ impl<'a> Animation<'a> {
     }
 
     /// The frame at `position`, of which there is one, and its image.
-    fn find_frame(&self, position: u64) -> Result<(Frame<'a>, Chunk<'a>), DecodeError> {
-        let frame = (self.frames.find(position)?).ok_or(Malformed::MissingImage)?;
+    fn find_frame(&self, position: u64) -> Result<(Frame, Chunk), DecodeError> {
+        let frame = (self.frames.find(self.file, position)?).ok_or(Malformed::MissingImage)?;
         // The size of an image that is missing is of no interest.
         let image = frame.image?;
         if frame.width > MAX_IMAGE_SIZE || frame.height > MAX_IMAGE_SIZE {
@@ -420,7 +427,8 @@ impl<'a> Animation<'a> {
                 memory::lossy(width, width)
             };
             let info = |data: &[u8]| data.first().copied().unwrap_or(0);
-            let alpha = (frame.alpha).map_or(0, |a| memory::alpha(width, height, info(a.data)));
+            let alpha =
+                (frame.alpha).map_or(0, |a| memory::alpha(width, height, info(a.data(self.file))));
             (
                 memory::budget(self.limits, used, least)?,
                 memory::budget(self.limits, used, alpha)?,
@@ -430,7 +438,7 @@ impl<'a> Animation<'a> {
         let upsampling = self.upsampling;
         // Whether the frame is as opaque as it has to be.
         let decoded = if is_lossless {
-            let mut decoder = LosslessDecoder::new(image.data, color_memory);
+            let mut decoder = LosslessDecoder::new(image.data(self.file), color_memory);
             let result = if frame_bytes == 3 {
                 let pixels = &mut out[..frame_len];
                 decoder
@@ -451,12 +459,24 @@ impl<'a> Animation<'a> {
             result.map_err(|e| image.error(e))
         } else {
             let colors = match &mut separate {
-                Some(pixels) => {
-                    decode_pixels(image.data, width, height, &output, upsampling, pixels)
-                }
+                Some(pixels) => decode_pixels(
+                    image.data(self.file),
+                    width,
+                    height,
+                    &output,
+                    upsampling,
+                    pixels,
+                ),
                 None => {
                     let pixels = &mut out[..frame_len];
-                    decode_pixels_into(image.data, width, height, &output, upsampling, pixels)
+                    decode_pixels_into(
+                        image.data(self.file),
+                        width,
+                        height,
+                        &output,
+                        upsampling,
+                        pixels,
+                    )
                 }
             };
             match (colors, frame.alpha) {
@@ -467,9 +487,16 @@ impl<'a> Animation<'a> {
                         Some(pixels) => &mut pixels[..],
                         None => &mut out[..frame_len],
                     };
-                    decode_alpha_chunk(alpha.data, width, height, output, pixels, alpha_memory)
-                        .map(|()| true)
-                        .map_err(|e| alpha.error(e))
+                    decode_alpha_chunk(
+                        alpha.data(self.file),
+                        width,
+                        height,
+                        output,
+                        pixels,
+                        alpha_memory,
+                    )
+                    .map(|()| true)
+                    .map_err(|e| alpha.error(e))
                 }
             }
         };
