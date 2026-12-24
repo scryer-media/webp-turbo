@@ -71,14 +71,18 @@ fn decode(reader: impl Read, options: &DecodeOptions) -> Result<DecodedPixels, R
 
 fn check(name: &str, reader: impl Read, options: &DecodeOptions, expected: &(OutputSize, Vec<u8>)) {
     let picture = decode(reader, options).unwrap_or_else(|e| panic!("{name}: {e:?}"));
-    assert_eq!(picture.size, expected.0, "{name}");
+    let size = (picture.width, picture.height, picture.pixels.len());
+    let OutputSize {
+        width, height, len, ..
+    } = expected.0;
+    assert_eq!(size, (width, height, len), "{name}");
     assert!(picture.pixels == expected.1, "{name}");
 }
 
 fn decode_error(result: Result<DecodedPixels, ReadError>) -> DecodeError {
     match result {
         Err(ReadError::Decode(error)) => error,
-        other => panic!("{:?}", other.map(|picture| picture.size)),
+        other => panic!("{:?}", other),
     }
 }
 

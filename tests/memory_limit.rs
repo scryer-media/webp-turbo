@@ -621,7 +621,7 @@ fn an_estimate_is_more_than_what_decoding_takes() {
                 );
             }
         }
-        let mut pixels = vec![0; image.width() as usize * image.height() as usize * 4];
+        let mut pixels = vec![0; image.rgba_len()];
         for output in outputs {
             let estimate = image.memory_estimate(output).unwrap();
             let (result, memory) = peak(|| match output {

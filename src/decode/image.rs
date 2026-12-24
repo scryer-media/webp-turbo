@@ -168,6 +168,17 @@ impl<'a> Image<'a> {
         self.file.height
     }
 
+    /// The number of bytes of the picture as RGBA, four for each pixel. This is what
+    /// [`write_rgba8`](Self::write_rgba8) writes.
+    ///
+    /// It is [`usize::MAX`] where a `usize` has no room for it, and no buffer can hold it.
+    #[must_use]
+    pub fn rgba_len(&self) -> usize {
+        let width = self.width() as usize;
+        let len = width.saturating_mul(self.height() as usize);
+        len.saturating_mul(4)
+    }
+
     /// Whether the file says that there is alpha. All pixels can be opaque in
     /// spite of it.
     #[must_use]
@@ -233,7 +244,7 @@ impl<'a> Image<'a> {
     }
 
     /// Decodes to red, green, blue and alpha, in rows without padding, at the start
-    /// of `out`.
+    /// of `out`, which has at least [`rgba_len`](Self::rgba_len) bytes.
     ///
     /// # Errors
     ///

@@ -21,9 +21,10 @@ const ENDS_EARLY: DecodeError = DecodeError::Truncated { within: None };
 #[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct DecodedPixels {
-    /// The width and height in pixels, of the crop if there is one, and the length
-    /// of `pixels`.
-    pub size: OutputSize,
+    /// The width in pixels, of the crop if there is one.
+    pub width: u32,
+    /// The height in pixels, of the crop if there is one.
+    pub height: u32,
     /// The rows from top to bottom.
     pub pixels: Vec<u8>,
 }
@@ -31,7 +32,8 @@ pub struct DecodedPixels {
 impl fmt::Debug for DecodedPixels {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DecodedPixels")
-            .field("size", &self.size)
+            .field("width", &self.width)
+            .field("height", &self.height)
             .finish_non_exhaustive()
     }
 }
@@ -81,7 +83,7 @@ impl fmt::Debug for DecodedPixels {
 /// let options = DecodeOptions::new(PixelFormat::Rgba8);
 /// let file = File::open("tests/images/gallery1/1.webp")?;
 /// let picture = decode_from(file, DecodeLimits::default(), &options)?;
-/// assert_eq!((picture.size.width, picture.size.height), (550, 368));
+/// assert_eq!((picture.width, picture.height), (550, 368));
 ///
 /// // Nothing but `Read` is asked for, so a `TcpStream` will do.
 /// fn receive(stream: impl Read) -> Result<Vec<u8>, ReadError> {
@@ -98,7 +100,11 @@ pub fn decode_from(
     options: &DecodeOptions,
 ) -> Result<DecodedPixels, ReadError> {
     let (size, pixels) = decode(&mut reader, limits.into(), options, &mut Destination::Kept)?;
-    Ok(DecodedPixels { size, pixels })
+    Ok(DecodedPixels {
+        width: size.width,
+        height: size.height,
+        pixels,
+    })
 }
 
 /// Decodes a picture from a reader to `out`, which can be longer than needed. Gives the size

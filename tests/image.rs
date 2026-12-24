@@ -86,6 +86,7 @@ fn stills_can_be_written_or_returned() {
             let expected = image.to_pixels(&straight.with_alpha(alpha)).unwrap();
             assert!(image.to_rgba8(alpha).unwrap() == expected, "{name}");
             let mut pixels = vec![0; expected.len()];
+            assert_eq!(image.rgba_len(), expected.len(), "{name}");
             image.write_rgba8(&mut pixels, alpha).unwrap();
             assert!(pixels == expected, "{name}");
         }
