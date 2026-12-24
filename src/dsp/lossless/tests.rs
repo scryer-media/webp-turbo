@@ -117,10 +117,6 @@ fn pixel_kernels_match_libwebp() {
                 let mut rgba = vec![0; 4 * n];
                 convert_bgra_to_rgba(&kernels, &src, &mut rgba);
                 assert_eq!(rgba, oracle::convert_bgra_to_rgba(&src), "{n} pixels");
-
-                let mut green = vec![0; n];
-                extract_green(&kernels, &src, &mut green);
-                assert_eq!(green, oracle::extract_green(&src), "{n} pixels");
             }
         }
     }

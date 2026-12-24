@@ -8,11 +8,11 @@ mod distortion;
 mod random;
 mod rescale;
 mod tools;
-mod upsample;
 
 pub(super) use alloc::zeroed;
 pub(crate) use csp::{PixelLayout, YuvConversion};
 pub(crate) use distortion::{Distortion, Metric, plane_distortion};
+pub(crate) use tools::replace_transparent_pixels;
 
 #[cfg(test)]
 mod test_util {

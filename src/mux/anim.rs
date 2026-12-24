@@ -21,6 +21,7 @@ use std::io::Cursor;
 use super::internal::{MAX_DURATION, MAX_IMAGE_AREA};
 use super::{AnimParams, Blend, Dispose, Frame, Mux, MuxError};
 use crate::decoder::WebPDecoder;
+use crate::enc::picture::replace_transparent_pixels;
 use crate::enc::{Config, EncodeError, Picture};
 
 /// How an animation is encoded: `WebPAnimEncoderOptions`.
@@ -314,7 +315,10 @@ where
         let picture = if picture.use_argb {
             picture
         } else {
-            converted = yuva_to_argb(picture).ok_or(AnimEncodeError::BadPicture)?;
+            converted = picture.yuva_as_argb().map_err(|error| match error {
+                EncodeError::OutOfMemory => AnimEncodeError::Encode(error),
+                _ => AnimEncodeError::BadPicture,
+            })?;
             &converted
         };
         if picture.argb_stride < picture.width
@@ -441,7 +445,9 @@ where
             (self.encode)(config, &picture)?
         };
         if config.lossless && !config.exact {
-            replace_transparent_pixels(&mut self.curr_canvas_copy, &rect);
+            // The lossless encoder does this to its input.
+            let pixels = rows_mut(&mut self.curr_canvas_copy, &rect);
+            replace_transparent_pixels(pixels, TRANSPARENT_COLOR);
         }
         Ok(Candidate {
             bitstream,
@@ -848,13 +854,7 @@ where
             return Ok(first);
         }
         if self.last_config.lossless && !self.last_config.exact {
-            let rect = Rect {
-                x: 0,
-                y: 0,
-                width: canvas.width,
-                height: canvas.height,
-            };
-            replace_transparent_pixels(&mut canvas, &rect);
+            canvas.replace_transparent_pixels(TRANSPARENT_COLOR);
         }
         let second = (self.encode)(&self.last_config_reversed, &canvas)?;
         Ok(if second.len() < first.len() {
@@ -918,18 +918,6 @@ fn copy_rect(picture: &Picture, rect: &Rect) -> Picture {
 fn clear_rectangle(picture: &mut Picture, rect: &Rect) {
     for row in rows_mut(picture, rect) {
         row.fill(TRANSPARENT_COLOR);
-    }
-}
-
-/// What the lossless encoder does to its input unless told to be exact.
-// LANE-SEAM: duplicates src/enc/picture (WebPReplaceTransparentPixels)
-fn replace_transparent_pixels(picture: &mut Picture, rect: &Rect) {
-    for row in rows_mut(picture, rect) {
-        for pixel in row {
-            if *pixel >> 24 == 0 {
-                *pixel = TRANSPARENT_COLOR;
-            }
-        }
     }
 }
 
@@ -1225,88 +1213,4 @@ fn decode_frame_onto_canvas(frame: &Frame<'_>, canvas: &mut Picture) -> Option<(
         }
     }
     Some(())
-}
-
-/// `WebPPictureYUVAToARGB`, with libwebp's fancy upsampling. `None` when a
-/// plane is too short for the picture's size.
-// LANE-SEAM: duplicates src/enc/picture (WebPPictureYUVAToARGB) and
-// src/dsp/picture (UpsampleArgbLinePair_C, VP8YuvToArgb)
-fn yuva_to_argb(picture: &Picture) -> Option<Picture> {
-    let (width, height) = (picture.width, picture.height);
-    if width == 0 || height == 0 {
-        return None;
-    }
-    let (uv_width, uv_height) = (picture.uv_width(), picture.uv_height());
-    let row = |plane: &[u8], stride: usize, y: usize, width: usize| -> Option<Vec<u8>> {
-        let start = y.checked_mul(stride)?;
-        Some(plane.get(start..start.checked_add(width)?)?.to_vec())
-    };
-    // The samples of the nearer chroma row weigh three times the others.
-    let convert = |y: &[u8], near: [&[u8]; 2], far: [&[u8]; 2], dst: &mut Vec<u32>| {
-        for (x, &luma) in y.iter().enumerate() {
-            let near_x = x / 2;
-            // To the left of an even pixel, to the right of an odd one.
-            let far_x = if x % 2 == 0 {
-                near_x.saturating_sub(1)
-            } else {
-                (near_x + 1).min(uv_width - 1)
-            };
-            let [u, v] = [0, 1].map(|plane| {
-                let sample = |row: &[u8], x: usize| u32::from(row[x]);
-                let (near, far) = (near[plane], far[plane]);
-                let (a, b) = (sample(near, near_x), sample(near, far_x));
-                let (c, d) = (sample(far, near_x), sample(far, far_x));
-                if near_x == far_x {
-                    (3 * a + c + 2) >> 2
-                } else {
-                    // Rounded in two steps, as the original is.
-                    ((a + b + c + d + 8 + 2 * (b + c)) / 8 + a) / 2
-                }
-            });
-            dst.push(yuv_to_argb(luma, u, v));
-        }
-    };
-
-    let mut argb = Vec::with_capacity(width.checked_mul(height)?);
-    for y in 0..height {
-        let near_y = y / 2;
-        let far_y = if y % 2 == 0 {
-            near_y.saturating_sub(1)
-        } else {
-            (near_y + 1).min(uv_height - 1)
-        };
-        let luma = row(&picture.y, picture.y_stride, y, width)?;
-        let stride = picture.uv_stride;
-        let near_u = row(&picture.u, stride, near_y, uv_width)?;
-        let near_v = row(&picture.v, stride, near_y, uv_width)?;
-        let far_u = row(&picture.u, stride, far_y, uv_width)?;
-        let far_v = row(&picture.v, stride, far_y, uv_width)?;
-        convert(&luma, [&near_u, &near_v], [&far_u, &far_v], &mut argb);
-        if picture.has_alpha_plane() {
-            let alpha = row(&picture.a, picture.a_stride, y, width)?;
-            let start = argb.len() - width;
-            for (pixel, alpha) in argb[start..].iter_mut().zip(alpha) {
-                *pixel = *pixel & 0x00ff_ffff | u32::from(alpha) << 24;
-            }
-        }
-    }
-    Some(Picture {
-        use_argb: true,
-        width,
-        height,
-        argb,
-        argb_stride: width,
-        ..Picture::default()
-    })
-}
-
-/// `VP8YuvToArgb`, opaque.
-fn yuv_to_argb(y: u8, u: u32, v: u32) -> u32 {
-    let mult_hi = |v: u32, coeff: i32| (v as i32 * coeff) >> 8;
-    let clip8 = |v: i32| (v >> 6).clamp(0, 255) as u32;
-    let y = mult_hi(y.into(), 19077);
-    let r = clip8(y + mult_hi(v, 26149) - 14234);
-    let g = clip8(y - mult_hi(u, 6419) - mult_hi(v, 13320) + 8708);
-    let b = clip8(y + mult_hi(u, 33050) - 17685);
-    0xff00_0000 | r << 16 | g << 8 | b
 }

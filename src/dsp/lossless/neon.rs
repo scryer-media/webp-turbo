@@ -465,22 +465,3 @@ pub(super) unsafe fn convert_bgra_to_rgba(src: *const u32, num_pixels: usize, ds
         portable::convert_bgra_to_rgba(src.add(i), num_pixels - i, dst.add(4 * i));
     }
 }
-
-/// # Safety
-///
-/// As for [`super::Convert`], with one byte per pixel.
-// LANE-SEAM: duplicates src/dsp/picture (WebPExtractGreen).
-#[target_feature(enable = "neon")]
-pub(super) unsafe fn extract_green(argb: *const u32, size: usize, alpha: *mut u8) {
-    let mut i = 0;
-    // SAFETY: a block is pixels `i..i + 16` with `i + 16 <= size`: 64 bytes of
-    // `argb` and 16 of `alpha`. The portable version gets what is left.
-    unsafe {
-        while i + 16 <= size {
-            let uint8x16x4_t(_, greens, _, _) = vld4q_u8(argb.add(i).cast());
-            vst1q_u8(alpha.add(i), greens);
-            i += 16;
-        }
-        portable::extract_green(argb.add(i), size - i, alpha.add(i));
-    }
-}

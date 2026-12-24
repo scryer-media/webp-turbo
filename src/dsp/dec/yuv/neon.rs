@@ -6,8 +6,8 @@
 // the root of this crate.
 //
 // Changes from the original: translated to Rust; the output format is a type
-// parameter instead of a macro argument, and is RGB or RGBA only; the point
-// sampler uses the same conversion, where libwebp has no NEON sampler.
+// parameter instead of a macro argument, and is RGB, RGBA or BGRA only; the
+// point sampler uses the same conversion, where libwebp has no NEON sampler.
 
 //! The upsampler and the sampler for AArch64 NEON.
 
@@ -20,8 +20,10 @@ use super::{ChromaRows, RowPair, YuvDsp};
 pub(super) fn init(dsp: &mut YuvDsp) {
     dsp.upsample_rgb = upsample_rgb;
     dsp.upsample_rgba = upsample_rgba;
+    dsp.upsample_bgra = upsample_bgra;
     dsp.sample_rgb = sample_rgb;
     dsp.sample_rgba = sample_rgba;
+    dsp.sample_bgra = sample_bgra;
 }
 
 /// An output pixel layout that eight pixels at a time can be stored in.
@@ -49,6 +51,15 @@ impl Format for portable::Rgba {
     unsafe fn store(dst: *mut u8, r: uint8x8_t, g: uint8x8_t, b: uint8x8_t) {
         // SAFETY: the caller guarantees the 32 bytes.
         unsafe { vst4_u8(dst, uint8x8x4_t(r, g, b, vdup_n_u8(255))) }
+    }
+}
+
+impl Format for portable::Bgra {
+    #[inline]
+    #[target_feature(enable = "neon")]
+    unsafe fn store(dst: *mut u8, r: uint8x8_t, g: uint8x8_t, b: uint8x8_t) {
+        // SAFETY: the caller guarantees the 32 bytes.
+        unsafe { vst4_u8(dst, uint8x8x4_t(b, g, r, vdup_n_u8(255))) }
     }
 }
 
@@ -273,6 +284,17 @@ unsafe fn upsample_rgba(
     unsafe { upsample_line_pair::<portable::Rgba>(top, bottom, uv, len) }
 }
 
+#[target_feature(enable = "neon")]
+unsafe fn upsample_bgra(
+    top: RowPair<'_>,
+    bottom: Option<RowPair<'_>>,
+    uv: ChromaRows<'_>,
+    len: usize,
+) {
+    // SAFETY: the promise of `UpsampleFn`.
+    unsafe { upsample_line_pair::<portable::Bgra>(top, bottom, uv, len) }
+}
+
 /// # Safety
 ///
 /// As [`super::SampleFn`].
@@ -314,4 +336,10 @@ unsafe fn sample_rgb(y: &[u8], u: &[u8], v: &[u8], dst: &mut [u8], len: usize) {
 unsafe fn sample_rgba(y: &[u8], u: &[u8], v: &[u8], dst: &mut [u8], len: usize) {
     // SAFETY: the promise of `SampleFn`.
     unsafe { sample_row::<portable::Rgba>(y, u, v, dst, len) }
+}
+
+#[target_feature(enable = "neon")]
+unsafe fn sample_bgra(y: &[u8], u: &[u8], v: &[u8], dst: &mut [u8], len: usize) {
+    // SAFETY: the promise of `SampleFn`.
+    unsafe { sample_row::<portable::Bgra>(y, u, v, dst, len) }
 }

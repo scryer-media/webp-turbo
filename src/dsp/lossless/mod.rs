@@ -70,7 +70,6 @@ pub(crate) struct Kernels {
     transform_color_inverse: TransformColorInverse,
     convert_bgra_to_rgb: Convert,
     convert_bgra_to_rgba: Convert,
-    extract_green: Convert,
 }
 
 impl Kernels {
@@ -97,7 +96,6 @@ impl Kernels {
         transform_color_inverse: portable::transform_color_inverse,
         convert_bgra_to_rgb: portable::convert_bgra_to_rgb,
         convert_bgra_to_rgba: portable::convert_bgra_to_rgba,
-        extract_green: portable::extract_green,
     };
 
     /// The fastest kernels for a CPU: `VP8LDspInit`.
@@ -146,7 +144,6 @@ impl Kernels {
         transform_color_inverse: neon::transform_color_inverse,
         convert_bgra_to_rgb: neon::convert_bgra_to_rgb,
         convert_bgra_to_rgba: neon::convert_bgra_to_rgba,
-        extract_green: neon::extract_green,
     };
 
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
@@ -173,7 +170,6 @@ impl Kernels {
         transform_color_inverse: sse2::transform_color_inverse,
         convert_bgra_to_rgb: sse2::convert_bgra_to_rgb,
         convert_bgra_to_rgba: sse2::convert_bgra_to_rgba,
-        extract_green: sse2::extract_green,
     };
 
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
@@ -207,7 +203,6 @@ impl Kernels {
         transform_color_inverse: avx2::transform_color_inverse,
         convert_bgra_to_rgb: sse41::convert_bgra_to_rgb,
         convert_bgra_to_rgba: avx2::convert_bgra_to_rgba,
-        extract_green: sse2::extract_green,
     };
 }
 
@@ -544,13 +539,4 @@ pub(crate) fn convert_bgra_to_rgba(kernels: &Kernels, src: &[u32], dst: &mut [u8
     // SAFETY: `dst` has the four bytes per pixel, the slices cannot overlap,
     // and the kernel was chosen for this CPU.
     unsafe { (kernels.convert_bgra_to_rgba)(src.as_ptr(), src.len(), dst.as_mut_ptr()) }
-}
-
-/// Keeps the green byte of each pixel, which is where alpha is stored:
-/// `WebPExtractGreen`.
-pub(crate) fn extract_green(kernels: &Kernels, argb: &[u32], alpha: &mut [u8]) {
-    let alpha = &mut alpha[..argb.len()];
-    // SAFETY: `alpha` has a byte per pixel, the slices cannot overlap, and the
-    // kernel was chosen for this CPU.
-    unsafe { (kernels.extract_green)(argb.as_ptr(), argb.len(), alpha.as_mut_ptr()) }
 }
