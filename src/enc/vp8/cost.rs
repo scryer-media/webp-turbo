@@ -179,9 +179,10 @@ pub(super) fn get_cost_uv(it: &mut Iterator, enc: &Encoder, rd: &ModeScore) -> i
 /// Simulates block coding, but only records statistics.
 /// Note: no need to record the fixed probas.
 pub(super) fn record_coeffs(ctx: u32, res: &Levels, stats: &mut StatsArray) -> bool {
-    let band = |n: usize| usize::from(ENC_BANDS[n]);
+    // The remainder only shows that the index is within bounds.
+    let band = |n: usize| usize::from(ENC_BANDS[n]) % NUM_BANDS;
     let mut n = res.first;
-    let mut s = &mut stats[band(n)][ctx as usize];
+    let mut s = &mut stats[band(n)][ctx as usize % NUM_CTX];
     if res.last < 0 {
         record_stats(false, &mut s[0]);
         return false;

@@ -153,7 +153,6 @@ impl Iterator {
     /// macroblock too if `boundary` is set.
     pub(super) fn import(&mut self, pic: &Picture, boundary: bool) {
         let (x, y) = (self.x, self.y);
-        let pic: &Picture = enc.pic;
         let ysrc = (y * pic.y_stride + x) * 16;
         let uvsrc = (y * pic.uv_stride + x) * 8;
         let w = (pic.width - x * 16).min(16);
@@ -162,23 +161,9 @@ impl Iterator {
         let uv_h = (h + 1) >> 1;
         let (ys, uvs) = (pic.y_stride, pic.uv_stride);
         let yuv_in = &mut self.yuv_in[..];
-        import_block(&pic.y[ysrc..], ys, &mut yuv_in[Y_OFF_ENC..], w, h, 16);
-        import_block(
-            &pic.u[uvsrc..],
-            uvs,
-            &mut yuv_in[U_OFF_ENC..],
-            uv_w,
-            uv_h,
-            8,
-        );
-        import_block(
-            &pic.v[uvsrc..],
-            uvs,
-            &mut yuv_in[V_OFF_ENC..],
-            uv_w,
-            uv_h,
-            8,
-        );
+        import_block::<16>(&pic.y[ysrc..], ys, &mut yuv_in[Y_OFF_ENC..], w, h);
+        import_block::<8>(&pic.u[uvsrc..], uvs, &mut yuv_in[U_OFF_ENC..], uv_w, uv_h);
+        import_block::<8>(&pic.v[uvsrc..], uvs, &mut yuv_in[V_OFF_ENC..], uv_w, uv_h);
 
         if !boundary {
             self.source_top = None;
@@ -434,15 +419,28 @@ fn init_top(enc: &mut Encoder) {
 
 // Import the source samples into the cache. Takes care of replicating
 // boundary pixels if necessary.
-fn import_block(src: &[u8], src_stride: usize, dst: &mut [u8], w: usize, h: usize, size: usize) {
+fn import_block<const SIZE: usize>(
+    src: &[u8],
+    src_stride: usize,
+    dst: &mut [u8],
+    w: usize,
+    h: usize,
+) {
+    if (w, h) == (SIZE, SIZE) {
+        // Rows of a size known here need no call to copy them.
+        for (dst, src) in dst.chunks_mut(BPS).zip(src.chunks(src_stride)).take(SIZE) {
+            dst[..SIZE].copy_from_slice(&src[..SIZE]);
+        }
+        return;
+    }
     for i in 0..h {
-        let row = &mut dst[i * BPS..][..size];
+        let row = &mut dst[i * BPS..][..SIZE];
         row[..w].copy_from_slice(&src[i * src_stride..][..w]);
         let last = row[w - 1];
         row[w..].fill(last);
     }
-    for i in h..size {
-        dst.copy_within((i - 1) * BPS..(i - 1) * BPS + size, i * BPS);
+    for i in h..SIZE {
+        dst.copy_within((i - 1) * BPS..(i - 1) * BPS + SIZE, i * BPS);
     }
 }
 

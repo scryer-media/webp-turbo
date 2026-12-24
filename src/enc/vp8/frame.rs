@@ -243,7 +243,7 @@ fn set_segment_probas(enc: &mut Encoder) {
 pub(super) fn put_coeffs(bw: &mut Run, ctx: u32, res: &Levels, prob: &ProbaArray) -> bool {
     let mut n = res.first;
     // should be prob[ENC_BANDS[n]], but it's equivalent for n=0 or 1
-    let mut p = &prob[n][ctx as usize];
+    let mut p = &prob[n % NUM_BANDS][ctx as usize % NUM_CTX];
     if !bw.put_bit(res.last >= 0, p[0]) {
         return false;
     }
@@ -252,7 +252,8 @@ pub(super) fn put_coeffs(bw: &mut Run, ctx: u32, res: &Levels, prob: &ProbaArray
         let c = i32::from(res.coeffs[n]);
         n += 1;
         let mut v = c.abs();
-        let next = &prob[usize::from(ENC_BANDS[n])];
+        // The remainder only shows that the index is within bounds.
+        let next = &prob[usize::from(ENC_BANDS[n]) % NUM_BANDS];
         if !bw.put_bit(v != 0, p[1]) {
             p = &next[0];
             continue;
