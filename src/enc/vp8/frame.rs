@@ -9,7 +9,9 @@
 // statistics for the caller are left out; without rate-distortion optimisation, the
 // levels are kept from the statistics pass instead of being computed again, and
 // coded without being unpacked if they are small; the level costs are left to the
-// first macroblock that needs them, in quant.rs.
+// first macroblock that needs them, in quant.rs; passes whose tokens are
+// not coded or measured only collect their statistics; the size after the last pass, which
+// nothing depends on, is not estimated.
 
 //! The coding loops: statistics, multi-pass convergence and coefficients.
 
@@ -159,6 +161,7 @@ fn branch_cost(nb: i32, total: i32, proba: u8) -> i32 {
 
 fn reset_token_stats(enc: &mut Encoder) {
     enc.proba.stats = [[[[0; NUM_PROBAS]; NUM_CTX]; NUM_BANDS]; NUM_TYPES];
+    enc.proba.stats_room = 0;
 }
 
 fn finalize_token_probas(proba: &mut Proba) -> i32 {
@@ -497,7 +500,7 @@ fn record_residuals(
     it.nz_to_bytes(enc);
     let is_i16 = enc.mb_info[it.mb].i16;
     let record_coeffs = if enc.proba.has_stats_room() {
-        record_coeffs_fast
+        record_coeffs_fast::<false>
     } else {
         record_coeffs
     };
@@ -556,13 +559,22 @@ fn code_recorded(enc: &mut Encoder, recording: Recording) {
     });
 }
 
-fn record_tokens(it: &mut Iterator, enc: &mut Encoder, rd: &ModeScore) {
+/// Records the tokens of the current macroblock and their statistics, or if possible
+/// only those.
+fn record_tokens(it: &mut Iterator, enc: &mut Encoder, rd: &ModeScore, only_stats: bool) {
     it.nz_to_bytes(enc);
     let is_i16 = enc.mb_info[it.mb].i16;
+    let only_stats = only_stats && enc.proba.has_stats_room();
     let (tokens, stats) = (&mut enc.tokens, &mut enc.proba.stats);
-    for_each_residual(it, enc.dsp, is_i16, rd, |ctx, res| {
-        tokens.record_coeffs(ctx, res, &mut stats[res.coeff_type])
-    });
+    if only_stats {
+        for_each_residual(it, enc.dsp, is_i16, rd, |ctx, res| {
+            record_coeffs_fast::<true>(ctx, res, &mut stats[res.coeff_type])
+        });
+    } else {
+        for_each_residual(it, enc.dsp, is_i16, rd, |ctx, res| {
+            tokens.record_coeffs(ctx, res, &mut stats[res.coeff_type])
+        });
+    }
     it.bytes_to_nz(enc);
 }
 
@@ -843,6 +855,9 @@ pub(super) fn encode_token_loop(enc: &mut Encoder) {
         num_pass_left -= 1;
         let is_last_pass =
             stats.has_converged() || num_pass_left == 0 || enc.max_i4_header_bits == 0;
+        // Only the last pass is coded, and only a search for a size needs that of the
+        // others.
+        let only_stats = !is_last_pass && !stats.do_size_search;
         let mut size_p0 = 0u64;
         let mut distortion = 0u64;
         let mut cnt = max_count;
@@ -862,7 +877,7 @@ pub(super) fn encode_token_loop(enc: &mut Encoder) {
                 cnt -= 1;
             }
             decimate(&mut it, enc, &mut info, rd_opt);
-            record_tokens(&mut it, enc, &info);
+            record_tokens(&mut it, enc, &info, only_stats);
             size_p0 = size_p0.wrapping_add(info.rd.h as u64);
             distortion = distortion.wrapping_add(info.rd.d as u64);
             if is_last_pass {
@@ -877,10 +892,13 @@ pub(super) fn encode_token_loop(enc: &mut Encoder) {
         size_p0 = size_p0.wrapping_add(enc.segment_hdr.size as u64);
         if stats.do_size_search {
             let mut size = finalize_token_probas(&mut enc.proba) as u64;
-            size = size.wrapping_add(enc.tokens.estimate_size(&enc.proba.coeffs));
-            size = size.wrapping_add(size_p0).wrapping_add(1024) >> 11; // -> size in bytes
-            size += HEADER_SIZE_ESTIMATE;
-            stats.value = size as f64;
+            // Nothing is decided by the size of the last pass.
+            if !is_last_pass {
+                size = size.wrapping_add(enc.tokens.estimate_size(&enc.proba.coeffs));
+                size = size.wrapping_add(size_p0).wrapping_add(1024) >> 11; // -> size in bytes
+                size += HEADER_SIZE_ESTIMATE;
+                stats.value = size as f64;
+            }
         } else {
             // compute and store PSNR
             stats.value = get_psnr(distortion, pixel_count);

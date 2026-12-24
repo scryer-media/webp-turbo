@@ -10,7 +10,7 @@
 // the levels that have an entry of their own; the least that a block costs is
 // computed with them; the cost of a macroblock is only added up as far as it
 // matters; the statistics of a level are added at once where no count is near its
-// limit.
+// limit, and there is a function that collects those of the token buffer without it.
 
 //! Costs of levels, blocks and modes, and the recording of token statistics.
 
@@ -317,8 +317,14 @@ pub(super) fn get_cost_uv(it: &mut Iterator, enc: &Encoder, rd: &ModeScore, limi
 //------------------------------------------------------------------------------
 // Recording of token probabilities.
 
-/// The same as [`record_coeffs`] where no count can become too large.
-pub(super) fn record_coeffs_fast(ctx: u32, res: &Levels, stats: &mut StatsArray) -> bool {
+/// The same as [`record_coeffs`] where no count can become too large. With `TOKENS`,
+/// counts like the token buffer, which has another place for one event of the levels
+/// of the two highest categories.
+pub(super) fn record_coeffs_fast<const TOKENS: bool>(
+    ctx: u32,
+    res: &Levels,
+    stats: &mut StatsArray,
+) -> bool {
     // The remainder only shows that the index is within bounds.
     let band = |n: usize| usize::from(ENC_BANDS[n]) % NUM_BANDS;
     let mut s = &mut stats[band(res.first)][ctx as usize % NUM_CTX];
@@ -345,9 +351,10 @@ pub(super) fn record_coeffs_fast(ctx: u32, res: &Levels, stats: &mut StatsArray)
             s[0] += goes_on;
             s[1] += 0x1_0001;
             let [pattern, bits] = LEVEL_CODES[v.min(MAX_VARIABLE_LEVEL) - 1];
-            for (i, count) in s[2..].iter_mut().enumerate() {
+            for i in 0..NUM_PROBAS - 2 {
                 if pattern >> i & 1 != 0 {
-                    *count += 0x1_0000 + u32::from(bits >> i & 1);
+                    let place = if TOKENS { (2 + i).min(9) } else { 2 + i };
+                    s[place] += 0x1_0000 + u32::from(bits >> i & 1);
                 }
             }
         }
@@ -411,6 +418,7 @@ pub(super) fn record_coeffs(ctx: u32, res: &Levels, stats: &mut StatsArray) -> b
 
 #[cfg(test)]
 mod tests {
+    use super::super::token::TokenBuffer;
     use super::*;
     use crate::dsp::enc::{NUM_TYPES, PORTABLE};
 
@@ -448,7 +456,7 @@ mod tests {
                     let block = Levels::new(&PORTABLE, first, coeff_type, &levels);
                     let ctx = below(NUM_CTX as u32);
                     let record = if has_room {
-                        record_coeffs_fast
+                        record_coeffs_fast::<false>
                     } else {
                         record_coeffs
                     };
@@ -459,6 +467,30 @@ mod tests {
             }
             assert!(with_room >= 3);
             assert_eq!(with_room < 200, start != 0);
+        }
+    }
+
+    #[test]
+    fn statistics_are_the_same_with_and_without_tokens() {
+        let mut tokens = TokenBuffer::default();
+        let mut proba = Proba::new();
+        for count in proba.stats.as_flattened_mut().as_flattened_mut() {
+            *count = [0; NUM_PROBAS];
+        }
+        let mut expected = proba.stats;
+        // Every level, with both signs.
+        for level in 0..=2047i16 {
+            for (first, coeff_type) in [(1, 0), (0, 1), (0, 2), (0, 3)] {
+                let mut levels = [0i16; 16];
+                levels[first + level as usize % 15] = level;
+                levels[15 - level as usize % 7] = -level;
+                let block = Levels::new(&PORTABLE, first, coeff_type, &levels);
+                let ctx = u32::from(level as u16) % NUM_CTX as u32;
+                let coded = record_coeffs_fast::<true>(ctx, &block, &mut proba.stats[coeff_type]);
+                let with_tokens = tokens.record_coeffs(ctx, &block, &mut expected[coeff_type]);
+                assert_eq!(coded, with_tokens);
+            }
+            assert!(proba.stats == expected, "level {level}");
         }
     }
 
