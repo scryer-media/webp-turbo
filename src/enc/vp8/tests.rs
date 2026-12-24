@@ -229,7 +229,7 @@ fn partition_limits() {
 #[test]
 fn passes_and_targets() {
     let yuva = yuv(MIXED, 80, 60);
-    for method in [0, 3, 4, 6] {
+    for method in [0, 2, 3, 4, 6] {
         for low_memory in [false, true] {
             for pass in [1, 3, 6] {
                 for (target_size, target_psnr) in [(0, 0.), (1500, 0.), (0, 36.)] {
@@ -265,6 +265,44 @@ fn quality_bounds_and_jpeg_size() {
                 ..config(quality, method)
             };
             check(&config, &yuva);
+        }
+    }
+}
+
+/// The noise has enough events for their counts to be halved.
+#[test]
+fn passes_over_a_larger_picture() {
+    for (kind, quality) in [(MIXED, 30.), (MIXED, 95.), (1, 95.)] {
+        let yuva = yuv(kind, 300, 200);
+        for method in [0, 1, 2, 3, 5] {
+            let config = Config {
+                pass: 4,
+                ..config(quality, method)
+            };
+            check(&config, &yuva);
+        }
+    }
+}
+
+/// Each pass sets the strengths of the filter again, and with a sharpness the first one
+/// has other ones than the rest.
+#[test]
+fn passes_and_filters() {
+    for (kind, width, height) in [(MIXED, 130, 90), (0, 90, 60), (3, 40, 40)] {
+        let yuva = yuv(kind, width, height);
+        for method in [0, 1, 2, 4] {
+            for (filter_sharpness, autofilter) in [(0, true), (3, false), (7, false), (5, true)] {
+                for (segments, quality) in [(4, 75.), (4, 97.), (1, 40.)] {
+                    let config = Config {
+                        pass: 3,
+                        segments,
+                        filter_sharpness,
+                        autofilter,
+                        ..config(quality, method)
+                    };
+                    check(&config, &yuva);
+                }
+            }
         }
     }
 }

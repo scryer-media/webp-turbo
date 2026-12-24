@@ -9,8 +9,9 @@
 // statistics for the caller are left out; without rate-distortion optimisation, the
 // levels are kept from the statistics pass instead of being computed again, and
 // coded without being unpacked if they are small; the level costs are left to the
-// first macroblock that needs them, in quant.rs; passes whose tokens are
-// not coded or measured only collect their statistics; the size after the last pass, which
+// first macroblock that needs them, in quant.rs; further statistics passes with the
+// same choices count the events of the kept levels again; passes whose tokens are not
+// coded or measured only collect their statistics; the size after the last pass, which
 // nothing depends on, is not estimated.
 
 //! The coding loops: statistics, multi-pass convergence and coefficients.
@@ -531,6 +532,44 @@ fn spare_memory<'a>(pic: &'a mut Cow<Picture>, may_reuse: bool, y: usize) -> &'a
     }
 }
 
+/// Whether further statistics passes without a search only have to count the recorded
+/// events again. The filter statistics would have to be collected again too: they are
+/// for the strengths of the segments, which the next pass can change.
+fn can_repeat_passes(enc: &Encoder) -> bool {
+    enc.lf_stats.is_none()
+}
+
+/// Does what another statistics pass over the recorded macroblocks does, with the same
+/// quality and so with the same choices.
+fn repeat_pass(enc: &mut Encoder, recording: &Recording, q: f32) {
+    // The quantizers stay the same, but more segments can turn out to be equivalent, and
+    // the filter strengths of those that are not used can change.
+    let nb_skip = enc.proba.nb_skip;
+    set_loop_params(enc, q);
+    enc.proba.nb_skip = nb_skip;
+
+    let mut mbs = enc.mb_info.iter().enumerate();
+    let mut top = vec![Contexts::default(); enc.mb_w];
+    let mut left = Contexts::default();
+    let (proba, mb_w) = (&mut enc.proba, enc.mb_w);
+    recording.read(&enc.pic.y, |reader| {
+        let Some((n, mb)) = mbs.next() else {
+            return;
+        };
+        let x = n % mb_w;
+        if x == 0 {
+            left = Contexts::default();
+        }
+        let contexts = [&mut top[x], &mut left];
+        if proba.has_stats_room() {
+            let record = record_coeffs_fast::<false>;
+            reader.record(mb.i16, contexts, &mut proba.stats, record);
+        } else {
+            reader.record(mb.i16, contexts, &mut proba.stats, record_coeffs);
+        }
+    });
+}
+
 /// Codes the first macroblocks of the picture from their levels.
 fn code_recorded(enc: &mut Encoder, recording: Recording) {
     let mut mbs = enc.mb_info.iter().enumerate();
@@ -621,9 +660,10 @@ fn one_stat_pass(
     let mut info = ModeScore::default();
     set_loop_params(enc, stats.q);
     // The size of the headers without rate-distortion optimisation is that of the
-    // segment map. If it is not too large, a single pass is the last one, and does
-    // not need the samples of the rows before the current one any more.
-    let is_only_pass = enc.config.pass == 1 && enc.segment_hdr.size as u64 <= PARTITION0_SIZE_LIMIT;
+    // segment map. If it is not too large, this is the only pass over the samples, and
+    // does not need those of the rows before the current one any more.
+    let is_only_pass = (enc.config.pass == 1 || can_repeat_passes(enc))
+        && enc.segment_hdr.size as u64 <= PARTITION0_SIZE_LIMIT;
     let reuses_picture = is_only_pass && recording.is_some();
     if let Some(recording) = &mut recording {
         **recording = Recording::default();
@@ -721,6 +761,16 @@ fn stat_loop(enc: &mut Encoder, mut recording: Option<&mut Recording>) -> Option
             if stats.has_converged() {
                 break;
             }
+        } else if let Some(recording) = recording.as_deref()
+            && can_repeat_passes(enc)
+        {
+            for _ in 0..num_pass_left {
+                repeat_pass(enc, recording, stats.q);
+                if enc.segment_hdr.size == 0 {
+                    return next;
+                }
+            }
+            break;
         }
     }
     if !do_search || !stats.do_size_search {

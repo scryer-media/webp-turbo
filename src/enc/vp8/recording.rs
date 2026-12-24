@@ -5,11 +5,13 @@
 //! the probabilities that the statistics are for, so the second pass has the
 //! same levels as the first, and this keeps them instead. They take up to twice
 //! the memory of the file, which is that of the samples already coded if the
-//! encoder owns the picture.
+//! encoder owns the picture. Further statistics passes count the events of these
+//! levels again.
 
 use super::bit_writer::Run;
 use super::cost::Levels;
 use super::frame::{BLOCKS, LevelSource, put_coeffs, put_levels, put_no_levels};
+use super::types::StatsArray;
 use crate::dsp::enc::{NUM_TYPES, ProbaArray};
 
 const MIN_PAGE_SIZE: usize = 8192;
@@ -143,14 +145,28 @@ impl Recording {
     /// added, and frees the levels on the way.
     pub(super) fn replay(self, spare: &[u8], mut code: impl FnMut(&mut Reader)) {
         for page in self.pages {
-            let bytes = match &page.place {
-                Place::Own(bytes) => &bytes[..],
-                Place::Spare(start) => &spare[*start..],
-            };
-            let mut reader = Reader { bytes };
-            for _ in 0..page.count {
-                code(&mut reader);
-            }
+            page.read(spare, &mut code);
+        }
+    }
+
+    /// The same as [`Recording::replay`], but keeps the levels.
+    pub(super) fn read(&self, spare: &[u8], mut visit: impl FnMut(&mut Reader)) {
+        for page in &self.pages {
+            page.read(spare, &mut visit);
+        }
+    }
+}
+
+impl Page {
+    #[inline(always)]
+    fn read(&self, spare: &[u8], visit: &mut impl FnMut(&mut Reader)) {
+        let bytes = match &self.place {
+            Place::Own(bytes) => &bytes[..],
+            Place::Spare(start) => &spare[*start..],
+        };
+        let mut reader = Reader { bytes };
+        for _ in 0..self.count {
+            visit(&mut reader);
         }
     }
 }
@@ -191,6 +207,33 @@ impl Recorder<'_> {
     }
 }
 
+/// The levels of a block. Those after the last one can be anything.
+#[inline(always)]
+fn unpack(head: u8, bytes: &[u8; 32]) -> [i16; 16] {
+    let mut coeffs = [0; 16];
+    match head & SIZE {
+        HALF_BYTE => {
+            for (v, &byte) in coeffs.as_chunks_mut::<2>().0.iter_mut().zip(bytes) {
+                *v = [
+                    i16::from((byte << 4) as i8 >> 4),
+                    i16::from(byte as i8 >> 4),
+                ];
+            }
+        }
+        ONE_BYTE => {
+            for (v, &byte) in coeffs.iter_mut().zip(bytes) {
+                *v = i16::from(byte as i8);
+            }
+        }
+        _ => {
+            for (v, &bytes) in coeffs.iter_mut().zip(bytes.as_chunks().0) {
+                *v = i16::from_le_bytes(bytes);
+            }
+        }
+    }
+    coeffs
+}
+
 /// The levels of a block, half a byte each, the next one in the low bits.
 struct HalfByteLevels(u64);
 
@@ -227,6 +270,42 @@ impl Reader<'_> {
         debug_assert_eq!(mask, 0);
     }
 
+    /// Hands the levels of each block of a macroblock and their context to `record`,
+    /// which returns whether the block has any.
+    #[inline(always)]
+    pub(super) fn record(
+        &mut self,
+        is_i16: bool,
+        [top, left]: [&mut Contexts; 2],
+        stats: &mut [StatsArray; NUM_TYPES],
+        record: impl Fn(u32, &Levels, &mut StatsArray) -> bool,
+    ) {
+        let blocks = &BLOCKS[usize::from(!is_i16)..];
+        // The first block in the highest bit.
+        let mut mask = self.mask() << (32 - blocks.len());
+        for block in blocks {
+            let has_levels = mask >> 31 != 0;
+            mask <<= 1;
+            let (first, coeff_type) = block.kind(is_i16);
+            let ctx = u32::from(top[block.top] + left[block.left]);
+            let (mut last, mut coeffs) = (-1, [0; 16]);
+            if has_levels && let Some([head, bytes @ ..]) = self.bytes.first_chunk::<33>() {
+                self.bytes = &self.bytes[1 + levels_size(*head)..];
+                last = i32::from(head & LAST);
+                coeffs = unpack(*head, bytes);
+            }
+            let res = Levels {
+                first,
+                last,
+                coeffs: &coeffs,
+                coeff_type,
+            };
+            let has_levels = record(ctx, &res, &mut stats[coeff_type]);
+            top[block.top] = has_levels.into();
+            left[block.left] = has_levels.into();
+        }
+    }
+
     /// Codes the blocks of a macroblock.
     #[inline(always)]
     pub(super) fn code(
@@ -252,26 +331,14 @@ impl Reader<'_> {
             if has_levels && let Some([head, bytes @ ..]) = at.first_chunk::<33>() {
                 at = &at[1 + levels_size(*head)..];
                 let last = i32::from(head & LAST);
-                let mut coeffs = [0; 16];
-                match head & SIZE {
-                    HALF_BYTE => {
-                        let levels = bytes.first_chunk().map_or(0, |&b| u64::from_le_bytes(b));
-                        // What follows the last level is not of this block.
-                        let levels = levels << (60 - 4 * last) >> (60 - 4 * last);
-                        put_levels(bw, ctx, first, HalfByteLevels(levels >> (4 * first)), prob);
-                        continue;
-                    }
-                    ONE_BYTE => {
-                        for (v, &byte) in coeffs.iter_mut().zip(bytes) {
-                            *v = i16::from(byte as i8);
-                        }
-                    }
-                    _ => {
-                        for (v, &bytes) in coeffs.iter_mut().zip(bytes.as_chunks().0) {
-                            *v = i16::from_le_bytes(bytes);
-                        }
-                    }
+                if head & SIZE == HALF_BYTE {
+                    let levels = bytes.first_chunk().map_or(0, |&b| u64::from_le_bytes(b));
+                    // What follows the last level is not of this block.
+                    let levels = levels << (60 - 4 * last) >> (60 - 4 * last);
+                    put_levels(bw, ctx, first, HalfByteLevels(levels >> (4 * first)), prob);
+                    continue;
                 }
+                let coeffs = unpack(*head, bytes);
                 let res = Levels {
                     first,
                     last,
