@@ -6,7 +6,8 @@
 // the root of this crate.
 //
 // Changes from the original: translated to Rust; the iterator and the encoder are
-// separate arguments; V is filtered in a copy.
+// separate arguments; V is filtered in a copy; the similarity is computed for whole
+// blocks, and only for those that a filter strength changes.
 
 //! Selecting the strength of the loop filter.
 
@@ -14,7 +15,7 @@ use super::iterator::Iterator;
 use super::tables::LEVELS_FROM_DELTA;
 use super::types::{Encoder, MAX_LF_LEVELS, NUM_MB_SEGMENTS};
 use crate::dsp::dec::DecDsp;
-use crate::dsp::enc::ssim::{SSIM_KERNEL, ssim_get_clipped};
+use crate::dsp::enc::ssim::{SsimChroma, SsimLuma};
 use crate::dsp::enc::{BPS, U_OFF_ENC, V_OFF_ENC, Y_OFF_ENC, YUV_SIZE_ENC, copy};
 
 /// The filter strength that smooths an edge of height `delta`.
@@ -72,26 +73,83 @@ fn do_filter(it: &mut Iterator, enc: &Encoder, level: i32) {
 //------------------------------------------------------------------------------
 // SSIM metric for one macroblock
 
-fn get_mb_ssim(yuv1: &[u8; YUV_SIZE_ENC], yuv2: &[u8; YUV_SIZE_ENC]) -> f64 {
-    let ssim = |off: usize, x: usize, y: usize, size: usize| {
-        ssim_get_clipped(&yuv1[off..], BPS, &yuv2[off..], BPS, x, y, size, size)
-    };
-    let mut sum = 0.;
-
-    // compute SSIM in a 10 x 10 window
-    for y in SSIM_KERNEL..16 - SSIM_KERNEL {
-        for x in SSIM_KERNEL..16 - SSIM_KERNEL {
-            sum += ssim(Y_OFF_ENC, x, y, 16);
-        }
-    }
-    for x in 1..7 {
-        for y in 1..7 {
-            sum += ssim(U_OFF_ENC, x, y, 8);
-            sum += ssim(V_OFF_ENC, x, y, 8);
-        }
-    }
-    sum
+/// The source of a macroblock, and what a version of it was found to be like.
+struct Similarity {
+    source: (SsimLuma, [SsimChroma; 2]),
+    /// The last version.
+    samples: [u8; YUV_SIZE_ENC],
+    luma: [[f64; 12]; 10],
+    chroma: [[[f64; 8]; 6]; 2],
+    sum: f64,
 }
+
+impl Similarity {
+    fn new(source: &[u8; YUV_SIZE_ENC], samples: &[u8; YUV_SIZE_ENC]) -> Self {
+        let chroma = [U_OFF_ENC, V_OFF_ENC].map(|at| SsimChroma::new(&source[at..], BPS));
+        let source = (SsimLuma::new(&source[Y_OFF_ENC..], BPS), chroma);
+        let mut similarity = Self {
+            luma: source.0.ssim(&samples[Y_OFF_ENC..], BPS),
+            chroma: [0, 1].map(|n| source.1[n].ssim(&samples[UV_OFFSETS[n]..], BPS)),
+            source,
+            samples: *samples,
+            sum: 0.,
+        };
+        similarity.sum = similarity.add_up();
+        similarity
+    }
+
+    /// The sum for another version of the macroblock. Often only a part of it is
+    /// different from the last one, if any.
+    fn of(&mut self, samples: &[u8; YUV_SIZE_ENC]) -> f64 {
+        let is_same = |at: usize, size: usize| {
+            let rows = |samples: &'_ [u8; YUV_SIZE_ENC]| -> [[u8; 16]; 16] {
+                let mut rows = [[0; 16]; 16];
+                for (to, from) in rows.iter_mut().zip(samples[at..].chunks(BPS)).take(size) {
+                    to[..size].copy_from_slice(&from[..size]);
+                }
+                rows
+            };
+            rows(samples) == rows(&self.samples)
+        };
+        let same_luma = is_same(Y_OFF_ENC, 16);
+        let same_chroma = UV_OFFSETS.map(|at| is_same(at, 8));
+        if same_luma && same_chroma == [true; 2] {
+            return self.sum;
+        }
+        if !same_luma {
+            self.luma = self.source.0.ssim(&samples[Y_OFF_ENC..], BPS);
+        }
+        for (n, same) in same_chroma.into_iter().enumerate() {
+            if !same {
+                self.chroma[n] = self.source.1[n].ssim(&samples[UV_OFFSETS[n]..], BPS);
+            }
+        }
+        self.samples = *samples;
+        self.sum = self.add_up();
+        self.sum
+    }
+
+    /// The order decides how the sum is rounded.
+    fn add_up(&self) -> f64 {
+        let mut sum = 0.;
+        // compute SSIM in a 10 x 10 window
+        for row in &self.luma {
+            for v in &row[..10] {
+                sum += v;
+            }
+        }
+        let [u, v] = &self.chroma;
+        for x in 0..6 {
+            for (u, v) in u.iter().zip(v) {
+                sum += u[x];
+                sum += v[x];
+            }
+        }
+        sum
+    }
+}
+
+const UV_OFFSETS: [usize; 2] = [U_OFF_ENC, V_OFF_ENC];
 
 //------------------------------------------------------------------------------
 // Exposed APIs: Encoder should call the following 3 functions to adjust
@@ -128,7 +186,8 @@ pub(super) fn store_filter_stats(it: &mut Iterator, enc: &mut Encoder) {
     if !(mb.i16 && mb.skip()) {
         let stats = &mut lf_stats[segment];
         // Always try filter level  zero
-        stats[0] += get_mb_ssim(&it.yuv_in, &it.yuv_out);
+        let mut similarity = Similarity::new(&it.yuv_in, &it.yuv_out);
+        stats[0] += similarity.sum;
 
         for d in (delta_min..=delta_max).step_by(step_size) {
             let level = level0 + d;
@@ -136,7 +195,7 @@ pub(super) fn store_filter_stats(it: &mut Iterator, enc: &mut Encoder) {
                 continue;
             }
             do_filter(it, enc, level);
-            stats[level as usize] += get_mb_ssim(&it.yuv_in, &it.yuv_out2);
+            stats[level as usize] += similarity.of(&it.yuv_out2);
         }
     }
     enc.lf_stats = Some(lf_stats);
