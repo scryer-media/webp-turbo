@@ -14,9 +14,9 @@ use super::frame::{BLOCKS, LevelSource, put_coeffs, put_levels, put_no_levels};
 use super::types::StatsArray;
 use crate::dsp::enc::{NUM_TYPES, ProbaArray};
 
-const MIN_PAGE_SIZE: usize = 8192;
+const MIN_PAGE_SIZE: usize = 2048;
 /// How often the size of the next page doubles.
-const PAGE_DOUBLINGS: usize = 3;
+const PAGE_DOUBLINGS: usize = 5;
 /// More than what one macroblock takes: four bytes, 25 blocks of one byte and 16
 /// levels of two, and what is written after the end of the last block.
 const MAX_MB_SIZE: usize = 1024;

@@ -33,9 +33,9 @@ const SIGN_FOLLOWS: u16 = 1 << 14;
 const NEGATIVE: u16 = 1 << 13;
 const SIGN_PROBA: u8 = 128;
 
-const MIN_PAGE_SIZE: usize = 8192; // number of tokens in the first page
+const MIN_PAGE_SIZE: usize = 2048; // number of tokens in the first page
 /// How often the size of the next page doubles.
-const PAGE_DOUBLINGS: usize = 2;
+const PAGE_DOUBLINGS: usize = 4;
 // More than what one block takes: 16 coefficients of up to 19 tokens, and one
 // for the end of the block.
 const MAX_BLOCK_TOKENS: usize = 512;
