@@ -15,6 +15,11 @@
 //! gets. Both libraries encode it, each on one thread, and the files have to
 //! be equal; when both refuse the image, it counts as refused.
 //!
+//! The families that start with `anim` are animations. Their pictures are made
+//! from a piece of an image: it moves, a part of it moves, pixels of it change
+//! or nothing does. Both animation encoders get the same pictures, times and
+//! settings.
+//!
 //! `decode` compares every way out of the decoder: `read_image` to RGB and
 //! RGBA with both upsampling methods, `Vp8Decoder::decode_frame`, and for an
 //! animation `read_image` and `read_frame`. With `--generated` it also decodes
@@ -31,6 +36,7 @@ use std::time::{Duration, Instant};
 use std::{env, fs, io};
 
 use libwebp_oracle::{Source, lossy_dec, mux as oracle, sys};
+use webp_turbo::mux::{AnimEncoder, AnimEncoderOptions, AnimParams};
 use webp_turbo::vp8::Vp8Decoder;
 use webp_turbo::{
     AlphaFiltering, ColorType, EncoderConfig, FilterType, ImageHint, Preset, UpsamplingMethod,
@@ -49,8 +55,8 @@ webp-verify decode [--generated] [options] <files or directories>
   --family NAME   run only the families whose names contain NAME
   --case ID       run only the case with this number
   --list          print the cases and do not run them
-  --reduce        look for a smaller image and simpler settings that still
-                  differ
+  --reduce        look for a smaller image, fewer frames and simpler settings
+                  that still differ
   --save DIR      write the pixels and both files of what differs to DIR
   --generated     decode what this crate encodes for the cases, too";
 
@@ -147,6 +153,41 @@ impl Image {
 
     fn has_alpha(&self) -> bool {
         self.channels % 2 == 0
+    }
+
+    fn color(&self) -> ColorType {
+        match self.channels {
+            1 => ColorType::L8,
+            2 => ColorType::La8,
+            3 => ColorType::Rgb8,
+            _ => ColorType::Rgba8,
+        }
+    }
+
+    /// The pixels as libwebp keeps them.
+    fn argb(&self) -> Vec<u32> {
+        let pixels = self.colors();
+        if self.has_alpha() {
+            let pixels = pixels.chunks_exact(4);
+            let argb = pixels.map(|p| u32::from_be_bytes([p[3], p[0], p[1], p[2]]));
+            argb.collect()
+        } else {
+            let pixels = pixels.chunks_exact(3);
+            let argb = pixels.map(|p| u32::from_be_bytes([255, p[0], p[1], p[2]]));
+            argb.collect()
+        }
+    }
+
+    /// A PAM file with the pixels.
+    fn to_pam(&self) -> Vec<u8> {
+        let kind = ["GRAYSCALE", "GRAYSCALE_ALPHA", "RGB", "RGB_ALPHA"][self.channels - 1];
+        let mut pam = format!(
+            "P7\nWIDTH {}\nHEIGHT {}\nDEPTH {}\nMAXVAL 255\nTUPLTYPE {kind}\nENDHDR\n",
+            self.width, self.height, self.channels
+        )
+        .into_bytes();
+        pam.extend_from_slice(&self.data);
+        pam
     }
 }
 
@@ -513,6 +554,8 @@ struct Case {
     /// Bits per pixel to aim for, which makes `target_size`.
     target_bits: f64,
     config: EncoderConfig,
+    /// Makes an animation of the image.
+    animation: Option<Animation>,
 }
 
 /// The smallest piece a slow configuration gets.
@@ -548,6 +591,7 @@ impl Cases<'_> {
             direct: false,
             target_bits: 0.0,
             config,
+            animation: None,
         };
         change(&mut case);
         // A step that meets every file, whatever the number of cases that come
@@ -1035,58 +1079,7 @@ impl Cases<'_> {
         let families = ["random-lossy", "random-alpha", "random-lossless"];
         for index in 0..count {
             let rng = &mut self.rng;
-            let quality = |rng: &mut Rng| match rng.below(4) {
-                0 => rng.pick(&QUALITIES),
-                1 => rng.below(101) as f32,
-                _ => (rng.unit() * 100.0) as f32,
-            };
-            let mut config = EncoderConfig {
-                lossless,
-                quality: quality(rng),
-                method: rng.below(7) as u8,
-                ..EncoderConfig::default()
-            };
-            macro_rules! maybe {
-                ($($field:ident: $value:expr),* $(,)?) => {
-                    $(if rng.chance(2) { config.$field = $value; })*
-                };
-            }
-            maybe! {
-                image_hint: rng.pick(&[ImageHint::Picture, ImageHint::Photo, ImageHint::Graph]),
-                segments: 1 + rng.below(4) as u8,
-                sns_strength: rng.below(101) as u8,
-                filter_strength: rng.below(101) as u8,
-                filter_sharpness: rng.below(8) as u8,
-                filter_type: FilterType::Simple,
-                autofilter: rng.chance(2),
-                alpha_compression: !rng.chance(4),
-                alpha_filtering: rng.pick(&FILTERINGS),
-                alpha_quality: rng.below(101) as u8,
-                preprocessing: rng.below(8) as u8,
-                partitions: rng.below(4) as u8,
-                partition_limit: rng.below(101) as u8,
-                emulate_jpeg_size: true,
-                low_memory: true,
-                exact: true,
-                use_sharp_yuv: rng.chance(3),
-                show_compressed: true,
-            }
-            if rng.chance(3) {
-                config.pass = 1 + rng.below(10) as u8;
-            }
-            if rng.chance(4) {
-                let (a, b) = (rng.below(101) as u8, rng.below(101) as u8);
-                (config.qmin, config.qmax) = (a.min(b), a.max(b));
-            }
-            if lossless && rng.chance(3) {
-                config.near_lossless = rng.below(101) as u8;
-            }
-            let mut target_bits = 0.0;
-            match rng.below(6) {
-                0 => target_bits = 0.05 + 4.0 * rng.unit() * rng.unit(),
-                1 => config.target_psnr = (25.0 + 25.0 * rng.unit()) as f32,
-                _ => {}
-            }
+            let (config, target_bits) = random_config(rng, lossless);
             let transparent = index % 3 == 0 || (!lossless && index % 3 == 1);
             let alpha = if transparent {
                 rng.pick(&ALPHAS)
@@ -1105,6 +1098,64 @@ impl Cases<'_> {
             });
         }
     }
+}
+
+/// Settings drawn at random, each the default half the time, and the bits per
+/// pixel to aim for.
+fn random_config(rng: &mut Rng, lossless: bool) -> (EncoderConfig, f64) {
+    let quality = |rng: &mut Rng| match rng.below(4) {
+        0 => rng.pick(&QUALITIES),
+        1 => rng.below(101) as f32,
+        _ => (rng.unit() * 100.0) as f32,
+    };
+    let mut config = EncoderConfig {
+        lossless,
+        quality: quality(rng),
+        method: rng.below(7) as u8,
+        ..EncoderConfig::default()
+    };
+    macro_rules! maybe {
+        ($($field:ident: $value:expr),* $(,)?) => {
+            $(if rng.chance(2) { config.$field = $value; })*
+        };
+    }
+    maybe! {
+        image_hint: rng.pick(&[ImageHint::Picture, ImageHint::Photo, ImageHint::Graph]),
+        segments: 1 + rng.below(4) as u8,
+        sns_strength: rng.below(101) as u8,
+        filter_strength: rng.below(101) as u8,
+        filter_sharpness: rng.below(8) as u8,
+        filter_type: FilterType::Simple,
+        autofilter: rng.chance(2),
+        alpha_compression: !rng.chance(4),
+        alpha_filtering: rng.pick(&FILTERINGS),
+        alpha_quality: rng.below(101) as u8,
+        preprocessing: rng.below(8) as u8,
+        partitions: rng.below(4) as u8,
+        partition_limit: rng.below(101) as u8,
+        emulate_jpeg_size: true,
+        low_memory: true,
+        exact: true,
+        use_sharp_yuv: rng.chance(3),
+        show_compressed: true,
+    }
+    if rng.chance(3) {
+        config.pass = 1 + rng.below(10) as u8;
+    }
+    if rng.chance(4) {
+        let (a, b) = (rng.below(101) as u8, rng.below(101) as u8);
+        (config.qmin, config.qmax) = (a.min(b), a.max(b));
+    }
+    if lossless && rng.chance(3) {
+        config.near_lossless = rng.below(101) as u8;
+    }
+    let mut target_bits = 0.0;
+    match rng.below(6) {
+        0 => target_bits = 0.05 + 4.0 * rng.unit() * rng.unit(),
+        1 => config.target_psnr = (25.0 + 25.0 * rng.unit()) as f32,
+        _ => {}
+    }
+    (config, target_bits)
 }
 
 fn all_cases(sizes: &[(usize, usize)], options: &Options) -> Vec<Case> {
@@ -1130,6 +1181,10 @@ fn all_cases(sizes: &[(usize, usize)], options: &Options) -> Vec<Case> {
         cases.random(true, 150);
         cases.noise();
     }
+    // After all others, whose numbers do not depend on these.
+    for _ in 0..cases.scale {
+        cases.animations();
+    }
     let mut list = cases.list;
     if let Some(id) = options.case {
         list.retain(|case| case.id == id);
@@ -1146,16 +1201,607 @@ fn all_cases(sizes: &[(usize, usize)], options: &Options) -> Vec<Case> {
 
 fn describe_case(case: &Case, files: &Files) -> String {
     let name = files.paths[case.file].file_name().unwrap_or_default();
+    let animation = case.animation.map(|a| format!(" {a:?}"));
     format!(
-        "case {} {}: {} {:?} colors {:?} alpha {:?}: {}",
+        "case {} {}: {} {:?} colors {:?} alpha {:?}{}: {}",
         case.id,
         case.family,
         name.to_string_lossy(),
         case.region,
         case.colors,
         case.alpha,
+        animation.unwrap_or_default(),
         describe(&case.config)
     )
+}
+
+//------------------------------------------------------------------------------
+// Animations
+
+/// What changes from one picture of an animation to the next.
+#[derive(Clone, Copy, Debug)]
+enum Scene {
+    /// The whole view moves by a few pixels.
+    Pan,
+    /// A part of the image moves over it.
+    Patch,
+    /// The same, and shows it through.
+    Overlay,
+    /// A part of the image moves over nothing.
+    Sprite,
+    /// A part moves, but only in every third picture.
+    Repeat,
+    /// One pixel.
+    Pixel,
+    /// All pixels, by a little, which lossy coding can take for no change.
+    Flicker,
+    /// Everything.
+    Cut,
+    /// Any of the above.
+    Any,
+}
+
+const SCENES: [(&str, Scene); 9] = [
+    ("anim-pan", Scene::Pan),
+    ("anim-patch", Scene::Patch),
+    ("anim-overlay", Scene::Overlay),
+    ("anim-sprite", Scene::Sprite),
+    ("anim-repeat", Scene::Repeat),
+    ("anim-pixel", Scene::Pixel),
+    ("anim-flicker", Scene::Flicker),
+    ("anim-cut", Scene::Cut),
+    ("anim-any", Scene::Any),
+];
+
+/// When the pictures are shown.
+#[derive(Clone, Copy, Debug)]
+enum Times {
+    /// All for this long.
+    Steady(u32),
+    /// Some for no time, and the first not from 0.
+    Uneven,
+}
+
+/// The longest that one picture can be shown.
+const MAX_DURATION: u32 = (1 << 24) - 1;
+
+/// Which settings the pictures have.
+#[derive(Clone, Copy, Debug)]
+enum Configs {
+    Same,
+    /// Those of the case, the same with lossy and lossless exchanged, and none.
+    Varied,
+}
+
+/// How an animation is made from an image, and encoded.
+#[derive(Clone, Copy, Debug)]
+struct Animation {
+    scene: Scene,
+    seed: u64,
+    count: usize,
+    times: Times,
+    /// Whether the end of the last picture is given.
+    end: bool,
+    configs: Configs,
+    options: AnimEncoderOptions,
+}
+
+/// How much larger than the canvas the image is on each side, for the view to
+/// move in.
+const MARGIN: usize = 32;
+
+struct Picture {
+    image: Image,
+    timestamp: u32,
+    config: Option<EncoderConfig>,
+}
+
+/// The pictures of an animation. They are shared, to try it without some.
+#[derive(Clone)]
+struct Movie {
+    pictures: Vec<Rc<Picture>>,
+    end: Option<u32>,
+    options: AnimEncoderOptions,
+}
+
+fn render(source: &Image, animation: &Animation, config: &EncoderConfig) -> Movie {
+    let source = Image {
+        channels: 4,
+        data: if source.has_alpha() {
+            source.colors().into_owned()
+        } else {
+            let colors = source.colors();
+            let pixels = colors.chunks_exact(3);
+            pixels.flat_map(|p| [p[0], p[1], p[2], 255]).collect()
+        },
+        ..*source
+    };
+    let (width, height) = (source.width - MARGIN, source.height - MARGIN);
+    let mut rng = Rng(animation.seed);
+    let step = (1 + rng.below(4), rng.below(4));
+    let still = source.crop(0, 0, width, height);
+
+    // Puts a part of the image somewhere else.
+    let patch = |rng: &mut Rng, onto: &mut Image, translucent: bool| {
+        let patch_width = 1 + rng.below(width.div_ceil(3));
+        let patch_height = 1 + rng.below(height.div_ceil(3));
+        let (left, top) = (
+            rng.below(width - patch_width + 1),
+            rng.below(height - patch_height + 1),
+        );
+        let (from_x, from_y) = (rng.below(source.width), rng.below(source.height));
+        let opacity = 1 + rng.below(254);
+        for y in 0..patch_height {
+            for x in 0..patch_width {
+                let from =
+                    (from_y + y) % source.height * source.width + (from_x + x) % source.width;
+                let mut pixel = [0; 4];
+                pixel.copy_from_slice(&source.data[from * 4..][..4]);
+                if translucent {
+                    // Less opaque to the right, down to nothing.
+                    pixel[3] = (opacity * (patch_width - 1 - x) / patch_width) as u8;
+                }
+                onto.data[((top + y) * width + left + x) * 4..][..4].copy_from_slice(&pixel);
+            }
+        }
+    };
+
+    let mut images: Vec<Image> = Vec::new();
+    for index in 0..animation.count {
+        let scene = match animation.scene {
+            Scene::Any => SCENES[rng.below(8)].1,
+            scene => scene,
+        };
+        let mut image = still.clone();
+        match (scene, images.last()) {
+            (Scene::Pan, _) => {
+                let at = |step: usize| index * step % (MARGIN + 1);
+                image = source.crop(at(step.0), at(step.1), width, height);
+            }
+            (Scene::Patch, _) => patch(&mut rng, &mut image, false),
+            (Scene::Overlay, _) => patch(&mut rng, &mut image, true),
+            (Scene::Sprite, _) => {
+                image.data.fill(0);
+                patch(&mut rng, &mut image, index % 4 == 3);
+            }
+            (Scene::Repeat, Some(last)) if index % 3 != 0 => image = last.clone(),
+            (Scene::Repeat, _) => patch(&mut rng, &mut image, false),
+            (Scene::Pixel, Some(last)) => {
+                image = last.clone();
+                let pixel = rng.below(width * height);
+                image.data[pixel * 4 + rng.below(3)] ^= 1 << rng.below(8);
+            }
+            (Scene::Flicker, Some(_)) => {
+                for pixel in image.data.chunks_exact_mut(4) {
+                    let noise = rng.next().to_le_bytes();
+                    for (value, noise) in pixel.iter_mut().zip(&noise[..3]) {
+                        *value = value.saturating_add(noise % 4);
+                    }
+                }
+            }
+            (Scene::Pixel | Scene::Flicker, None) => {}
+            (Scene::Cut | Scene::Any, _) => {
+                // The image from another corner on, and around its edges.
+                let (x, y) = (rng.below(width), rng.below(height));
+                image = source.tile(source.width + x, source.height + y);
+                image = image.crop(x, y, width, height);
+            }
+        }
+        images.push(image);
+    }
+
+    // As RGB when there is no alpha.
+    let opaque = |image: &Image| image.data.chunks_exact(4).all(|p| p[3] == 255);
+    if images.iter().all(opaque) {
+        for image in &mut images {
+            (image.channels, image.data) = (3, without_alpha(&image.data));
+        }
+    }
+
+    let mut timestamp = match animation.times {
+        Times::Steady(_) => 0,
+        Times::Uneven => rng.below(2000) as u32,
+    };
+    let mut pictures = Vec::new();
+    for image in images {
+        let mut config = config.clone();
+        let config = match animation.configs {
+            Configs::Varied if rng.chance(4) => None,
+            Configs::Varied => {
+                config.lossless ^= rng.chance(2);
+                Some(config)
+            }
+            Configs::Same => Some(config),
+        };
+        pictures.push(Rc::new(Picture {
+            image,
+            timestamp,
+            config,
+        }));
+        timestamp += match animation.times {
+            Times::Steady(time) => time,
+            Times::Uneven if rng.chance(4) => 0,
+            Times::Uneven => rng.below(300) as u32,
+        };
+    }
+    Movie {
+        pictures,
+        end: animation.end.then_some(timestamp),
+        options: animation.options,
+    }
+}
+
+impl Movie {
+    /// The width and height of the canvas.
+    fn size(&self) -> (usize, usize) {
+        let image = &self.pictures[0].image;
+        (image.width, image.height)
+    }
+
+    /// Changes every picture.
+    fn map(&self, change: impl Fn(usize, &Picture) -> Picture) -> Movie {
+        let pictures = self.pictures.iter().enumerate();
+        Movie {
+            pictures: pictures.map(|(i, p)| Rc::new(change(i, p))).collect(),
+            ..*self
+        }
+    }
+
+    fn crop(&self, x: usize, y: usize, width: usize, height: usize) -> Movie {
+        self.map(|_, picture| Picture {
+            image: picture.image.crop(x, y, width, height),
+            timestamp: picture.timestamp,
+            config: picture.config.clone(),
+        })
+    }
+
+    fn encode_ours(&self) -> Result<Vec<u8>, String> {
+        let (width, height) = self.size();
+        guarded(|| {
+            let encoder = AnimEncoder::new(width as u32, height as u32, self.options);
+            let mut encoder = encoder.map_err(|e| e.to_string())?;
+            for picture in &self.pictures {
+                let Picture {
+                    image,
+                    timestamp,
+                    config,
+                } = &**picture;
+                encoder
+                    .add(&image.data, image.color(), *timestamp, config.as_ref())
+                    .map_err(|e| e.to_string())?;
+            }
+            if let Some(end) = self.end {
+                encoder.end(end).map_err(|e| e.to_string())?;
+            }
+            encoder.assemble().map_err(|e| e.to_string())
+        })
+    }
+
+    fn encode_theirs(&self) -> Result<Vec<u8>, String> {
+        let int = |value: u32| i32::try_from(value).expect("a number that fits a C int");
+        let mut options = oracle::anim_options();
+        options.anim_params.bgcolor = self.options.params.bgcolor;
+        options.anim_params.loop_count = self.options.params.loop_count.into();
+        options.minimize_size = self.options.minimize_size.into();
+        options.kmin = int(self.options.kmin);
+        options.kmax = int(self.options.kmax);
+        options.allow_mixed = self.options.allow_mixed.into();
+
+        let (width, height) = self.size();
+        let encoder = oracle::AnimEncoder::new(width as u32, height as u32, &options);
+        let mut encoder = encoder.ok_or("no encoder")?;
+        for (index, picture) in self.pictures.iter().enumerate() {
+            let argb = picture.image.argb();
+            let config = picture.config.as_ref().map(to_libwebp);
+            encoder
+                .add(
+                    oracle::AnimPicture::Argb(&argb),
+                    picture.timestamp as i32,
+                    config.as_ref(),
+                )
+                .ok_or_else(|| format!("picture {index} refused"))?;
+        }
+        if let Some(end) = self.end {
+            encoder.end(end as i32).ok_or("the end refused")?;
+        }
+        encoder.assemble().ok_or_else(|| "not assembled".into())
+    }
+
+    /// Fewer and smaller pictures and simpler settings that still differ.
+    fn reduce(mut self) -> Movie {
+        let start = Instant::now();
+        let differs = |movie: &Movie| {
+            start.elapsed() < Duration::from_secs(300)
+                && matches!(movie.compare(), Outcome::Differs(_))
+        };
+        for _ in 0..2 {
+            for index in (0..self.pictures.len()).rev() {
+                let mut fewer = self.clone();
+                fewer.pictures.remove(index);
+                if !fewer.pictures.is_empty() && differs(&fewer) {
+                    self = fewer;
+                }
+            }
+            shrink(&mut self, Movie::size, Movie::crop, differs);
+
+            let default = AnimEncoderOptions::default();
+            let resets: [fn(&mut Movie, AnimEncoderOptions); 5] = [
+                |movie, default| movie.options.params = default.params,
+                |movie, default| movie.options.minimize_size = default.minimize_size,
+                |movie, default| movie.options.allow_mixed = default.allow_mixed,
+                |movie, default| {
+                    (movie.options.kmin, movie.options.kmax) = (default.kmin, default.kmax);
+                },
+                |movie, _| movie.end = None,
+            ];
+            for reset in resets {
+                let mut simpler = self.clone();
+                reset(&mut simpler, default);
+                if differs(&simpler) {
+                    self = simpler;
+                }
+            }
+            let mut steady = self.map(|index, picture| Picture {
+                image: picture.image.clone(),
+                timestamp: index as u32 * 40,
+                config: picture.config.clone(),
+            });
+            steady.end = None;
+            if differs(&steady) {
+                self = steady;
+            }
+            for reset in RESETS {
+                let simpler = self.map(|_, picture| {
+                    let mut config = picture.config.clone();
+                    if let Some(config) = &mut config {
+                        reset(config);
+                    }
+                    Picture {
+                        image: picture.image.clone(),
+                        timestamp: picture.timestamp,
+                        config,
+                    }
+                });
+                let pairs = self.pictures.iter().zip(&simpler.pictures);
+                let same = pairs.into_iter().all(|(a, b)| a.config == b.config);
+                if !same && differs(&simpler) {
+                    self = simpler;
+                }
+            }
+        }
+        self
+    }
+
+    fn compare(&self) -> Outcome {
+        compare_files(self.encode_ours(), self.encode_theirs())
+    }
+
+    fn describe(&self) -> String {
+        let mut text = format!("{:?} end {:?}", self.options, self.end);
+        for (index, picture) in self.pictures.iter().enumerate() {
+            let config = picture.config.as_ref().map(describe);
+            text += &format!(
+                "\n    picture {index} at {} ms: {}",
+                picture.timestamp,
+                config.as_deref().unwrap_or("no settings")
+            );
+            if picture.image.data.len() <= 256 {
+                text += &format!(" {:02X?}", picture.image.data);
+            }
+        }
+        text
+    }
+
+    fn save(&self, directory: &Path, name: &str) -> io::Result<()> {
+        fs::write(directory.join(format!("{name}.txt")), self.describe())?;
+        for (index, picture) in self.pictures.iter().enumerate() {
+            let path = directory.join(format!("{name}-{index}.pam"));
+            fs::write(path, picture.image.to_pam())?;
+        }
+        save_files(directory, name, self.encode_ours(), self.encode_theirs())
+    }
+}
+
+impl Cases<'_> {
+    /// An animation of this many pictures, on a canvas of this size or as large
+    /// as the cost allows.
+    fn add_animation(
+        &mut self,
+        family: &'static str,
+        config: EncoderConfig,
+        animation: Animation,
+        size: Option<(usize, usize)>,
+        change: impl FnOnce(&mut Case),
+    ) {
+        let mut both = cost(&config, true);
+        if animation.options.allow_mixed || matches!(animation.configs, Configs::Varied) {
+            let other = EncoderConfig {
+                lossless: !config.lossless,
+                ..config.clone()
+            };
+            both += cost(&other, true);
+        }
+        let rng = &mut self.rng;
+        let (width, height) = size.unwrap_or_else(|| {
+            // Each picture is encoded at least twice, and there are many cases
+            // with little in each, so that they get more than still images.
+            let area = 10.0 * self.budget / (both * 2.0 * animation.count as f64) * 1e6;
+            let area = area.clamp(160.0 * 90.0, 640.0 * 360.0);
+            let aspect = 0.7 + 1.3 * rng.unit();
+            let width = ((area * aspect).sqrt() as usize).clamp(16, 640);
+            (width, ((area / width as f64) as usize).clamp(16, 360))
+        });
+        let (width, height) = (width + MARGIN, height + MARGIN);
+        let (full_width, full_height) = self.sizes[self.next_file];
+        let region = Region::Crop {
+            x: rng.below(full_width.saturating_sub(width) + 1),
+            y: rng.below(full_height.saturating_sub(height) + 1),
+            width,
+            height,
+        };
+        self.add(family, config, |case| {
+            (case.region, case.animation) = (region, Some(animation));
+            change(case);
+        });
+    }
+
+    fn animations(&mut self) {
+        let default = AnimEncoderOptions::default();
+        let no_limit = (default.kmin, default.kmax);
+        // Lossless or not, `allow_mixed`, and settings that vary.
+        let modes = [
+            (false, false, Configs::Same),
+            (true, false, Configs::Same),
+            (false, true, Configs::Same),
+            (true, true, Configs::Same),
+            (false, false, Configs::Varied),
+        ];
+        // `minimize_size`, `kmin` and `kmax`. Some limits need correcting.
+        let ways = [
+            (false, no_limit),
+            (true, no_limit),
+            (false, (0, 0)),
+            (false, (0, 1)),
+            (false, (1, 2)),
+            (false, (3, 5)),
+            (false, (9, 4)),
+            (false, (2, 9)),
+        ];
+        let options =
+            |rng: &mut Rng, minimize_size, (kmin, kmax), allow_mixed| AnimEncoderOptions {
+                params: AnimParams {
+                    bgcolor: rng.pick(&[default.params.bgcolor, 0, 0xff00_0000, 0x8010_20f0]),
+                    loop_count: rng.pick(&[0, 1, 3, u16::MAX]),
+                },
+                minimize_size,
+                kmin,
+                kmax,
+                allow_mixed,
+            };
+        let times = |rng: &mut Rng| match rng.below(8) {
+            0 => Times::Steady(MAX_DURATION),
+            1..=3 => Times::Uneven,
+            _ => Times::Steady(rng.pick(&[1, 33, 40, 100])),
+        };
+        let quality = |rng: &mut Rng, lossless| EncoderConfig {
+            lossless,
+            quality: rng.pick(&QUALITIES),
+            method: rng.below(7) as u8,
+            exact: rng.chance(4),
+            ..EncoderConfig::default()
+        };
+        let looks = |rng: &mut Rng, case: &mut Case| {
+            if rng.chance(5) {
+                case.alpha = rng.pick(&ALPHAS);
+            }
+            // Numbers of colours that `allow_mixed` decides by, among others.
+            case.colors = match rng.below(8) {
+                0 => Colors::Few(rng.pick(&[2, 16, 29, 31, 100, 193, 195, 256])),
+                1 => Colors::Repeated(1 + rng.below(100)),
+                _ => Colors::Kept,
+            };
+        };
+
+        for (family, scene) in SCENES {
+            for (lossless, allow_mixed, configs) in modes {
+                for (minimize_size, limits) in ways {
+                    let mut rng = Rng(self.rng.next());
+                    let animation = Animation {
+                        scene,
+                        seed: rng.next(),
+                        count: 4 + rng.below(9),
+                        times: times(&mut rng),
+                        end: rng.chance(2),
+                        configs,
+                        options: options(&mut rng, minimize_size, limits, allow_mixed),
+                    };
+                    let config = quality(&mut rng, lossless);
+                    self.add_animation(family, config, animation, None, |case| {
+                        looks(&mut rng, case);
+                    });
+                }
+            }
+        }
+
+        for index in 0..200 {
+            let mut rng = Rng(self.rng.next());
+            let (config, target_bits) = random_config(&mut rng, index % 2 == 0);
+            let limits = match rng.below(3) {
+                0 => no_limit,
+                _ => (rng.below(9) as u32, rng.below(9) as u32),
+            };
+            let (minimize_size, allow_mixed) = (rng.chance(4), rng.chance(2));
+            let animation = Animation {
+                scene: rng.pick(&SCENES).1,
+                seed: rng.next(),
+                count: 4 + rng.below(9),
+                times: times(&mut rng),
+                end: rng.chance(2),
+                configs: rng.pick(&[Configs::Same, Configs::Same, Configs::Varied]),
+                options: options(&mut rng, minimize_size, limits, allow_mixed),
+            };
+            self.add_animation("anim-random", config, animation, None, |case| {
+                looks(&mut rng, case);
+                case.target_bits = target_bits;
+            });
+        }
+
+        for size in [
+            (1, 1),
+            (1, 2),
+            (2, 1),
+            (3, 5),
+            (1, 90),
+            (90, 1),
+            (7, 9),
+            (15, 17),
+            (16, 16),
+            (17, 33),
+            (47, 31),
+            (65, 63),
+        ] {
+            for (lossless, allow_mixed, configs) in modes {
+                for (count, limits) in [(1, no_limit), (2, no_limit), (8, no_limit), (8, (2, 4))] {
+                    let mut rng = Rng(self.rng.next());
+                    let animation = Animation {
+                        scene: rng.pick(&SCENES).1,
+                        seed: rng.next(),
+                        count,
+                        times: times(&mut rng),
+                        end: rng.chance(2),
+                        configs,
+                        options: options(&mut rng, false, limits, allow_mixed),
+                    };
+                    let config = quality(&mut rng, lossless);
+                    self.add_animation("anim-small", config, animation, Some(size), |case| {
+                        looks(&mut rng, case);
+                    });
+                }
+            }
+        }
+
+        // Enough pictures to fill the cache of undecided frames, which holds 30
+        // at the most.
+        for (lossless, allow_mixed, configs) in modes {
+            for limits in [no_limit, (0, 1), (10, 25), (3, 55), (45, 80), (0, 99)] {
+                let mut rng = Rng(self.rng.next());
+                let animation = Animation {
+                    scene: rng.pick(&[Scene::Any, Scene::Patch, Scene::Repeat]),
+                    seed: rng.next(),
+                    count: 100,
+                    times: times(&mut rng),
+                    end: rng.chance(2),
+                    configs,
+                    options: options(&mut rng, false, limits, allow_mixed),
+                };
+                let config = quality(&mut rng, lossless);
+                let size = (40 + rng.below(20), 40 + rng.below(20));
+                self.add_animation("anim-long", config, animation, Some(size), |case| {
+                    looks(&mut rng, case);
+                });
+            }
+        }
+    }
 }
 
 //------------------------------------------------------------------------------
@@ -1167,18 +1813,17 @@ fn guarded<T>(call: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
 }
 
 fn encode_ours(config: &EncoderConfig, image: &Image) -> Result<Vec<u8>, String> {
-    let color = match image.channels {
-        1 => ColorType::L8,
-        2 => ColorType::La8,
-        3 => ColorType::Rgb8,
-        _ => ColorType::Rgba8,
-    };
     guarded(|| {
         let mut file = Vec::new();
         let mut encoder = WebPEncoder::new(&mut file);
         encoder.set_config(config.clone());
         encoder
-            .encode(&image.data, image.width as u32, image.height as u32, color)
+            .encode(
+                &image.data,
+                image.width as u32,
+                image.height as u32,
+                image.color(),
+            )
             .map_err(|e| e.to_string())?;
         Ok(file)
     })
@@ -1188,9 +1833,9 @@ fn encode_ours(config: &EncoderConfig, image: &Image) -> Result<Vec<u8>, String>
 /// settings do not apply. Otherwise it gets ARGB and converts that.
 fn encode_theirs(config: &EncoderConfig, image: &Image, direct: bool) -> Result<Vec<u8>, String> {
     let (width, height) = (image.width as u32, image.height as u32);
-    let pixels = image.colors();
     let config = to_libwebp(config);
     let result = if direct {
+        let pixels = image.colors();
         let source = if image.has_alpha() {
             Source::Rgba(&pixels)
         } else {
@@ -1198,16 +1843,7 @@ fn encode_theirs(config: &EncoderConfig, image: &Image, direct: bool) -> Result<
         };
         libwebp_oracle::encode(&config, width, height, source)
     } else {
-        let argb: Vec<u32> = if image.has_alpha() {
-            let pixels = pixels.chunks_exact(4);
-            let argb = pixels.map(|p| u32::from_be_bytes([p[3], p[0], p[1], p[2]]));
-            argb.collect()
-        } else {
-            let pixels = pixels.chunks_exact(3);
-            let argb = pixels.map(|p| u32::from_be_bytes([255, p[0], p[1], p[2]]));
-            argb.collect()
-        };
-        oracle::encode_argb(&config, width, height, &argb)
+        oracle::encode_argb(&config, width, height, &image.argb())
     };
     result.map_err(|e| format!("{e:?}"))
 }
@@ -1219,18 +1855,69 @@ enum Outcome {
     Differs(String),
 }
 
+/// The chunks of a file, with where their contents start. Those of a frame
+/// follow its header.
+fn chunks(file: &[u8]) -> Vec<(String, usize, &[u8])> {
+    let mut chunks = Vec::new();
+    let (mut start, mut frame, mut frame_end) = (12, 0, 0);
+    while let Some(header) = file.get(start..start + 8) {
+        let name = String::from_utf8_lossy(&header[..4]).into_owned();
+        let size = u32::from_le_bytes([header[4], header[5], header[6], header[7]]) as usize;
+        start += 8;
+        let (name, size) = if name == "ANMF" {
+            (frame, frame_end) = (frame + 1, start + size);
+            // Only its header.
+            (format!("ANMF header of frame {}", frame - 1), 16)
+        } else if start < frame_end {
+            (format!("{name} of frame {}", frame - 1), size)
+        } else {
+            (name, size)
+        };
+        let end = (start + size).min(file.len());
+        chunks.push((name, start, &file[start.min(end)..end]));
+        start += size + size % 2;
+    }
+    chunks
+}
+
+/// Where two files start to differ, but for the sizes in their headers.
+fn first_difference(ours: &[u8], theirs: &[u8]) -> String {
+    let (ours, theirs) = (chunks(ours), chunks(theirs));
+    for ((name, start, data), (their_name, _, their_data)) in ours.iter().zip(&theirs) {
+        if name != their_name {
+            return format!("{name}, libwebp {their_name}");
+        }
+        if data != their_data {
+            let common = data.iter().zip(*their_data).position(|(a, b)| a != b);
+            let at = common.unwrap_or(data.len().min(their_data.len()));
+            return format!(
+                "{name} at byte {start}, {} bytes, libwebp {}, from its byte {at} on",
+                data.len(),
+                their_data.len()
+            );
+        }
+    }
+    format!("{} chunks, libwebp {}", ours.len(), theirs.len())
+}
+
 fn compare_encoders(config: &EncoderConfig, image: &Image, direct: bool) -> Outcome {
-    let ours = encode_ours(config, image);
-    let theirs = encode_theirs(config, image, direct);
+    compare_files(
+        encode_ours(config, image),
+        encode_theirs(config, image, direct),
+    )
+}
+
+fn compare_files(ours: Result<Vec<u8>, String>, theirs: Result<Vec<u8>, String>) -> Outcome {
     match (ours, theirs) {
         (Ok(ours), Ok(theirs)) if ours == theirs => Outcome::Same,
         (Ok(ours), Ok(theirs)) => {
             let first = ours.iter().zip(&theirs).position(|(a, b)| a != b);
             let first = first.unwrap_or(ours.len().min(theirs.len()));
             Outcome::Differs(format!(
-                "{} bytes, libwebp {}, first difference at byte {first}",
+                "{} bytes, libwebp {}, first difference at byte {first}; {}",
                 ours.len(),
-                theirs.len()
+                theirs.len(),
+                first_difference(&ours, &theirs)
             ))
         }
         (Err(ours), Err(theirs)) if ours != "a panic" => {
@@ -1245,36 +1932,43 @@ fn compare_encoders(config: &EncoderConfig, image: &Image, direct: bool) -> Outc
     }
 }
 
+/// Cuts off what is not needed for a difference.
+fn shrink<T>(
+    item: &mut T,
+    size: impl Fn(&T) -> (usize, usize),
+    crop: impl Fn(&T, usize, usize, usize, usize) -> T,
+    differs: impl Fn(&T) -> bool,
+) {
+    for divisor in [2, 4, 8, 16, 0] {
+        loop {
+            let (w, h) = size(item);
+            let step = |side: usize| side.checked_div(divisor).unwrap_or(1).min(side - 1);
+            let (dx, dy) = (step(w), step(h));
+            let mut pieces = Vec::new();
+            if dx != 0 {
+                pieces.extend([(0, 0, w - dx, h), (dx, 0, w - dx, h)]);
+            }
+            if dy != 0 {
+                pieces.extend([(0, 0, w, h - dy), (0, dy, w, h - dy)]);
+            }
+            let smaller = pieces
+                .into_iter()
+                .map(|(x, y, w, h)| crop(item, x, y, w, h))
+                .find(&differs);
+            match smaller {
+                Some(piece) => *item = piece,
+                None => break,
+            }
+        }
+    }
+}
+
 /// Simpler settings and a smaller image that still differ.
 fn reduce(mut config: EncoderConfig, mut image: Image, direct: bool) -> (EncoderConfig, Image) {
     let start = Instant::now();
     let differs = |config: &EncoderConfig, image: &Image| {
         start.elapsed() < Duration::from_secs(90)
             && matches!(compare_encoders(config, image, direct), Outcome::Differs(_))
-    };
-    let shrink = |config: &EncoderConfig, image: &mut Image| {
-        for divisor in [2, 4, 8, 16, 0] {
-            loop {
-                let (w, h) = (image.width, image.height);
-                let step = |side: usize| side.checked_div(divisor).unwrap_or(1).min(side - 1);
-                let (dx, dy) = (step(w), step(h));
-                let mut pieces = Vec::new();
-                if dx != 0 {
-                    pieces.extend([(0, 0, w - dx, h), (dx, 0, w - dx, h)]);
-                }
-                if dy != 0 {
-                    pieces.extend([(0, 0, w, h - dy), (0, dy, w, h - dy)]);
-                }
-                let smaller = pieces
-                    .into_iter()
-                    .map(|(x, y, w, h)| image.crop(x, y, w, h))
-                    .find(|piece| differs(config, piece));
-                match smaller {
-                    Some(piece) => *image = piece,
-                    None => break,
-                }
-            }
-        }
     };
     for _ in 0..2 {
         for reset in RESETS {
@@ -1284,7 +1978,10 @@ fn reduce(mut config: EncoderConfig, mut image: Image, direct: bool) -> (Encoder
                 config = simpler;
             }
         }
-        shrink(&config, &mut image);
+        let size = |image: &Image| (image.width, image.height);
+        shrink(&mut image, size, Image::crop, |image| {
+            differs(&config, image)
+        });
     }
     (config, image)
 }
@@ -1297,18 +1994,21 @@ fn save(
     image: &Image,
     direct: bool,
 ) -> io::Result<()> {
-    let kind = ["GRAYSCALE", "GRAYSCALE_ALPHA", "RGB", "RGB_ALPHA"][image.channels - 1];
-    let mut pam = format!(
-        "P7\nWIDTH {}\nHEIGHT {}\nDEPTH {}\nMAXVAL 255\nTUPLTYPE {kind}\nENDHDR\n",
-        image.width, image.height, image.channels
-    )
-    .into_bytes();
-    pam.extend_from_slice(&image.data);
-    fs::write(directory.join(format!("{name}.pam")), pam)?;
-    if let Ok(file) = encode_ours(config, image) {
+    fs::write(directory.join(format!("{name}.pam")), image.to_pam())?;
+    let theirs = encode_theirs(config, image, direct);
+    save_files(directory, name, encode_ours(config, image), theirs)
+}
+
+fn save_files(
+    directory: &Path,
+    name: &str,
+    ours: Result<Vec<u8>, String>,
+    theirs: Result<Vec<u8>, String>,
+) -> io::Result<()> {
+    if let Ok(file) = ours {
         fs::write(directory.join(format!("{name}-ours.webp")), file)?;
     }
-    if let Ok(file) = encode_theirs(config, image, direct) {
+    if let Ok(file) = theirs {
         fs::write(directory.join(format!("{name}-libwebp.webp")), file)?;
     }
     Ok(())
@@ -1714,6 +2414,52 @@ fn all_files(paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
     Ok(files)
 }
 
+/// Compares what both animation encoders write.
+fn check_movie(
+    options: &Options,
+    report: &mut Report,
+    case: &Case,
+    name: &str,
+    movie: Movie,
+) -> Result<(), String> {
+    let (width, height) = movie.size();
+    let count = movie.pictures.len();
+    let start = Instant::now();
+    let outcome = movie.compare();
+    let tally = report.count(case.family, width * height * count, start.elapsed());
+    let difference = match outcome {
+        Outcome::Same => return Ok(()),
+        Outcome::Refused(refusal) => {
+            tally.refused += 1;
+            *report.refusals.entry(refusal).or_default() += 1;
+            return Ok(());
+        }
+        Outcome::Differs(difference) => difference,
+    };
+    tally.differ += 1;
+    println!("MISMATCH {name}: {count} pictures of {width}x{height}: {difference}");
+    let movie = if options.reduce {
+        let movie = movie.reduce();
+        let Outcome::Differs(difference) = movie.compare() else {
+            return Err("a case that differs only sometimes".into());
+        };
+        let (width, height) = movie.size();
+        println!(
+            "  reduced to {} pictures of {width}x{height}, {}\n  {difference}",
+            movie.pictures.len(),
+            movie.describe()
+        );
+        movie
+    } else {
+        movie
+    };
+    if let Some(directory) = &options.save {
+        let name = format!("case-{}", case.id);
+        movie.save(directory, &name).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 fn run_encode(options: &Options, files: &mut Files) -> Result<bool, String> {
     let cases = all_cases(&files.sizes, options);
     let mut report = Report::default();
@@ -1724,6 +2470,11 @@ fn run_encode(options: &Options, files: &mut Files) -> Result<bool, String> {
             continue;
         }
         let image = files.image(case)?;
+        if let Some(animation) = &case.animation {
+            let movie = render(&image, animation, &case.config);
+            check_movie(options, &mut report, case, &name, movie)?;
+            continue;
+        }
         let start = Instant::now();
         let outcome = compare_encoders(&case.config, &image, case.direct);
         let tally = report.count(case.family, image.width * image.height, start.elapsed());
@@ -1776,7 +2527,11 @@ fn run_decode(options: &Options, paths: &[PathBuf]) -> Result<bool, String> {
         for case in all_cases(&files.sizes, options) {
             let image = files.image(&case)?;
             // What cannot be encoded is for `encode` to report.
-            if let Ok(file) = encode_ours(&case.config, &image) {
+            let file = match &case.animation {
+                Some(animation) => render(&image, animation, &case.config).encode_ours(),
+                None => encode_ours(&case.config, &image),
+            };
+            if let Ok(file) = file {
                 check_file(&mut report, &describe_case(&case, &files), &file);
             }
         }
