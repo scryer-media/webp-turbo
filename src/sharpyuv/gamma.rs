@@ -126,7 +126,7 @@ impl DirectTables {
 
     /// The table for the kernel `interpolate`, which goes from linear values to
     /// stored ones with it.
-    pub(super) fn from_linear_table(&self) -> &[u32; LINEAR_TO_GAMMA_TAB_SIZE] {
+    pub(super) fn interpolation_table(&self) -> &[u32; LINEAR_TO_GAMMA_TAB_SIZE] {
         &self.from_linear
     }
 }
@@ -495,7 +495,7 @@ mod tests {
             assert_eq!(u32::from(direct.to_linear(v)), gamma.to_linear(v), "{v}");
         }
         let mut values: Vec<u16> = (0..=u16::MAX).collect();
-        (kernels().interpolate)(direct.from_linear_table(), &mut values);
+        (kernels().interpolate)(direct.interpolation_table(), &mut values);
         for (v, actual) in (0..).zip(values) {
             assert_eq!(actual, gamma.from_linear(v), "{v}");
         }
