@@ -32,7 +32,9 @@ at the commit it was taken from, `9a82a7f` (just after v0.2.5).
 - `AnimationEncoder` encodes animations, and the `mux` module edits containers.
 - On WebAssembly, a build with `simd128` has vector kernels.
 - The `_benchmarks` feature is gone. The crate has no features, and no
-  dependencies.
+  dependencies. A program that only decodes has none of the encoder in it, and the
+  other way round, because the linker drops what is not reached; `cargo xtask linked`
+  checks that.
 - The tests compare against libwebp 1.6.0 through `libwebp-sys`, in place of
   the `webp` crate and its libwebp 1.3.1.
 

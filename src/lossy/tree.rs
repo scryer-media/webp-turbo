@@ -271,9 +271,10 @@ impl ScalarWork for ParseIntraModeRow<'_, '_> {
     }
 }
 
-/// The probabilities of a 4x4 mode, by the modes above and to the left.
+/// The probabilities of a 4x4 mode, by the modes above and to the left. The encoder
+/// has them from here too.
 #[rustfmt::skip]
-const BMODES_PROBA: [[[u8; 9]; 10]; 10] = [
+pub(crate) static BMODES_PROBA: [[[u8; 9]; 10]; 10] = [
     [
         [231, 120, 48, 89, 115, 113, 120, 152, 112],
         [152, 179, 64, 126, 170, 118, 46, 70, 95],
