@@ -46,17 +46,19 @@ fn decode(file: &[u8]) -> Result<(u32, u32, Vec<u8>), DecodingError> {
 ```
 
 `set_output_format` chooses another order of the bytes: BGR, BGRA or ARGB, and
-RGBA, BGRA or ARGB with the colours multiplied by alpha.
-The pixels are written that way as they are decoded:
+RGBA, BGRA or ARGB with the colours multiplied by alpha. `set_crop` decodes a
+part of a still image. The pixels are then written that way as they are decoded:
 
 ```rust
 use std::io::Cursor;
-use webp_turbo::{DecodingError, OutputFormat, WebPDecoder};
+use webp_turbo::{CropRect, DecodingError, OutputFormat, WebPDecoder};
 
-/// The image, as a browser's or toolkit's surface needs it.
-fn decode_for_surface(file: &[u8]) -> Result<Vec<u8>, DecodingError> {
+/// The left upper quarter, as a browser's or toolkit's surface needs it.
+fn decode_quarter(file: &[u8]) -> Result<Vec<u8>, DecodingError> {
     let mut decoder = WebPDecoder::new(Cursor::new(file))?;
+    let (width, height) = decoder.dimensions();
     decoder.set_output_format(Some(OutputFormat::BgraPremultiplied))?;
+    decoder.set_crop(Some(CropRect::new(0, 0, width.div_ceil(2), height.div_ceil(2))))?;
     let size = decoder.output_buffer_size().ok_or(DecodingError::ImageTooLarge)?;
     let mut pixels = vec![0; size];
     decoder.read_image(&mut pixels)?;

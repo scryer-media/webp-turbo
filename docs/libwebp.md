@@ -60,6 +60,12 @@ Decoding:
 - The alpha chunk of a lossy image is not read if the output format has no
   alpha, so damage in it is not found. libwebp decodes it for a still image and
   leaves it out afterwards.
+- libwebp gives a part of an image another alpha than the whole image if the
+  alpha is compressed with a palette of up to 16 values and the horizontal
+  filter, and the part does not start at the top: `ExtractPalettedAlphaRows`
+  passes over the rows above, the last of which the first row of the part is
+  predicted from. This crate gives the alpha of the whole image. The test that
+  shows it is `every_part_matches_libwebp`.
 - `WebPDecoder::set_background_color` puts a colour under an animation. Without
   it the canvas starts out transparent, as in libwebp.
 

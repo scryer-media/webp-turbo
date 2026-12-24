@@ -19,6 +19,7 @@ at the commit it was taken from, `9a82a7f` (just after v0.2.5).
   frame. In image-webp it covers metadata only.
 - The decoder writes other layouts than RGB and RGBA, premultiplied ones among
   them (`OutputFormat`).
+- The decoder can decode a part of an image (`CropRect`).
 - The `mux` module encodes animations and edits containers.
 - The `_benchmarks` feature is gone. The crate has no features.
 - The tests compare against libwebp 1.6.0 through `libwebp-sys`, in place of
@@ -79,6 +80,9 @@ Decoding:
    `WebPDecodeOptions::output_format`: pixels as BGR, BGRA or ARGB, and as RGBA,
    BGRA or ARGB multiplied by alpha. Images are converted straight to the
    layout, and animations composed in it. ARGB is for still images only.
+ - Added `CropRect`, `WebPDecoder::set_crop`, `WebPDecoder::output_dimensions`
+   and `WebPDecodeOptions::crop`, which decode a part of a still image. Rows
+   below it are not decoded, and what is around it is not converted.
  - The blocks of a lossy macroblock are reconstructed together, and its
    vertical edges are filtered together.
  - The flags for unchanged coefficient probabilities in a lossy frame header

@@ -14,7 +14,7 @@ use super::lossy::{decode_pixels, decode_pixels_into};
 use format::{Output, Window};
 use memory::Budget;
 
-pub use format::OutputFormat;
+pub use format::{CropRect, OutputFormat};
 
 pub(crate) mod format;
 pub(crate) mod memory;
@@ -401,6 +401,11 @@ pub struct WebPDecodeOptions {
     /// [has alpha](WebPDecoder::has_alpha) and [`OutputFormat::Rgb`] if not. See
     /// [`WebPDecoder::set_output_format`].
     pub output_format: Option<OutputFormat>,
+
+    /// The part of the image to decode.
+    ///
+    /// Defaults to `None`, which is all of it. See [`WebPDecoder::set_crop`].
+    pub crop: Option<CropRect>,
 }
 
 impl Default for WebPDecodeOptions {
@@ -408,6 +413,7 @@ impl Default for WebPDecodeOptions {
         Self {
             lossy_upsampling: UpsamplingMethod::Bilinear,
             output_format: None,
+            crop: None,
         }
     }
 }
@@ -495,7 +501,7 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
         };
         decoder.read_data()?;
         decoder.check_output_format(decoder.webp_decode_options.output_format)?;
-        decoder.window = Window::full(decoder.width, decoder.height);
+        decoder.window = decoder.window_of(decoder.webp_decode_options.crop)?;
         Ok(decoder)
     }
 
@@ -941,6 +947,55 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
         Ok(())
     }
 
+    /// Sets the part of the image that [`read_image`](Self::read_image) decodes. `None` is all of
+    /// it, which is the default.
+    ///
+    /// The work for what is outside of it is left out where the format allows that: nothing is
+    /// done for the rows below, and what is above and on the sides is decoded, but not made into
+    /// pixels.
+    ///
+    /// For a lossy image, `left` and `top` are rounded down to even numbers. The colors next to
+    /// the borders can differ a little from those of the whole image, because they are
+    /// interpolated from the inside alone. Both are as in libwebp.
+    ///
+    /// Fails with [`DecodingError::InvalidParameter`] if the part is empty or not inside the
+    /// image, and with [`DecodingError::UnsupportedFeature`] for an animation.
+    ///
+    /// ```
+    /// use std::io::Cursor;
+    /// use webp_turbo::{CropRect, WebPDecoder};
+    ///
+    /// # fn main() -> Result<(), webp_turbo::DecodingError> {
+    /// # let file = std::fs::read("tests/images/gallery1/1.webp")?;
+    /// let mut decoder = WebPDecoder::new(Cursor::new(file))?;
+    /// decoder.set_crop(Some(CropRect::new(100, 50, 64, 64)))?;
+    /// assert_eq!(decoder.output_dimensions(), (64, 64));
+    /// let mut pixels = vec![0; decoder.output_buffer_size().unwrap()];
+    /// decoder.read_image(&mut pixels)?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn set_crop(&mut self, crop: Option<CropRect>) -> Result<(), DecodingError> {
+        self.window = self.window_of(crop)?;
+        self.webp_decode_options.crop = crop;
+        Ok(())
+    }
+
+    fn window_of(&self, crop: Option<CropRect>) -> Result<Window, DecodingError> {
+        if self.is_animated() && crop.is_some() {
+            return Err(DecodingError::UnsupportedFeature(
+                "Decoding a part of an animation".to_owned(),
+            ));
+        }
+        Window::new(crop, self.width, self.height, self.is_lossy)
+    }
+
+    /// Returns the (width, height) in pixels of what is written: that of the
+    /// [part to decode](Self::set_crop), or of the image.
+    pub fn output_dimensions(&self) -> (u32, u32) {
+        (self.window.width as u32, self.window.height as u32)
+    }
+
     /// Whether the canvas of an animation has alpha. It has none as long as every frame is
     /// opaque, which makes no difference to what comes out unless that has alpha.
     fn canvas_has_alpha(&self) -> bool {
@@ -961,6 +1016,9 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
     }
 
     /// Returns the (width, height) of the image in pixels.
+    ///
+    /// A [part to decode](Self::set_crop) does not change it, unlike
+    /// [`output_dimensions`](Self::output_dimensions).
     pub fn dimensions(&self) -> (u32, u32) {
         (self.width, self.height)
     }
@@ -1045,7 +1103,8 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
     /// Returns the number of bytes required to store the image or a single frame, or None if that
     /// would take more than `usize::MAX` bytes.
     ///
-    /// It depends on [`output_format`](Self::output_format).
+    /// It depends on [`output_format`](Self::output_format) and
+    /// [`output_dimensions`](Self::output_dimensions).
     pub fn output_buffer_size(&self) -> Option<usize> {
         self.output().len()
     }
@@ -1101,7 +1160,8 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
 
     /// Returns the raw bytes of the image. For animated images, this is the first frame.
     ///
-    /// They have the layout of [`output_format`](Self::output_format).
+    /// They have the layout of [`output_format`](Self::output_format), and are those of the
+    /// [part to decode](Self::set_crop) if one was set.
     ///
     /// Fails with `ImageTooLarge` if `buf` has length different than `output_buffer_size()`, and
     /// with `MemoryLimitExceeded` if the image takes more memory than
