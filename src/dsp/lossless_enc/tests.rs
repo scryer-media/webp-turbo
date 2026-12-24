@@ -721,6 +721,12 @@ fn the_portable_searches_and_sums_give_known_values() {
     let closest = |min| portable::closest_tag(&tags, &[1, 2, 3, 4], tag, min);
     let expected = [4 << 28 | 1, 3 << 28 | 2, 2 << 28 | 3, 4, 0];
     assert_eq!([1, 2, 3, 4, 5].map(closest), expected);
+    assert_eq!(portable::same_tags(&tags, tag), 1);
+    let mut tags = [tag; 64];
+    tags[1] = tag ^ 1;
+    assert_eq!(portable::same_tags(&tags, tag), !2);
+    assert_eq!(portable::same_tags(&tags[1..2], tag), 0);
+    assert_eq!(portable::same_tags(&[], tag), 0);
 
     // Values in the first ones, which are searched last, and in a whole block.
     let mut tags = [0; 20];
