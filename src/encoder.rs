@@ -4,7 +4,7 @@ use std::io::{self, Write};
 use quick_error::quick_error;
 
 use crate::container::{Mux, MuxError};
-use crate::enc::picture::PixelLayout;
+use crate::enc::picture::{PixelLayout, YuvConversion};
 use crate::enc::{self, Config, InvalidConfig, Picture};
 use crate::lossless::{EncoderParams, encode_frame_lossless};
 
@@ -109,6 +109,19 @@ pub(crate) fn import(
     color: ColorType,
     use_argb: bool,
 ) -> Result<Picture, EncodingError> {
+    let conversion = (!use_argb).then_some(YuvConversion::Plain);
+    import_as(data, width, height, color, conversion)
+}
+
+/// Imports an image, converted to YUV as `conversion` says or without one as
+/// ARGB. `data` has the length `color` gives it.
+fn import_as(
+    data: &[u8],
+    width: u32,
+    height: u32,
+    color: ColorType,
+    conversion: Option<YuvConversion>,
+) -> Result<Picture, EncodingError> {
     let expanded: Vec<u8>;
     let (pixels, layout) = match color {
         ColorType::L8 => {
@@ -128,8 +141,12 @@ pub(crate) fn import(
     let stride = width
         .checked_mul(layout.step())
         .ok_or(EncodingError::InvalidDimensions)?;
-    let picture = Picture::import(width, height, pixels, stride, layout, use_argb)?;
-    Ok(picture)
+    Ok(match conversion {
+        Some(conversion) => {
+            Picture::import_yuva(width, height, pixels, stride, layout, conversion)?
+        }
+        None => Picture::import(width, height, pixels, stride, layout, true)?,
+    })
 }
 
 /// Encodes an image to a complete WebP file without metadata.
@@ -141,10 +158,10 @@ fn encode_with_config(
     color: ColorType,
 ) -> Result<Vec<u8>, EncodingError> {
     config.validate()?;
-    // The settings of the conversion to YUV apply to an ARGB picture. Without
-    // any, importing straight to YUV gives the same planes.
-    let use_argb = config.lossless || config.use_sharp_yuv || config.preprocessing & 6 != 0;
-    let picture = import(data, width, height, color, use_argb)?;
+    // libwebp converts from an ARGB picture when the conversion has settings.
+    // Converting the caller's pixels gives the same planes for less memory.
+    let conversion = (!config.lossless).then(|| config.yuv_conversion());
+    let picture = import_as(data, width, height, color, conversion)?;
     Ok(enc::encode_owned(config, picture)?)
 }
 

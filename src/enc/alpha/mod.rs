@@ -203,13 +203,17 @@ pub(crate) fn encode_alpha(config: &Config, picture: &Picture) -> Result<Vec<u8>
         return Err(EncodeError::InvalidConfiguration);
     }
     let (width, height) = (picture.width, picture.height);
+    let reduce_levels = quality < 100;
+    if !reduce_levels && picture.a_stride == width {
+        let alpha = &picture.a[..width * height];
+        return apply_filters_and_encode(config, alpha, width, height, false);
+    }
     let mut alpha = zeroed::<u8>(width.checked_mul(height))?;
     let rows = picture.a.chunks(picture.a_stride);
     for (dst, src) in alpha.chunks_exact_mut(width).zip(rows) {
         dst.copy_from_slice(&src[..width]);
     }
 
-    let reduce_levels = quality < 100;
     if reduce_levels {
         // 16 levels are close to the original, so they are given to the
         // moderate quality of 70: 0..=70 is 2 to 16 levels, and 71..=99 the

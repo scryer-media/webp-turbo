@@ -145,14 +145,34 @@ fn is_plane_valid(plane: &[u8], stride: usize, width: usize, height: usize) -> b
 }
 
 /// Encodes a YUV picture to a complete WebP file.
+#[cfg(test)]
 pub(crate) fn encode(config: &Config, picture: &Picture) -> Result<Vec<u8>, EncodeError> {
-    encode_with(config, picture, alpha::encode_alpha)
+    encode_cow(config, Cow::Borrowed(picture))
 }
 
-/// The same, with the encoder of the alpha plane.
+/// The same with the encoder of the alpha plane.
+#[cfg(test)]
 fn encode_with(
     config: &Config,
     picture: &Picture,
+    encode_alpha: impl FnOnce(&Config, &Picture) -> Result<Vec<u8>, EncodeError>,
+) -> Result<Vec<u8>, EncodeError> {
+    encode_cow_with(config, Cow::Borrowed(picture), encode_alpha)
+}
+
+/// Encodes a YUV picture to a complete WebP file. An owned one is changed
+/// rather than copied when transparent areas are cleaned up, and gives up its
+/// alpha plane as soon as that is encoded.
+pub(crate) fn encode_cow(
+    config: &Config,
+    picture: Cow<'_, Picture>,
+) -> Result<Vec<u8>, EncodeError> {
+    encode_cow_with(config, picture, alpha::encode_alpha)
+}
+
+fn encode_cow_with(
+    config: &Config,
+    mut picture: Cow<'_, Picture>,
     encode_alpha: impl FnOnce(&Config, &Picture) -> Result<Vec<u8>, EncodeError>,
 ) -> Result<Vec<u8>, EncodeError> {
     config.validate()?;
@@ -174,16 +194,23 @@ fn encode_with(
     }
 
     let has_alpha = picture.has_transparency();
-    let mut picture = Cow::Borrowed(picture);
     if has_alpha && !config.exact {
         picture.to_mut().cleanup_transparent_area();
     }
 
-    let mut enc = new_encoder(config, &picture);
-    analysis::analyze(&mut enc);
-    if has_alpha {
-        enc.alpha_data = Some(encode_alpha(config, &picture)?);
+    let alpha_data = if has_alpha {
+        Some(encode_alpha(config, &picture)?)
+    } else {
+        None
+    };
+    if let Cow::Owned(picture) = &mut picture {
+        picture.a = Vec::new();
+        picture.a_stride = 0;
     }
+
+    let mut enc = new_encoder(config, &picture);
+    enc.alpha_data = alpha_data;
+    analysis::analyze(&mut enc);
     if enc.use_tokens {
         frame::encode_token_loop(&mut enc);
     } else {

@@ -58,11 +58,30 @@ impl PixelLayout {
         matches!(self, PixelLayout::Rgba | PixelLayout::Bgra)
     }
 
-    fn is_bgr(self) -> bool {
-        matches!(
-            self,
-            PixelLayout::Bgr | PixelLayout::Bgra | PixelLayout::Bgrx
-        )
+    /// The offsets of red, green and blue in a pixel.
+    fn rgb(self) -> [usize; 3] {
+        match self {
+            PixelLayout::Bgr | PixelLayout::Bgra | PixelLayout::Bgrx => [2, 1, 0],
+            _ => [0, 1, 2],
+        }
+    }
+
+    /// Checks that `pixels` holds `height` rows of `width` pixels.
+    fn check(
+        self,
+        pixels: &[u8],
+        width: usize,
+        height: usize,
+        stride: usize,
+    ) -> Result<(), EncodeError> {
+        validate_size(width, height)?;
+        let row_len = width.checked_mul(self.step());
+        let row_len = row_len.ok_or(EncodeError::BadDimension)?;
+        if plane_fits(pixels.len(), row_len, height, stride) {
+            Ok(())
+        } else {
+            Err(EncodeError::InvalidConfiguration)
+        }
     }
 }
 
@@ -403,6 +422,28 @@ fn import_yuva(
 }
 
 impl Picture {
+    /// The YUV picture that [`import`](Self::import) as ARGB and
+    /// [`argb_to_yuva`](Self::argb_to_yuva) make, without the ARGB one.
+    pub(crate) fn import_yuva(
+        width: usize,
+        height: usize,
+        pixels: &[u8],
+        stride: usize,
+        layout: PixelLayout,
+        conversion: YuvConversion,
+    ) -> Result<Picture, EncodeError> {
+        layout.check(pixels, width, height, stride)?;
+        let source = Source {
+            pixels,
+            stride,
+            step: layout.step(),
+            rgb: layout.rgb(),
+            alpha: layout.has_alpha().then_some(3),
+            argb: None,
+        };
+        import_yuva(&source, width, height, conversion)
+    }
+
     /// `WebPPictureImportRGB` and its relatives: a picture from `height` rows
     /// of `width` pixels, `stride` bytes apart, held as ARGB if `use_argb` and
     /// as YUV otherwise. The last row may end with its last pixel.
@@ -414,28 +455,14 @@ impl Picture {
         layout: PixelLayout,
         use_argb: bool,
     ) -> Result<Picture, EncodeError> {
-        validate_size(width, height)?;
-        let step = layout.step();
-        let row_len = width.checked_mul(step).ok_or(EncodeError::BadDimension)?;
-        if !plane_fits(pixels.len(), row_len, height, stride) {
-            return Err(EncodeError::InvalidConfiguration);
-        }
-        let rgb = if layout.is_bgr() {
-            [2, 1, 0]
-        } else {
-            [0, 1, 2]
-        };
         if !use_argb {
-            let source = Source {
-                pixels,
-                stride,
-                step,
-                rgb,
-                alpha: layout.has_alpha().then_some(3),
-                argb: None,
-            };
-            return import_yuva(&source, width, height, YuvConversion::Plain);
+            let conversion = YuvConversion::Plain;
+            return Picture::import_yuva(width, height, pixels, stride, layout, conversion);
         }
+        layout.check(pixels, width, height, stride)?;
+        let step = layout.step();
+        let row_len = width * step;
+        let rgb = layout.rgb();
 
         let mut picture = Picture::alloc_argb(width, height)?;
         let rows = pixels.chunks(stride).zip(picture.argb.chunks_mut(width));
@@ -635,10 +662,15 @@ mod tests {
                     let mut picture =
                         Picture::import(width, height, image, stride, *layout, true).unwrap();
                     picture.argb_to_yuva(ours).unwrap();
-                    assert!(
-                        pixels(&picture) == Pixels::Yuva(expected),
-                        "{width}x{height}, image {index}, {theirs:?}"
-                    );
+                    let direct =
+                        Picture::import_yuva(width, height, image, stride, *layout, ours).unwrap();
+                    let expected = Pixels::Yuva(expected);
+                    for (how, picture) in [("from ARGB", picture), ("directly", direct)] {
+                        assert!(
+                            pixels(&picture) == expected,
+                            "{width}x{height}, image {index}, {theirs:?} {how}"
+                        );
+                    }
                 }
             }
         }
