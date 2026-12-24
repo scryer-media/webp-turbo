@@ -1105,11 +1105,25 @@ impl Finder for Links {
 }
 
 impl HashChain {
-    /// A chain for an image of `size` pixels.
+    /// A chain for images of up to `size` pixels. The memory for them is only
+    /// used as far as an image needs it: with a palette, several pixels are
+    /// coded as one.
     pub(super) fn new(size: usize) -> Result<HashChain, EncodeError> {
-        Ok(HashChain {
-            offset_length: try_vec(size, 0)?,
-        })
+        let mut offset_length = Vec::new();
+        offset_length
+            .try_reserve_exact(size)
+            .map_err(|_| EncodeError::OutOfMemory)?;
+        Ok(HashChain { offset_length })
+    }
+
+    /// What the chain has for the first pixels of an image, which are as many as
+    /// it was made for at most.
+    fn first(&mut self, size: usize) -> &mut [u32] {
+        debug_assert!(size <= self.offset_length.capacity());
+        if self.offset_length.len() < size {
+            self.offset_length.resize(size, 0);
+        }
+        &mut self.offset_length[..size]
     }
 
     #[inline]
@@ -1144,7 +1158,7 @@ impl HashChain {
         let window_size = get_window_size_for_hash_chain(quality, xsize);
         // It has what helps to find the candidates first. The matches replace
         // that from the end, where it is no longer needed.
-        let chain = &mut self.offset_length[..size];
+        let chain = self.first(size);
 
         if size <= 2 {
             chain[0] = 0;
@@ -1477,7 +1491,8 @@ fn backward_references_lz77_box(
 
     let mut best_offset_prev = 0;
     let mut best_length_prev = 0;
-    hash_chain.offset_length[0] = 0;
+    let chain = hash_chain.first(pix_count);
+    chain[0] = 0;
     for i in 1..pix_count {
         let mut best_length = hash_chain_best.find_length(i);
         let mut best_offset = hash_chain_best.find_offset(i) as usize;
@@ -1540,12 +1555,11 @@ fn backward_references_lz77_box(
 
         debug_assert!(i + best_length <= pix_count);
         if best_length <= MIN_LENGTH {
-            hash_chain.offset_length[i] = 0;
+            chain[i] = 0;
             best_offset_prev = 0;
             best_length_prev = 0;
         } else {
-            hash_chain.offset_length[i] =
-                (best_offset as u32) << MAX_LENGTH_BITS | best_length as u32;
+            chain[i] = (best_offset as u32) << MAX_LENGTH_BITS | best_length as u32;
             best_offset_prev = best_offset;
             best_length_prev = best_length;
         }
