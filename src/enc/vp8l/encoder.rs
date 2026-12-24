@@ -39,8 +39,8 @@ use super::{
     },
     near_lossless::apply_near_lossless,
     palette::{
-        MAX_PALETTE_SIZE, PaletteSorting, get_color_palette, palette_sort, prepare_map_to_palette,
-        search_color,
+        MAX_PALETTE_SIZE, PaletteSorting, get_color_palette, get_level_palette, palette_sort,
+        prepare_map_to_palette, search_color,
     },
     pixels::{ColorTable, Pixel, Pixels},
     predictor::{
@@ -348,12 +348,16 @@ struct Analysis {
     red_and_blue_always_zero: bool,
 }
 
-fn encoder_analyze<P: Pixel>(config: &Config, pic: Source<'_, P>) -> Analysis {
+/// `palette` has the colours of the image, if they fit in one.
+fn encoder_analyze<P: Pixel>(
+    config: &Config,
+    pic: Source<'_, P>,
+    palette: Option<Vec<u32>>,
+) -> Analysis {
     let method = u32::from(config.method);
     let low_effort = method == 0;
 
     // Check whether a palette is possible.
-    let palette = get_color_palette(pic);
     let palette_size = palette.as_ref().map(Vec::len);
     let use_palette = palette.is_some();
 
@@ -1449,7 +1453,7 @@ pub(super) fn encode_stream(
     let pic = Source::new(&picture, clear_transparent);
     let size = (pic.width, pic.height);
     // Analyze image (entropy, num_palettes etc)
-    let analysis = encoder_analyze(config, pic);
+    let analysis = encoder_analyze(config, pic, get_color_palette(pic));
     let configs = &analysis.crunch_configs[..];
     if let [only] = configs
         && !only.entropy_idx.uses_palette()
@@ -1478,7 +1482,8 @@ pub(super) fn encode_levels(
     bw: &mut BitWriter,
 ) -> Result<(), EncodeError> {
     let size = (width, height);
-    let analysis = encoder_analyze(config, Source::levels(&levels, width, height));
+    let palette = Some(get_level_palette(&levels));
+    let analysis = encoder_analyze(config, Source::levels(&levels, width, height), palette);
     let configs = &analysis.crunch_configs[..];
     if configs.len() == 1 {
         return encode_configs(config, Input::Levels(levels), size, &analysis, configs, bw);
