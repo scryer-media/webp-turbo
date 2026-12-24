@@ -11,7 +11,8 @@
 // buffers' lengths and take an index into one buffer instead of pointers;
 // neighbouring tiles with the same predictor are one call; predictors that wait
 // for the pixel to the left are done in several rows at once;
-// unpacking colour indices is a function for each number of pixels per byte.
+// unpacking colour indices is a function for each number of pixels per byte, and
+// reads indices that are not packed two at a time.
 
 //! Decoder kernels for lossless images: the inverse predictor, colour and
 //! colour-indexing transforms, and the conversions out of packed pixels.
@@ -546,8 +547,25 @@ unsafe fn color_index_inverse_transform<const BITS: u32>(
         // written, the last of which may be fewer, which is what the caller
         // vouches for. A packed pixel is read before any of its pixels is
         // written, and with both ranges ending together the writes never pass
-        // the next one to read.
+        // the next one to read. For `BITS == 0` they are the same range or do
+        // not overlap, and four pixels are read before they are written.
         unsafe {
+            let mut whole = whole;
+            if BITS == 0 && cfg!(target_endian = "little") {
+                // Two pixels to a load and to a store.
+                while whole >= 4 {
+                    let [a, b] = src.cast::<[u64; 2]>().read_unaligned();
+                    let pair = |indexes: u64| {
+                        let first = color((indexes >> 8) as u32);
+                        let second = color((indexes >> 40) as u32);
+                        u64::from(first) | (u64::from(second) << 32)
+                    };
+                    dst.cast::<[u64; 2]>().write_unaligned([pair(a), pair(b)]);
+                    src = src.add(4);
+                    dst = dst.add(4);
+                    whole -= 4;
+                }
+            }
             for _ in 0..whole {
                 let packed_pixels = *src >> 8;
                 src = src.add(1);
