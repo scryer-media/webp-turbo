@@ -22,7 +22,9 @@ use super::common::{MAX_SEGMENTS, ZIGZAG};
 use super::frame::FrameBuffers;
 use super::io::RowSink;
 use super::quant::{QuantMatrix, parse_quant};
-use super::tree::{B_DC_PRED, BandProbas, IntraContext, Proba, parse_intra_mode_row, parse_proba};
+use super::tree::{
+    B_DC_PRED, BandProbas, IntraContext, Proba, TokenProbas, parse_intra_mode_row, parse_proba,
+};
 
 /// The most token partitions a frame can have.
 const MAX_NUM_PARTITIONS: usize = 8;
@@ -311,7 +313,7 @@ const CAT3456: [&[u8]; 4] = [&CAT3, &CAT4, &CAT5, &CAT6];
 
 /// See section 13-2 of RFC 6386.
 #[inline(always)]
-fn get_large_value(br: &mut BitReader<'_>, p: &[u8; 11]) -> i32 {
+fn get_large_value(br: &mut BitReader<'_>, p: &TokenProbas) -> i32 {
     if !br.get_bit(p[3]) {
         if !br.get_bit(p[4]) {
             2
@@ -347,7 +349,7 @@ fn get_coeffs(
     mut n: usize,
     out: &mut [i16; 16],
 ) -> usize {
-    let mut p = &prob[n][ctx];
+    let mut p = &prob[n][ctx & 3];
     while n < 16 {
         if !br.get_bit(p[0]) {
             break; // previous coeff was last non-zero coeff

@@ -7,7 +7,7 @@
 //
 // Changes from the original: translated to Rust; the default coefficient probabilities
 // are those the rest of the crate has; the probabilities are copied for each
-// of the seventeen positions instead of being reached through pointers.
+// of the seventeen positions, padded, instead of being reached through pointers.
 
 //! Coding trees and probabilities (Sections 8, 9.9, 11 and 13 of RFC 6386).
 
@@ -39,10 +39,15 @@ const BANDS: [usize; 16 + 1] = [
     0, // extra entry as sentinel
 ];
 
-/// The probabilities of a coefficient's token, for each context.
-pub(super) type BandProbas = [[u8; 11]; 3];
+/// The probabilities of a coefficient's token, for each context. There are
+/// three contexts and eleven probabilities; with the rest, finding them takes
+/// no multiplication.
+pub(super) type BandProbas = [TokenProbas; 4];
+pub(super) type TokenProbas = [u8; 16];
 
-/// All the token-probas.
+/// All the token-probas. Aligned, so that those of a coefficient are in one
+/// cache line.
+#[repr(C, align(64))]
 pub(super) struct Proba {
     /// By type of block and then position. The types are: 0: Intra16-AC,
     /// 1: Intra16-DC, 2: Chroma, 3: Intra4.
@@ -70,7 +75,16 @@ pub(super) fn parse_proba(br: &mut BitReader<'_>) -> Proba {
         }
     }
     *br = reader;
-    let bands = probas.map(|by_band| BANDS.map(|band| by_band[band]));
+    let padded = probas.map(|by_band| {
+        by_band.map(|by_ctx| {
+            let mut res: BandProbas = [[0; 16]; 4];
+            for (dst, src) in res.iter_mut().zip(&by_ctx) {
+                dst[..src.len()].copy_from_slice(src);
+            }
+            res
+        })
+    });
+    let bands = padded.map(|by_band| BANDS.map(|band| by_band[band]));
     let skip_p = br.get().then(|| br.get_value(8) as u8);
     Proba { bands, skip_p }
 }
