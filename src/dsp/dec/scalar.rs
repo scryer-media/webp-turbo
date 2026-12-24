@@ -9,19 +9,31 @@
 
 use super::DecDsp;
 
+/// Work to compile for several CPUs, with what it works on.
+///
+/// A trait of its own because a function or a closure is called through a
+/// `call_once` that the compiler writes, that cannot be marked to be inlined, and
+/// that is compiled for no CPU in particular when it is not.
+pub(crate) trait ScalarWork {
+    type Output;
+
+    /// Does the work. An implementation is `#[inline(always)]`, and so is what it
+    /// calls, or else is not compiled for the CPU.
+    fn run(self) -> Self::Output;
+}
+
 impl DecDsp {
-    /// Calls `work` with `args`, compiled for the CPU if `work` is a function that
-    /// is `#[inline(always)]`.
+    /// Does `work` with the code compiled for the CPU.
     #[inline(always)]
-    pub(crate) fn run_scalar<A, R>(&self, work: impl FnOnce(A) -> R, args: A) -> R {
+    pub(crate) fn run_scalar<W: ScalarWork>(&self, work: W) -> W::Output {
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         {
             if self.bmi2 {
                 // SAFETY: `bmi2` is set only when the CPU has the three extensions.
-                return unsafe { with_bmi2(work, args) };
+                return unsafe { with_bmi2(work) };
             }
         }
-        plain(work, args)
+        plain(work)
     }
 }
 
@@ -35,11 +47,11 @@ pub(super) fn has_bmi2() -> bool {
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "bmi1,bmi2,lzcnt")]
-fn with_bmi2<A, R>(work: impl FnOnce(A) -> R, args: A) -> R {
-    work(args)
+fn with_bmi2<W: ScalarWork>(work: W) -> W::Output {
+    work.run()
 }
 
 #[inline(never)]
-fn plain<A, R>(work: impl FnOnce(A) -> R, args: A) -> R {
-    work(args)
+fn plain<W: ScalarWork>(work: W) -> W::Output {
+    work.run()
 }

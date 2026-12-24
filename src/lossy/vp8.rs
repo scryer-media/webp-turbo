@@ -17,6 +17,7 @@ use std::io;
 
 use crate::decoder::DecodingError;
 use crate::dsp::dec::DecDsp;
+use crate::dsp::dec::scalar::ScalarWork;
 
 use super::bit_reader::BitReader;
 use super::common::{MAX_SEGMENTS, ZIGZAG};
@@ -24,7 +25,7 @@ use super::frame::FrameBuffers;
 use super::io::RowSink;
 use super::quant::{QuantMatrix, parse_quant};
 use super::tree::{
-    B_DC_PRED, BandProbas, IntraContext, Proba, TokenProbas, parse_intra_mode_row, parse_proba,
+    B_DC_PRED, BandProbas, IntraContext, ParseIntraModeRow, Proba, TokenProbas, parse_proba,
 };
 
 /// The most token partitions a frame can have.
@@ -497,36 +498,47 @@ fn parse_residuals(
 //------------------------------------------------------------------------------
 // Main loop
 
-/// Reads the coefficients of a macroblock, if it has any. Returns whether it
-/// has none.
-///
-/// One argument, and always inlined, for [`DecDsp::run_scalar`].
-#[inline(always)]
-fn decode_mb(
-    (dsp, headers, mb, left, block, coeffs, token_br): (
-        &DecDsp,
-        &Headers<'_>,
-        &mut Mb,
-        &mut Mb,
-        &mut MbData,
-        &mut Coeffs,
-        &mut BitReader<'_>,
-    ),
-) -> bool {
-    if !block.skip {
-        // The segment number is made of two bits.
-        let q = &headers.dqm[usize::from(block.segment & 3)];
-        parse_residuals(dsp, &headers.proba, q, mb, left, block, coeffs, token_br)
-    } else {
-        left.nz = 0;
-        mb.nz = 0;
-        if !block.is_i4x4 {
-            left.nz_dc = 0;
-            mb.nz_dc = 0;
+/// Reads the coefficients of a macroblock, if it has any. Gives whether it has
+/// none.
+struct DecodeMb<'a, 'data> {
+    dsp: &'a DecDsp,
+    headers: &'a Headers<'data>,
+    mb: &'a mut Mb,
+    left: &'a mut Mb,
+    block: &'a mut MbData,
+    coeffs: &'a mut Coeffs,
+    token_br: &'a mut BitReader<'data>,
+}
+
+impl ScalarWork for DecodeMb<'_, '_> {
+    type Output = bool;
+
+    #[inline(always)]
+    fn run(self) -> bool {
+        let DecodeMb {
+            dsp,
+            headers,
+            mb,
+            left,
+            block,
+            coeffs,
+            token_br,
+        } = self;
+        if !block.skip {
+            // The segment number is made of two bits.
+            let q = &headers.dqm[usize::from(block.segment & 3)];
+            parse_residuals(dsp, &headers.proba, q, mb, left, block, coeffs, token_br)
+        } else {
+            left.nz = 0;
+            mb.nz = 0;
+            if !block.is_i4x4 {
+                left.nz_dc = 0;
+                mb.nz_dc = 0;
+            }
+            block.non_zero_y = 0;
+            block.non_zero_uv = 0;
+            true
         }
-        block.non_zero_y = 0;
-        block.non_zero_uv = 0;
-        true
     }
 }
 
@@ -558,24 +570,28 @@ pub(super) fn parse_frame(
     for mb_y in 0..mb_h {
         // Parse bitstream for this row.
         context.intra_l = [B_DC_PRED; 4];
-        let args = (&mut br, &headers.proba, &mut context, &mut mb_data[..]);
-        if !dsp.run_scalar(parse_intra_mode_row, args) {
+        let modes = ParseIntraModeRow {
+            br: &mut br,
+            proba: &headers.proba,
+            context: &mut context,
+            mb_data: &mut mb_data,
+        };
+        if !dsp.run_scalar(modes) {
             return Err(DecodingError::BitStreamError);
         }
         let token_br = &mut parts[mb_y & headers.num_parts_minus_one];
         let mut left = Mb::default();
         buffers.start_row(mb_y);
         for (mb_x, (block, mb)) in mb_data.iter_mut().zip(&mut mb_info).enumerate() {
-            let args = (
+            let skip = dsp.run_scalar(DecodeMb {
                 dsp,
-                &headers,
+                headers: &headers,
                 mb,
-                &mut left,
-                &mut *block,
-                &mut coeffs,
-                &mut *token_br,
-            );
-            let skip = dsp.run_scalar(decode_mb, args);
+                left: &mut left,
+                block,
+                coeffs: &mut coeffs,
+                token_br,
+            });
             if token_br.eof() {
                 return Err(DecodingError::BitStreamError);
             }

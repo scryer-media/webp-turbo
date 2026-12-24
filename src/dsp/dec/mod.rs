@@ -19,7 +19,7 @@ use crate::dsp::cpu::{self, CpuFeatures};
 
 pub(crate) mod blocks;
 mod portable;
-mod scalar;
+pub(crate) mod scalar;
 pub(crate) mod yuv;
 
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]

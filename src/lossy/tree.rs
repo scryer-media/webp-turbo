@@ -11,6 +11,8 @@
 
 //! Coding trees and probabilities (Sections 8, 9.9, 11 and 13 of RFC 6386).
 
+use crate::dsp::dec::scalar::ScalarWork;
+
 use super::bit_reader::BitReader;
 use super::common::{COEFF_PROBS, COEFF_UPDATE_PROBS};
 use super::vp8::MbData;
@@ -177,27 +179,34 @@ fn parse_intra_mode(
     };
 }
 
-/// Reads the modes of a row of macroblocks. False if the data ran out.
-///
-/// One argument, and always inlined, for `DecDsp::run_scalar`.
-#[inline(always)]
-pub(super) fn parse_intra_mode_row(
-    (br, proba, context, mb_data): (&mut BitReader<'_>, &Proba, &mut IntraContext, &mut [MbData]),
-) -> bool {
-    // A copy, so that it can stay in registers.
-    let mut reader = *br;
-    for (block, top) in mb_data.iter_mut().zip(&mut context.intra_t) {
-        parse_intra_mode(
-            &mut reader,
-            context.segments,
-            proba.skip_p,
-            top,
-            &mut context.intra_l,
-            block,
-        );
+/// Reads the modes of a row of macroblocks. Gives false if the data ran out.
+pub(super) struct ParseIntraModeRow<'a, 'data> {
+    pub(super) br: &'a mut BitReader<'data>,
+    pub(super) proba: &'a Proba,
+    pub(super) context: &'a mut IntraContext,
+    pub(super) mb_data: &'a mut [MbData],
+}
+
+impl ScalarWork for ParseIntraModeRow<'_, '_> {
+    type Output = bool;
+
+    #[inline(always)]
+    fn run(self) -> bool {
+        // A copy, so that it can stay in registers.
+        let mut reader = *self.br;
+        for (block, top) in self.mb_data.iter_mut().zip(&mut self.context.intra_t) {
+            parse_intra_mode(
+                &mut reader,
+                self.context.segments,
+                self.proba.skip_p,
+                top,
+                &mut self.context.intra_l,
+                block,
+            );
+        }
+        *self.br = reader;
+        !reader.eof()
     }
-    *br = reader;
-    !br.eof()
 }
 
 /// The probabilities of a 4x4 mode, by the modes above and to the left.
