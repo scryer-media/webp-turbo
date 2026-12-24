@@ -12,7 +12,10 @@
 //! Improves backward references with the estimated cost of each symbol.
 
 use super::{
-    backward_refs::{BackwardRefs, HashChain, MAX_LENGTH, PixOrCopy, distance_to_plane_code},
+    backward_refs::{
+        BackwardRefs, HashChain, MAX_LENGTH, PixOrCopy, distance_to_plane_code, match_length,
+        match_offset,
+    },
     color_cache::ColorCache,
     histogram::{
         ALPHA, BLUE, DISTANCE, Histogram, LITERAL, NUM_DISTANCE_CODES, NUM_LENGTH_CODES,
@@ -31,7 +34,9 @@ struct CostModel {
     red: [u32; NUM_LITERAL_CODES],
     blue: [u32; NUM_LITERAL_CODES],
     distance: [u32; NUM_DISTANCE_CODES],
-    literal: Vec<u32>,
+    green: [u32; NUM_LITERAL_CODES],
+    length: [u32; NUM_LENGTH_CODES],
+    cache: Vec<u32>,
 }
 
 fn convert_population_count_table_to_bit_estimates(population_counts: &[u32], output: &mut [u32]) {
@@ -62,10 +67,14 @@ impl CostModel {
             red: [0; NUM_LITERAL_CODES],
             blue: [0; NUM_LITERAL_CODES],
             distance: [0; NUM_DISTANCE_CODES],
-            literal: try_vec(histo.population(LITERAL).len(), 0)?,
+            green: [0; NUM_LITERAL_CODES],
+            length: [0; NUM_LENGTH_CODES],
+            cache: Vec::new(),
         };
+        // Greens, lengths and slots of the colour cache share one code.
+        let mut literal = try_vec(histo.population(LITERAL).len(), 0)?;
         for (index, output) in [
-            (LITERAL, &mut model.literal[..]),
+            (LITERAL, &mut literal[..]),
             (RED, &mut model.red),
             (BLUE, &mut model.blue),
             (ALPHA, &mut model.alpha),
@@ -73,6 +82,11 @@ impl CostModel {
         ] {
             convert_population_count_table_to_bit_estimates(histo.population(index), output);
         }
+        model.green.copy_from_slice(&literal[..NUM_LITERAL_CODES]);
+        literal.drain(..NUM_LITERAL_CODES);
+        model.length.copy_from_slice(&literal[..NUM_LENGTH_CODES]);
+        literal.drain(..NUM_LENGTH_CODES);
+        model.cache = literal;
         Ok(model)
     }
 
@@ -80,20 +94,19 @@ impl CostModel {
     fn literal_cost(&self, v: u32) -> i64 {
         i64::from(self.alpha[(v >> 24) as usize])
             + i64::from(self.red[((v >> 16) & 0xFF) as usize])
-            + i64::from(self.literal[((v >> 8) & 0xFF) as usize])
+            + i64::from(self.green[((v >> 8) & 0xFF) as usize])
             + i64::from(self.blue[(v & 0xFF) as usize])
     }
 
     #[inline]
     fn cache_cost(&self, idx: usize) -> i64 {
-        i64::from(self.literal[NUM_LITERAL_CODES + NUM_LENGTH_CODES + idx])
+        i64::from(self.cache[idx])
     }
 
     #[inline]
     fn length_cost(&self, length: usize) -> i64 {
         let (code, extra_bits) = prefix_encode_bits(length as u32);
-        i64::from(self.literal[NUM_LITERAL_CODES + code as usize])
-            + (i64::from(extra_bits) << LOG_2_PRECISION_BITS)
+        i64::from(self.length[code as usize]) + (i64::from(extra_bits) << LOG_2_PRECISION_BITS)
     }
 
     #[inline]
@@ -162,30 +175,14 @@ struct CostCacheInterval {
     end: usize,
 }
 
-/// This structure is in charge of managing intervals and costs.
-/// It caches the different CostCacheInterval, caches the different
-/// length_cost(k) in cost_cache and the CostInterval's (whose number is limited
-/// by COST_CACHE_INTERVAL_SIZE_MAX).
-struct CostManager<'a> {
-    head: Link,
-    intervals: Box<[CostInterval; NUM_INTERVALS]>,
-    /// The number of intervals in the list.
-    count: usize,
-    /// The first of the intervals that are not in the list, linked by `next`.
-    free: Link,
+/// The cost of every length, and the runs of lengths that cost the same.
+struct LengthCosts {
     cache_intervals: Vec<CostCacheInterval>,
     cost_cache: Vec<i64>,
-    /// The cost of a pixel is at its index modulo the size.
-    costs: Box<[i64; NUM_COSTS]>,
-    dist_array: &'a mut [u16],
 }
 
-impl CostManager<'_> {
-    fn new<'a>(
-        dist_array: &'a mut [u16],
-        cost_model: &CostModel,
-    ) -> Result<CostManager<'a>, EncodeError> {
-        let pix_count = dist_array.len();
+impl LengthCosts {
+    fn new(pix_count: usize, cost_model: &CostModel) -> LengthCosts {
         let cost_cache: Vec<i64> = (0..pix_count.min(MAX_LENGTH))
             .map(|length| cost_model.length_cost(length))
             .collect();
@@ -203,6 +200,30 @@ impl CostManager<'_> {
                 }),
             }
         }
+        LengthCosts {
+            cache_intervals,
+            cost_cache,
+        }
+    }
+}
+
+/// This structure is in charge of managing intervals and costs.
+/// It keeps the CostInterval's, whose number is limited by
+/// COST_CACHE_INTERVAL_SIZE_MAX.
+struct CostManager<'a> {
+    head: Link,
+    intervals: Box<[CostInterval; NUM_INTERVALS]>,
+    /// The number of intervals in the list.
+    count: usize,
+    /// The first of the intervals that are not in the list, linked by `next`.
+    free: Link,
+    /// The cost of a pixel is at its index modulo the size.
+    costs: Box<[i64; NUM_COSTS]>,
+    dist_array: &'a mut [u16],
+}
+
+impl CostManager<'_> {
+    fn new(dist_array: &mut [u16]) -> Result<CostManager<'_>, EncodeError> {
         let mut intervals = boxed(CostInterval {
             cost: 0,
             start: 0,
@@ -219,8 +240,6 @@ impl CostManager<'_> {
             intervals,
             count: 0,
             free: 0,
-            cache_intervals,
-            cost_cache,
             // The cost of every pixel starts at the largest value, as we will
             // keep the minimum.
             costs: boxed(i64::MAX)?,
@@ -298,22 +317,15 @@ impl CostManager<'_> {
 
     /// Update the cost at index i with the stored interval that overlaps with i,
     /// if there is one.
-    /// If 'do_clean_intervals' is set, intervals that end before 'i' will be
-    /// popped.
     #[inline]
-    fn update_cost_at_index(&mut self, i: usize, do_clean_intervals: bool) {
+    fn update_cost_at_index(&mut self, i: usize) {
         let mut link = self.head;
         while link != NO_INTERVAL {
             let interval = *self.at(link);
             if interval.start as usize > i {
                 break;
             }
-            if interval.end as usize <= i {
-                if do_clean_intervals {
-                    // We have an outdated interval, remove it.
-                    self.pop_interval(link);
-                }
-            } else {
+            if interval.end as usize > i {
                 self.update_cost(i, interval.index as usize, interval.cost);
                 // The next ones start where this one ends or later.
                 debug_assert!(
@@ -323,6 +335,32 @@ impl CostManager<'_> {
             }
             link = interval.next;
         }
+    }
+
+    /// Does the same for the current pixel, removes the intervals that end
+    /// before it, and returns the cost, which is
+    /// final. An outdated interval is always the first of the list: the
+    /// intervals are sorted, not empty and do not overlap.
+    #[inline]
+    fn settle_cost(&mut self, i: usize) -> i64 {
+        while self.head != NO_INTERVAL {
+            let head = self.head;
+            let interval = *self.at(head);
+            if interval.end as usize > i {
+                if interval.start as usize <= i {
+                    self.update_cost(i, interval.index as usize, interval.cost);
+                }
+                break;
+            }
+            self.head = interval.next;
+            if interval.next != NO_INTERVAL {
+                self.at_mut(interval.next).previous = NO_INTERVAL;
+            }
+            self.at_mut(head).next = self.free;
+            self.free = head;
+            self.count -= 1;
+        }
+        self.cost(i)
     }
 
     /// Given a current orphan interval and its previous interval, before
@@ -388,22 +426,33 @@ impl CostManager<'_> {
     /// and costs.
     /// If handling the interval or one of its subintervals becomes to heavy,
     /// its contribution is added to the costs right away.
-    fn push_interval(&mut self, distance_cost: i64, position: usize, len: usize) {
+    fn push_interval(
+        &mut self,
+        lengths: &LengthCosts,
+        distance_cost: i64,
+        position: usize,
+        len: usize,
+    ) {
         /// If the interval is small enough, no need to deal with the heavy
         /// interval logic, just serialize it right away. This constant is
         /// empirical.
         const SKIP_DISTANCE: usize = 10;
 
         if len < SKIP_DISTANCE {
-            for k in 0..len {
-                self.update_cost(position + k, position, distance_cost + self.cost_cache[k]);
+            let codes = &mut self.dist_array[position..position + len];
+            for ((k, code), length_cost) in (1..).zip(codes).zip(&lengths.cost_cache[..len]) {
+                let slot = &mut self.costs[(position + usize::from(k) - 1) % NUM_COSTS];
+                let cost = distance_cost + length_cost;
+                if *slot > cost {
+                    *slot = cost;
+                    *code = k;
+                }
             }
             return;
         }
 
         let mut link = self.head;
-        for i in 0..self.cache_intervals.len() {
-            let cache_interval = &self.cache_intervals[i];
+        for cache_interval in &lengths.cache_intervals {
             if cache_interval.start >= len {
                 break;
             }
@@ -506,12 +555,12 @@ fn add_single_literal_with_cost_model(
     // The costs are not negative, so they are rounded as unsigned numbers.
     let scale = |cost: i64, percent: u64| ((cost as u64 * percent + 50) / 100) as i64;
     let mut cost_val = prev_cost;
-    if let Some(ix) = hashers.as_ref().and_then(|hashers| hashers.contains(color)) {
-        cost_val += scale(cost_model.cache_cost(ix), 68);
+    let slot = hashers
+        .as_mut()
+        .and_then(|hashers| hashers.find_or_insert(color));
+    if let Some(slot) = slot {
+        cost_val += scale(cost_model.cache_cost(slot), 68);
     } else {
-        if let Some(hashers) = hashers {
-            hashers.insert(color);
-        }
         cost_val += scale(cost_model.literal_cost(color), 82);
     }
     cost_manager.update_cost(idx, idx, cost_val); // only one is inserted.
@@ -526,11 +575,35 @@ fn backward_references_hash_chain_distance_only(
     refs: &BackwardRefs,
     dist_array: &mut [u16],
 ) -> Result<(), EncodeError> {
-    let pix_count = argb.len();
-    let mut hashers = (cache_bits > 0).then(|| ColorCache::new(cache_bits));
     let cost_model = CostModel::build(xsize, cache_bits, refs)?;
-    let mut cost_manager = CostManager::new(dist_array, &cost_model)?;
-    let mut offset_prev = None;
+    let lengths = LengthCosts::new(argb.len(), &cost_model);
+    find_cheapest_symbols(
+        xsize,
+        argb,
+        (cache_bits > 0).then(|| ColorCache::new(cache_bits)),
+        &hash_chain.matches()[..argb.len()],
+        &cost_model,
+        &lengths,
+        &mut CostManager::new(dist_array)?,
+    );
+    Ok(())
+}
+
+/// The loop over the pixels. It is a function of its own so that the models
+/// are behind pointers and not deep in a large stack frame.
+#[inline(never)]
+fn find_cheapest_symbols(
+    xsize: usize,
+    argb: &[u32],
+    mut hashers: Option<ColorCache>,
+    matches: &[u32],
+    cost_model: &CostModel,
+    lengths: &LengthCosts,
+    cost_manager: &mut CostManager<'_>,
+) {
+    let pix_count = argb.len();
+    // No offset is that large.
+    let mut offset_prev = u32::MAX;
     let mut len_prev = 0;
     let mut offset_cost = 0;
     let mut first_offset_is_constant = false;
@@ -539,30 +612,29 @@ fn backward_references_hash_chain_distance_only(
     // We loop one pixel at a time, but store all currently best points to
     // non-processed locations from this point.
     // Add first pixel as literal.
-    add_single_literal_with_cost_model(argb[0], &mut hashers, &cost_model, 0, 0, &mut cost_manager);
+    add_single_literal_with_cost_model(argb[0], &mut hashers, cost_model, 0, 0, cost_manager);
+    let mut prev_cost = cost_manager.cost(0);
 
-    for i in 1..pix_count {
-        let prev_cost = cost_manager.cost(i - 1);
-        let offset = hash_chain.find_offset(i);
-        let len = hash_chain.find_length(i);
+    for (i, (&color, &found)) in argb.iter().zip(matches).enumerate().skip(1) {
+        let (offset, len) = (match_offset(found), match_length(found));
 
         // Try adding the pixel as a literal.
         add_single_literal_with_cost_model(
-            argb[i],
+            color,
             &mut hashers,
-            &cost_model,
+            cost_model,
             i,
             prev_cost,
-            &mut cost_manager,
+            cost_manager,
         );
 
         // If we are dealing with a non-literal.
         if len >= 2 {
-            if Some(offset) != offset_prev {
+            if offset != offset_prev {
                 let code = distance_to_plane_code(xsize, offset);
                 offset_cost = cost_model.distance_cost(code);
                 first_offset_is_constant = true;
-                cost_manager.push_interval(prev_cost + offset_cost, i, len);
+                cost_manager.push_interval(lengths, prev_cost + offset_cost, i, len);
             } else {
                 // Instead of considering all contributions from a pixel i by
                 // calling:
@@ -584,33 +656,29 @@ fn backward_references_hash_chain_distance_only(
                     debug_assert!(len == MAX_LENGTH || len == pix_count - i);
                     // Figure out the last consecutive pixel within
                     // [i, reach + 1] with the same offset.
-                    let mut len_j = 0;
-                    let mut j = i;
-                    while j <= reach {
-                        len_j = hash_chain.find_length(j + 1);
-                        if hash_chain.find_offset(j + 1) != offset {
-                            len_j = hash_chain.find_length(j);
-                            break;
-                        }
-                        j += 1;
+                    let (mut j, mut len_j) = (i, 0);
+                    if i <= reach {
+                        let ahead = &matches[i + 1..reach + 2];
+                        let other = ahead.iter().position(|&next| match_offset(next) != offset);
+                        j += other.unwrap_or(ahead.len());
+                        len_j = match_length(matches[j]);
                     }
                     // Update the cost at j - 1 and j.
-                    cost_manager.update_cost_at_index(j - 1, false);
-                    cost_manager.update_cost_at_index(j, false);
+                    cost_manager.update_cost_at_index(j - 1);
+                    cost_manager.update_cost_at_index(j);
 
                     let distance_cost = cost_manager.cost(j - 1) + offset_cost;
-                    cost_manager.push_interval(distance_cost, j, len_j);
+                    cost_manager.push_interval(lengths, distance_cost, j, len_j);
                     reach = (j + len_j).saturating_sub(1);
                 }
             }
         }
 
-        cost_manager.update_cost_at_index(i, true);
+        prev_cost = cost_manager.settle_cost(i);
         cost_manager.retire_cost(i - 1);
-        offset_prev = Some(offset);
+        offset_prev = offset;
         len_prev = len;
     }
-    Ok(())
 }
 
 /// We pack the path at the end of dist_array and return where it starts.
@@ -653,11 +721,9 @@ fn backward_references_hash_chain_follow_chosen_path(
         } else {
             let mut v = PixOrCopy::Literal(argb[i]);
             if let Some(hashers) = &mut hashers {
-                if let Some(idx) = hashers.contains(argb[i]) {
+                if let Some(idx) = hashers.find_or_insert(argb[i]) {
                     // push pixel as a color cache index
                     v = PixOrCopy::CacheIdx(idx as u16);
-                } else {
-                    hashers.insert(argb[i]);
                 }
             }
             refs.push(v)?;
