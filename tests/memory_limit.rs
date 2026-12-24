@@ -22,7 +22,10 @@ fn limits(memory: usize) -> DecodeLimits {
 
 /// Every frame of a file, or its image, and the most memory that took.
 fn decode(file: &[u8], limit: usize) -> (Result<Vec<Vec<u8>>, DecodeError>, usize) {
-    let image = read(file, limits(limit)).unwrap();
+    let image = match read(file, limits(limit)) {
+        Ok(image) => image,
+        Err(error) => return (Err(error), 0),
+    };
     let options = DecodeOptions::new(image.native_format());
     let len = image.output_size(&options).unwrap().len;
     if !image.is_animated() {
@@ -164,7 +167,10 @@ fn a_layout_or_a_part_takes_no_more_memory() {
     files.extend(images("regression"));
     for (name, file) in files {
         let decode = |options: &DecodeOptions, limit| {
-            let image = read(&file, limits(limit)).unwrap();
+            let image = match read(&file, limits(limit)) {
+                Ok(image) => image,
+                Err(error) => return (Err(error), 0),
+            };
             let mut pixels = vec![1; image.output_size(options).unwrap().len];
             let (result, memory) = peak(|| image.write_pixels(&mut pixels, options));
             (result.map(|()| pixels), memory)
@@ -346,9 +352,10 @@ fn a_refused_image_can_be_read_with_a_higher_limit() {
         let expected = expected.unwrap();
         let mut pixels = vec![1; expected[0].len()];
         for limit in [0, 1000, memory / 4, memory / 2, memory - 1] {
-            let image = read(&file, limits(limit)).unwrap();
-            let options = DecodeOptions::new(image.native_format());
-            let result = image.write_pixels(&mut pixels, &options);
+            let result = read(&file, limits(limit)).and_then(|image| {
+                let options = DecodeOptions::new(image.native_format());
+                image.write_pixels(&mut pixels, &options)
+            });
             assert!(is_refused(&result));
             assert!(!lossless || pixels.iter().all(|&v| v == 1));
         }
@@ -365,7 +372,7 @@ fn a_limit_covers_what_reading_takes() {
         encoded(300, 200, true, false),
     ];
     for file in files {
-        let options = DecodeOptions::new(read(&file, limits(0)).unwrap().native_format());
+        let options = DecodeOptions::new(read(&file, limits(usize::MAX)).unwrap().native_format());
         let decode = |limit| peak(|| decode_from(&file[..], limits(limit), &options));
         let (picture, most) = decode(usize::MAX);
         let picture = picture.unwrap();
@@ -512,7 +519,15 @@ fn a_refused_frame_leaves_the_canvas_and_the_animation() {
         let total = most + 4 * image.width() as usize * image.height() as usize;
         let tried = (0..32).map(|step| total * step / 32);
         for limit in tried.chain(memories.iter().map(|memory| memory - 1)) {
-            let image = read(file, limits(limit)).unwrap();
+            let image = match read(file, limits(limit)) {
+                Ok(image) => image,
+                Err(error) => {
+                    assert!(is_refused(&Err::<(), _>(error)), "file {n}, limit {limit}");
+                    // What lossy data takes is estimated.
+                    assert!(limit < memories[0] * 5 / 4, "file {n}, limit {limit}");
+                    continue;
+                }
+            };
             let mut animation = image.animation(&options).unwrap();
             let mut last = vec![0; frame.len()];
             let mut canvas = last.clone();
@@ -652,6 +667,71 @@ fn an_estimate_is_more_than_what_decoding_takes() {
                 estimate <= 6 * len + (1 << 18),
                 "{name}, {output:?}: {estimate}"
             );
+        }
+    }
+}
+
+/// `read` refuses a picture that no output is within the limit for, and no other.
+#[test]
+fn what_no_output_is_within_the_limit_for_is_not_read() {
+    let mut files = Vec::new();
+    for directory in ["gallery1", "gallery2", "animated"] {
+        files.extend(images(directory));
+    }
+    files.push(("lossy with alpha".into(), encoded(1600, 20, false, false)));
+    files.push(("lossless".into(), encoded(1600, 20, true, false)));
+    // A frame that is not all of the canvas.
+    let mut mux = Mux::new();
+    mux.push_frame(MuxFrame::new(encoded(8, 8, false, true), 40).with_offset(800, 600))
+        .unwrap();
+    mux.set_canvas_size(Some((808, 608))).unwrap();
+    files.push(("part of a canvas".into(), mux.to_bytes().unwrap()));
+    for (name, file) in files {
+        let is_read = |limit| match read(&file, limits(limit)) {
+            Ok(_) => true,
+            Err(DecodeError::TooMuchMemory { estimate, limits }) => {
+                assert!(estimate > limit as u64, "{name}");
+                assert_eq!(limits.max_memory(), limit as u64, "{name}");
+                false
+            }
+            Err(error) => panic!("{name}: {error:?}"),
+        };
+        let (mut below, mut enough) = (0, 1 << 30);
+        assert!(!is_read(below) && is_read(enough), "{name}");
+        while enough - below > 1 {
+            let limit = below + (enough - below) / 2;
+            if is_read(limit) {
+                enough = limit;
+            } else {
+                below = limit;
+            }
+        }
+        // From a reader, the bytes of the file count, too.
+        let result = read_from(&file[..], limits(file.len() + below));
+        let is_right = matches!(
+            result,
+            Err(ReadError::Decode(DecodeError::TooMuchMemory { .. }))
+        );
+        assert!(is_right, "{name}");
+
+        // The least that is let through is about what the smallest output takes, or less.
+        let image = read(&file, DecodeLimits::default()).unwrap();
+        let mut options = DecodeOptions::new(PixelFormat::Rgb8);
+        if !image.is_animated() {
+            options = options.with_crop(Crop::new(0, 0, 1, 1));
+        }
+        let mut pixels = vec![0; image.output_size(&options).unwrap().len];
+        let (result, memory) = peak(|| image.write_pixels(&mut pixels, &options));
+        result.unwrap();
+        assert!(enough <= memory * 5 / 4, "{name}: {memory}, not {enough}");
+        // For lossy data it is what one takes.
+        let is_lossy_still = !image.is_animated() && image.compression() == Compression::Lossy;
+        if is_lossy_still {
+            let estimate = image.memory_estimate(DecodeOutput::WritePixels(options));
+            assert!(estimate.unwrap() <= enough as u64 + 3, "{name}");
+            let limited = read(&file, limits(enough)).unwrap();
+            let rows = limited.decode_rows(|_| Ok::<_, DecodeError>(()));
+            assert!(image.has_alpha() || rows.is_ok(), "{name}: {rows:?}");
         }
     }
 }

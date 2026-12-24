@@ -19,8 +19,9 @@ use super::{
 
 /// Reads the headers of a WebP file, still or animated. Nothing is decoded.
 ///
-/// `limits` hold for the size of the picture now, and for the memory whenever it
-/// is decoded. A number of pixels will do for them.
+/// `limits` hold for the size of the picture now. For the memory they hold whenever it is
+/// decoded, and now if no way to decode any of it would take little enough. A number of
+/// pixels will do for them.
 ///
 /// ```
 /// use webp_turbo::{AlphaOutput, DecodeLimits, read};
@@ -40,6 +41,11 @@ use super::{
 /// [`Unsupported`](DecodeError::Unsupported) for what is wrong with the file as far
 /// as its headers show it, and [`TooLarge`](DecodeError::TooLarge) if the picture is
 /// over the limits.
+///
+/// [`TooMuchMemory`](DecodeError::TooMuchMemory) if every way to decode it is over the
+/// limit for memory: all [outputs](DecodeOutput), and the smallest crop. A picture that is
+/// let through can still be refused for the output that is asked for. With no limit for
+/// memory, the size and the metadata of any picture can be read.
 pub fn read(file: &[u8], limits: impl Into<DecodeLimits>) -> Result<Image<'_>, DecodeError> {
     Image::new(file, 0, limits.into())
 }
@@ -146,7 +152,42 @@ impl<'a> Image<'a> {
         limits: DecodeLimits,
     ) -> Result<Self, DecodeError> {
         let file = headers(bytes, limits)?;
-        Ok(Self::with_headers(bytes, held, file, limits))
+        let image = Self::with_headers(bytes, held, file, limits);
+        image.check_least_memory()?;
+        Ok(image)
+    }
+
+    /// Refuses a picture that is over the limit for memory whatever it is decoded to.
+    pub(super) fn check_least_memory(&self) -> Result<(), DecodeError> {
+        memory::budget(self.limits, self.held, self.least_memory()).map(|_| ())
+    }
+
+    /// The least that is asked of the budget before anything is decoded, over all outputs.
+    fn least_memory(&self) -> u64 {
+        // One row, without alpha.
+        let least = |image: Chunk, width| match image.kind {
+            VP8L => memory::lossless(width, 1),
+            _ => memory::lossy(width, 0),
+        };
+        let frames = match &self.file.content {
+            Content::Still(still) => return least(still.image, self.width()),
+            Content::Animation(frames) => frames,
+        };
+        // Each output has the first frame. What is wrong with it shows when it is decoded.
+        let Ok(Some(frame)) = frames.find(self.bytes, frames.start) else {
+            return 0;
+        };
+        let Ok(image) = frame.image else {
+            return 0;
+        };
+        let size = (self.width(), self.height());
+        // A frame that is not all of the canvas is put on one.
+        let canvas = if (frame.width, frame.height) == size {
+            0
+        } else {
+            u64::from(size.0) * u64::from(size.1) * 3
+        };
+        canvas.max(least(image, frame.width))
     }
 
     /// `file` is what [`headers`] gave for `bytes`.

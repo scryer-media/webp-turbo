@@ -262,9 +262,9 @@ fn ours(file: &[u8]) -> Result<Decoded, String> {
     // one is enough for some of the files.
     const LIMIT: usize = 1 << 20;
     let limits = DecodeLimits::default().with_max_memory(LIMIT as u64);
-    let limited_image = read(file, limits).unwrap();
     let mut other = vec![1; len];
-    let (limited, memory) = peak(|| limited_image.write_pixels(&mut other, &options));
+    let (limited, memory) =
+        peak(|| read(file, limits).and_then(|image| image.write_pixels(&mut other, &options)));
     assert!(memory <= LIMIT, "{memory} bytes under a limit");
     if let Err(DecodeError::TooMuchMemory { .. }) = limited {
         // Alpha comes after the colors, and a frame is decoded in place.

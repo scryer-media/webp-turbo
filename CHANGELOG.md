@@ -203,7 +203,8 @@ Memory limit:
  - `DecodeLimits::with_max_memory` covers images and frames. What takes more than
    the limit is refused with `DecodeError::TooMuchMemory`: a lossy image from its
    headers, by an estimate that is never too low, and lossless data and compressed
-   alpha before the allocation that would exceed it. The buffers of the caller are
+   alpha before the allocation that would exceed it. `read` and `read_from` refuse a
+   picture if every way to decode it is over the limit. The buffers of the caller are
    not counted.
 
 Hardening:

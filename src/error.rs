@@ -52,7 +52,8 @@ pub enum DecodeError {
         /// What the caller allows.
         limits: DecodeLimits,
     },
-    /// Decoding takes more memory than the caller allows.
+    /// Decoding takes more memory than the caller allows. [`read`](crate::read()) gives
+    /// this when it is so for every [`DecodeOutput`](crate::DecodeOutput).
     TooMuchMemory {
         /// The bytes it takes, as far as that was known when it was refused. It can
         /// take more: lossless data is refused at the first allocation that goes over

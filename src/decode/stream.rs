@@ -263,18 +263,21 @@ pub fn read_from(
         check_size(&canvas, limits)?;
     }
     match image::headers(&start[..len], limits) {
+        Ok(file) => Image::with_headers(&start[..len], 0, file, limits).check_least_memory()?,
         // What is missing can still come.
-        Ok(_) | Err(DecodeError::Truncated { .. }) => {}
+        Err(DecodeError::Truncated { .. }) => {}
         Err(error) => return Err(error.into()),
     }
     let mut bytes = read_rest(&mut reader, start, len, limits)?;
     bytes.shrink_to_fit();
     let file = image::headers(&bytes, limits)?;
-    Ok(OwnedImage {
+    let image = OwnedImage {
         bytes,
         file,
         limits,
-    })
+    };
+    image.image().check_least_memory()?;
+    Ok(image)
 }
 
 /// A WebP file that [`read_from`] read, with its bytes.
