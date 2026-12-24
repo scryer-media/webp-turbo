@@ -217,16 +217,25 @@ pub(crate) fn dsp() -> &'static LosslessEncDsp {
 /// left goes to the kernel.
 #[inline]
 pub(crate) fn vector_mismatch(array1: &[u32], array2: &[u32]) -> usize {
-    let pair = |pixels: &[u32; 2]| u64::from(pixels[0]) | u64::from(pixels[1]) << 32;
-    let pairs = array1.as_chunks().0.iter().zip(array2.as_chunks().0);
-    for (i, (pair1, pair2)) in pairs.take(2).enumerate() {
-        let diff = pair(pair1) ^ pair(pair2);
-        if diff != 0 {
-            return 2 * i + (diff.trailing_zeros() / 32) as usize;
-        }
+    let (Some((first1, rest1)), Some((first2, rest2))) = (
+        array1.split_first_chunk::<4>(),
+        array2.split_first_chunk::<4>(),
+    ) else {
+        let pairs = array1.iter().zip(array2);
+        return pairs.take_while(|(a, b)| a == b).count();
+    };
+    // The bits in which two pixels differ from two others.
+    let different = |i: usize| {
+        let pair = |pixels: &[u32; 4]| u64::from(pixels[i]) | u64::from(pixels[i + 1]) << 32;
+        pair(first1) ^ pair(first2)
+    };
+    if different(0) != 0 {
+        return (different(0).trailing_zeros() / 32) as usize;
     }
-    let start = if array1.len() < 4 { 0 } else { 4 };
-    start + rest_mismatch(&array1[start..], &array2[start..])
+    if different(2) != 0 {
+        return 2 + (different(2).trailing_zeros() / 32) as usize;
+    }
+    4 + rest_mismatch(rest1, rest2)
 }
 
 #[cfg(all(

@@ -1218,23 +1218,10 @@ impl Finder for Links {
                 continue;
             }
 
-            // Most matches are short, so compare the first pixels here.
-            let curr_length = match (
-                argb[candidate..].first_chunk::<4>(),
-                argb[base_position..].first_chunk::<4>(),
-            ) {
-                (Some(a), Some(b)) if max_len >= 4 && a != b => {
-                    let pair = |a: u32, b: u32| u64::from(a) | u64::from(b) << 32;
-                    let first = pair(a[0], a[1]) ^ pair(b[0], b[1]);
-                    let second = pair(a[2], a[3]) ^ pair(b[2], b[3]);
-                    let different = u128::from(first) | u128::from(second) << 64;
-                    different.trailing_zeros() as usize / 32
-                }
-                _ => vector_mismatch(
-                    &argb[candidate..][..max_len],
-                    &argb[base_position..][..max_len],
-                ),
-            };
+            let curr_length = vector_mismatch(
+                &argb[candidate..][..max_len],
+                &argb[base_position..][..max_len],
+            );
             if best_length < curr_length {
                 best_length = curr_length;
                 best_distance = base_position - candidate;
