@@ -28,7 +28,7 @@ that are intended.
 webp-turbo = "0.3"
 ```
 
-The build needs Rust 1.97.1 or newer and nothing else. There are no feature flags.
+The build needs Rust 1.94 or newer and nothing else. There are no feature flags.
 
 ### Decode
 

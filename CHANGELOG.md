@@ -9,7 +9,7 @@ at the commit it was taken from, `9a82a7f` (just after v0.2.5).
 - The licence is `(MIT OR Apache-2.0) AND BSD-3-Clause`. The crate ships
   libwebp's `LICENSE-BSD-3-Clause` and `PATENTS` beside the MIT and Apache
   texts, for the code based on libwebp.
-- The minimum Rust version is 1.97.1, up from 1.80.1, and the edition is 2024.
+- The minimum Rust version is 1.94, up from 1.80.1, and the edition is 2024.
 - `unsafe` is no longer forbidden across the crate. It is denied everywhere
   except the `dsp` module, which holds the pixel kernels.
 - The encoder is a port of libwebp's, lossy and lossless, in place of
