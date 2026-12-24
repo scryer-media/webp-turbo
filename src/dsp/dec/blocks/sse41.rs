@@ -1,18 +1,16 @@
 //! The kernels for whole macroblocks for x86 SSE4.1, and the same compiled for
 //! AVX2, where they get the three-operand instructions.
 
-#[cfg(target_arch = "x86")]
-use std::arch::x86::*;
-#[cfg(target_arch = "x86_64")]
-use std::arch::x86_64::*;
+use crate::dsp::sse::*;
 
 use super::super::BPS;
-use super::{AVG2, AVG3, DC, EDGE, Kernels, Modes, PICKS, Residual, TRUE_MOTION};
+use super::modes::{AVG2, AVG3, DC, EDGE, Modes, PICKS, TRUE_MOTION};
+use super::{Kernels, Residual};
 
 /// The kernels at the end of this file, compiled for an instruction set.
 macro_rules! compile_for {
     ($feature:literal) => {{
-        #[target_feature(enable = $feature)]
+        #[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = $feature))]
         unsafe fn luma4(
             modes: &[u8; 16],
             coeffs: &[i16; 256],
@@ -24,13 +22,13 @@ macro_rules! compile_for {
             unsafe { self::luma4(modes, coeffs, residual, buf, off) }
         }
 
-        #[target_feature(enable = $feature)]
+        #[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = $feature))]
         unsafe fn add_luma(coeffs: &[i16; 256], residual: Residual, buf: &mut [u8], off: usize) {
             // SAFETY: as in `luma4`.
             unsafe { self::add_luma(coeffs, residual, buf, off) }
         }
 
-        #[target_feature(enable = $feature)]
+        #[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = $feature))]
         unsafe fn add_chroma(
             coeffs: &[[i16; 64]; 2],
             residual: Residual,
@@ -50,6 +48,7 @@ macro_rules! compile_for {
 }
 
 pub(in super::super) const KERNELS: Kernels = compile_for!("sse4.1");
+#[cfg(not(target_arch = "wasm32"))]
 pub(in super::super) const KERNELS_AVX2: Kernels = compile_for!("avx2");
 
 /// What a byte shuffle makes zero.
@@ -101,7 +100,7 @@ static PICK: Modes<Picks> = {
 };
 
 #[inline]
-#[target_feature(enable = "sse4.1")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse4.1"))]
 fn load(bytes: &[u8; 16]) -> __m128i {
     // SAFETY: sixteen bytes are loaded from an array of sixteen.
     unsafe { _mm_loadu_si128(bytes.as_ptr().cast()) }
@@ -119,7 +118,7 @@ struct Delta {
 impl Delta {
     /// From the first eight pixels and the last eight.
     #[inline]
-    #[target_feature(enable = "sse4.1")]
+    #[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse4.1"))]
     fn new(first: __m128i, last: __m128i) -> Delta {
         let zero = _mm_setzero_si128();
         Delta {
@@ -129,7 +128,7 @@ impl Delta {
     }
 
     #[inline]
-    #[target_feature(enable = "sse4.1")]
+    #[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse4.1"))]
     fn add_to(self, pixels: __m128i) -> __m128i {
         _mm_subs_epu8(_mm_adds_epu8(pixels, self.more), self.less)
     }
@@ -137,7 +136,7 @@ impl Delta {
 
 /// One pass of the transform on two blocks side by side, without the transpose.
 #[inline]
-#[target_feature(enable = "sse4.1")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse4.1"))]
 fn transform_pass(rows: [__m128i; 4]) -> [__m128i; 4] {
     // The products are high halves. 20091 / 65536 stands for that and one more,
     // and 35468, which is negative as a signed number, for one less.
@@ -165,7 +164,7 @@ fn transform_pass(rows: [__m128i; 4]) -> [__m128i; 4] {
 /// Transposes two 4x4 blocks, side by side. Gives rows 0 and 1 of the first, its
 /// rows 2 and 3, and the same of the second.
 #[inline]
-#[target_feature(enable = "sse4.1")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse4.1"))]
 fn transpose(rows: [__m128i; 4]) -> [__m128i; 4] {
     let [r0, r1, r2, r3] = rows;
     let a01 = _mm_unpacklo_epi16(r0, r1);
@@ -182,7 +181,7 @@ fn transpose(rows: [__m128i; 4]) -> [__m128i; 4] {
 
 /// Two blocks side by side, from what [`transpose`] gives or coefficients.
 #[inline]
-#[target_feature(enable = "sse4.1")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse4.1"))]
 fn side_by_side(blocks: [__m128i; 4]) -> [__m128i; 4] {
     let [a01, a23, b01, b23] = blocks;
     [

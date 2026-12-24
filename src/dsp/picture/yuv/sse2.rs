@@ -9,10 +9,7 @@
 // Changes from the original: translated to Rust; the RGB to YUV half only,
 // with row widths taken from the slices.
 
-#[cfg(target_arch = "x86")]
-use std::arch::x86::*;
-#[cfg(target_arch = "x86_64")]
-use std::arch::x86_64::*;
+use crate::dsp::sse::*;
 
 use super::{YUV_FIX, YUV_HALF, YuvKernels, portable};
 use crate::dsp::picture::x86::*;
@@ -42,7 +39,7 @@ pub(super) static KERNELS: YuvKernels = YuvKernels {
 
 /// Inserts a value of the second half of `t` between every two of the first.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn rgb24_packed_to_planar_helper(t: [__m128i; 6]) -> [__m128i; 6] {
     [
         _mm_unpacklo_epi8(t[0], t[3]),
@@ -56,7 +53,7 @@ fn rgb24_packed_to_planar_helper(t: [__m128i; 6]) -> [__m128i; 6] {
 
 /// Unpacks 32 pixels `rgbrgbrgb...` to two registers of each channel in turn.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 pub(super) fn rgb24_packed_to_planar(rgb: &[u8], at: usize) -> [__m128i; 6] {
     let mut t = [
         load_u8x16(rgb, at),
@@ -76,7 +73,7 @@ pub(super) fn rgb24_packed_to_planar(rgb: &[u8], at: usize) -> [__m128i; 6] {
 /// Splits four registers of packed B, G, R, A pixels into the channels, most
 /// significant first: A, R, G, B.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 pub(super) fn packed_32b_to_planar(t: [__m128i; 4]) -> [__m128i; 4] {
     // Column-wise transpose.
     let a0 = _mm_unpacklo_epi8(t[0], t[1]);
@@ -104,7 +101,7 @@ pub(super) fn packed_32b_to_planar(t: [__m128i; 4]) -> [__m128i; 4] {
 
 /// Unpacks 16 ARGB pixels to 16-bit values, two registers of each of R, G, B.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn rgb32_packed_to_planar(argb: &[u32], at: usize) -> [__m128i; 6] {
     let zero = _mm_setzero_si128();
     let [_, r, g, b] = packed_32b_to_planar([
@@ -127,7 +124,7 @@ fn rgb32_packed_to_planar(argb: &[u32], at: usize) -> [__m128i; 6] {
 type Interleaved = [__m128i; 4];
 
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn interleave(r: __m128i, g: __m128i, b: __m128i) -> Interleaved {
     [
         _mm_unpacklo_epi16(r, g),
@@ -139,7 +136,7 @@ fn interleave(r: __m128i, g: __m128i, b: __m128i) -> Interleaved {
 
 /// `(RG * mult_rg + GB * mult_gb + rounder) >> DESCALE_FIX`.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn transform<const DESCALE_FIX: i32>(
     [rg_lo, rg_hi, gb_lo, gb_hi]: Interleaved,
     mult_rg: __m128i,
@@ -161,13 +158,13 @@ fn transform<const DESCALE_FIX: i32>(
 
 /// Alternating 16-bit constants, `a` first.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn constants_16(a: i16, b: i16) -> __m128i {
     _mm_set_epi16(b, a, b, a, b, a, b, a)
 }
 
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 pub(super) fn convert_rgb_to_y(r: __m128i, g: __m128i, b: __m128i) -> __m128i {
     // The factor of G is over 32767, so it is split over both products.
     let rg_y = constants_16(16839, (33059 - 16384) as i16);
@@ -177,7 +174,7 @@ pub(super) fn convert_rgb_to_y(r: __m128i, g: __m128i, b: __m128i) -> __m128i {
 }
 
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 pub(super) fn convert_rgb_to_uv(r: __m128i, g: __m128i, b: __m128i) -> (__m128i, __m128i) {
     let rg_u = constants_16(-9719, -19081);
     let gb_u = constants_16(0, 28800);
@@ -193,7 +190,7 @@ pub(super) fn convert_rgb_to_uv(r: __m128i, g: __m128i, b: __m128i) -> (__m128i,
 
 /// The luma of 32 pixels held as two registers of bytes for each channel.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 pub(super) fn planes_to_y<const BGR: bool>(planes: [__m128i; 6]) -> [__m128i; 2] {
     let zero = _mm_setzero_si128();
     let (red, blue) = if BGR { (4, 0) } else { (0, 4) };
@@ -215,7 +212,7 @@ pub(super) fn planes_to_y<const BGR: bool>(planes: [__m128i; 6]) -> [__m128i; 2]
     out
 }
 
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn rgb24_to_y<const BGR: bool>(rgb: &[u8], y: &mut [u8]) {
     let width = y.len();
     let rgb = &rgb[..3 * width];
@@ -233,7 +230,7 @@ fn rgb24_to_y<const BGR: bool>(rgb: &[u8], y: &mut [u8]) {
     }
 }
 
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn argb_to_y(argb: &[u32], y: &mut [u8]) {
     let width = y.len();
     let argb = &argb[..width];
@@ -251,7 +248,7 @@ fn argb_to_y(argb: &[u32], y: &mut [u8]) {
 /// Adds neighbouring 16-bit values and doubles the sums:
 /// `A | B | C | D | ...` to `2 * (A + B) | 2 * (C + D) | ...`.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 pub(super) fn horizontal_add_pack(a: __m128i, b: __m128i) -> __m128i {
     let two = _mm_set1_epi16(2);
     _mm_packs_epi32(_mm_madd_epi16(a, two), _mm_madd_epi16(b, two))
@@ -259,7 +256,7 @@ pub(super) fn horizontal_add_pack(a: __m128i, b: __m128i) -> __m128i {
 
 /// The chroma of 16 pixels, from the output of `rgb32_packed_to_planar`.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 pub(super) fn planes_to_uv(rgb: [__m128i; 6]) -> (__m128i, __m128i) {
     convert_rgb_to_uv(
         horizontal_add_pack(rgb[0], rgb[1]),
@@ -268,7 +265,7 @@ pub(super) fn planes_to_uv(rgb: [__m128i; 6]) -> (__m128i, __m128i) {
     )
 }
 
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn argb_to_uv(argb: &[u32], u: &mut [u8], v: &mut [u8], do_store: bool) {
     let src_width = argb.len();
     let mut i = 0;
@@ -290,7 +287,7 @@ fn argb_to_uv(argb: &[u32], u: &mut [u8], v: &mut [u8], do_store: bool) {
 
 /// Unpacks 8 pixels of four 16-bit values to R, G and B.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn rgba32_packed_to_planar_16b(rgbx: &[u16], at: usize) -> [__m128i; 3] {
     let in0 = load_u16x8(rgbx, at); // r0 | g0 | b0 | x | r1 | g1 | b1 | x
     let in1 = load_u16x8(rgbx, at + 8); // r2 | g2 | b2 | x | r3 | g3 | b3 | x
@@ -312,7 +309,7 @@ fn rgba32_packed_to_planar_16b(rgbx: &[u16], at: usize) -> [__m128i; 3] {
     ]
 }
 
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn rgba32_to_uv(rgba: &[u16], u: &mut [u8], v: &mut [u8]) {
     let width = u.len();
     let rgba = &rgba[..4 * width];

@@ -12,7 +12,7 @@ use crate::lossless::LosslessDecoder;
 use crate::lossy::{decode_pixels, decode_pixels_into};
 use crate::pixel::Rgba;
 
-use super::file::{Frame, Frames, VP8, VP8L};
+use super::file::{Chunk, Frame, Frames, VP8, VP8L};
 use super::{DecodeLimits, LoopCount, OutputSize, Upsampling};
 
 /// The longest side of an image: `MAX_IMAGE_SIZE` of the lossless format.
@@ -300,6 +300,20 @@ impl<'a> Animation<'a> {
         }
     }
 
+    /// The frame at `position`, of which there is one, and its image.
+    fn find_frame(&self, position: u64) -> Result<(Frame<'a>, Chunk<'a>), DecodeError> {
+        let frame = (self.frames.find(position)?).ok_or(Malformed::MissingImage)?;
+        // The size of an image that is missing is of no interest.
+        let image = frame.image?;
+        if frame.width > MAX_IMAGE_SIZE || frame.height > MAX_IMAGE_SIZE {
+            return Err(Malformed::ImageSize.into());
+        }
+        if frame.x + frame.width > self.width || frame.y + frame.height > self.height {
+            return Err(Malformed::FrameOutsideCanvas.into());
+        }
+        Ok((frame, image))
+    }
+
     /// Puts the last canvas back into `out`.
     fn restore(&mut self, out: &mut [u8], held: u64) {
         if let Some(canvas) = &self.state.canvas {
@@ -336,17 +350,15 @@ impl<'a> Animation<'a> {
         held: u64,
     ) -> Result<Option<FrameInfo>, DecodeError> {
         let position = self.state.position;
-        let frame = (self.frames.find(position)?).ok_or(Malformed::MissingImage)?;
-        // The size of an image that is missing is of no interest.
-        let image = frame.image?;
+        let (frame, image) = match self.find_frame(position) {
+            Ok(found) => found,
+            Err(error) => {
+                self.restore(out, held);
+                return Err(error);
+            }
+        };
         let is_lossless = image.kind == VP8L;
         let (width, height) = (frame.width, frame.height);
-        if width > MAX_IMAGE_SIZE || height > MAX_IMAGE_SIZE {
-            return Err(Malformed::ImageSize.into());
-        }
-        if frame.x + width > self.width || frame.y + height > self.height {
-            return Err(Malformed::FrameOutsideCanvas.into());
-        }
         if frame.uses_alpha && !self.canvas_has_alpha {
             return Ok(None);
         }

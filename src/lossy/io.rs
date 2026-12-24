@@ -244,7 +244,7 @@ impl RowSink for PixelSink<'_> {
 }
 
 /// Collects whole planes, up to the last row and column of macroblocks.
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
 #[derive(Default)]
 pub(super) struct PlaneSink {
     pub(super) y: Vec<u8>,
@@ -252,7 +252,7 @@ pub(super) struct PlaneSink {
     pub(super) v: Vec<u8>,
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
 impl RowSink for PlaneSink {
     fn put(&mut self, rows: &Rows<'_>) {
         let y_size = rows.height * rows.y_stride;

@@ -1,6 +1,9 @@
 //! Decoding while the file arrives, in pieces of any size, against decoding all
 //! of it at once and against libwebp's incremental decoder.
 
+// libwebp, which these compare with, is not built for WebAssembly.
+#![cfg(not(target_family = "wasm"))]
+
 mod stills;
 
 use libwebp_oracle::decode::{Incremental, Request};

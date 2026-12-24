@@ -5,7 +5,7 @@ mod error;
 mod pixels;
 mod planar;
 mod settings;
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
 mod tests;
 
 use std::borrow::Cow;

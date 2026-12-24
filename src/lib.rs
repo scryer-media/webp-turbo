@@ -8,6 +8,7 @@ pub use decode::{
     Animation, Compression, Crop, DecodeLimits, DecodeOptions, FrameInfo, Image,
     IncrementalDecoder, LoopCount, OutputSize, Progress, RgbaImage, Upsampling, decode, read,
 };
+pub use dsp::cpu::cpu_level;
 pub use enc::{AlphaFilter, Preset};
 pub use encode::{
     AnimationEncoder, AnimationOptions, Coding, EncodeError, EncodeOptions, InputPlane, LoopFilter,

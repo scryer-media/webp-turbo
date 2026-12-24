@@ -1,7 +1,11 @@
 //! The memory limit of the decoder: it holds, it only refuses, and it lets an
 //! image through that takes about as much.
 
+// libwebp, which these compare with, is not built for WebAssembly.
+#![cfg(not(target_family = "wasm"))]
+
 use libwebp_oracle::alloc::{Counting, peak};
+use webp_turbo::mux::{Mux, MuxFrame};
 use webp_turbo::{
     AlphaOutput, AnimationEncoder, AnimationOptions, Coding, Compression, Crop, DecodeError,
     DecodeLimits, DecodeOptions, EncodeOptions, IncrementalDecoder, Lossless, LosslessError, Lossy,
@@ -351,6 +355,16 @@ fn a_refused_image_can_be_read_with_a_higher_limit() {
     }
 }
 
+/// An animation whose second frame takes more than the first.
+fn growing() -> Vec<u8> {
+    let mut mux = Mux::new();
+    mux.push_frame(MuxFrame::new(encoded(8, 8, true, false), 40))
+        .unwrap();
+    mux.push_frame(MuxFrame::new(encoded(200, 150, true, false), 40))
+        .unwrap();
+    mux.to_bytes().unwrap()
+}
+
 /// A refusal leaves the canvas and the animation as they were, so that the same
 /// frame is next.
 #[test]
@@ -362,6 +376,7 @@ fn a_refused_frame_leaves_the_canvas_and_the_animation() {
         animated(320, 240, true, false),
         animated(320, 240, true, true),
         animated(320, 240, false, true),
+        growing(),
     ];
     let mut refused_later = 0;
     for (n, file) in files.iter().enumerate() {
@@ -378,31 +393,37 @@ fn a_refused_frame_leaves_the_canvas_and_the_animation() {
             frames.push(frame.clone());
             memories.push(memory);
         }
-        for &memory in &memories {
-            for limit in [0, memory / 2, memory - 1] {
-                let image = read(file, limits(limit)).unwrap();
-                let mut animation = image.animation(&options).unwrap();
-                let mut last = vec![0; frame.len()];
-                let mut canvas = last.clone();
-                let mut num_read = 0;
-                let refusal = loop {
-                    match animation.next_frame(&mut canvas) {
-                        Ok(Some(info)) => {
-                            assert_eq!(info.index as usize, num_read);
-                            assert!(canvas == frames[num_read], "file {n}, frame {num_read}");
-                            last.clone_from(&canvas);
-                            num_read += 1;
-                        }
-                        result => break result,
+        // The canvas that is kept comes on top of what a frame takes.
+        let most = *memories.iter().max().unwrap();
+        let total = most + 4 * image.width() as usize * image.height() as usize;
+        let tried = (0..32).map(|step| total * step / 32);
+        for limit in tried.chain(memories.iter().map(|memory| memory - 1)) {
+            let image = read(file, limits(limit)).unwrap();
+            let mut animation = image.animation(&options).unwrap();
+            let mut last = vec![0; frame.len()];
+            let mut canvas = last.clone();
+            let mut num_read = 0;
+            let refusal = loop {
+                match animation.next_frame(&mut canvas) {
+                    Ok(Some(info)) => {
+                        assert_eq!(info.index as usize, num_read);
+                        assert!(canvas == frames[num_read], "file {n}, frame {num_read}");
+                        last.clone_from(&canvas);
+                        num_read += 1;
                     }
-                };
-                let what = format!("file {n}, frame {num_read}, limit {limit}");
-                assert!(is_refused(&refusal), "{what}: {refusal:?}");
-                assert!(canvas == last, "{what}");
-                assert_eq!(animation.next_frame(&mut canvas), refusal, "{what}");
-                assert!(canvas == last, "{what}");
-                refused_later += u32::from(num_read > 0);
+                    result => break result,
+                }
+            };
+            if limit >= most && refusal == Ok(None) {
+                assert_eq!(num_read, frames.len());
+                continue;
             }
+            let what = format!("file {n}, frame {num_read}, limit {limit}");
+            assert!(is_refused(&refusal), "{what}: {refusal:?}");
+            assert!(canvas == last, "{what}");
+            assert_eq!(animation.next_frame(&mut canvas), refusal, "{what}");
+            assert!(canvas == last, "{what}");
+            refused_later += u32::from(num_read > 0);
         }
     }
     assert!(refused_later > 0);

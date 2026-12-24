@@ -12,11 +12,11 @@ mod edit;
 mod internal;
 mod read;
 
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
 mod anim_tests;
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
 mod api_tests;
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
 mod tests;
 
 pub(crate) use anim::{AnimEncodeError, AnimEncoder, AnimEncoderOptions, encode_still};

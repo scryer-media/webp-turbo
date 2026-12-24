@@ -127,7 +127,8 @@ fn frames_read_back() {
     // The file read still has its canvas.
     assert_eq!(mux.canvas_size(), Some((20, 14)));
     mux.set_canvas_size(None).unwrap();
-    assert_eq!(mux.canvas_size(), Some((13, 10)));
+    // A lone frame is written as a still image, without its place.
+    assert_eq!(mux.canvas_size(), Some((5, 4)));
     mux.remove_frame(0).unwrap();
     assert_eq!(mux.to_bytes(), Err(MuxError::NoImage));
 }

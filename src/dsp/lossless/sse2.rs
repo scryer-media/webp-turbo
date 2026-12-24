@@ -11,15 +11,13 @@
 // calls are here; predictors 5 to 7, 10 and 13 keep the left pixel in a
 // register, inverted; predictor 11 looks ahead; predictors 12 and 13 work on
 // bytes; the conversion to RGBA does four pixels at a time, not eight;
-// predictors 6, 7 and 11 to 13 for several rows are new.
+// predictors 6, 7 and 11 to 13 for several rows are new; predictor 11 measures
+// distances in a way of its own on WebAssembly.
 
 //! SSE2 kernels. Each does blocks of pixels and leaves the rest of the row to
 //! the portable version.
 
-#[cfg(target_arch = "x86")]
-use std::arch::x86::*;
-#[cfg(target_arch = "x86_64")]
-use std::arch::x86_64::*;
+use crate::dsp::sse::*;
 
 use super::portable::{self, ARGB_BLACK};
 use super::{Multipliers, PredictorAdd, PredictorBlock};
@@ -30,7 +28,7 @@ use super::{Multipliers, PredictorAdd, PredictorBlock};
 ///
 /// `p[..4]` is readable.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 pub(super) unsafe fn load(p: *const u32) -> __m128i {
     // SAFETY: the caller vouches for the 16 bytes; the load takes any
     // alignment.
@@ -41,7 +39,7 @@ pub(super) unsafe fn load(p: *const u32) -> __m128i {
 ///
 /// `p[..4]` is writable.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 pub(super) unsafe fn store(p: *mut u32, v: __m128i) {
     // SAFETY: the caller vouches for the 16 bytes; the store takes any
     // alignment.
@@ -54,7 +52,7 @@ pub(super) unsafe fn store(p: *mut u32, v: __m128i) {
 ///
 /// `p` is readable.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 pub(super) unsafe fn load1(p: *const u32) -> __m128i {
     // SAFETY: the caller vouches for the pixel.
     _mm_cvtsi32_si128(unsafe { *p } as i32)
@@ -62,14 +60,14 @@ pub(super) unsafe fn load1(p: *const u32) -> __m128i {
 
 /// The pixel in the low lane.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn low_pixel(v: __m128i) -> u32 {
     _mm_cvtsi128_si32(v) as u32
 }
 
 /// The average of each byte, rounded down.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn average2(a0: __m128i, a1: __m128i) -> __m128i {
     // (a + b) >> 1 = ((a + b + 1) >> 1) - ((a ^ b) & 1)
     let ones = _mm_set1_epi8(1);
@@ -89,7 +87,7 @@ fn average2(a0: __m128i, a1: __m128i) -> __m128i {
 ///
 /// `p` is readable.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 unsafe fn load1_inverted(p: *const u32) -> __m128i {
     // SAFETY: the caller vouches for the pixel.
     _mm_cvtsi32_si128(!unsafe { *p } as i32)
@@ -104,7 +102,7 @@ unsafe fn load1_inverted(p: *const u32) -> __m128i {
 /// zero. `_mm_avg_epu8` with zero is a half rounded up, and the half rounded
 /// down is that of one less.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn add_subtract_half_inverted(avg: __m128i, tl: __m128i) -> __m128i {
     let (zero, one) = (_mm_setzero_si128(), _mm_set1_epi8(1));
     let less = _mm_subs_epu8(_mm_subs_epu8(tl, one), avg);
@@ -122,7 +120,7 @@ macro_rules! predictor_from_top {
         /// # Safety
         ///
         /// As for [`super::PredictorAdd`].
-        #[target_feature(enable = "sse2")]
+        #[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
         pub(super) unsafe fn $name(
             input: *const u32,
             upper: *const u32,
@@ -165,7 +163,7 @@ predictor_from_top! {
 /// # Safety
 ///
 /// As for [`super::PredictorAdd`].
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 pub(super) unsafe fn predictor_add0(
     input: *const u32,
     upper: *const u32,
@@ -191,7 +189,7 @@ pub(super) unsafe fn predictor_add0(
 /// # Safety
 ///
 /// As for [`super::PredictorAdd`].
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 pub(super) unsafe fn predictor_add1(
     input: *const u32,
     upper: *const u32,
@@ -235,7 +233,7 @@ macro_rules! generate_predictor_add {
         /// # Safety
         ///
         /// As for [`super::PredictorAdd`].
-        #[target_feature(enable = "sse2")]
+        #[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
         pub(super) unsafe fn $name(
             input: *const u32,
             upper: *const u32,
@@ -280,7 +278,7 @@ generate_predictor_add! {
 /// # Safety
 ///
 /// As for [`super::PredictorAdd`].
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 pub(super) unsafe fn predictor_add10(
     input: *const u32,
     upper: *const u32,
@@ -320,14 +318,21 @@ pub(super) unsafe fn predictor_add10(
 /// The sum of the absolute differences of two pixels in the low lanes, whose
 /// other lanes are zero.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn distance(a: __m128i, b: __m128i) -> __m128i {
-    _mm_sad_epu8(a, b)
+    #[cfg(target_arch = "wasm32")]
+    {
+        pixel_distances(a, b)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        _mm_sad_epu8(a, b)
+    }
 }
 
 /// Lanes of `a` where the mask is set, and of `b` elsewhere.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn select(mask: __m128i, a: __m128i, b: __m128i) -> __m128i {
     _mm_or_si128(_mm_and_si128(mask, a), _mm_andnot_si128(mask, b))
 }
@@ -342,7 +347,7 @@ fn select(mask: __m128i, a: __m128i, b: __m128i) -> __m128i {
 /// # Safety
 ///
 /// As for [`super::PredictorAdd`].
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 pub(super) unsafe fn predictor_add11(
     input: *const u32,
     upper: *const u32,
@@ -384,7 +389,7 @@ pub(super) unsafe fn predictor_add11(
 /// # Safety
 ///
 /// As for [`super::PredictorAdd`].
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 pub(super) unsafe fn predictor_add12(
     input: *const u32,
     upper: *const u32,
@@ -413,7 +418,7 @@ pub(super) unsafe fn predictor_add12(
 
 /// Rows and columns of four by four pixels swapped.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn transpose([a, b, c, d]: [__m128i; 4]) -> [__m128i; 4] {
     let (ab0, ab1) = (_mm_unpacklo_epi32(a, b), _mm_unpackhi_epi32(a, b));
     let (cd0, cd1) = (_mm_unpacklo_epi32(c, d), _mm_unpackhi_epi32(c, d));
@@ -435,7 +440,7 @@ fn transpose([a, b, c, d]: [__m128i; 4]) -> [__m128i; 4] {
 ///
 /// As for [`super::PredictorAddRows`].
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 unsafe fn predictor_add_rows<const GROUPS: usize>(
     input: *const u32,
     out: *mut u32,
@@ -532,7 +537,7 @@ macro_rules! predictor_rows {
         /// # Safety
         ///
         /// As for [`super::PredictorAddRows`], with `4 * GROUPS` rows.
-        #[target_feature(enable = "sse2")]
+        #[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
         unsafe fn $name<const GROUPS: usize>(
             input: *const u32,
             out: *mut u32,
@@ -550,8 +555,9 @@ macro_rules! predictor_rows {
 
 /// Whether each pixel of `a` is farther from that of `c` than the one of `b` is,
 /// by the sum of the absolute differences of the bytes.
+#[cfg(not(target_arch = "wasm32"))]
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn is_farther(a: __m128i, b: __m128i, c: __m128i) -> __m128i {
     // The sums of the two pairs of bytes of a pixel, at most 510 each.
     let distances = |v| {
@@ -564,9 +570,16 @@ fn is_farther(a: __m128i, b: __m128i, c: __m128i) -> __m128i {
     _mm_cmpgt_epi32(more, _mm_setzero_si128())
 }
 
+/// The same with sums of neighbours, which WebAssembly has an instruction for.
+#[cfg(target_arch = "wasm32")]
+#[inline(always)]
+fn is_farther(a: __m128i, b: __m128i, c: __m128i) -> __m128i {
+    _mm_cmpgt_epi32(pixel_distances(a, c), pixel_distances(b, c))
+}
+
 /// Half of each byte, rounded down.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn half(v: __m128i) -> __m128i {
     _mm_and_si128(_mm_srli_epi16::<1>(v), _mm_set1_epi8(0x7f))
 }
@@ -614,7 +627,7 @@ pub(super) const PREDICTOR_BLOCKS: &[PredictorBlock] =
 /// # Safety
 ///
 /// As for [`super::AddGreen`].
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 pub(super) unsafe fn add_green_to_blue_and_red(src: *const u32, num_pixels: usize, dst: *mut u32) {
     let mut i = 0;
     // SAFETY: a block is pixels `i..i + 4` with `i + 4 <= num_pixels`, inside
@@ -642,7 +655,7 @@ pub(super) fn cst(x: i8) -> i32 {
 /// # Safety
 ///
 /// As for [`super::TransformColorInverse`].
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 pub(super) unsafe fn transform_color_inverse(
     m: Multipliers,
     src: *const u32,
@@ -677,7 +690,7 @@ pub(super) unsafe fn transform_color_inverse(
 
 /// Splits four registers of BGRA pixels into red, green and blue.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn split_32b_to_planar(v: [__m128i; 4]) -> [__m128i; 3] {
     // Column-wise transpose.
     let a0 = _mm_unpacklo_epi8(v[0], v[1]);
@@ -704,7 +717,7 @@ fn split_32b_to_planar(v: [__m128i; 4]) -> [__m128i; 3] {
 
 /// Moves the even bytes to the first half and the odd ones to the second.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn planar_to_24b_helper(v: [__m128i; 6]) -> [__m128i; 6] {
     let mask = _mm_set1_epi16(0x00ff);
     [
@@ -722,7 +735,7 @@ fn planar_to_24b_helper(v: [__m128i; 6]) -> [__m128i; 6] {
 /// Five rounds of taking every other byte put each one 32 places apart next to
 /// each other.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn planar_to_24b(v: [__m128i; 6]) -> [__m128i; 6] {
     let v = planar_to_24b_helper(v);
     let v = planar_to_24b_helper(v);
@@ -736,7 +749,7 @@ fn planar_to_24b(v: [__m128i; 6]) -> [__m128i; 6] {
 /// As for [`super::Convert`], with three bytes per pixel: red first, or else
 /// blue.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 unsafe fn convert_bgra_to_24b<const RGB: bool>(src: *const u32, num_pixels: usize, dst: *mut u8) {
     let mut i = 0;
     // SAFETY: a block is pixels `i..i + 32` with `i + 32 <= num_pixels`: eight
@@ -775,7 +788,7 @@ unsafe fn convert_bgra_to_24b<const RGB: bool>(src: *const u32, num_pixels: usiz
 /// # Safety
 ///
 /// As for [`super::Convert`], with three bytes per pixel.
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 pub(super) unsafe fn convert_bgra_to_rgb(src: *const u32, num_pixels: usize, dst: *mut u8) {
     // SAFETY: the caller's promise is the same.
     unsafe { convert_bgra_to_24b::<true>(src, num_pixels, dst) }
@@ -784,7 +797,7 @@ pub(super) unsafe fn convert_bgra_to_rgb(src: *const u32, num_pixels: usize, dst
 /// # Safety
 ///
 /// As for [`super::Convert`], with three bytes per pixel.
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 pub(super) unsafe fn convert_bgra_to_bgr(src: *const u32, num_pixels: usize, dst: *mut u8) {
     // SAFETY: the caller's promise is the same.
     unsafe { convert_bgra_to_24b::<false>(src, num_pixels, dst) }
@@ -793,7 +806,7 @@ pub(super) unsafe fn convert_bgra_to_bgr(src: *const u32, num_pixels: usize, dst
 /// # Safety
 ///
 /// As for [`super::Convert`], with four bytes per pixel.
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 pub(super) unsafe fn convert_bgra_to_rgba(src: *const u32, num_pixels: usize, dst: *mut u8) {
     let red_blue_mask = _mm_set1_epi32(0x00ff_00ff);
     let mut i = 0;

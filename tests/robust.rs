@@ -9,6 +9,9 @@
 //! changes nothing else. `WEBP_TURBO_ROBUST_DUMP` names a directory for the
 //! files that fail.
 
+// libwebp, which these compare with, is not built for WebAssembly.
+#![cfg(not(target_family = "wasm"))]
+
 use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -684,6 +687,9 @@ fn compare_mux(file: &[u8]) -> Result<(), String> {
     };
     let ours = catch_unwind(AssertUnwindSafe(read)).map_err(|_| "Mux: panic".to_owned())?;
     let theirs = oracle::read(file).map(|mut theirs| {
+        // libwebp reads a frame header that is not there if a still image is among
+        // the frames. This crate has an error for it.
+        let is_mixed = theirs.frames.len() > 1 && theirs.frames.iter().any(|f| !f.in_animation);
         // The flags of the file are not in the API. Those written are in the bytes.
         theirs.flags = 0;
         for frame in &mut theirs.frames {
@@ -691,7 +697,8 @@ fn compare_mux(file: &[u8]) -> Result<(), String> {
         }
         // White and forever are what this crate says without them.
         theirs.anim_params.get_or_insert((u32::MAX, 0));
-        (theirs, oracle::remux(file).and_then(Result::ok))
+        let written = if is_mixed { None } else { oracle::remux(file) };
+        (theirs, written.and_then(Result::ok))
     });
     match (&ours, &theirs) {
         _ if ours == theirs => Ok(()),

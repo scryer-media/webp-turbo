@@ -31,10 +31,10 @@ mod histogram;
 mod huffman_encode;
 mod near_lossless;
 mod palette;
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
 mod perf;
 mod predictor;
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
 mod tests;
 
 /// A vector of copies of a value, or the error for a refused allocation.

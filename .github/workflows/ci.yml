@@ -185,11 +185,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
-          targets: x86_64-unknown-linux-gnu,aarch64-unknown-linux-gnu,x86_64-apple-darwin,aarch64-apple-darwin
+          targets: x86_64-unknown-linux-gnu,aarch64-unknown-linux-gnu,x86_64-apple-darwin,aarch64-apple-darwin,wasm32-unknown-unknown
       - run: |
           cargo xtask kernels \
             --target x86_64-unknown-linux-gnu --target aarch64-unknown-linux-gnu \
-            --target x86_64-apple-darwin --target aarch64-apple-darwin
+            --target x86_64-apple-darwin --target aarch64-apple-darwin \
+            --target wasm32-unknown-unknown
 
   # The pixel kernels, the only unsafe code in the crate, with every memory
   # access checked. The C library the tests compare against is not
@@ -256,10 +257,24 @@ jobs:
           RESULTS: ${{ toJSON(needs) }}
         run: python3 -c 'import json, os; assert all(j["result"] == "success" for j in json.loads(os.environ["RESULTS"]).values()), os.environ["RESULTS"]'
 
+  # The library compiled to WebAssembly, with its vector instructions and
+  # without. The tests compare the kernels with the portable ones, and whole
+  # images with checksums; there is no libwebp there.
   wasm:
-    name: wasm
+    name: wasm (${{ matrix.simd }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - simd: simd128
+            flags: -C target-feature=+simd128
+          - simd: none
+            flags: ""
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 30
+    env:
+      RUSTFLAGS: ${{ matrix.flags }}
+      CARGO_TARGET_WASM32_WASIP1_RUNNER: wasmtime --dir .
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -268,8 +283,11 @@ jobs:
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           targets: wasm32-unknown-unknown, wasm32-wasip1
+      - uses: taiki-e/install-action@b6b84cf49ebfe0176417bdce007c624f0db37f20 # v2.86.2
+        with:
+          tool: wasmtime@47.0.3
       - run: cargo check --locked --lib --target wasm32-unknown-unknown
-      - run: cargo check --locked --lib --target wasm32-wasip1
+      - run: cargo test --locked --release --target wasm32-wasip1 -p webp-turbo --lib --test checksums --test decode
 
   msrv:
     name: msrv

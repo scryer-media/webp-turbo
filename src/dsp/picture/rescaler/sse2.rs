@@ -7,10 +7,7 @@
 //
 // Changes from the original: translated to Rust, on slices.
 
-#[cfg(target_arch = "x86")]
-use std::arch::x86::*;
-#[cfg(target_arch = "x86_64")]
-use std::arch::x86_64::*;
+use crate::dsp::sse::*;
 
 use super::{Rescaler, RescalerKernels, portable};
 use crate::dsp::picture::x86::*;
@@ -30,7 +27,7 @@ pub(super) static KERNELS: RescalerKernels = RescalerKernels {
 
 /// Loads bytes ABCDEFGH as A0E0B0F0C0G0D0H0.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn load_two_pixels(src: &[u8], at: usize) -> __m128i {
     let b = load_eight_pixels(src, at); // A0B0C0D0E0F0G0H0
     let c = _mm_srli_si128::<8>(b); // E0F0G0H0
@@ -39,13 +36,13 @@ fn load_two_pixels(src: &[u8], at: usize) -> __m128i {
 
 /// Loads bytes ABCDEFGH as A0B0C0D0E0F0G0H0.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn load_eight_pixels(src: &[u8], at: usize) -> __m128i {
     _mm_unpacklo_epi8(load_u8x8(src, at), _mm_setzero_si128())
 }
 
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 pub(super) fn import_row_expand(wrk: &mut Rescaler, src: &[u8]) {
     let x_add = wrk.x_add;
     let mut accum = x_add;
@@ -109,7 +106,7 @@ pub(super) fn import_row_expand(wrk: &mut Rescaler, src: &[u8]) {
     }
 }
 
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn import_row_shrink(wrk: &mut Rescaler, src: &[u8]) {
     let x_sub = wrk.x_sub;
     // To avoid an overflow, base * x_add / x_sub must be under 32768, which
@@ -160,14 +157,14 @@ fn import_row_shrink(wrk: &mut Rescaler, src: &[u8]) {
 
 /// One half in each 64-bit lane.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn rounder() -> __m128i {
     pair(1 << 31)
 }
 
 /// `value` in the low half of each 64-bit lane.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn pair(value: u32) -> __m128i {
     _mm_set_epi32(0, value as i32, 0, value as i32)
 }
@@ -175,7 +172,7 @@ fn pair(value: u32) -> __m128i {
 /// Loads 8 values as 64-bit lanes: 0 and 2, 4 and 6, 1 and 3, 5 and 7. The
 /// high halves of the first two registers are not cleared.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn load_dispatch(src: &[u32], at: usize) -> [__m128i; 4] {
     let a0 = load_u32x4(src, at);
     let a1 = load_u32x4(src, at + 4);
@@ -186,7 +183,7 @@ fn load_dispatch(src: &[u32], at: usize) -> [__m128i; 4] {
 
 /// `load_dispatch`, then multiplied by `mult`.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn load_dispatch_and_mult(src: &[u32], at: usize, mult: __m128i) -> [__m128i; 4] {
     let [a0, a1, a2, a3] = load_dispatch(src, at);
     [
@@ -199,7 +196,7 @@ fn load_dispatch_and_mult(src: &[u32], at: usize, mult: __m128i) -> [__m128i; 4]
 
 /// Scales 8 values by `mult` and stores them as bytes.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn process_row([a0, a1, a2, a3]: [__m128i; 4], mult: __m128i, dst: &mut [u8], at: usize) {
     let rounder = rounder();
     let mask = _mm_set_epi32(-1, 0, -1, 0);
@@ -217,7 +214,7 @@ fn process_row([a0, a1, a2, a3]: [__m128i; 4], mult: __m128i, dst: &mut [u8], at
     store_u8x8(dst, at, _mm_packus_epi16(f, f));
 }
 
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn export_row_expand(wrk: &mut Rescaler, dst: &mut [u8]) {
     let mult = pair(wrk.fy_scale);
     let mut x = 0;
@@ -244,7 +241,7 @@ fn export_row_expand(wrk: &mut Rescaler, dst: &mut [u8]) {
     portable::export_row_expand_from(wrk, dst, x);
 }
 
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn export_row_shrink(wrk: &mut Rescaler, dst: &mut [u8]) {
     let yscale = portable::vertical_remainder(wrk);
     let mult_xy = pair(wrk.fxy_scale);

@@ -4,6 +4,9 @@ const REST: &str = "the rest of a row, or a first row";
 /// Work for which the older set is as good, once per picture, tile or row.
 const ONCE: &str = "called once for many pixels, and not a loop over them";
 
+/// What WebAssembly does with 64-bit integers.
+const MOVES: &str = "WebAssembly moves rows of eight bytes as an `i64`";
+
 #[rustfmt::skip]
 const ALLOWED: &[Allowed] = &[
     allowed("anim::avx2::blend_row", "anim::sse2::KERNELS", REST),
@@ -52,4 +55,6 @@ const ALLOWED: &[Allowed] = &[
         "SSE2 has all it uses, and it is 16 pixels of two rows a call"),
     allowed("dec::blocks::sse41::KERNELS::add_luma", "",
         "its set is that of the other kernels for macroblocks; SSE2 has all it uses"),
+    allowed("dec::sse2::dc8uv_no_top_left", "", MOVES),
+    allowed("dec::sse2::ve8uv", "", MOVES),
 ];

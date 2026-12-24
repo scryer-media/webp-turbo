@@ -7,10 +7,7 @@
 //
 // Changes from the original: translated to Rust, on slices.
 
-#[cfg(target_arch = "x86")]
-use std::arch::x86::*;
-#[cfg(target_arch = "x86_64")]
-use std::arch::x86_64::*;
+use crate::dsp::sse::*;
 
 use super::{SharpYuvKernels, gray_sse2, portable};
 use crate::dsp::picture::x86::*;
@@ -41,7 +38,7 @@ pub(super) static KERNELS: SharpYuvKernels = SharpYuvKernels {
     chroma_bytes: portable::chroma_bytes,
 };
 
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn update_y(reference: &[u16], src: &[u16], dst: &mut [u16], bit_depth: u32) -> u64 {
     let len = dst.len();
     let zero = _mm_setzero_si128();
@@ -68,7 +65,7 @@ fn update_y(reference: &[u16], src: &[u16], dst: &mut [u16], bit_depth: u32) -> 
     diff + portable::update_y(&reference[i..], &src[i..], &mut dst[i..], bit_depth)
 }
 
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn update_rgb(reference: &[i16], src: &[i16], dst: &mut [i16]) {
     let len = dst.len();
     let mut i = 0;
@@ -82,7 +79,7 @@ fn update_rgb(reference: &[i16], src: &[i16], dst: &mut [i16]) {
 }
 
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 pub(super) fn filter_row_16(a: &[i16], b: &[i16], best_y: &[u16], out: &mut [u16], bit_depth: u32) {
     let len = out.len() / 2;
     let k_cst8 = _mm_set1_epi16(8);
@@ -125,14 +122,14 @@ pub(super) fn filter_row_16(a: &[i16], b: &[i16], best_y: &[u16], out: &mut [u16
 
 /// Loads four values and widens them to 32 bits.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn load_s16_to_s32(src: &[i16], at: usize) -> __m128i {
     let v = load_s16x4(src, at);
     _mm_srai_epi32::<16>(_mm_unpacklo_epi16(v, v))
 }
 
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 pub(super) fn filter_row_32(a: &[i16], b: &[i16], best_y: &[u16], out: &mut [u16], bit_depth: u32) {
     let len = out.len() / 2;
     let k_cst8 = _mm_set1_epi32(8);

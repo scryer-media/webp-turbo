@@ -5,10 +5,7 @@
 //! shuffles, which for 16 values at a time is no better. The way back needs
 //! one of 32 entries, and is done with shuffles.
 
-#[cfg(target_arch = "x86")]
-use std::arch::x86::*;
-#[cfg(target_arch = "x86_64")]
-use std::arch::x86_64::*;
+use crate::dsp::sse::*;
 
 use super::{
     GammaTables, PixelBytes,
@@ -19,7 +16,7 @@ use super::{
 use crate::dsp::picture::x86::*;
 
 /// See `YuvKernels::convert_rows`. Rows of under 32 pixels are left alone.
-#[target_feature(enable = "sse4.1")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse4.1"))]
 pub(super) fn convert_rows(
     rows: [&[u8]; 2],
     bytes: PixelBytes,
@@ -36,7 +33,7 @@ pub(super) fn convert_rows(
     }
 }
 
-#[target_feature(enable = "sse4.1")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse4.1"))]
 fn convert<const STEP: usize, const BGR: bool>(
     rows: [&[u8]; 2],
     gamma: &GammaTables,
@@ -73,7 +70,7 @@ fn convert<const STEP: usize, const BGR: bool>(
 /// Unpacks the 32 pixels at byte `at` to two registers of each channel in
 /// turn, in the order of memory.
 #[inline]
-#[target_feature(enable = "sse4.1")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse4.1"))]
 fn planes<const STEP: usize>(row: &[u8], at: usize) -> [__m128i; 6] {
     if STEP == 3 {
         return rgb24_packed_to_planar(row, at);
@@ -97,7 +94,9 @@ fn planes<const STEP: usize>(row: &[u8], at: usize) -> [__m128i; 6] {
 
 /// The tables of `GammaTables::from_linear`, for lookups with a shuffle.
 pub(super) struct FromLinear {
-    /// The first half of the start values, and the second half XOR the first.
+    /// The first half of the start values, and the second half XOR the first. In
+    /// WebAssembly the second half as it is, as the lookup in the first one gives
+    /// 0 for an index from 16 on.
     start: [__m128i; 2],
     /// The same of the steps.
     step: [__m128i; 2],
@@ -105,18 +104,20 @@ pub(super) struct FromLinear {
 
 impl FromLinear {
     #[inline]
-    #[target_feature(enable = "sse4.1")]
+    #[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse4.1"))]
     pub(super) fn new(gamma: &GammaTables) -> Self {
         let [start, step] = each!(table in [&gamma.gamma_start, &gamma.gamma_step] => {
-            let first = load_u8x16(table, 0);
-            [first, _mm_xor_si128(load_u8x16(table, 16), first)]
+            let (first, second) = (load_u8x16(table, 0), load_u8x16(table, 16));
+            #[cfg(not(target_arch = "wasm32"))]
+            let second = _mm_xor_si128(second, first);
+            [first, second]
         });
         FromLinear { start, step }
     }
 
     /// `GammaTables::from_linear` of 8 sums, each at most 4 * 4095.
     #[inline]
-    #[target_feature(enable = "sse4.1")]
+    #[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse4.1"))]
     pub(super) fn convert(&self, linear: __m128i) -> __m128i {
         // The index is 0..=31 in the low byte. The high byte has its top bit
         // set, for which a shuffle gives zero.
@@ -126,7 +127,7 @@ impl FromLinear {
         // would turn positive.
         let second = _mm_subs_epi8(index, _mm_set1_epi8(16));
         // For an index from 16 on, the first lookup ignores bit 4 and the
-        // second one cancels what it gave.
+        // second one cancels what it gave, or both give what they should.
         let [start, step] = each!([first, change] in [self.start, self.step] => {
             _mm_xor_si128(
                 _mm_shuffle_epi8(first, index),

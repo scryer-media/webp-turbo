@@ -12,9 +12,17 @@ mod avx512;
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 mod neon;
 mod portable;
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(any(
+    target_arch = "x86",
+    target_arch = "x86_64",
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
 mod sse2;
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(any(
+    target_arch = "x86",
+    target_arch = "x86_64",
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
 mod sse41;
 
 /// The alpha kernels for one instruction set.
@@ -111,6 +119,10 @@ fn select(features: CpuFeatures) -> &'static AlphaKernels {
             return &sse2::KERNELS;
         }
     }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    if features.simd128 {
+        return &sse41::KERNELS;
+    }
     let _ = features;
     &portable::KERNELS
 }
@@ -161,7 +173,12 @@ pub(crate) fn pack_rgb(r: &[u8], g: &[u8], b: &[u8], step: usize, out: &mut [u32
 
 #[cfg(test)]
 mod tests {
-    use libwebp_oracle::picture as oracle;
+    #[cfg(not(target_family = "wasm"))]
+    use libwebp_oracle::{lossless_dec, picture as oracle};
+    #[cfg(target_family = "wasm")]
+    mod oracle;
+    #[cfg(target_family = "wasm")]
+    use oracle as lossless_dec;
 
     use super::*;
     use crate::dsp::picture::test_util::{Random, WIDTHS};
@@ -371,7 +388,7 @@ mod tests {
         let mut random = Random::new(5);
         for &width in WIDTHS {
             let argb = random.argb(width);
-            let expected = libwebp_oracle::lossless_dec::extract_green(&argb);
+            let expected = lossless_dec::extract_green(&argb);
             for table in tables() {
                 let mut out = vec![0; width];
                 (table.extract_green)(&argb, &mut out);

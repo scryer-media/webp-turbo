@@ -549,7 +549,7 @@ pub(crate) fn convert<S: Sample, D: Sample>(
     convert_with_options(rgb, yuv, width, height, matrix, TransferFunction::Srgb)
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
 mod tests {
     use libwebp_oracle::picture as oracle;
 

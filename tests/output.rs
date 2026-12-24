@@ -1,5 +1,8 @@
 //! Compares the layouts of pixels, and parts of images, with libwebp's.
 
+// libwebp, which these compare with, is not built for WebAssembly.
+#![cfg(not(target_family = "wasm"))]
+
 use libwebp_oracle::decode::{self as oracle, Image, Mode, Request};
 use libwebp_oracle::mux::AnimDecoder;
 use stills::{FORMATS, Rng};

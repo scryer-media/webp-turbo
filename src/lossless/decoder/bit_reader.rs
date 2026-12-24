@@ -333,7 +333,7 @@ impl<'a> Lookahead<'a> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
 mod tests {
     use libwebp_oracle::lossless_dec as oracle;
 

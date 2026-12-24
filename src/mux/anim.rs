@@ -1166,7 +1166,7 @@ fn get_sub_rects(
 /// Shrinks a rectangle, given as `(x, y, width, height)`, to what changed
 /// between two canvases: `WebPAnimEncoderRefineRect`. `None` when the
 /// canvases are not ARGB pictures of one size.
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
 pub(super) fn refine_rect(
     prev_canvas: &Picture,
     curr_canvas: &Picture,

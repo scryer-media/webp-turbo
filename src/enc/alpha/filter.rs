@@ -64,7 +64,7 @@ pub(super) fn estimate_best_filter(data: &[u8], width: usize, height: usize) -> 
     best
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
 mod tests {
     use libwebp_oracle::picture as oracle;
 

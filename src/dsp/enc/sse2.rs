@@ -16,17 +16,15 @@
 // the source of a 4x4 block is loaded and transformed once for its ten
 // predictions; what is around the trellis search is new; the quantisation of two
 // blocks counts their levels; bounds are checked once for a block; what `avx2.rs`
-// compiles again is always inlined.
+// compiles again is always inlined; the quantiser multiplies in a way of its own
+// on WebAssembly.
 
 //! The lossy encoder's kernels for x86 SSE2.
 
 // `intra4_trials` is for `sse41.rs` too, where `weighted_sums` is unsafe.
 #![allow(unused_unsafe)]
 
-#[cfg(target_arch = "x86")]
-use std::arch::x86::*;
-#[cfg(target_arch = "x86_64")]
-use std::arch::x86_64::*;
+use crate::dsp::sse::*;
 
 use super::cost::{BAND_START, CTX_STRIDE, residual_cost_at};
 use super::ssim::{DistoStats, ssim_from_stats};
@@ -56,7 +54,7 @@ macro_rules! compile_for {
     ($feature:literal: $($name:ident = $body:path = ($($arg:ident: $ty:ty),*) $(-> $ret:ty)?;)*) => {
         $(
             #[inline]
-            #[target_feature(enable = $feature)]
+            #[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = $feature))]
             pub(super) fn $name($($arg: $ty),*) $(-> $ret)? {
                 // SAFETY: this function has the instructions that the body needs.
                 unsafe { $body($($arg),*) }
@@ -80,7 +78,7 @@ compile_for! { "sse2":
 // Loads and stores
 
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 pub(super) fn load16(src: &[u8]) -> __m128i {
     let src = &src[..16];
     // SAFETY: `src` is 16 bytes and the load needs no alignment.
@@ -88,7 +86,7 @@ pub(super) fn load16(src: &[u8]) -> __m128i {
 }
 
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 pub(super) fn load8(src: &[u8]) -> __m128i {
     let src = &src[..8];
     // SAFETY: `src` is 8 bytes and the load needs no alignment.
@@ -96,14 +94,14 @@ pub(super) fn load8(src: &[u8]) -> __m128i {
 }
 
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 pub(super) fn load4(src: &[u8]) -> __m128i {
     let src = &src[..4];
     _mm_cvtsi32_si128(i32::from_ne_bytes([src[0], src[1], src[2], src[3]]))
 }
 
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 pub(super) fn store16(dst: &mut [u8], v: __m128i) {
     let dst = &mut dst[..16];
     // SAFETY: `dst` is 16 writable bytes and the store needs no alignment.
@@ -111,7 +109,7 @@ pub(super) fn store16(dst: &mut [u8], v: __m128i) {
 }
 
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 pub(super) fn store8(dst: &mut [u8], v: __m128i) {
     let dst = &mut dst[..8];
     // SAFETY: `dst` is 8 writable bytes and the store needs no alignment.
@@ -119,13 +117,13 @@ pub(super) fn store8(dst: &mut [u8], v: __m128i) {
 }
 
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn store4(dst: &mut [u8], v: __m128i) {
     dst[..4].copy_from_slice(&_mm_cvtsi128_si32(v).to_ne_bytes());
 }
 
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 pub(super) fn load_s16(src: &[i16]) -> __m128i {
     let src = &src[..8];
     // SAFETY: `src` is 8 values, 16 bytes, and the load needs no alignment.
@@ -133,7 +131,7 @@ pub(super) fn load_s16(src: &[i16]) -> __m128i {
 }
 
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 pub(super) fn store_s16(dst: &mut [i16], v: __m128i) {
     let dst = &mut dst[..8];
     // SAFETY: `dst` is 8 writable values, 16 bytes, and the store needs no
@@ -142,7 +140,7 @@ pub(super) fn store_s16(dst: &mut [i16], v: __m128i) {
 }
 
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 pub(super) fn load_u16(src: &[u16]) -> __m128i {
     let src = &src[..8];
     // SAFETY: `src` is 8 values, 16 bytes, and the load needs no alignment.
@@ -150,7 +148,7 @@ pub(super) fn load_u16(src: &[u16]) -> __m128i {
 }
 
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 pub(super) fn store_u16(dst: &mut [u16], v: __m128i) {
     let dst = &mut dst[..8];
     // SAFETY: `dst` is 8 writable values, 16 bytes, and the store needs no
@@ -159,7 +157,7 @@ pub(super) fn store_u16(dst: &mut [u16], v: __m128i) {
 }
 
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 pub(super) fn load_u32(src: &[u32]) -> __m128i {
     let src = &src[..4];
     // SAFETY: `src` is 4 values, 16 bytes, and the load needs no alignment.
@@ -168,7 +166,7 @@ pub(super) fn load_u32(src: &[u32]) -> __m128i {
 
 /// Stores the lower two 32-bit values.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 pub(super) fn store_two_s32(dst: &mut [i32; 2], v: __m128i) {
     // SAFETY: `dst` is 8 writable bytes and the store needs no alignment.
     unsafe { _mm_storel_epi64(dst.as_mut_ptr().cast(), v) }
@@ -176,7 +174,7 @@ pub(super) fn store_two_s32(dst: &mut [i32; 2], v: __m128i) {
 
 /// The sum of the four 32-bit values of `a`, then that of `b`.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 pub(super) fn two_sums(a: __m128i, b: __m128i) -> __m128i {
     let sums = _mm_add_epi32(_mm_unpacklo_epi32(a, b), _mm_unpackhi_epi32(a, b));
     _mm_add_epi32(sums, _mm_srli_si128::<8>(sums))
@@ -184,7 +182,7 @@ pub(super) fn two_sums(a: __m128i, b: __m128i) -> __m128i {
 
 /// The sum of the four 32-bit values.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 pub(super) fn horizontal_add32b(m: __m128i) -> i32 {
     let b = _mm_add_epi32(m, _mm_srli_si128::<8>(m));
     let c = _mm_add_epi32(b, _mm_srli_si128::<4>(b));
@@ -193,7 +191,7 @@ pub(super) fn horizontal_add32b(m: __m128i) -> i32 {
 
 // Return the sum of all the 8b in the register.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 pub(super) fn horizontal_add8b(a: __m128i) -> i32 {
     let sad8x2 = _mm_sad_epu8(a, _mm_setzero_si128());
     // sum the two sads: sad8x2[0:1] + sad8x2[8:9]
@@ -203,7 +201,7 @@ pub(super) fn horizontal_add8b(a: __m128i) -> i32 {
 
 // Transpose two 4x4 16b matrices horizontally stored in registers.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 pub(super) fn transpose_2_4x4_16b(v: [__m128i; 4]) -> [__m128i; 4] {
     // Transpose the two 4x4.
     // a00 a01 a02 a03   b00 b01 b02 b03
@@ -262,7 +260,7 @@ pub(super) const K2: i16 = -30068;
 
 // Does one inverse transform.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 pub(super) fn itransform_one(reference: &[u8], input: &[i16], dst: &mut [u8]) {
     // One check for each buffer.
     let (reference, input) = (&reference[..3 * BPS + 4], &input[..16]);
@@ -353,7 +351,7 @@ pub(super) fn itransform_one(reference: &[u8], input: &[i16], dst: &mut [u8]) {
 // Does two inverse transforms. Gives the rows of what is to be added to the
 // reference, each with four values of the first block, then four of the second.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 pub(super) fn itransform_rows(input: &[i16]) -> [__m128i; 4] {
     let input = &input[..32];
     let k1 = _mm_set1_epi16(K1);
@@ -416,7 +414,7 @@ pub(super) fn itransform_rows(input: &[i16]) -> [__m128i; 4] {
 }
 
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn itransform_two(reference: &[u8], input: &[i16], dst: &mut [u8]) {
     let reference = &reference[..3 * BPS + 8];
     let dst = &mut dst[..3 * BPS + 8];
@@ -433,7 +431,7 @@ fn itransform_two(reference: &[u8], input: &[i16], dst: &mut [u8]) {
 }
 
 // Does one or two inverse transforms.
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 pub(super) fn itransform(reference: &[u8], input: &[i16], dst: &mut [u8], do_two: bool) {
     if do_two {
         itransform_two(reference, input, dst);
@@ -567,7 +565,7 @@ pub(super) unsafe fn ftransform_body(src: &[u8], reference: &[u8], out: &mut [i1
 }
 
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 pub(super) fn ftransform2(src: &[u8], reference: &[u8], out: &mut [i16]) {
     let src = &src[..3 * BPS + 8];
     let zero = _mm_setzero_si128();
@@ -578,7 +576,7 @@ pub(super) fn ftransform2(src: &[u8], reference: &[u8], out: &mut [i16]) {
 /// Two forward transforms, of 16-bit rows with four pixels of the first block,
 /// then four of the second.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn ftransform2_rows(src: [__m128i; 4], reference: &[u8], out: &mut [i16]) {
     let reference = &reference[..3 * BPS + 8];
     let out = &mut out[..32];
@@ -668,14 +666,14 @@ pub(super) unsafe fn ftransform_wht_body(input: &[i16; 256], out: &mut [i16; 16]
 // the higher, the "easier" the macroblock is to compress.
 
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn abs16(v: __m128i) -> __m128i {
     _mm_max_epi16(v, _mm_sub_epi16(_mm_setzero_si128(), v))
 }
 
 /// The last bin that is not empty.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 pub(super) fn last_bin(bins: &Bins) -> u8 {
     let max = |max, bins: &[u8; 16]| _mm_max_epu8(max, load16(bins));
     let v = bins.blocks().iter().fold(_mm_setzero_si128(), max);
@@ -688,7 +686,7 @@ pub(super) fn last_bin(bins: &Bins) -> u8 {
 
 /// The histogram of `bins`.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 pub(super) fn histogram(bins: &Bins) -> Vp8Histogram {
     let zero = _mm_setzero_si128();
     bins.histogram(last_bin(bins), |bin| {
@@ -719,7 +717,7 @@ pub(super) fn next_blocks(blocks: &mut &[usize]) -> Option<(usize, bool)> {
     Some((scan, two))
 }
 
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn collect_histogram(
     reference: &[u8],
     pred: &[u8],
@@ -768,7 +766,7 @@ unsafe fn put<const SIZE: usize>(dst: &mut [u8], values: __m128i) {
 }
 
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn store_row<const SIZE: usize>(dst: &mut [u8], values: __m128i) {
     if SIZE == 8 {
         store8(dst, values);
@@ -778,7 +776,7 @@ fn store_row<const SIZE: usize>(dst: &mut [u8], values: __m128i) {
 }
 
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn load_row<const SIZE: usize>(src: &[u8]) -> __m128i {
     if SIZE == 8 { load8(src) } else { load16(src) }
 }
@@ -878,7 +876,7 @@ unsafe fn dc_mode<const SIZE: usize>(dst: &mut [u8], left: Option<&[u8]>, top: O
 
 /// `(a + 2 * b + c + 2) >> 2`, by the first trick.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn avg3(a: __m128i, b: __m128i, c: __m128i) -> __m128i {
     let avg1 = _mm_avg_epu8(a, c);
     let lsb = _mm_and_si128(_mm_xor_si128(a, c), _mm_set1_epi8(1));
@@ -888,7 +886,7 @@ fn avg3(a: __m128i, b: __m128i, c: __m128i) -> __m128i {
 
 // vertical
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn ve4(dst: &mut [u8], edge: &[u8]) {
     let abcdefgh = load8(&edge[4..]);
     let bcdefgh0 = _mm_srli_si128::<1>(abcdefgh);
@@ -901,7 +899,7 @@ fn ve4(dst: &mut [u8], edge: &[u8]) {
 
 // Down-Left
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn ld4(dst: &mut [u8], edge: &[u8]) {
     let abcdefgh = load8(&edge[5..]);
     let bcdefgh0 = _mm_srli_si128::<1>(abcdefgh);
@@ -916,7 +914,7 @@ fn ld4(dst: &mut [u8], edge: &[u8]) {
 
 // Vertical-Right
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn vr4(dst: &mut [u8], edge: &[u8]) {
     let [k, j, i, x] = [1, 2, 3, 4].map(|at| i32::from(edge[at]));
     let xabcd = load8(&edge[4..]);
@@ -936,7 +934,7 @@ fn vr4(dst: &mut [u8], edge: &[u8]) {
 
 // Vertical-Left
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn vl4(dst: &mut [u8], edge: &[u8]) {
     let one = _mm_set1_epi8(1);
     let abcdefgh = load8(&edge[5..]);
@@ -964,7 +962,7 @@ fn vl4(dst: &mut [u8], edge: &[u8]) {
 
 // Down-right
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn rd4(dst: &mut [u8], edge: &[u8]) {
     let lkjixabc = load8(edge);
     let lkjixabcd = _mm_insert_epi16::<4>(lkjixabc, edge[8].into());
@@ -978,7 +976,7 @@ fn rd4(dst: &mut [u8], edge: &[u8]) {
 }
 
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn tm4(dst: &mut [u8], edge: &[u8]) {
     let zero = _mm_setzero_si128();
     let top_base = _mm_unpacklo_epi8(load4(&edge[5..]), zero);
@@ -991,7 +989,7 @@ fn tm4(dst: &mut [u8], edge: &[u8]) {
 
 // luma 4x4 prediction
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 pub(super) fn intra4_preds(dst: &mut [u8], edge: &[u8]) {
     portable::dc4(&mut dst[I4DC4..], edge);
     tm4(&mut dst[I4TM4..], edge);
@@ -1044,7 +1042,7 @@ pub(super) unsafe fn intra16_preds_body(dst: &mut [u8], left: Option<&[u8]>, top
 
 /// The squared differences of 16 bytes, as four partial sums.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 pub(super) fn subtract_and_square(a: __m128i, b: __m128i) -> __m128i {
     // take abs(a-b) in 8b
     let a_b = _mm_subs_epu8(a, b);
@@ -1059,7 +1057,7 @@ pub(super) fn subtract_and_square(a: __m128i, b: __m128i) -> __m128i {
 }
 
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn sse_16xn(a: &[u8], b: &[u8], height: usize) -> i32 {
     let mut sum = _mm_setzero_si128();
     for y in 0..height {
@@ -1069,17 +1067,17 @@ fn sse_16xn(a: &[u8], b: &[u8], height: usize) -> i32 {
     horizontal_add32b(sum)
 }
 
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn sse16x16(a: &[u8], b: &[u8]) -> i32 {
     sse_16xn(a, b, 16)
 }
 
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn sse16x8(a: &[u8], b: &[u8]) -> i32 {
     sse_16xn(a, b, 8)
 }
 
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn sse8x8(a: &[u8], b: &[u8]) -> i32 {
     let zero = _mm_setzero_si128();
     let mut sum = zero;
@@ -1095,7 +1093,7 @@ fn sse8x8(a: &[u8], b: &[u8]) -> i32 {
 }
 
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 pub(super) fn sse4x4(a: &[u8], b: &[u8]) -> i32 {
     let zero = _mm_setzero_si128();
     let mut sum = zero;
@@ -1112,7 +1110,7 @@ pub(super) fn sse4x4(a: &[u8], b: &[u8]) -> i32 {
     horizontal_add32b(sum)
 }
 
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn mean16x4(reference: &[u8], dc: &mut [u32; 4]) {
     let mask = _mm_set1_epi16(0x00ff);
     let mut sum = _mm_setzero_si128();
@@ -1137,7 +1135,7 @@ fn mean16x4(reference: &[u8], dc: &mut [u32; 4]) {
 
 /// One Hadamard pass over two 4x4 blocks.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 pub(super) fn hadamard_pass(tmp: [__m128i; 4]) -> [__m128i; 4] {
     // Calculate a and b (two 4x4 at once).
     let a0 = _mm_add_epi16(tmp[0], tmp[2]);
@@ -1155,7 +1153,7 @@ pub(super) fn hadamard_pass(tmp: [__m128i; 4]) -> [__m128i; 4] {
 /// The sum of the values of each register, without its sign and shifted right by
 /// 5.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 pub(super) fn abs_sums(d0: __m128i, d1: __m128i, d2: __m128i, d3: __m128i) -> __m128i {
     let d01 = _mm_add_epi32(_mm_unpacklo_epi32(d0, d1), _mm_unpackhi_epi32(d0, d1));
     let d23 = _mm_add_epi32(_mm_unpacklo_epi32(d2, d3), _mm_unpackhi_epi32(d2, d3));
@@ -1170,7 +1168,7 @@ pub(super) fn abs_sums(d0: __m128i, d1: __m128i, d2: __m128i, d3: __m128i) -> __
 // The rows hold four pixels of one picture, then four of the other.
 // w[] contains a row-major 4 by 4 symmetric matrix.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn weighted_sums(rows: [__m128i; 4], w: &[u16; 16]) -> [__m128i; 2] {
     // a00 a01 a02 a03   b00 b01 b02 b03
     // a10 a11 a12 a13   b10 b11 b12 b13
@@ -1200,14 +1198,14 @@ fn weighted_sums(rows: [__m128i; 4], w: &[u16; 16]) -> [__m128i; 2] {
 
 /// The difference of the weighted sums, in four parts.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn ttransform(rows: [__m128i; 4], w: &[u16; 16]) -> __m128i {
     let [a_sum, b_sum] = weighted_sums(rows, w);
     _mm_sub_epi32(a_sum, b_sum)
 }
 
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn disto4x4(a: &[u8], b: &[u8], w: &[u16; 16]) -> i32 {
     let (a, b) = (&a[..3 * BPS + 4], &b[..3 * BPS + 4]);
     // Load and combine inputs (we'll do two transforms in parallel).
@@ -1220,7 +1218,7 @@ fn disto4x4(a: &[u8], b: &[u8], w: &[u16; 16]) -> i32 {
 }
 
 // The sum of the distortions of 16 blocks, four at a time.
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn disto16x16(a: &[u8], b: &[u8], w: &[u16; 16]) -> i32 {
     let (a, b) = (&a[..15 * BPS + 16], &b[..15 * BPS + 16]);
     let zero = _mm_setzero_si128();
@@ -1252,15 +1250,22 @@ fn disto16x16(a: &[u8], b: &[u8], w: &[u16; 16]) -> i32 {
 
 /// `min((coeff * iq + bias) >> QFIX, MAX_LEVEL)` for the 8 values at `offset`.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 pub(super) fn quantdiv8(coeff: __m128i, mtx: &Vp8Matrix, offset: usize) -> __m128i {
     let iq = load_u16(&mtx.iq[offset..]);
     // doing calculations with 32b precision (QFIX=17)
     // out = (coeff * iQ)
-    let coeff_iq_h = _mm_mulhi_epu16(coeff, iq);
-    let coeff_iq_l = _mm_mullo_epi16(coeff, iq);
-    let out_00 = _mm_unpacklo_epi16(coeff_iq_l, coeff_iq_h);
-    let out_04 = _mm_unpackhi_epi16(coeff_iq_l, coeff_iq_h);
+    #[cfg(target_arch = "wasm32")]
+    let [out_00, out_04] = products_epu16(coeff, iq);
+    #[cfg(not(target_arch = "wasm32"))]
+    let [out_00, out_04] = {
+        let coeff_iq_h = _mm_mulhi_epu16(coeff, iq);
+        let coeff_iq_l = _mm_mullo_epi16(coeff, iq);
+        [
+            _mm_unpacklo_epi16(coeff_iq_l, coeff_iq_h),
+            _mm_unpackhi_epi16(coeff_iq_l, coeff_iq_h),
+        ]
+    };
     // out = (coeff * iQ + B)
     let out_00 = _mm_add_epi32(out_00, load_u32(&mtx.bias[offset..]));
     let out_04 = _mm_add_epi32(out_04, load_u32(&mtx.bias[offset + 4..]));
@@ -1278,7 +1283,7 @@ pub(super) fn quantdiv8(coeff: __m128i, mtx: &Vp8Matrix, offset: usize) -> __m12
 
 /// Puts values in zigzag order.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn zigzag(low: __m128i, high: __m128i) -> [__m128i; 2] {
     // The zigzag pattern can almost be reproduced with a small sequence of
     // shuffles. After it, we only need to swap the 7th (ending up in third
@@ -1294,7 +1299,7 @@ fn zigzag(low: __m128i, high: __m128i) -> [__m128i; 2] {
 
 /// The inverse of `zigzag`.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn unzigzag(z0: __m128i, z8: __m128i) -> [__m128i; 2] {
     let [low, high] = swap_3_and_12(z0, z8);
     let low = _mm_shufflehi_epi16::<{ shuffle(3, 0, 2, 1) }>(low);
@@ -1307,7 +1312,7 @@ fn unzigzag(z0: __m128i, z8: __m128i) -> [__m128i; 2] {
 }
 
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn swap_3_and_12(low: __m128i, high: __m128i) -> [__m128i; 2] {
     let (third, twelfth) = (_mm_extract_epi16::<3>(low), _mm_extract_epi16::<4>(high));
     [
@@ -1318,7 +1323,7 @@ fn swap_3_and_12(low: __m128i, high: __m128i) -> [__m128i; 2] {
 
 /// Gives the levels saturated to bytes, in zigzag order.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn do_quantize_block(
     input: &mut [i16; 16],
     out: &mut [i16; 16],
@@ -1356,29 +1361,29 @@ fn do_quantize_block(
 
 // detect if all 'out' values are zeroes or not
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 pub(super) fn any_non_zero(v: __m128i) -> bool {
     _mm_movemask_epi8(_mm_cmpeq_epi8(v, _mm_setzero_si128())) != 0xffff
 }
 
 /// The number of bytes that are not zero.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 pub(super) fn count_non_zero(v: __m128i) -> u8 {
     horizontal_add8b(_mm_min_epu8(v, _mm_set1_epi8(1))) as u8
 }
 
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn quantize_block(input: &mut [i16; 16], out: &mut [i16; 16], mtx: &Vp8Matrix) -> bool {
     any_non_zero(do_quantize_block(input, out, Some(&mtx.sharpen), mtx))
 }
 
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn quantize_block_wht(input: &mut [i16; 16], out: &mut [i16; 16], mtx: &Vp8Matrix) -> bool {
     any_non_zero(do_quantize_block(input, out, None, mtx))
 }
 
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn quantize2_blocks(input: &mut [i16; 32], out: &mut [i16; 32], mtx: &Vp8Matrix) -> [u8; 2] {
     let mut counts = [0; 2];
     let blocks = input
@@ -1454,7 +1459,7 @@ pub(super) unsafe fn get_residual_cost_body(ctx0: usize, res: &Vp8Residual) -> i
 //------------------------------------------------------------------------------
 // SSIM / PSNR
 
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn accumulate_sse(src1: &[u8], src2: &[u8]) -> u32 {
     let (chunks1, rest1) = src1.as_chunks::<16>();
     let (chunks2, rest2) = src2.as_chunks::<16>();
@@ -1466,7 +1471,7 @@ fn accumulate_sse(src1: &[u8], src2: &[u8]) -> u32 {
 }
 
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 pub(super) fn horizontal_add16b(m: __m128i) -> u32 {
     let mut tmp = [0i16; 8];
     store_s16(&mut tmp, _mm_add_epi16(m, _mm_srli_si128::<8>(m)));
@@ -1476,7 +1481,7 @@ pub(super) fn horizontal_add16b(m: __m128i) -> u32 {
 /// The first 8 bytes of a row, of which the last has no weight. Only 7 need to
 /// exist.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 pub(super) fn load7(src: &[u8]) -> __m128i {
     if src.len() >= 8 {
         return load8(src);
@@ -1486,7 +1491,7 @@ pub(super) fn load7(src: &[u8]) -> __m128i {
     load8(&row)
 }
 
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn ssim_get(src1: &[u8], stride1: usize, src2: &[u8], stride2: usize) -> f64 {
     let zero = _mm_setzero_si128();
     // 16b accums
@@ -1531,7 +1536,7 @@ fn ssim_get(src1: &[u8], stride1: usize, src2: &[u8], stride2: usize) -> f64 {
 /// The rows of a block as 16-bit values, each twice, as two predictions are
 /// next to each other.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn load4x4_twice(src: &[u8]) -> [__m128i; 4] {
     let src = &src[..3 * BPS + 4];
     let row = |y: usize| {
@@ -1541,7 +1546,7 @@ fn load4x4_twice(src: &[u8]) -> [__m128i; 4] {
     [row(0), row(1), row(2), row(3)]
 }
 
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn transform_modes(src: &[u8], preds: &[u8], out: &mut I4Coeffs) {
     let src = load4x4_twice(src);
     for (out, pair) in out.as_chunks_mut::<2>().0.iter_mut().zip(I4_PAIRS) {
@@ -1549,7 +1554,7 @@ fn transform_modes(src: &[u8], preds: &[u8], out: &mut I4Coeffs) {
     }
 }
 
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn sse_modes(src: &[u8], preds: &[u8]) -> [i32; NUM_BMODES] {
     let zero = _mm_setzero_si128();
     let src = load4x4_twice(src);
@@ -1673,7 +1678,7 @@ macro_rules! intra4_trials {
 }
 pub(super) use intra4_trials;
 
-intra4_trials!(#[target_feature(enable = "sse2")]);
+intra4_trials!(#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]);
 
 //------------------------------------------------------------------------------
 // Trellis quantisation
@@ -1768,7 +1773,7 @@ macro_rules! trellis_quantizer {
 }
 pub(super) use trellis_quantizer;
 
-trellis_quantizer!(#[target_feature(enable = "sse2")]);
+trellis_quantizer!(#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]);
 
 //------------------------------------------------------------------------------
 

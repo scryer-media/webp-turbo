@@ -12,10 +12,7 @@
 //! The upsampler and the sampler to RGB and BGR for x86 SSE4.1. Formats of four
 //! bytes stay with SSE2, as in libwebp.
 
-#[cfg(target_arch = "x86")]
-use std::arch::x86::*;
-#[cfg(target_arch = "x86_64")]
-use std::arch::x86_64::*;
+use crate::dsp::sse::*;
 
 use super::portable::{self, Format};
 use super::sse2::{Store, pack_planar, sample_row, store_24b, upsample_line_pair};
@@ -35,7 +32,7 @@ impl Format for Rgb {
 
 impl Store for Rgb {
     #[inline]
-    #[target_feature(enable = "sse4.1")]
+    #[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse4.1"))]
     unsafe fn store_32(r: [__m128i; 4], g: [__m128i; 4], b: [__m128i; 4], dst: *mut u8) {
         // SAFETY: the caller guarantees the 96 bytes.
         unsafe { store_24b(planar_to_24b(pack_planar(r, g, b)), dst) }
@@ -56,7 +53,7 @@ impl Format for Bgr {
 
 impl Store for Bgr {
     #[inline]
-    #[target_feature(enable = "sse4.1")]
+    #[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse4.1"))]
     unsafe fn store_32(r: [__m128i; 4], g: [__m128i; 4], b: [__m128i; 4], dst: *mut u8) {
         // SAFETY: the caller guarantees the 96 bytes.
         unsafe { store_24b(planar_to_24b(pack_planar(b, g, r)), dst) }
@@ -65,7 +62,7 @@ impl Store for Bgr {
 
 /// Shuffles two registers of a channel as A0 0 0 A1 0 0 A2 ...
 #[inline]
-#[target_feature(enable = "sse4.1")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse4.1"))]
 fn spread(lo: __m128i, hi: __m128i, shuffles: [__m128i; 3]) -> [__m128i; 6] {
     let [shuff0, shuff1, shuff2] = shuffles;
     [
@@ -80,7 +77,7 @@ fn spread(lo: __m128i, hi: __m128i, shuffles: [__m128i; 3]) -> [__m128i; 6] {
 
 /// Packs `rrrr... rrrr... gggg... gggg... bbbb... bbbb...` as `rgbrgb...`.
 #[inline]
-#[target_feature(enable = "sse4.1")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse4.1"))]
 #[rustfmt::skip]
 fn planar_to_24b(planar: [__m128i; 6]) -> [__m128i; 6] {
     let [r0, r1, g0, g1, b0, b1] = planar;

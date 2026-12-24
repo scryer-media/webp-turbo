@@ -47,6 +47,7 @@ process.
 | `avx512` | Nothing newer than AVX-512 (F, BW, DQ and VL); NEON off |
 | `neon` | NEON without dot product; every x86 set off |
 | `dotprod` | Nothing newer than the dot product extension; every x86 set off |
+| `simd128` | On WebAssembly built with `simd128`, its kernels; every set of other architectures off |
 | unset, or any other value | Everything the CPU has |
 
 A cap never turns on what the CPU lacks, so a capped run needs a CPU that has
@@ -63,6 +64,49 @@ them, `portable` included:
   `combined_streaks` are selected like any other kernel.
 - In an x86 build for AVX2, `closest_tag`, `find_last_tag`, `combined_streaks` and
   the match length are the AVX2 ones.
+- In a WebAssembly build with `simd128`, `closest_tag`, `find_last_tag`, `same_tags`,
+  `combined_streaks` and the match length are those for `simd128`.
+
+## WebAssembly
+
+A WebAssembly module cannot ask what the machine it runs on supports, and one that
+holds a `v128` instruction is refused by an engine without them. What it uses is
+therefore fixed when it is built: with `-C target-feature=+simd128` the tables hold
+the kernels for `simd128`, and without it the portable ones. The setting is for the
+whole crate, so nothing that a kernel calls is compiled without the instructions,
+and the kernels carry no `#[target_feature]` there.
+
+The kernels are those for SSE2, SSSE3 and SSE4.1, compiled for WebAssembly.
+`src/dsp/sse_on_wasm.rs` defines the `_mm_` functions that they use with the
+instructions of `simd128`, by the same names and with the same results. Kernels use
+these functions by way of `dsp::sse`, which is `std::arch` on x86. Two results differ,
+and are described at the functions:
+
+- `_mm_shuffle_epi8` gives 0 for an index from 16 to 127, for which SSSE3 takes the
+  index modulo 16.
+- `_mm_cvttps_epi32` clamps values that no 32-bit integer holds.
+
+A kernel that would see the difference has a form of its own for WebAssembly beside
+it. Most functions of the file are safe there; those that load and store through a
+pointer are not, and the rules above hold for them.
+
+A cap works where a module has an environment, as with WASI: `portable`, and the name
+of any set but `simd128`, choose the portable kernels. On `wasm32-unknown-unknown`
+there is no environment to read, so nothing is capped. The portable kernels of a
+build for `simd128` are not those of a build without it, since the compiler may
+use the instructions in both.
+
+The tests run under Wasmtime. The C library is not built for WebAssembly, so the tests
+that call it for whole images are left out. Those of the kernels put a module
+`oracle` in its place, with the same functions, that calls the portable kernels; the
+builds for other targets compare these with libwebp. `tests/checksums.rs` ties whole
+files and pictures to libwebp: every target must give the recorded checksums, and
+the targets with the C library also compare the data itself with libwebp's.
+
+Miri does not run the instructions of WebAssembly, and AddressSanitizer is not
+available for it. The portable kernels are run by Miri. The SSE kernels are the same
+code on x86-64, where AddressSanitizer checks their loads and stores, and the tests
+under Wasmtime require the output of the portable kernels from them.
 
 ## What checks what
 
@@ -70,8 +114,9 @@ them, `portable` included:
 | --- | --- | --- | --- |
 | `test` | The whole workspace, no cap | Linux, macOS and Windows, each on x86-64 and AArch64 | The kernels a user of that machine gets agree with libwebp and with the portable versions |
 | `cpu-cap` | The whole workspace under one cap | `portable` on the six platforms above; `sse2`, `sse41` and `avx2` on the three x86-64 ones and `avx512` on Linux; `neon` on the three AArch64 ones and `dotprod` on Linux | The older kernels, which a modern CPU would never choose, give the same results |
-| `kernels` | The release library for Linux and macOS, on x86-64 and AArch64, as `cargo xtask kernels` builds it | Linux x86-64 | The kernels above what the target always has are made of instructions of their set |
+| `kernels` | The release library for Linux and macOS, on x86-64 and AArch64, as `cargo xtask kernels` builds it, and for `wasm32-unknown-unknown` | Linux x86-64 | The kernels above what the target always has are made of instructions of their set |
 | `unsafe-address` | Library tests under `dsp`, AddressSanitizer, instrumented std | Linux x86-64 and AArch64 | Vector loads and stores stay inside their allocations |
+| `wasm` | The library tests and `tests/checksums.rs` and `tests/decode.rs`, built with and without `simd128` | WebAssembly (`wasm32-wasip1`) under Wasmtime | The `simd128` kernels agree with the portable ones, and both builds give the files and pictures that native builds give |
 | `unsafe-miri` | Library tests under `dsp` with `portable` in the function's name, `WEBP_TURBO_CPU=portable`, strict provenance | Linux x86-64 | The portable versions have no undefined behaviour |
 | `fuzz` | Decoding, encoding and container targets | Linux x86-64 | Hostile input neither panics nor reads out of bounds, under cargo-fuzz's AddressSanitizer |
 
@@ -129,6 +174,11 @@ Kernels of a set that the target always has, such as NEON on AArch64, are not
 checked. On `aarch64-apple-darwin`, which always has the dot product extension too,
 that leaves none.
 
+For a WebAssembly target the library is built with `simd128`. All of it then has the
+instructions, so calls need no check, and the IR does not tell which functions are
+kernels. They are the functions of the modules for SSE, and each has to have an
+instruction on vectors.
+
 ## Naming tests
 
 Miri cannot run libwebp, which is C, and is slow. The Miri lane therefore
@@ -162,16 +212,19 @@ names the file or function whose output it must match, and **Test** the tests
 that show it. A test named after libwebp runs the portable kernels and the
 vector ones the CPU has on the same input and requires libwebp's output from
 each. File names are relative to the directory in the heading. AVX-512 means
-its F, BW, DQ and VL extensions.
+its F, BW, DQ and VL extensions. A file for SSE2 or SSE4.1 is also the kernel file
+for WebAssembly's `simd128`, by way of `src/dsp/sse_on_wasm.rs`, and is checked there
+by the same tests.
 
 The `mod.rs` of each directory builds the table of kernels for the detected
 CPU. Its `unsafe` calls the kernels it has selected, after the length checks.
 
 ### `src/dsp`
 
-| File | Instruction set | Implements | Equals | Test |
+| Kernel file | Instruction set | Implements | Equals | Test |
 | --- | --- | --- | --- | --- |
 | `alloc.rs` | None | Zeros straight from the allocator, or nothing if it has no memory (`zeroed`) | `vec![0; len]` | `portable_zeros_are_zero`, `portable_too_many_zeros_are_refused` |
+| `sse_on_wasm.rs` | WebAssembly `simd128` | The functions of `std::arch` for SSE2, SSSE3 and SSE4.1 that the kernels use | Those functions, but for the two described [above](#webassembly) | Those of every directory below, on WebAssembly |
 
 ### `src/dsp/anim`
 

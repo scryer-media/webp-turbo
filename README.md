@@ -145,8 +145,23 @@ checks them.
 
 For tests and comparisons, the environment variable `WEBP_TURBO_CPU` limits
 what is used: `portable` for no vector kernels, or the newest set to allow,
-one of `sse2`, `sse41`, `avx2`, `avx512`, `neon` and `dotprod`. Any other value
+one of `sse2`, `sse41`, `avx2`, `avx512`, `neon`, `dotprod` and `simd128`. Any other value
 limits nothing. It is read once for each process.
+
+### WebAssembly
+
+WebAssembly has no way to ask the machine what it supports, so there the kernels
+are chosen when the crate is compiled. To use the vector instructions, build with
+`simd128`:
+
+```sh
+RUSTFLAGS="-C target-feature=+simd128" cargo build --release --target wasm32-unknown-unknown
+```
+
+Without the flag the module holds only the portable code, which gives the same results
+and runs on engines without vector instructions.
+
+### Measuring
 
 `tools/webp-bench` measures this crate against libwebp on a directory of WebP
 files of your own:

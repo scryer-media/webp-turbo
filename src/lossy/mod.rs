@@ -156,7 +156,7 @@ impl LossyImage {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
 mod tests {
     use super::*;
     use crate::decode::format::Window;
@@ -237,7 +237,7 @@ mod tests {
         for (n, (width, height)) in (0u8..).zip(sizes) {
             let what = format!("{width}x{height}");
             let config = Config {
-                quality: f32::from(5 + 12 * n),
+                quality: f32::from(5 + 11 * n),
                 method: n % 7,
                 partitions: n % 4,
                 filter_sharpness: n % 8,

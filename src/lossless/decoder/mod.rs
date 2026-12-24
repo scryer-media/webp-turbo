@@ -27,7 +27,7 @@ mod bit_reader;
 mod color_cache;
 mod huffman;
 mod incremental;
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
 mod tests;
 
 use std::hint::select_unpredictable;

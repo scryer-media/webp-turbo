@@ -29,6 +29,12 @@ use crate::dsp::cpu::{self, CpuFeatures};
 /// Makes the kernels of a file out of its `upsample_line_pair` and `sample_row`,
 /// compiled for the features given first, and `init`, which puts them into a
 /// table.
+#[cfg(any(
+    target_arch = "x86",
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_endian = "little"),
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
 macro_rules! kernels {
     ($features:literal; $($upsample:ident, $sample:ident: $format:ty;)*) => {
         /// Puts every kernel of this file into `dsp`.
@@ -40,7 +46,7 @@ macro_rules! kernels {
         }
 
         $(
-            #[target_feature(enable = $features)]
+            #[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = $features))]
             unsafe fn $upsample(
                 top: RowPair<'_>,
                 bottom: Option<RowPair<'_>>,
@@ -52,7 +58,7 @@ macro_rules! kernels {
                 unsafe { upsample_line_pair::<$format>(top, bottom, uv, len) }
             }
 
-            #[target_feature(enable = $features)]
+            #[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = $features))]
             unsafe fn $sample(y: &[u8], u: &[u8], v: &[u8], dst: &mut [u8], len: usize) {
                 // SAFETY: the promise of `SampleFn`, and as above.
                 unsafe { sample_row::<$format>(y, u, v, dst, len) }
@@ -70,9 +76,17 @@ mod neon;
 mod avx2;
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 mod avx512;
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(any(
+    target_arch = "x86",
+    target_arch = "x86_64",
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
 mod sse2;
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(any(
+    target_arch = "x86",
+    target_arch = "x86_64",
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
 mod sse41;
 
 #[cfg(test)]
@@ -238,6 +252,11 @@ impl YuvDsp {
             if features.avx512 {
                 avx512::init(&mut dsp);
             }
+        }
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        if features.simd128 {
+            sse2::init(&mut dsp);
+            sse41::init(&mut dsp);
         }
         let _ = features;
         dsp

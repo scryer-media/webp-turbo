@@ -1,6 +1,9 @@
 //! Compares the lossy decoder with libwebp: on the same file, both give the same
 //! pixels.
 
+// libwebp, which these compare with, is not built for WebAssembly.
+#![cfg(not(target_family = "wasm"))]
+
 use std::path::Path;
 
 use libwebp_oracle::lossy_dec::{decode_rgba_point_sampled, use_c_transforms};
@@ -322,7 +325,10 @@ fn a_size_without_the_data_for_it_is_refused() {
     data[6..10].copy_from_slice(&[0xff, 0x3f, 0xff, 0x3f]);
     let read_size = |data: &[u8]| {
         let file = riff(&chunk(b"VP8 ", data));
-        decode(&file, Upsampling::Fancy).map(|_| ())
+        // Large enough for the size not to matter.
+        let image = read(&file, DecodeLimits::new(u64::MAX))?;
+        let options = DecodeOptions::new(image.native_format());
+        image.to_pixels(&options).map(|_| ())
     };
     let error = read_size(&data).unwrap_err();
     assert!(

@@ -26,6 +26,7 @@ at the commit it was taken from, `9a82a7f` (just after v0.2.5).
   them, rows with padding, and a part of an image.
 - `IncrementalDecoder` decodes a still image while its file arrives.
 - `AnimationEncoder` encodes animations, and the `mux` module edits containers.
+- On WebAssembly, a build with `simd128` has vector kernels.
 - The `_benchmarks` feature is gone. The crate has no features, and no
   dependencies.
 - The tests compare against libwebp 1.6.0 through `libwebp-sys`, in place of
@@ -172,8 +173,11 @@ Speed:
  - Added kernels for SSE2, SSE4.1, AVX2, AVX-512, NEON and the AArch64 dot product
    extension, chosen for the running CPU, for decoding and encoding.
    POPCNT is used with SSE4.1 and newer, and BMI1, BMI2 and LZCNT with AVX2.
+ - Added kernels for WebAssembly's `simd128`, for decoding and encoding. They are
+   used in a build with `-C target-feature=+simd128`.
  - The portable loop filters and conversion from YUV have a form that the compiler
    turns into vector instructions on the targets that have them.
+ - Added `cpu_level`, which names the instruction set in use, for diagnosis.
  - Added the environment variable `WEBP_TURBO_CPU`, which limits the kernels to
    an instruction set, or to `portable` for none.
 

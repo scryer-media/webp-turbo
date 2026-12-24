@@ -1,6 +1,9 @@
 //! Files that are read as a whole: the ways out of one agree, and what is wrong is
 //! said.
 
+// libwebp, which these compare with, is not built for WebAssembly.
+#![cfg(not(target_family = "wasm"))]
+
 mod stills;
 
 use std::panic::{RefUnwindSafe, UnwindSafe};
@@ -403,7 +406,8 @@ fn a_frame_has_to_be_inside_the_canvas() {
         let mut out = vec![9; animation.output_size().len];
         let outside = Malformed::FrameOutsideCanvas.into();
         assert_eq!(animation.next_frame(&mut out), Err(outside));
-        assert!(out.iter().all(|&b| b == 9));
+        // There is no canvas from before.
+        assert!(out.iter().all(|&b| b == 0));
     }
     // Nor may it be of another size than its image.
     let file = red_animation(4, &[&red_frame(0, 4)]);
@@ -485,4 +489,32 @@ fn an_image_of_one_color_has_one() {
         let (pixels, _) = image.pixels.as_chunks::<4>();
         assert!(pixels.iter().all(|pixel| *pixel == pixels[0]));
     }
+}
+
+/// The byte after an image of an odd size can be missing at the end of a file, as
+/// libwebp has it, but not before other chunks or in an extended file.
+#[test]
+fn a_file_can_end_without_its_padding() {
+    let odd = |file: &[u8]| file[16] % 2 == 1 && file.starts_with(b"RIFF");
+    let mut tried = 0;
+    for (name, mut file) in files().into_iter().chain(encoded()) {
+        if !odd(&file) || &file[12..15] != b"VP8" || file[15] == b'X' {
+            continue;
+        }
+        let expected = decode(&file, LIMITS).unwrap();
+        file.pop();
+        let size = file.len() as u32 - 8;
+        file[4..8].copy_from_slice(&size.to_le_bytes());
+        assert!(decode(&file, LIMITS).as_ref() == Ok(&expected), "{name}");
+
+        let options = DecodeOptions::new(PixelFormat::Rgba8);
+        let mut decoder = IncrementalDecoder::new(LIMITS, &options);
+        for piece in file.chunks(1000) {
+            decoder.push(piece).unwrap();
+        }
+        decoder.finish().unwrap();
+        assert!(decoder.into_pixels() == expected.pixels, "{name}");
+        tried += 1;
+    }
+    assert!(tried > 0);
 }

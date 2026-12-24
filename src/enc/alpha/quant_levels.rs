@@ -119,7 +119,7 @@ pub(super) fn histogram(data: &[u8]) -> [u64; NUM_SYMBOLS] {
     freq
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
 mod tests {
     use libwebp_oracle::picture as oracle;
 

@@ -12,6 +12,12 @@
 //! for, so every kernel is found without a list of them, and the assembly what
 //! it does and calls. No disassembler and no linker are needed, so any target
 //! `rustup` has can be checked on any host.
+//!
+//! WebAssembly has no instruction sets to choose from at run time. There the whole
+//! library is built for `simd128`, so what the IR says tells nothing, and nothing
+//! can be called that lacks the instructions. The kernels are the functions of the
+//! modules that are left out without `simd128`, and each needs an instruction on
+//! vectors.
 
 mod demangle;
 
@@ -30,6 +36,7 @@ cargo xtask kernels [--target TRIPLE]... [--manifest-path PATH]
 
 Builds the release library and fails if a vector kernel has no instruction of
 its instruction set, or leaves work to a function that was not compiled for it.
+For WebAssembly the library is built with `simd128`.
 
   --target TRIPLE       a target to check, more than once for several; the
                         host's if there is none. It needs `rustup target add`,
@@ -70,6 +77,7 @@ enum Level {
     Sse41,
     Bits,
     DotProduct,
+    Simd128,
 }
 
 impl Level {
@@ -91,6 +99,17 @@ impl Level {
         })
     }
 
+    /// That of a function in WebAssembly, by its path under `webp_turbo::dsp`.
+    fn in_wasm(path: &str) -> Option<Level> {
+        let path = path.strip_prefix('<').unwrap_or(path);
+        let mut modules = path.split("::").take_while(|name| {
+            name.starts_with(|c: char| c.is_ascii_lowercase()) && !name.contains(['<', ' '])
+        });
+        modules
+            .any(|name| ["sse2", "sse41", "x86"].iter().any(|of| name.contains(of)))
+            .then_some(Level::Simd128)
+    }
+
     fn name(self) -> &'static str {
         match self {
             Level::Avx512 => "AVX-512",
@@ -98,6 +117,7 @@ impl Level {
             Level::Sse41 => "SSE4.1",
             Level::Bits => "BMI or POPCNT",
             Level::DotProduct => "dot product",
+            Level::Simd128 => "simd128",
         }
     }
 
@@ -125,6 +145,9 @@ impl Level {
             Level::Sse41 => SSE41.iter().any(|name| mnemonic.starts_with(name)),
             Level::Bits => BITS.iter().any(|name| mnemonic.starts_with(name)),
             Level::DotProduct => ["udot", "sdot", "usdot"].contains(&mnemonic),
+            Level::Simd128 => mnemonic
+                .split_once('.')
+                .is_some_and(|(of, _)| SIMD128.contains(&of)),
         }
     }
 }
@@ -176,6 +199,9 @@ const BITS: &[&str] = &[
     "andn", "bextr", "blsi", "blsmsk", "blsr", "bzhi", "lzcnt", "mulx", "pdep", "pext", "popcnt",
     "rorx", "sarx", "shlx", "shrx", "tzcnt",
 ];
+
+/// What the instructions of `simd128` work on.
+const SIMD128: &[&str] = &["v128", "i8x16", "i16x8", "i32x4", "i64x2", "f32x4", "f64x2"];
 
 /// Functions of the C library that kernels call for what no instruction does.
 const LIBRARY: &[&str] = &[
@@ -268,6 +294,7 @@ fn check(
     threshold: Option<u32>,
     list: bool,
 ) -> Result<bool, String> {
+    let wasm = is_wasm(target);
     let always = features_of_target(target)?;
     let outputs = build(target, manifest, threshold)?;
     let (declared, bodies) = read(&outputs, target.contains("apple"))?;
@@ -283,10 +310,15 @@ fn check(
             features.difference(&always).cloned().collect()
         };
         let needed = above(&own.features);
-        let Some(level) = Level::of(&needed) else {
+        let name = short(&key.1);
+        let level = if wasm {
+            Level::in_wasm(&name)
+        } else {
+            Level::of(&needed)
+        };
+        let Some(level) = level else {
             continue;
         };
-        let name = short(&key.1);
         let count = body
             .instructions
             .iter()
@@ -308,6 +340,9 @@ fn check(
         if count == 0 && !name.contains("{closure#") && !allow("") {
             let (n, level) = (body.instructions.len(), level.name());
             problems.insert(format!("{name}: none of its {n} instructions is {level}"));
+        }
+        if wasm {
+            continue;
         }
         for callee in &body.callees {
             // Functions private to a unit may share a name with others.
@@ -370,6 +405,10 @@ fn check(
     Ok(problems.is_empty())
 }
 
+fn is_wasm(target: &str) -> bool {
+    target.starts_with("wasm32")
+}
+
 /// The features every CPU of a target has.
 fn features_of_target(target: &str) -> Result<BTreeSet<String>, String> {
     let cfg = cmd::capture("rustc", &["--print", "cfg", "--target", target])
@@ -415,6 +454,7 @@ fn build(
         // Asked for these outputs, the compiler would make a single unit. This is
         // the number of a release build, and what it inlines depends on them.
         .args(["--", "--emit=asm,llvm-ir", "-Ccodegen-units=16"])
+        .args(is_wasm(target).then_some("-Ctarget-feature=+simd128"))
         .args(threshold.map(|n| {
             // The second one is for `#[inline]` functions.
             format!("-Cllvm-args=-inline-threshold={n} -inlinehint-threshold={n}")
@@ -704,5 +744,16 @@ mod tests {
         assert!(!Level::Avx2.has("paddw", "%xmm0, %xmm1"));
         assert!(Level::Avx512.has("vpaddw", "%ymm16, %ymm1, %ymm2"));
         assert!(!Level::Avx512.has("vpaddw", "%ymm1, %ymm1, %ymm2"));
+        assert!(Level::Simd128.has("i16x8.add", ""));
+        assert!(!Level::Simd128.has("i32.add", ""));
+    }
+
+    #[test]
+    fn kernels_of_wasm_are_known_by_their_module() {
+        for path in ["dec::sse41::he16", "picture::yuv::rows_sse2::convert::<3>"] {
+            assert_eq!(Level::in_wasm(path), Some(Level::Simd128));
+        }
+        assert_eq!(Level::in_wasm("dec::portable::he16"), None);
+        assert_eq!(Level::in_wasm("enc::portable::sse"), None);
     }
 }

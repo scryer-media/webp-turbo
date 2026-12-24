@@ -12,10 +12,7 @@
 
 //! The upsampler and the sampler for x86 SSE2.
 
-#[cfg(target_arch = "x86")]
-use std::arch::x86::*;
-#[cfg(target_arch = "x86_64")]
-use std::arch::x86_64::*;
+use crate::dsp::sse::*;
 
 use super::portable::{self, Format};
 use super::{ChromaRows, RowPair, YuvDsp};
@@ -36,7 +33,7 @@ pub(super) trait Store: Format {
 
 impl Store for portable::Rgb {
     #[inline]
-    #[target_feature(enable = "sse2")]
+    #[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
     unsafe fn store_32(r: Channel, g: Channel, b: Channel, dst: *mut u8) {
         // SAFETY: the caller guarantees the 96 bytes.
         unsafe { store_24b(planar_to_24b(pack_planar(r, g, b)), dst) }
@@ -45,7 +42,7 @@ impl Store for portable::Rgb {
 
 impl Store for portable::Rgba {
     #[inline]
-    #[target_feature(enable = "sse2")]
+    #[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
     unsafe fn store_32(r: Channel, g: Channel, b: Channel, dst: *mut u8) {
         // SAFETY: the caller guarantees the 128 bytes.
         unsafe { pack_and_store_4(r, g, b, opaque(), dst) }
@@ -54,7 +51,7 @@ impl Store for portable::Rgba {
 
 impl Store for portable::Bgr {
     #[inline]
-    #[target_feature(enable = "sse2")]
+    #[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
     unsafe fn store_32(r: Channel, g: Channel, b: Channel, dst: *mut u8) {
         // SAFETY: the caller guarantees the 96 bytes.
         unsafe { store_24b(planar_to_24b(pack_planar(b, g, r)), dst) }
@@ -63,7 +60,7 @@ impl Store for portable::Bgr {
 
 impl Store for portable::Bgra {
     #[inline]
-    #[target_feature(enable = "sse2")]
+    #[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
     unsafe fn store_32(r: Channel, g: Channel, b: Channel, dst: *mut u8) {
         // SAFETY: the caller guarantees the 128 bytes.
         unsafe { pack_and_store_4(b, g, r, opaque(), dst) }
@@ -72,7 +69,7 @@ impl Store for portable::Bgra {
 
 impl Store for portable::Argb {
     #[inline]
-    #[target_feature(enable = "sse2")]
+    #[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
     unsafe fn store_32(r: Channel, g: Channel, b: Channel, dst: *mut u8) {
         // SAFETY: the caller guarantees the 128 bytes.
         unsafe { pack_and_store_4(opaque(), r, g, b, dst) }
@@ -81,7 +78,7 @@ impl Store for portable::Argb {
 
 /// The alpha of 32 opaque pixels.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn opaque() -> Channel {
     [_mm_set1_epi16(255); 4]
 }
@@ -92,7 +89,7 @@ fn opaque() -> Channel {
 ///
 /// 128 bytes are writable at `dst`.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 unsafe fn pack_and_store_4(c0: Channel, c1: Channel, c2: Channel, c3: Channel, dst: *mut u8) {
     for n in 0..4 {
         let c02 = _mm_packus_epi16(c0[n], c2[n]);
@@ -111,7 +108,7 @@ unsafe fn pack_and_store_4(c0: Channel, c1: Channel, c2: Channel, c3: Channel, d
 
 /// Clips to bytes: two registers of red, two of green and two of blue.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 pub(super) fn pack_planar(r: Channel, g: Channel, b: Channel) -> [__m128i; 6] {
     [
         _mm_packus_epi16(r[0], r[1]),
@@ -129,7 +126,7 @@ pub(super) fn pack_planar(r: Channel, g: Channel, b: Channel) -> [__m128i; 6] {
 ///
 /// 96 bytes are writable at `dst`.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 pub(super) unsafe fn store_24b(rgb: [__m128i; 6], dst: *mut u8) {
     for (n, v) in rgb.into_iter().enumerate() {
         // SAFETY: the caller guarantees six times sixteen bytes.
@@ -140,7 +137,7 @@ pub(super) unsafe fn store_24b(rgb: [__m128i; 6], dst: *mut u8) {
 /// Moves one byte in two to the first three registers, and the others to the
 /// last three.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn planar_to_24b_helper(v: [__m128i; 6]) -> [__m128i; 6] {
     let mask = _mm_set1_epi16(0x00ff);
     let [in0, in1, in2, in3, in4, in5] = v;
@@ -166,7 +163,7 @@ fn planar_to_24b_helper(v: [__m128i; 6]) -> [__m128i; 6] {
 /// `r0g0b0r1 | g1b1r2g2 | b2r3g3b3 | r4g4b4r5 | g5b5r6g6 | b6r7g7b7`.
 /// Sixteen bytes take two more rounds.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn planar_to_24b(planar: [__m128i; 6]) -> [__m128i; 6] {
     let mut v = planar;
     for _ in 0..5 {
@@ -186,7 +183,7 @@ fn planar_to_24b(planar: [__m128i; 6]) -> [__m128i; 6] {
 /// B = (19077 * y + 33050 * u             - 17685) >> 6
 /// ```
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn convert_yuv444_to_rgb(y0: __m128i, u0: __m128i, v0: __m128i) -> (__m128i, __m128i, __m128i) {
     let k19077 = _mm_set1_epi16(19077);
     let k26149 = _mm_set1_epi16(26149);
@@ -230,7 +227,7 @@ fn convert_yuv444_to_rgb(y0: __m128i, u0: __m128i, v0: __m128i) -> (__m128i, __m
 ///
 /// Eight bytes are readable at `src`.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 unsafe fn load_hi_16(src: *const u8) -> __m128i {
     // SAFETY: the caller guarantees eight bytes.
     let bytes = unsafe { _mm_loadl_epi64(src.cast()) };
@@ -243,7 +240,7 @@ unsafe fn load_hi_16(src: *const u8) -> __m128i {
 ///
 /// Four bytes are readable at `src`.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 unsafe fn load_uv_hi_8(src: *const u8) -> __m128i {
     // SAFETY: the caller guarantees four bytes; the read is unaligned.
     let bytes = _mm_cvtsi32_si128(unsafe { src.cast::<i32>().read_unaligned() });
@@ -258,7 +255,7 @@ unsafe fn load_uv_hi_8(src: *const u8) -> __m128i {
 /// 32 bytes are readable at `y`, and 32 pixels are writable at `dst`. The CPU
 /// has what `F::store_32` was compiled for.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 unsafe fn convert_32<F: Store>(y: *const u8, u: &[u8; 32], v: &[u8; 32], dst: *mut u8) {
     let zero = _mm_setzero_si128();
     let (mut r, mut g, mut b) = ([zero; 4], [zero; 4], [zero; 4]);
@@ -297,7 +294,7 @@ unsafe fn convert_32<F: Store>(y: *const u8, u: &[u8; 32], v: &[u8; 32], dst: *m
 
 /// `(k + in + 1) / 2 - ((ij & (s^t)) | (k^in)) & 1`.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn get_m(k: __m128i, st: __m128i, ij: __m128i, input: __m128i) -> __m128i {
     let tmp0 = _mm_avg_epu8(k, input); // (k + in + 1) / 2
     let tmp1 = _mm_and_si128(ij, st); // (ij) & (s^t)
@@ -309,7 +306,7 @@ fn get_m(k: __m128i, st: __m128i, ij: __m128i, input: __m128i) -> __m128i {
 
 /// Averages and interleaves the two alternating pixels of a row.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 fn pack(a: __m128i, b: __m128i, da: __m128i, db: __m128i) -> [u8; 32] {
     let t_a = _mm_avg_epu8(a, da); // (9a + 3b + 3c +  d + 8) / 16
     let t_b = _mm_avg_epu8(b, db); // (3a + 9b +  c + 3d + 8) / 16
@@ -329,7 +326,7 @@ fn pack(a: __m128i, b: __m128i, da: __m128i, db: __m128i) -> [u8; 32] {
 ///
 /// Seventeen bytes are readable at `r1` and at `r2`.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 unsafe fn upsample_32_pixels(r1: *const u8, r2: *const u8) -> ([u8; 32], [u8; 32]) {
     // SAFETY: bytes 0 to 16 of both rows are read, which the caller
     // guarantees.
@@ -397,7 +394,7 @@ pub(super) fn last_block(samples: &[u8]) -> [u8; 17] {
 ///
 /// The CPU has what `F::store_32` was compiled for.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 unsafe fn convert_rest<F: Store>(
     row: RowPair<'_>,
     u: &[u8; 32],
@@ -419,7 +416,7 @@ unsafe fn convert_rest<F: Store>(
 /// As [`super::UpsampleFn`], and the CPU has what `F::store_32` was compiled
 /// for.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 pub(super) unsafe fn upsample_line_pair<F: Store>(
     mut top: RowPair<'_>,
     mut bottom: Option<RowPair<'_>>,
@@ -487,7 +484,7 @@ pub(super) unsafe fn upsample_line_pair<F: Store>(
 /// As [`super::SampleFn`], and the CPU has what `F::store_32` was compiled
 /// for.
 #[inline]
-#[target_feature(enable = "sse2")]
+#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
 pub(super) unsafe fn sample_row<F: Store>(
     y: &[u8],
     u: &[u8],

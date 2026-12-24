@@ -17,7 +17,7 @@ include = ["/src", "LICENSE-APACHE", "LICENSE-MIT", "LICENSE-BSD-3-Clause", "PAT
 # `fuzz` is a cargo-fuzz crate with a workspace and a nightly toolchain of its
 # own.
 [workspace]
-members = ["tools/libwebp-oracle", "tools/webp-bench", "xtask"]
+members = ["tools/libwebp-oracle", "tools/wasm-bench", "tools/webp-bench", "xtask"]
 exclude = ["fuzz"]
 resolver = "3"
 
@@ -30,9 +30,12 @@ unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
 paste = "1.0.14"
 png = "0.17.12"
 rand = "0.8.5"
+
 # libwebp itself, built from C: the reference the tests compare against. It is
 # never a dependency of the published crate, and has no version so that
-# `cargo publish` drops it.
+# `cargo publish` drops it. WebAssembly has no C toolchain here, so the tests
+# that need it are not compiled there.
+[target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
 libwebp-oracle = { path = "tools/libwebp-oracle" }
 
 # The reference is libwebp as it is shipped, optimised. That matters for more

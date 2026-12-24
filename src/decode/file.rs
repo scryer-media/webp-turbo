@@ -78,6 +78,9 @@ struct Header {
     next: u64,
 }
 
+/// Where the first chunk is, after `RIFF`, a size and `WEBP`.
+const FIRST_CHUNK: u64 = 12;
+
 /// The bytes that a file has, and where it says it ends.
 #[derive(Clone, Copy)]
 struct Bytes<'a> {
@@ -94,7 +97,9 @@ impl<'a> Bytes<'a> {
     /// The header of the chunk at `position`. `None` if there are no bytes for it.
     ///
     /// Fails if the chunk goes on after the end that the file gives, or if there
-    /// is not enough before that for a header.
+    /// is not enough before that for a header. As in libwebp, the byte that pads a
+    /// chunk to an even size has to be there too, but not after the first chunk.
+    /// That is the image, in a file with nothing else.
     fn header(&self, position: u64) -> Result<Option<Header>, DecodeError> {
         let start = position + 8;
         if start > self.end {
@@ -106,7 +111,12 @@ impl<'a> Bytes<'a> {
         let kind = FourCc([a, b, c, d]);
         let size = u64::from(u32::from_le_bytes(size));
         let next = start + size + size % 2;
-        if size > MAX_CHUNK_PAYLOAD || next > self.end {
+        let end = if position == FIRST_CHUNK {
+            start + size
+        } else {
+            next
+        };
+        if size > MAX_CHUNK_PAYLOAD || end > self.end {
             return Err(Malformed::ChunkSize(kind).into());
         }
         Ok(Some(Header {
@@ -292,7 +302,7 @@ pub(super) fn parse(bytes: &[u8]) -> Result<File<'_>, DecodeError> {
     const CUT: DecodeError = DecodeError::Truncated { within: None };
     let end = riff_end(bytes)?.ok_or(CUT)?;
     let bytes = Bytes { bytes, end };
-    let header = bytes.header(12)?.ok_or(CUT)?;
+    let header = bytes.header(FIRST_CHUNK)?.ok_or(CUT)?;
     let chunk = bytes.chunk(&header);
     let still = |width, height, has_alpha, compression| File {
         width,

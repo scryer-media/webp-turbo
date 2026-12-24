@@ -3,8 +3,12 @@
 
 use std::slice;
 
-use libwebp_oracle::decode::Mode;
-use libwebp_oracle::lossless_dec as oracle;
+#[cfg(not(target_family = "wasm"))]
+use libwebp_oracle::{decode::Mode, lossless_dec as oracle};
+#[cfg(target_family = "wasm")]
+mod oracle;
+#[cfg(target_family = "wasm")]
+use oracle::Mode;
 
 use super::*;
 
@@ -69,22 +73,20 @@ fn converted_by_libwebp(layout: PixelLayout, pixels: &[u32]) -> Vec<u8> {
 /// Every table this CPU can run, the portable one first.
 fn tables() -> Vec<Kernels> {
     let f = cpu::features();
-    let up_to = |sse2, sse41, avx2, avx512, neon| {
+    let up_to = |sse2, sse41, avx2| {
         Kernels::select(CpuFeatures {
             sse2: f.sse2 && sse2,
             sse41: f.sse41 && sse41,
             avx2: f.avx2 && avx2,
-            avx512: f.avx512 && avx512,
-            neon: f.neon && neon,
             ..CpuFeatures::default()
         })
     };
     vec![
         Kernels::PORTABLE,
-        up_to(true, false, false, false, false),
-        up_to(true, true, false, false, false),
-        up_to(true, true, true, false, false),
-        up_to(true, true, true, true, true),
+        up_to(true, false, false),
+        up_to(true, true, false),
+        up_to(true, true, true),
+        Kernels::select(f),
     ]
 }
 

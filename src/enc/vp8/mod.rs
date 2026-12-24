@@ -26,13 +26,13 @@ mod cost;
 mod filter;
 mod frame;
 mod iterator;
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
 mod perf;
 mod quant;
 mod recording;
 mod syntax;
 mod tables;
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
 mod tests;
 mod token;
 mod tree;
@@ -149,13 +149,13 @@ fn is_plane_valid(plane: &[u8], stride: usize, width: usize, height: usize) -> b
 }
 
 /// Encodes a YUV picture to a complete WebP file.
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
 pub(crate) fn encode(config: &Config, picture: &Picture) -> Result<Vec<u8>, EncodeError> {
     encode_cow(config, Cow::Borrowed(picture))
 }
 
 /// The same with the encoder of the alpha plane.
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
 fn encode_with(
     config: &Config,
     picture: &Picture,

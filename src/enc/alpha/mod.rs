@@ -244,7 +244,7 @@ fn copy_alpha(
     Ok(data)
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
 mod tests {
     use libwebp_oracle::{Source, Yuva, encode};
 

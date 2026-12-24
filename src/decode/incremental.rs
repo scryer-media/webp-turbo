@@ -626,7 +626,8 @@ impl IncrementalDecoder {
         };
         let (kind, size) = chunk_header(header);
         let start = 20;
-        if size > MAX_CHUNK_PAYLOAD || start + size + size % 2 > riff_end {
+        // The image of a file with nothing else does not need its padding.
+        if size > MAX_CHUNK_PAYLOAD || start + size > riff_end {
             return Err(Malformed::ChunkSize(kind).into());
         }
         match kind {

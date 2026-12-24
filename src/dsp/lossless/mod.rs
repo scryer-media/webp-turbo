@@ -34,9 +34,17 @@ mod avx512;
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 mod neon;
 mod portable;
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(any(
+    target_arch = "x86",
+    target_arch = "x86_64",
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
 mod sse2;
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(any(
+    target_arch = "x86",
+    target_arch = "x86_64",
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
 mod sse41;
 #[cfg(test)]
 mod tests;
@@ -120,7 +128,11 @@ type Convert = unsafe fn(src: *const u32, num_pixels: usize, dst: *mut u8);
 type LookUp = unsafe fn(colors: &Colors, src: *const u8, num_pixels: usize, dst: *mut u8);
 
 /// The most colours that the x86 kernels look up in tables of 16.
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(any(
+    target_arch = "x86",
+    target_arch = "x86_64",
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
 const MAX_COLORS_X86: usize = 64;
 
 /// A colour for each byte.
@@ -202,6 +214,10 @@ impl Kernels {
         if features.neon {
             return Kernels::NEON;
         }
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        if features.simd128 {
+            return Kernels::SSE41;
+        }
         Kernels::PORTABLE
     }
 
@@ -235,7 +251,11 @@ impl Kernels {
         look_up_rgba: neon::look_up_rgba,
     };
 
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[cfg(any(
+        target_arch = "x86",
+        target_arch = "x86_64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    ))]
     const SSE2: Kernels = Kernels {
         predictors_add: [
             sse2::predictor_add0,
@@ -265,7 +285,11 @@ impl Kernels {
         look_up_rgba: portable::look_up_rgba,
     };
 
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[cfg(any(
+        target_arch = "x86",
+        target_arch = "x86_64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    ))]
     const SSE41: Kernels = Kernels {
         transform_color_inverse: sse41::transform_color_inverse,
         convert_bgra_to_rgb: sse41::convert_bgra_to_rgb,
