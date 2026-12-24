@@ -15,6 +15,8 @@ at the commit it was taken from, `9a82a7f` (just after v0.2.5).
 - The encoder is a port of libwebp's, lossy and lossless, in place of
   image-webp's own.
 - Animation frames are composed as libwebp composes them.
+- `WebPDecoder::set_memory_limit` also covers decoding an image or an animation
+  frame. In image-webp it covers metadata only.
 - The `mux` module encodes animations and edits containers.
 - The `_benchmarks` feature is gone. The crate has no features.
 - The tests compare against libwebp 1.6.0 through `libwebp-sys`, in place of
@@ -70,9 +72,72 @@ Containers:
  - Added `mux::Mux`, which reads a WebP file, changes its image, frames,
    animation settings and chunks, and writes it again.
 
+Decoding:
+ - The blocks of a lossy macroblock are reconstructed together, and its
+   vertical edges are filtered together.
+ - Lossless predictors that need the pixel to the left work on several rows at
+   once, and a literal pixel is read with one table lookup where the codes of
+   the image allow it.
+ - Most images with a palette and no other transform are decoded to their
+   indices, which are then replaced by their colours in the output.
+
+Encoding, which still writes the files libwebp writes:
+ - Without rate-distortion optimisation, the lossy encoder writes the file from
+   the levels it found when it gathered the statistics, instead of quantising
+   again.
+ - With it, a prediction mode is given up as soon as it cannot be the best one,
+   and predictions that are the same are tried once.
+ - The lossless encoder rejects candidates for a match earlier, and chooses how
+   to look for them by the content of the image.
+ - The lossless encoder counts and writes the symbols of a tile together, and
+   passes over the pixels of long copies in flat images when it looks for the
+   cheapest symbols.
+ - Very small pictures are set up with smaller tables, and the costs of their
+   levels are computed once for all levels with the same code.
+ - `EncoderConfig::autofilter` compares a macroblock for all filter strengths
+   together, and the source only once.
+ - The tokens of small levels come from a table, and bits are written without a
+   branch on their value.
+ - RGBA import, dithering and the averaging of chroma by alpha work on several
+   pixels at a time. Translucent pixels are converted in long runs.
+
+Memory:
+ - A lossless image with alpha is decoded in the caller's buffer if that is
+   aligned to four bytes. Otherwise the decoder keeps as many pixels as the
+   longest copy in the image can reach back, and at least 16 rows, instead of
+   up to 1048576 pixels. Most palette images need neither.
+ - The canvas of an animation is kept only while a later frame needs it, and
+   without an alpha channel if no frame says that it has one.
+ - The lossless encoder stores only the copies among its matches, sizes its
+   tables by what the image needs, and transforms a picture in place when it
+   can. At method 0 images with a palette take less.
+ - An alpha plane that is stored uncompressed is kept in memory only once.
+ - A lossless animation is encoded with one canvas less.
+
+Memory limit:
+ - `WebPDecoder::set_memory_limit` now covers `read_image` and `read_frame`.
+   What takes more than the limit is refused with
+   `DecodingError::MemoryLimitExceeded`: a lossy image from its headers, by an
+   estimate that is never too low, and lossless data and compressed alpha
+   before the allocation that would exceed it. The buffers of the caller are
+   not counted. Without a limit nothing is refused.
+ - After a refusal `read_image` leaves the buffer as it was, unless the image
+   is animated or it is the alpha of a lossy image that was refused.
+   `read_frame` leaves it as it was, or with the canvas from before the frame,
+   or blank if the limit is too low for decoding that canvas again. The frame
+   can be read after the limit is raised.
+
+Hardening:
+ - Lossless data that is too short for the number of Huffman code groups it
+   names is refused before anything is allocated for them, and the tables of
+   the groups take no more memory than libwebp's.
+
 Speed:
  - Added kernels for SSE2, SSE4.1, AVX2, AVX-512, NEON, the AArch64 dot product
    extension and SVE2, chosen for the running CPU, for decoding and encoding.
+   POPCNT is used with SSE4.1 and newer, and BMI1, BMI2 and LZCNT with AVX2.
+ - The portable loop filters and conversion from YUV have a form that the compiler
+   turns into vector instructions on the targets that have them.
  - Added the environment variable `WEBP_TURBO_CPU`, which limits the kernels to
    an instruction set, or to `portable` for none.
 
