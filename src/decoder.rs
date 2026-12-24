@@ -6,10 +6,11 @@ use std::io::{self, BufRead, Cursor, Read, Seek};
 use std::num::NonZeroU16;
 use std::ops::Range;
 
-use crate::extended::{self, WebPExtendedInfo, get_alpha_predictor, read_alpha_chunk};
+use crate::dsp::dec::yuv::PixelFormat;
+use crate::extended::{self, AlphaChunk, WebPExtendedInfo, get_alpha_predictor, read_alpha_chunk};
 
 use super::lossless::LosslessDecoder;
-use super::lossy::Vp8Decoder;
+use super::lossy::{decode_pixels, decode_pixels_into};
 
 quick_error! {
     /// Errors that can occur when attempting to decode a WebP image
@@ -696,13 +697,11 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
                 .get(&WebPRiffChunk::VP8)
                 .ok_or(DecodingError::ChunkMissing)?;
             let reader = range_reader(&mut self.r, range.start..range.end)?;
-            let frame = Vp8Decoder::decode_frame(reader)?;
-            if u32::from(frame.width) != self.width || u32::from(frame.height) != self.height {
-                return Err(DecodingError::InconsistentImageSizes);
-            }
+            let method = self.webp_decode_options.lossy_upsampling;
+            let (width, height) = (self.width, self.height);
 
-            if self.has_alpha() {
-                frame.fill_rgba(buf, self.webp_decode_options.lossy_upsampling);
+            if self.has_alpha {
+                decode_pixels_into(reader, width, height, PixelFormat::Rgba, method, buf)?;
 
                 let range = self
                     .chunks
@@ -711,29 +710,12 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
                     .clone();
                 let alpha_chunk = read_alpha_chunk(
                     &mut range_reader(&mut self.r, range)?,
-                    self.width as u16,
-                    self.height as u16,
+                    width as u16,
+                    height as u16,
                 )?;
-
-                for y in 0..frame.height {
-                    for x in 0..frame.width {
-                        let predictor: u8 = get_alpha_predictor(
-                            x.into(),
-                            y.into(),
-                            frame.width.into(),
-                            alpha_chunk.filtering_method,
-                            buf,
-                        );
-
-                        let alpha_index =
-                            usize::from(y) * usize::from(frame.width) + usize::from(x);
-                        let buffer_index = alpha_index * 4 + 3;
-
-                        buf[buffer_index] = predictor.wrapping_add(alpha_chunk.data[alpha_index]);
-                    }
-                }
+                add_alpha(&alpha_chunk, width as usize, buf);
             } else {
-                frame.fill_rgb(buf, self.webp_decode_options.lossy_upsampling);
+                decode_pixels_into(reader, width, height, PixelFormat::Rgb, method, buf)?;
             }
         }
 
@@ -794,14 +776,13 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
         let (frame, frame_has_alpha): (Vec<u8>, bool) = match chunk {
             WebPRiffChunk::VP8 => {
                 let reader = (&mut self.r).take(chunk_size);
-                let raw_frame = Vp8Decoder::decode_frame(reader)?;
-                if u32::from(raw_frame.width) != frame_width
-                    || u32::from(raw_frame.height) != frame_height
-                {
-                    return Err(DecodingError::InconsistentImageSizes);
-                }
-                let mut rgb_frame = vec![0; frame_width as usize * frame_height as usize * 3];
-                raw_frame.fill_rgb(&mut rgb_frame, self.webp_decode_options.lossy_upsampling);
+                let rgb_frame = decode_pixels(
+                    reader,
+                    frame_width,
+                    frame_height,
+                    PixelFormat::Rgb,
+                    self.webp_decode_options.lossy_upsampling,
+                )?;
                 (rgb_frame, false)
             }
             WebPRiffChunk::VP8L => {
@@ -829,29 +810,14 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
                     return Err(DecodingError::ChunkHeaderInvalid(next_chunk.to_fourcc()));
                 }
 
-                let frame = Vp8Decoder::decode_frame((&mut self.r).take(next_chunk_size))?;
-
-                let mut rgba_frame = vec![0; frame_width as usize * frame_height as usize * 4];
-                frame.fill_rgba(&mut rgba_frame, self.webp_decode_options.lossy_upsampling);
-
-                for y in 0..frame.height {
-                    for x in 0..frame.width {
-                        let predictor: u8 = get_alpha_predictor(
-                            x.into(),
-                            y.into(),
-                            frame.width.into(),
-                            alpha_chunk.filtering_method,
-                            &rgba_frame,
-                        );
-
-                        let alpha_index =
-                            usize::from(y) * usize::from(frame.width) + usize::from(x);
-                        let buffer_index = alpha_index * 4 + 3;
-
-                        rgba_frame[buffer_index] =
-                            predictor.wrapping_add(alpha_chunk.data[alpha_index]);
-                    }
-                }
+                let mut rgba_frame = decode_pixels(
+                    (&mut self.r).take(next_chunk_size),
+                    frame_width,
+                    frame_height,
+                    PixelFormat::Rgba,
+                    self.webp_decode_options.lossy_upsampling,
+                )?;
+                add_alpha(&alpha_chunk, frame_width as usize, &mut rgba_frame);
 
                 (rgba_frame, true)
             }
@@ -938,6 +904,16 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
     /// Sets the upsampling method that is used in lossy decoding
     pub fn set_lossy_upsampling(&mut self, upsampling_method: UpsamplingMethod) {
         self.webp_decode_options.lossy_upsampling = upsampling_method;
+    }
+}
+
+/// Undoes the prediction of an alpha plane and stores it in RGBA pixels.
+fn add_alpha(alpha: &AlphaChunk, width: usize, rgba: &mut [u8]) {
+    for (y, row) in alpha.data.chunks_exact(width).enumerate() {
+        for (x, &residual) in row.iter().enumerate() {
+            let predictor = get_alpha_predictor(x, y, width, alpha.filtering_method, rgba);
+            rgba[(y * width + x) * 4 + 3] = predictor.wrapping_add(residual);
+        }
     }
 }
 
