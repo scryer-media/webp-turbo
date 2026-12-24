@@ -8,7 +8,7 @@
 // Changes from the original: translated to Rust; the
 // result is a buffer rather than part of the encoder, the caller chooses the
 // thread, and the statistics are not collected; uncompressed values are only
-// copied once.
+// copied once; copies are not held while the last image is encoded.
 
 //! Encoding the alpha plane of a lossy image, ported from libwebp's
 //! `src/enc/alpha_enc.c` and the level quantisation in `src/utils/`.
@@ -34,9 +34,10 @@ const LOSSLESS_COMPRESSION: u8 = 1;
 /// `ALPHA_PREPROCESSED_LEVELS` in its place in the header.
 const PREPROCESSED_LEVELS: u8 = 1 << 4;
 
-/// Compresses the alpha values as a lossless image and appends it to `out`.
+/// Compresses the alpha values as a lossless image and appends it to `out`. The
+/// values are gone, if they are owned, as soon as they are pixels.
 fn encode_lossless(
-    data: &[u8],
+    data: Cow<'_, [u8]>,
     width: usize,
     height: usize,
     effort_level: u8,
@@ -45,7 +46,8 @@ fn encode_lossless(
 ) -> Result<(), EncodeError> {
     let mut picture = Picture::alloc_argb(width, height)?;
     let argb = &mut picture.argb;
-    (alpha::kernels().dispatch_alpha_to_green)(data, width, width, height, argb, width);
+    (alpha::kernels().dispatch_alpha_to_green)(&data, width, width, height, argb, width);
+    drop(data);
     let config = Config {
         lossless: true,
         // The colours of transparent pixels must be kept: they are what is
@@ -75,44 +77,19 @@ fn header(filter: FilterType, reduce_levels: bool) -> u8 {
     (filter as u8) << 2 | levels
 }
 
-/// `EncodeAlphaInternal`: the payload with one filter. `filtered` is a buffer
-/// of the same size as `data`, or empty if the filter is `None`.
-fn encode_with_filter(
-    config: &Config,
-    data: &[u8],
+/// The values with a filter applied.
+fn apply_filter(
+    filter: FilterType,
+    data: Cow<'_, [u8]>,
     width: usize,
     height: usize,
-    filter: FilterType,
-    reduce_levels: bool,
-    filtered: &mut [u8],
-) -> Result<Vec<u8>, EncodeError> {
-    let source = if filter == FilterType::None {
-        data
-    } else {
-        filters::kernels().filter(filter, data, width, height, width, filtered);
-        filtered
-    };
-    let header = header(filter, reduce_levels);
-    let mut output = vec![header | LOSSLESS_COMPRESSION];
-    encode_lossless(
-        source,
-        width,
-        height,
-        config.method,
-        !reduce_levels,
-        &mut output,
-    )?;
-    if output.len() - 1 <= source.len() {
-        return Ok(output);
+) -> Result<Cow<'_, [u8]>, EncodeError> {
+    if filter == FilterType::None {
+        return Ok(data);
     }
-    // The compressed data is larger than the source, so store that.
-    output.clear();
-    output
-        .try_reserve_exact(1 + source.len())
-        .map_err(|_| EncodeError::OutOfMemory)?;
-    output.push(header);
-    output.extend_from_slice(source);
-    Ok(output)
+    let mut filtered = zeroed(Some(data.len()))?;
+    filters::kernels().filter(filter, &data, width, height, width, &mut filtered);
+    Ok(Cow::Owned(filtered))
 }
 
 fn num_colors(data: &[u8]) -> usize {
@@ -151,40 +128,56 @@ fn filter_map(
 
 /// `ApplyFiltersAndEncode`: the smallest payload of the filters to try, and
 /// the first one of those of the same size.
-fn apply_filters_and_encode(
+///
+/// The values are those that `alpha` returns. If they are a copy, it is not held
+/// while the last of the images is encoded, and made again if need be.
+fn apply_filters_and_encode<'a>(
     config: &Config,
-    alpha: &[u8],
+    alpha: impl Fn() -> Result<Cow<'a, [u8]>, EncodeError>,
     width: usize,
     height: usize,
     reduce_levels: bool,
 ) -> Result<Vec<u8>, EncodeError> {
-    let map = filter_map(alpha, width, height, config.alpha_filtering, config.method);
-    let mut filtered = if map[1..].contains(&true) {
-        zeroed(Some(alpha.len()))?
-    } else {
-        Vec::new()
-    };
-    let mut best: Option<Vec<u8>> = None;
-    for (filter, _) in FilterType::ALL
-        .into_iter()
-        .zip(map)
-        .filter(|&(_, tried)| tried)
-    {
-        let trial = encode_with_filter(
-            config,
-            alpha,
-            width,
-            height,
-            filter,
-            reduce_levels,
-            &mut filtered,
-        )?;
-        if best.as_ref().is_none_or(|best| trial.len() < best.len()) {
-            best = Some(trial);
+    let mut data = alpha()?;
+    let map = filter_map(&data, width, height, config.alpha_filtering, config.method);
+    // Values that compression makes larger are stored as they are.
+    let raw_size = 1 + data.len();
+    let mut best_size = usize::MAX;
+    let mut best = Err(FilterType::None);
+    let filters = FilterType::ALL.into_iter().zip(map);
+    let mut filters = filters.filter(|&(_, tried)| tried).peekable();
+    while let Some((filter, _)) = filters.next() {
+        let source = if filters.peek().is_some() {
+            Cow::Borrowed(&*data)
+        } else {
+            std::mem::take(&mut data)
+        };
+        let source = apply_filter(filter, source, width, height)?;
+        let mut trial = vec![header(filter, reduce_levels) | LOSSLESS_COMPRESSION];
+        let method = config.method;
+        encode_lossless(source, width, height, method, !reduce_levels, &mut trial)?;
+        let size = trial.len().min(raw_size);
+        if size < best_size {
+            best_size = size;
+            best = if trial.len() <= raw_size {
+                Ok(trial)
+            } else {
+                Err(filter)
+            };
         }
     }
-    // The map always has at least one filter.
-    best.ok_or(EncodeError::InvalidConfiguration)
+    let filter = match best {
+        Ok(best) => return Ok(best),
+        Err(filter) => filter,
+    };
+    let source = apply_filter(filter, alpha()?, width, height)?;
+    let mut output = Vec::new();
+    output
+        .try_reserve_exact(raw_size)
+        .map_err(|_| EncodeError::OutOfMemory)?;
+    output.push(header(filter, reduce_levels));
+    output.extend_from_slice(&source);
+    Ok(output)
 }
 
 /// The equivalent of libwebp's `VP8EncStartAlpha` to `VP8EncFinishAlpha`:
@@ -202,26 +195,42 @@ pub(crate) fn encode_alpha(config: &Config, picture: &Picture) -> Result<Vec<u8>
     }
     let (width, height) = (picture.width, picture.height);
     let reduce_levels = quality < 100;
-    if config.alpha_compression && !reduce_levels && picture.a_stride == width {
-        let alpha = &picture.a[..width * height];
-        return apply_filters_and_encode(config, alpha, width, height, false);
+    if !config.alpha_compression {
+        // What follows the header has no filter: that makes no difference to
+        // the size.
+        return copy_alpha(
+            picture,
+            quality,
+            Some(header(FilterType::None, reduce_levels)),
+        );
     }
-    // Uncompressed values are what follows the header, without a filter: that makes
-    // no difference to the size.
-    let header_size = usize::from(!config.alpha_compression);
+    let alpha = || {
+        if !reduce_levels && picture.a_stride == width {
+            return Ok(Cow::Borrowed(&picture.a[..width * height]));
+        }
+        copy_alpha(picture, quality, None).map(Cow::Owned)
+    };
+    apply_filters_and_encode(config, alpha, width, height, reduce_levels)
+}
+
+/// The alpha values, with as many levels as `quality` asks for, after the header
+/// if there is one.
+fn copy_alpha(
+    picture: &Picture,
+    quality: usize,
+    header: Option<u8>,
+) -> Result<Vec<u8>, EncodeError> {
+    let (width, height) = (picture.width, picture.height);
+    let header_size = usize::from(header.is_some());
     let size = width.checked_mul(height);
     let mut data = Vec::new();
     data.try_reserve_exact(size.map_or(usize::MAX, |size| size + header_size))
         .map_err(|_| EncodeError::OutOfMemory)?;
-    if !config.alpha_compression {
-        data.push(header(FilterType::None, reduce_levels));
-    }
+    data.extend(header);
     for row in picture.a.chunks(picture.a_stride).take(height) {
         data.extend_from_slice(&row[..width]);
     }
-    let alpha = &mut data[header_size..];
-
-    if reduce_levels {
+    if quality < 100 {
         // 16 levels are close to the original, so they are given to the
         // moderate quality of 70: 0..=70 is 2 to 16 levels, and 71..=99 the
         // rest up to 256.
@@ -230,12 +239,9 @@ pub(crate) fn encode_alpha(config: &Config, picture: &Picture) -> Result<Vec<u8>
         } else {
             16 + (quality - 70) * 8
         };
-        quantize_levels(alpha, levels);
+        quantize_levels(&mut data[header_size..], levels);
     }
-    if !config.alpha_compression {
-        return Ok(data);
-    }
-    apply_filters_and_encode(config, alpha, width, height, reduce_levels)
+    Ok(data)
 }
 
 #[cfg(test)]
