@@ -8,7 +8,8 @@
 //
 // Changes from the original: translated to Rust; the function pointers are one
 // table chosen once per process; the row-range entry points check their
-// buffers' lengths and take an index into one buffer instead of pointers.
+// buffers' lengths and take an index into one buffer instead of pointers;
+// neighbouring tiles with the same predictor are one call.
 
 //! Decoder kernels for lossless images: the inverse predictor, colour and
 //! colour-indexing transforms, and the conversions out of packed pixels.
@@ -315,7 +316,6 @@ unsafe fn predictor_inverse_transform(
 ) {
     let width = transform.xsize;
     let tile_width = 1usize << transform.bits;
-    let mask = tile_width - 1;
     let tiles_per_row = sub_sample_size(width, transform.bits);
     for y in y_start..y_end {
         // SAFETY: `input` and `out` are at the start of a row inside the
@@ -335,13 +335,16 @@ unsafe fn predictor_inverse_transform(
                 portable::predictor_add2(input, out.sub(width), 1, out);
                 let modes = &transform.data[(y >> transform.bits) * tiles_per_row..];
                 let mut x = 1;
-                for mode in &modes[..tiles_per_row] {
-                    let x_end = ((x & !mask) + tile_width).min(width);
+                let mut tiles_end = 0;
+                // Neighbouring tiles of the same mode are done as one.
+                for tiles in modes[..tiles_per_row].chunk_by(|a, b| (a ^ b) & 0xf00 == 0) {
+                    tiles_end += tiles.len() * tile_width;
+                    let x_end = tiles_end.min(width);
                     if x >= x_end {
                         // Only with one-pixel-wide images or tiles.
                         continue;
                     }
-                    let add = kernels.predictors_add[(mode >> 8) as usize & 0xf];
+                    let add = kernels.predictors_add[(tiles[0] >> 8) as usize & 0xf];
                     add(input.add(x), out.add(x).sub(width), x_end - x, out.add(x));
                     x = x_end;
                 }

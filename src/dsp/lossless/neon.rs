@@ -8,12 +8,13 @@
 //
 // Changes from the original: translated to Rust; AArch64 only, so the green
 // shuffles are always one table lookup; only the kernels the decoder calls are
-// here.
+// here; Predictor11 works on two possible pixels at a time.
 
 //! NEON kernels. Each does blocks of 4 or 16 pixels and leaves the rest of the
 //! row to the portable version.
 
 use std::arch::aarch64::*;
+use std::arch::asm;
 
 use super::Multipliers;
 use super::portable::{self, ARGB_BLACK};
@@ -229,29 +230,80 @@ predictor_from_left! {
         let tl = load(top.sub(1));
         let avg_ttr = vhaddq_u8(load(top), load(top.add(1)));
     } vaddq_u8(vhaddq_u8(avg_ttr, vhaddq_u8(l, tl)), src);
-    /// Predictor11: select.
-    predictor_add11: |l, top, src| {
-        let t = load(top);
-        let tl = load(top.sub(1));
-        // |T - TL|
-        let pb = sum_components(vabdq_u8(t, tl));
-        // in + T
-        let sum_tin = vaddq_u8(t, src);
-    } {
-        // in + L
-        let sum_lin = vaddq_u8(l, src);
-        // |L - TL|
-        let pa = sum_components(vabdq_u8(l, tl));
-        let mask = vcleq_u32(pa, pb);
-        vbslq_u8(vreinterpretq_u8_u32(mask), sum_tin, sum_lin)
-    };
 }
 
-/// The sum of each pixel's four components.
+/// The pixel at `p` in the low lane, and zeros.
+///
+/// # Safety
+///
+/// `p` is readable.
 #[inline]
 #[target_feature(enable = "neon")]
-fn sum_components(v: uint8x16_t) -> uint32x4_t {
-    vpaddlq_u16(vpaddlq_u8(v))
+unsafe fn load1(p: *const u32) -> uint8x8_t {
+    // SAFETY: the caller vouches for the pixel.
+    vcreate_u8(u64::from(unsafe { *p }))
+}
+
+/// The sum of the absolute differences of two pixels in the low lanes, whose
+/// other lanes are zero.
+#[inline]
+#[target_feature(enable = "neon")]
+fn distance(a: uint8x8_t, b: uint8x8_t) -> uint64x1_t {
+    let sum: uint64x1_t;
+    // SAFETY: the instruction is in NEON and changes only its output register.
+    // The intrinsic for it moves the sum to a general register.
+    unsafe {
+        asm!(
+            "uaddlv {sum:h}, {diff:v}.8b",
+            sum = lateout(vreg) sum,
+            diff = in(vreg) vabd_u8(a, b),
+            options(pure, nomem, nostack, preserves_flags),
+        );
+    }
+    sum
+}
+
+/// Predictor11: select.
+///
+/// Whether a pixel is predicted from its left or its top depends on the pixel
+/// before it, and that on how the one before it was predicted. Here a pixel's
+/// choice is worked out for both choices of the pixel before it, while that is
+/// not known yet, so that it takes the time of one selection once it is.
+///
+/// # Safety
+///
+/// As for [`super::PredictorAdd`].
+#[target_feature(enable = "neon")]
+pub(super) unsafe fn predictor_add11(
+    input: *const u32,
+    upper: *const u32,
+    num_pixels: usize,
+    out: *mut u32,
+) {
+    // SAFETY: `i < num_pixels`, so that this reads `upper[-1..=num_pixels]`,
+    // `out[-1]` and `input[..num_pixels]` and writes `out[..num_pixels]`. A
+    // residual is read before its pixel is written.
+    unsafe {
+        let mut left = load1(out.sub(1));
+        let top_left = load1(upper.sub(1));
+        let mut top = load1(upper);
+        // Whether this pixel is predicted from the top: |L - TL| <= |T - TL|.
+        let mut from_top = vcle_u64(distance(left, top_left), distance(top, top_left));
+        for i in 0..num_pixels {
+            let src = load1(input.add(i));
+            let if_top = vadd_u8(top, src);
+            let if_left = vadd_u8(left, src);
+            left = vbsl_u8(vreinterpret_u8_u64(from_top), if_top, if_left);
+            vst1_lane_u32::<0>(out.add(i), vreinterpret_u32_u8(left));
+
+            let top_left = top;
+            top = load1(upper.add(i + 1));
+            let top_distance = distance(top, top_left);
+            let next_if_top = vcle_u64(distance(if_top, top_left), top_distance);
+            let next_if_left = vcle_u64(distance(if_left, top_left), top_distance);
+            from_top = vbsl_u64(from_top, next_if_top, next_if_left);
+        }
+    }
 }
 
 /// Predictor12: ClampedAddSubtractFull.
