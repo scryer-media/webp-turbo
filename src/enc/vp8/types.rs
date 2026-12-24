@@ -14,7 +14,7 @@ use super::bit_writer::BitWriter;
 use super::token::TokenBuffer;
 use crate::dsp::enc::{
     CostArray, EncDsp, MAX_VARIABLE_LEVEL, NUM_BANDS, NUM_CTX, NUM_PROBAS, NUM_TYPES, ProbaArray,
-    Vp8Matrix,
+    TrellisCosts, Vp8Matrix,
 };
 use crate::enc::{Config, Picture};
 
@@ -74,7 +74,8 @@ pub(super) struct Proba {
     pub(super) coeffs: [ProbaArray; NUM_TYPES],
     pub(super) stats: [StatsArray; NUM_TYPES],
     pub(super) level_cost: [CostArray; NUM_TYPES],
-    /// If true, the level costs have to be computed again.
+    pub(super) trellis_costs: [TrellisCosts; NUM_TYPES],
+    /// If true, the costs have to be computed again.
     pub(super) dirty: bool,
     pub(super) use_skip_proba: bool,
     /// Number of skipped blocks.
@@ -89,6 +90,7 @@ impl Proba {
             coeffs: [[[[0; NUM_PROBAS]; NUM_CTX]; NUM_BANDS]; NUM_TYPES],
             stats: [[[[0; NUM_PROBAS]; NUM_CTX]; NUM_BANDS]; NUM_TYPES],
             level_cost: [[[[0; MAX_VARIABLE_LEVEL + 1]; NUM_CTX]; NUM_BANDS]; NUM_TYPES],
+            trellis_costs: [TrellisCosts::EMPTY; NUM_TYPES],
             dirty: true,
             use_skip_proba: false,
             nb_skip: 0,

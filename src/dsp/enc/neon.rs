@@ -10,13 +10,15 @@
 // a time; the transforms of two blocks, the texture distortion of a macroblock
 // and the indices of the level costs are computed 8 values at a time; the
 // predictions of a 4x4 block are tried two at a time, and the source is
-// transformed once for all of them; bounds are checked once for a block.
+// transformed once for all of them; what is around the trellis search is new;
+// bounds are checked once for a block.
 
 //! The lossy encoder's kernels for AArch64 NEON.
 
 use std::arch::aarch64::*;
 
 use super::cost::{bit_cost, level_cost};
+use super::trellis::{MAX_TWICE_LEVEL, TrellisCoeffs, positions, search};
 use super::*;
 
 //------------------------------------------------------------------------------
@@ -788,6 +790,116 @@ fn quantize2_blocks(input: &mut [i16; 32], out: &mut [i16; 32], mtx: &Vp8Matrix)
     nz
 }
 
+/// Puts values in zigzag order.
+#[inline]
+#[target_feature(enable = "neon")]
+fn zigzag(low: uint16x8_t, high: uint16x8_t) -> [uint16x8_t; 2] {
+    let all = uint8x16x2_t(vreinterpretq_u8_u16(low), vreinterpretq_u8_u16(high));
+    [
+        vreinterpretq_u16_u8(vqtbl2q_u8(all, load16(&SHUFFLES[0]))),
+        vreinterpretq_u16_u8(vqtbl2q_u8(all, load16(&SHUFFLES[1]))),
+    ]
+}
+
+/// The same as the portable version.
+#[target_feature(enable = "neon")]
+fn trellis_quantize_block(input: &mut [i16; 16], out: &mut [i16; 16], params: &Trellis) -> u32 {
+    /// A bit for each position.
+    const BITS: [u16; 16] = {
+        let mut bits = [0; 16];
+        let mut n = 0;
+        while n < 16 {
+            bits[n] = 1 << n;
+            n += 1;
+        }
+        bits
+    };
+    // The inverse of `SHUFFLES`.
+    const UNSHUFFLES: [[u8; 16]; 2] = {
+        let mut inverse = [[0; 16]; 2];
+        let mut n = 0;
+        while n < 32 {
+            let to = SHUFFLES[n / 16][n % 16] as usize;
+            inverse[to / 16][to % 16] = n as u8;
+            n += 1;
+        }
+        inverse
+    };
+
+    let mtx = params.mtx;
+    let bits = [load_u16(&BITS), load_u16(&BITS[8..])];
+    let inputs = [load_s16(input), load_s16(&input[8..])];
+    let inputs = inputs.map(|v| vreinterpretq_u16_s16(v));
+    let inputs = zigzag(inputs[0], inputs[1]).map(|v| vreinterpretq_s16_u16(v));
+    let sharpen = zigzag(load_u16(&mtx.sharpen), load_u16(&mtx.sharpen[8..]));
+
+    let mut block = TrellisCoeffs {
+        coeffs: [0; 16],
+        levels: [0; 16],
+    };
+    let thresh = vdupq_n_u16(mtx.q[1] / 2);
+    let mut prepare = |half: usize| {
+        let v = vreinterpretq_u16_s16(vabsq_s16(inputs[half]));
+        let coeff = vaddq_u16(v, sharpen[half]);
+        let iq = load_u16(&mtx.iq[8 * half..]);
+        let m0 = vmull_u16(vget_low_u16(coeff), vget_low_u16(iq));
+        let m1 = vmull_high_u16(coeff, iq);
+        const { assert!(QFIX == 17) }; // else the shifts would not be by 16
+        let level = vshrn_high_n_u32::<16>(vshrn_n_u32::<16>(m0), m1);
+        let level = vminq_u16(level, vdupq_n_u16(MAX_TWICE_LEVEL));
+        store_u16(&mut block.coeffs[8 * half..], coeff);
+        store_u16(&mut block.levels[8 * half..], level);
+        let nonzero = vandq_u16(vtstq_u16(level, level), bits[half]);
+        let interesting = vandq_u16(vcgtq_u16(v, thresh), bits[half]);
+        (level, [nonzero, interesting])
+    };
+    let ((level0, sums0), (level1, sums1)) = (prepare(0), prepare(1));
+    // The bits of the two halves are not the same ones.
+    let sums = vpaddq_u16(vorrq_u16(sums0[0], sums1[0]), vorrq_u16(sums0[1], sums1[1]));
+    let sums = vpaddq_u16(sums, sums);
+    let sums = vgetq_lane_u32::<0>(vreinterpretq_u32_u16(vpaddq_u16(sums, sums)));
+    let (nonzero, interesting) = if cfg!(target_endian = "little") {
+        (sums & 0xffff, sums >> 16)
+    } else {
+        (sums >> 16, sums & 0xffff)
+    };
+
+    let path = search(
+        params,
+        &block,
+        positions(params.first, nonzero, interesting),
+    );
+    if path == 0 {
+        *input = [0; 16];
+        *out = [0; 16];
+        return 0; // skip!
+    }
+
+    // The positions of the path.
+    let last = path >> 16;
+    let coded = vdupq_n_u16((last | (last - 1)) as u16 & (0xffff << params.first));
+    let path = vdupq_n_u16(path as u16);
+    let finish = |half: usize, level: uint16x8_t| {
+        let level = vsubq_u16(vshrq_n_u16::<1>(level), vtstq_u16(path, bits[half])); // + 1 if set
+        let level = vandq_u16(level, vtstq_u16(coded, bits[half]));
+        let sign = vshrq_n_s16::<15>(inputs[half]);
+        let level = vsubq_s16(veorq_s16(vreinterpretq_s16_u16(level), sign), sign);
+        (vreinterpretq_u8_s16(level), vceqzq_s16(level))
+    };
+    let ((out0, zero0), (out1, zero1)) = (finish(0, level0), finish(1, level1));
+    store_s16(out, vreinterpretq_s16_u8(out0));
+    store_s16(&mut out[8..], vreinterpretq_s16_u8(out1));
+    let all_out = uint8x16x2_t(out0, out1);
+    for (half, input) in input.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+        let level = vqtbl2q_u8(all_out, load16(&UNSHUFFLES[half]));
+        let q = vreinterpretq_s16_u16(load_u16(&mtx.q[8 * half..]));
+        store_s16(input, vmulq_s16(vreinterpretq_s16_u8(level), q));
+    }
+    // Each level that is zero counts as -1.
+    let zeros = vreinterpretq_s16_u16(vaddq_u16(zero0, zero1));
+    (16 + i32::from(vaddvq_s16(zeros))) as u32
+}
+
 //------------------------------------------------------------------------------
 // All predictions of a 4x4 block
 
@@ -1188,6 +1300,7 @@ pub(super) const TABLE: EncDsp = EncDsp {
     quantize_block: kernel!(quantize_block(i: &mut [i16; 16], o: &mut [i16; 16], m: &Vp8Matrix) -> bool),
     quantize2_blocks: kernel!(quantize2_blocks(i: &mut [i16; 32], o: &mut [i16; 32], m: &Vp8Matrix) -> u32),
     quantize_block_wht: kernel!(quantize_block(i: &mut [i16; 16], o: &mut [i16; 16], m: &Vp8Matrix) -> bool),
+    trellis_quantize_block: kernel!(trellis_quantize_block(i: &mut [i16; 16], o: &mut [i16; 16], t: &Trellis) -> u32),
     transform_modes: kernel!(transform_modes(s: &[u8], p: &[u8], o: &mut I4Coeffs)),
     quantize_modes: kernel!(quantize_modes(c: &mut I4Coeffs, l: &mut I4Coeffs, m: &Vp8Matrix) -> [u8; NUM_BMODES]),
     score_modes: kernel!(score_modes(s: &[u8], p: &[u8], c: &I4Coeffs, w: Option<&[u16; 16]>, o: &mut I4Scores)),
