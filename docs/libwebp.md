@@ -52,6 +52,11 @@ Decoding:
   writes. libwebp's result for them depends on the CPU: the inverse transforms of
   its C code carry 32 bits, those for NEON saturate at 16 and those for SSE2 wrap
   at 16. This crate gives the pixels of the C code on every CPU.
+- An image whose data goes on after the end of its chunk is refused. libwebp
+  reads on: in a still image through whatever follows, up to the end of the RIFF
+  data, and in an animation frame into the chunk's padding byte.
+- An animation frame whose `ANMF` chunk gives another size than the image in it
+  is refused. libwebp takes the image's size.
 - `WebPDecoder::set_background_color` puts a colour under an animation. Without
   it the canvas starts out transparent, as in libwebp.
 
