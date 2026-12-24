@@ -12,12 +12,12 @@ use std::arch::x86::*;
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
 
-use super::{SharpYuvKernels, portable};
+use super::{SharpYuvKernels, gray_sse2, portable};
 use crate::dsp::picture::x86::*;
 
 /// Only for CPUs with SSE2: `select` hands this out after checking.
 pub(super) static KERNELS: SharpYuvKernels = SharpYuvKernels {
-    // SAFETY: (all three) this table is private to `sharpyuv` and only
+    // SAFETY: (all six) this table is private to `sharpyuv` and only
     // returned when the CPU has SSE2, the one feature these functions need.
     update_y: |reference, src, dst, bit_depth| unsafe { update_y(reference, src, dst, bit_depth) },
     // SAFETY: as above.
@@ -30,6 +30,15 @@ pub(super) static KERNELS: SharpYuvKernels = SharpYuvKernels {
             filter_row_32(a, b, best_y, out, bit_depth);
         }
     },
+    // SAFETY: as above.
+    gray: |rgb, y| unsafe { gray_sse2::gray(rgb, y) },
+    // SAFETY: as above.
+    average: |rows, out| unsafe { gray_sse2::average(rows, out) },
+    // SAFETY: as above.
+    subtract_gray: |rgb, dst| unsafe { gray_sse2::subtract_gray(rgb, dst) },
+    import_bytes: portable::import_bytes,
+    luma_bytes: portable::luma_bytes,
+    chroma_bytes: portable::chroma_bytes,
 };
 
 #[target_feature(enable = "sse2")]
