@@ -62,6 +62,13 @@ webp-measure encode compare [--runs N] [settings] <files or directories>
 
   --quality Q  encoding quality, 0 to 100 (default 75)
   --method M   encoding method, 0 to 6 (default 4)
+  --pass N     go over a lossy image N times, 1 to 10 (default 1)
+  --target-size N
+               look for the quality that gives a lossy file of N bytes; needs
+               more than one pass
+  --target-psnr N
+               look for the quality that gives a PSNR of N dB, a whole number;
+               needs more than one pass
   --lossless   encode losslessly
   --sharp-yuv  convert to YUV the slower, sharper way
   --mt         let the encoder use a second thread";
@@ -292,6 +299,9 @@ fn decode(library: Library, file: &[u8], header: Header) -> Result<Vec<u8>, Stri
 struct Settings {
     quality: u8,
     method: u8,
+    pass: u8,
+    target_size: u32,
+    target_psnr: u8,
     lossless: bool,
     sharp_yuv: bool,
     threads: bool,
@@ -305,6 +315,12 @@ impl Settings {
             self.quality.to_string(),
             "--method".into(),
             self.method.to_string(),
+            "--pass".into(),
+            self.pass.to_string(),
+            "--target-size".into(),
+            self.target_size.to_string(),
+            "--target-psnr".into(),
+            self.target_psnr.to_string(),
         ];
         args.extend(self.lossless.then(|| "--lossless".into()));
         args.extend(self.sharp_yuv.then(|| "--sharp-yuv".into()));
@@ -329,6 +345,9 @@ fn encode(
                 lossless: settings.lossless,
                 quality: settings.quality.into(),
                 method: settings.method,
+                pass: settings.pass,
+                target_size: settings.target_size,
+                target_psnr: settings.target_psnr.into(),
                 use_sharp_yuv: settings.sharp_yuv,
                 thread_level: settings.threads,
                 ..EncoderConfig::default()
@@ -348,6 +367,9 @@ fn encode(
             config.lossless = settings.lossless.into();
             config.quality = settings.quality.into();
             config.method = settings.method.into();
+            config.pass = settings.pass.into();
+            config.target_size = settings.target_size as _;
+            config.target_PSNR = settings.target_psnr.into();
             config.use_sharp_yuv = settings.sharp_yuv.into();
             config.thread_level = settings.threads.into();
             let source = if header.has_alpha {
@@ -504,6 +526,9 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Options, Stri
         settings: Settings {
             quality: 75,
             method: 4,
+            pass: 1,
+            target_size: 0,
+            target_psnr: 0,
             lossless: false,
             sharp_yuv: false,
             threads: false,
@@ -537,6 +562,20 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Options, Stri
                 let method = args.next().and_then(|value| value.parse().ok());
                 let method = method.filter(|&method| method <= 6);
                 options.settings.method = method.ok_or("--method takes 0 to 6")?;
+            }
+            "--pass" if encode => {
+                let pass = args.next().and_then(|value| value.parse().ok());
+                let pass = pass.filter(|pass| (1..=10).contains(pass));
+                options.settings.pass = pass.ok_or("--pass takes 1 to 10")?;
+            }
+            "--target-size" if encode => {
+                let size = args.next().and_then(|value| value.parse().ok());
+                let size = size.filter(|&size| size <= i32::MAX as u32);
+                options.settings.target_size = size.ok_or("--target-size takes bytes")?;
+            }
+            "--target-psnr" if encode => {
+                let psnr = args.next().and_then(|value| value.parse().ok());
+                options.settings.target_psnr = psnr.ok_or("--target-psnr takes 0 to 255")?;
             }
             "--lossless" if encode => options.settings.lossless = true,
             "--sharp-yuv" if encode => options.settings.sharp_yuv = true,
