@@ -3,7 +3,7 @@ name = "webp-turbo"
 version = "0.3.0"
 edition = "2024"
 license = "(MIT OR Apache-2.0) AND BSD-3-Clause"
-rust-version = "1.97.1"
+rust-version = "1.94"
 
 description = "WebP encoding and decoding in Rust; a fork of image-webp that ports libwebp's encoder and focuses on speed and compression"
 homepage = "https://github.com/scryer-media/webp-turbo"
