@@ -7,8 +7,9 @@
 //
 // Changes from the original: translated to Rust; the buffer is a Vec, so there is no
 // error state for a failed allocation; the bits gather in a 64-bit word and are
-// written several bytes at a time, with a carry that goes back through the buffer; many bits
-// in a row are written with the state in local values.
+// written several bytes at a time, with a carry that goes back through the buffer;
+// many bits in a row are written with the state in local values; a bit that the
+// caller branches on has code for either value.
 
 //! The boolean encoder of VP8.
 
@@ -44,29 +45,46 @@ impl Run<'_> {
     #[inline(always)]
     fn flush<const N: u32>(&mut self) {
         let state = &mut self.state;
-        debug_assert!(state.pending >= 8 * N);
-        state.pending -= 8 * N;
-        let s = state.pending + 8;
-        let bits = state.value >> s;
-        state.value &= (1 << s) - 1;
-        if bits >> (8 * N) != 0 {
-            carry(self.buf);
-        }
-        let bytes = (bits << (64 - 8 * N)).to_be_bytes();
-        self.buf.extend_from_slice(&bytes[..N as usize]);
+        (state.value, state.pending) = flush::<N>(self.buf, state.value, state.pending);
     }
 
     /// Writes `bit`, whose probability of being zero is `prob / 256`.
     #[inline(always)]
     pub(crate) fn put_bit(&mut self, bit: bool, prob: u8) -> bool {
-        let state = &mut self.state;
-        let split = (((state.range - 1) * u32::from(prob)) >> 8) + 1;
+        let split = self.split(prob);
         let (low, range) = if bit {
-            (split, state.range - split)
+            (split, self.state.range - split)
         } else {
             (0, split)
         };
-        // renormalize: at most 7 bits
+        self.renormalize(low, range);
+        bit
+    }
+
+    /// The same for a bit that the caller branches on, with code of its own for
+    /// either value.
+    #[inline(always)]
+    pub(crate) fn put_branch(&mut self, bit: bool, prob: u8) -> bool {
+        let split = self.split(prob);
+        if bit {
+            self.renormalize(split, self.state.range - split);
+            true
+        } else {
+            self.renormalize(0, split);
+            false
+        }
+    }
+
+    /// The part of the range that is for a zero.
+    #[inline(always)]
+    fn split(&self, prob: u8) -> u32 {
+        ((self.state.range - 1) * u32::from(prob) + 256) >> 8
+    }
+
+    #[inline(always)]
+    fn renormalize(&mut self, low: u32, range: u32) {
+        let state = &mut self.state;
+        // at most 7 bits
         let shift = range.leading_zeros() - 24;
         state.range = range << shift;
         state.value = (state.value + u64::from(low)) << shift;
@@ -75,14 +93,34 @@ impl Run<'_> {
         if state.pending > 8 * FLUSH_BYTES {
             self.flush::<FLUSH_BYTES>();
         }
-        bit
     }
 
     /// Writes `bit` with even odds.
     #[inline(always)]
     pub(crate) fn put_bit_uniform(&mut self, bit: bool) -> bool {
-        self.put_bit(bit, 128)
+        // The same as `put_bit` for 128.
+        let range = self.state.range;
+        let low = if bit { (range + 1) >> 1 } else { 0 };
+        self.renormalize(low, (range + u32::from(!bit)) >> 1);
+        bit
     }
+}
+
+/// Moves the highest `N` bytes of a `value` with this many `pending` bits to the
+/// buffer. Returns what is left of both. It is not inlined, for this happens once
+/// in many bits, which are in registers.
+#[inline(never)]
+fn flush<const N: u32>(buf: &mut Vec<u8>, value: u64, pending: u32) -> (u64, u32) {
+    debug_assert!(pending >= 8 * N);
+    let pending = pending - 8 * N;
+    let s = pending + 8;
+    let bits = value >> s;
+    if bits >> (8 * N) != 0 {
+        carry(buf);
+    }
+    let bytes = (bits << (64 - 8 * N)).to_be_bytes();
+    buf.extend_from_slice(&bytes[..N as usize]);
+    (value & ((1 << s) - 1), pending)
 }
 
 /// Adds one to the number that the bytes are.
@@ -239,13 +277,20 @@ mod tests {
                     } else {
                         random() & 1 != 0
                     };
-                    (bit, prob)
+                    (bit, if prob.is_multiple_of(16) { 128 } else { prob })
                 })
                 .collect();
             let mut bw = BitWriter::new(0);
-            for &(bit, prob) in &bits {
-                bw.put_bit(bit, prob);
-            }
+            bw.run(|bw| {
+                for (n, &(bit, prob)) in bits.iter().enumerate() {
+                    let written = match n % 4 {
+                        _ if prob == 128 => bw.put_bit_uniform(bit),
+                        0 => bw.put_bit(bit, prob),
+                        _ => bw.put_branch(bit, prob),
+                    };
+                    assert_eq!(written, bit);
+                }
+            });
             bw.finish();
             let mut input = bw.as_bytes().iter().copied();
             let mut next = || u32::from(input.next().unwrap_or(0));

@@ -9,7 +9,7 @@
 
 use super::bit_writer::Run;
 use super::cost::Levels;
-use super::frame::{BLOCKS, put_coeffs};
+use super::frame::{BLOCKS, LevelSource, put_coeffs, put_levels, put_no_levels};
 use crate::dsp::enc::{NUM_TYPES, ProbaArray};
 
 const MIN_PAGE_SIZE: usize = 8192;
@@ -191,6 +191,25 @@ impl Recorder<'_> {
     }
 }
 
+/// The levels of a block, half a byte each, the next one in the low bits.
+struct HalfByteLevels(u64);
+
+impl LevelSource for HalfByteLevels {
+    const MAX: i32 = 8;
+
+    #[inline(always)]
+    fn next(&mut self) -> i32 {
+        let level = (self.0 as i32) << 28 >> 28;
+        self.0 >>= 4;
+        level
+    }
+
+    #[inline(always)]
+    fn is_done(&self) -> bool {
+        self.0 == 0
+    }
+}
+
 impl Reader<'_> {
     /// Goes past the mask of a macroblock and returns it.
     #[inline(always)]
@@ -217,7 +236,6 @@ impl Reader<'_> {
         probas: &[ProbaArray; NUM_TYPES],
         bw: &mut Run,
     ) {
-        let mut coeffs = [0; 16];
         let blocks = &BLOCKS[usize::from(!is_i16)..];
         // The first block in the highest bit.
         let mut mask = self.mask() << (32 - blocks.len());
@@ -225,15 +243,23 @@ impl Reader<'_> {
         for block in blocks {
             let has_levels = mask >> 31 != 0;
             mask <<= 1;
-            let mut last = -1;
+            let (first, coeff_type) = block.kind(is_i16);
+            let ctx = u32::from(top[block.top] + left[block.left]);
+            let prob = &probas[coeff_type];
+            top[block.top] = has_levels.into();
+            left[block.left] = has_levels.into();
             // There is room for all levels of a block after every block.
             if has_levels && let Some([head, bytes @ ..]) = at.first_chunk::<33>() {
+                at = &at[1 + levels_size(*head)..];
+                let last = i32::from(head & LAST);
+                let mut coeffs = [0; 16];
                 match head & SIZE {
                     HALF_BYTE => {
-                        for (v, &byte) in coeffs.as_chunks_mut().0.iter_mut().zip(bytes) {
-                            let byte = byte as i8;
-                            *v = [i16::from(byte << 4 >> 4), i16::from(byte >> 4)];
-                        }
+                        let levels = bytes.first_chunk().map_or(0, |&b| u64::from_le_bytes(b));
+                        // What follows the last level is not of this block.
+                        let levels = levels << (60 - 4 * last) >> (60 - 4 * last);
+                        put_levels(bw, ctx, first, HalfByteLevels(levels >> (4 * first)), prob);
+                        continue;
                     }
                     ONE_BYTE => {
                         for (v, &byte) in coeffs.iter_mut().zip(bytes) {
@@ -246,21 +272,88 @@ impl Reader<'_> {
                         }
                     }
                 }
-                last = i32::from(head & LAST);
-                at = &at[1 + levels_size(*head)..];
+                let res = Levels {
+                    first,
+                    last,
+                    coeffs: &coeffs,
+                    coeff_type,
+                };
+                put_coeffs(bw, ctx, &res, prob);
+            } else {
+                put_no_levels(bw, ctx, first, prob);
             }
-            let (first, coeff_type) = block.kind(is_i16);
-            let res = Levels {
-                first,
-                last,
-                coeffs: &coeffs,
-                coeff_type,
-            };
-            let ctx = u32::from(top[block.top] + left[block.left]);
-            put_coeffs(bw, ctx, &res, &probas[coeff_type]);
-            top[block.top] = has_levels.into();
-            left[block.left] = has_levels.into();
         }
         self.bytes = at;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dsp::enc::PORTABLE;
+    use crate::enc::vp8::bit_writer::BitWriter;
+    use crate::enc::vp8::tables::COEFFS_PROBA0;
+
+    #[test]
+    fn recorded_levels_are_coded_like_those_of_an_array() {
+        let mut state = 1u32;
+        let mut below = |limit: u32| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state % limit
+        };
+        // Sizes on both sides of what fits in half a byte and in one.
+        const SIZES: [i32; 7] = [1, 2, 7, 8, 127, 128, 2047];
+        let macroblocks: Vec<_> = (0..200)
+            .map(|n| {
+                let (is_i16, density) = (n % 2 == 0, below(9));
+                let blocks: Vec<_> = BLOCKS[usize::from(!is_i16)..]
+                    .iter()
+                    .map(|block| {
+                        let size = SIZES[below(7) as usize];
+                        let mut levels = [0i16; 16];
+                        for level in &mut levels[block.kind(is_i16).0..] {
+                            if below(8) < density {
+                                // -8 is the lowest that fits in half a byte.
+                                let low = size + i32::from(size % 8 == 7 && size < 2047);
+                                *level = (below((size + low) as u32 + 1) as i32 - low) as i16;
+                            }
+                        }
+                        levels
+                    })
+                    .collect();
+                (is_i16, blocks)
+            })
+            .collect();
+
+        let mut recording = Recording::default();
+        let mut expected = BitWriter::new(0);
+        let (mut top, mut left) = (Contexts::default(), Contexts::default());
+        for (is_i16, levels) in &macroblocks {
+            recording.add(&mut [], |recorder| {
+                for (block, levels) in BLOCKS[usize::from(!is_i16)..].iter().zip(levels) {
+                    let (first, coeff_type) = block.kind(*is_i16);
+                    let res = Levels::new(&PORTABLE, first, coeff_type, levels);
+                    recorder.add_block(&res);
+                    let ctx = u32::from(top[block.top] + left[block.left]);
+                    let coded =
+                        expected.run(|bw| put_coeffs(bw, ctx, &res, &COEFFS_PROBA0[coeff_type]));
+                    top[block.top] = coded.into();
+                    left[block.left] = coded.into();
+                }
+            });
+        }
+        let mut written = BitWriter::new(0);
+        let (mut top, mut left) = (Contexts::default(), Contexts::default());
+        let mut kinds = macroblocks.iter().map(|(is_i16, _)| *is_i16);
+        recording.replay(&[], |reader| {
+            let is_i16 = kinds.next().unwrap_or(false);
+            written.run(|bw| reader.code(is_i16, [&mut top, &mut left], &COEFFS_PROBA0, bw));
+        });
+        written.finish();
+        expected.finish();
+        assert!(written.as_bytes() == expected.as_bytes());
+        assert!(written.len() > 10_000);
     }
 }

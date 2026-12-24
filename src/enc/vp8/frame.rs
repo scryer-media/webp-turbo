@@ -7,8 +7,9 @@
 //
 // Changes from the original: translated to Rust; the progress hook and the
 // statistics for the caller are left out; without rate-distortion optimisation, the
-// levels are kept from the statistics pass instead of being computed again; the
-// level costs are left to the first macroblock that needs them, in quant.rs.
+// levels are kept from the statistics pass instead of being computed again, and
+// coded without being unpacked if they are small; the level costs are left to the
+// first macroblock that needs them, in quant.rs.
 
 //! The coding loops: statistics, multi-pass convergence and coefficients.
 
@@ -240,77 +241,143 @@ fn set_segment_probas(enc: &mut Encoder) {
 //------------------------------------------------------------------------------
 // Coefficient coding
 
+/// The levels of a block in coding order.
+pub(super) trait LevelSource {
+    /// The largest magnitude of a level.
+    const MAX: i32;
+
+    fn next(&mut self) -> i32;
+
+    /// Whether all levels that are left are zero.
+    fn is_done(&self) -> bool;
+}
+
+/// The levels in an array.
+struct ArrayLevels<'a> {
+    coeffs: &'a [i16; 16],
+    next: usize,
+    last: i32,
+}
+
+impl LevelSource for ArrayLevels<'_> {
+    const MAX: i32 = i32::MAX;
+
+    #[inline(always)]
+    fn next(&mut self) -> i32 {
+        let level = self.coeffs[self.next % 16];
+        self.next += 1;
+        level.into()
+    }
+
+    #[inline(always)]
+    fn is_done(&self) -> bool {
+        self.next as i32 > self.last
+    }
+}
+
 #[inline(always)]
 pub(super) fn put_coeffs(bw: &mut Run, ctx: u32, res: &Levels, prob: &ProbaArray) -> bool {
-    let mut n = res.first;
+    let levels = ArrayLevels {
+        coeffs: res.coeffs,
+        next: res.first,
+        last: res.last,
+    };
+    put_levels(bw, ctx, res.first, levels, prob)
+}
+
+/// Codes a block without levels.
+#[inline(always)]
+pub(super) fn put_no_levels(bw: &mut Run, ctx: u32, first: usize, prob: &ProbaArray) {
+    bw.put_bit(false, prob[first % NUM_BANDS][ctx as usize % NUM_CTX][0]);
+}
+
+/// Codes the levels of a block from the one with the index `first` on.
+#[inline(always)]
+pub(super) fn put_levels<L: LevelSource>(
+    bw: &mut Run,
+    ctx: u32,
+    first: usize,
+    mut levels: L,
+    prob: &ProbaArray,
+) -> bool {
+    let mut n = first;
     // should be prob[ENC_BANDS[n]], but it's equivalent for n=0 or 1
     let mut p = &prob[n % NUM_BANDS][ctx as usize % NUM_CTX];
-    if !bw.put_bit(res.last >= 0, p[0]) {
+    if !bw.put_branch(!levels.is_done(), p[0]) {
         return false;
     }
 
     while n < 16 {
-        let c = i32::from(res.coeffs[n]);
+        let c = levels.next();
         n += 1;
-        let mut v = c.abs();
+        let v = c.abs();
         // The remainder only shows that the index is within bounds.
         let next = &prob[usize::from(ENC_BANDS[n]) % NUM_BANDS];
-        if !bw.put_bit(v != 0, p[1]) {
+        if !bw.put_branch(v != 0, p[1]) {
             p = &next[0];
             continue;
         }
-        if !bw.put_bit(v > 1, p[2]) {
+        if !bw.put_branch(v > 1, p[2]) {
             p = &next[1];
         } else {
-            if !bw.put_bit(v > 4, p[3]) {
-                if bw.put_bit(v != 2, p[4]) {
+            if !bw.put_branch(v > 4, p[3]) {
+                if bw.put_branch(v != 2, p[4]) {
                     bw.put_bit(v == 4, p[5]);
                 }
-            } else if !bw.put_bit(v > 10, p[6]) {
-                if !bw.put_bit(v > 6, p[7]) {
+            } else if L::MAX <= 10 || !bw.put_branch(v > 10, p[6]) {
+                if L::MAX <= 10 {
+                    bw.put_branch(false, p[6]);
+                }
+                if !bw.put_branch(v > 6, p[7]) {
                     bw.put_bit(v == 6, 159);
                 } else {
                     bw.put_bit(v >= 9, 165);
                     bw.put_bit(v & 1 == 0, 145);
                 }
             } else {
-                let tab: &[u8] = if v < 3 + (8 << 1) {
-                    // CAT3  (3b)
-                    bw.put_bit(false, p[8]);
-                    bw.put_bit(false, p[9]);
-                    v -= 3 + 8;
-                    &CAT3
-                } else if v < 3 + (8 << 2) {
-                    // CAT4  (4b)
-                    bw.put_bit(false, p[8]);
-                    bw.put_bit(true, p[9]);
-                    v -= 3 + (8 << 1);
-                    &CAT4
-                } else if v < 3 + (8 << 3) {
-                    // CAT5  (5b)
-                    bw.put_bit(true, p[8]);
-                    bw.put_bit(false, p[10]);
-                    v -= 3 + (8 << 2);
-                    &CAT5
-                } else {
-                    // CAT6 (11b)
-                    bw.put_bit(true, p[8]);
-                    bw.put_bit(true, p[10]);
-                    v -= 3 + (8 << 3);
-                    &CAT6
-                };
-                for (i, &proba) in tab.iter().enumerate() {
-                    bw.put_bit(v & (1 << (tab.len() - 1 - i)) != 0, proba);
-                }
+                put_large_level(bw, v, p);
             }
             p = &next[2];
         }
         bw.put_bit_uniform(c < 0);
-        if n == 16 || !bw.put_bit(n as i32 <= res.last, p[0]) {
+        if n == 16 || !bw.put_branch(!levels.is_done(), p[0]) {
             return true; // EOB
         }
     }
     true
+}
+
+/// Codes the rest of a level of 11 or more.
+#[inline(always)]
+fn put_large_level(bw: &mut Run, mut v: i32, p: &[u8; NUM_PROBAS]) {
+    let tab: &[u8] = if v < 3 + (8 << 1) {
+        // CAT3  (3b)
+        bw.put_bit(false, p[8]);
+        bw.put_bit(false, p[9]);
+        v -= 3 + 8;
+        &CAT3
+    } else if v < 3 + (8 << 2) {
+        // CAT4  (4b)
+        bw.put_bit(false, p[8]);
+        bw.put_bit(true, p[9]);
+        v -= 3 + (8 << 1);
+        &CAT4
+    } else if v < 3 + (8 << 3) {
+        // CAT5  (5b)
+        bw.put_bit(true, p[8]);
+        bw.put_bit(false, p[10]);
+        v -= 3 + (8 << 2);
+        &CAT5
+    } else {
+        // CAT6 (11b)
+        bw.put_bit(true, p[8]);
+        bw.put_bit(true, p[10]);
+        v -= 3 + (8 << 3);
+        &CAT6
+    };
+    for (i, &proba) in tab.iter().enumerate() {
+        bw.put_bit(v & (1 << (tab.len() - 1 - i)) != 0, proba);
+    }
 }
 
 /// A block of a macroblock, by its place in the coding order.
