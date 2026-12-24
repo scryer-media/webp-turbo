@@ -11,9 +11,8 @@ use std::arch::x86::*;
 use std::arch::x86_64::*;
 
 use super::sse2::{
-    self, Counters, POSITION_BITS, horizontal_add8b, horizontal_add16b, horizontal_add32b,
-    itransform_one, load4, load7, load8, load16, next_blocks, shuffle, store_two_s32, store8,
-    store16, two_sums,
+    self, POSITION_BITS, horizontal_add8b, horizontal_add16b, horizontal_add32b, itransform_one,
+    load4, load7, load8, load16, shuffle, store_two_s32, store8, store16, two_sums,
 };
 use super::ssim::{DistoStats, ssim_from_stats};
 use super::trellis::{MAX_TWICE_LEVEL, TrellisCoeffs, positions, search};
@@ -299,45 +298,6 @@ fn ftransform2(src: &[u8], reference: &[u8], out: &mut [i16]) {
     let (block0, block1) = transform_two(src, reference);
     store_s16x16(out, block0);
     store_s16x16(&mut out[16..], block1);
-}
-
-//------------------------------------------------------------------------------
-// Compute susceptibility based on DCT-coeff histograms.
-
-#[target_feature(enable = "avx2")]
-fn collect_histogram(
-    reference: &[u8],
-    pred: &[u8],
-    start_block: usize,
-    end_block: usize,
-) -> Vp8Histogram {
-    let bins = |v: __m256i| {
-        // bin = min(abs(v) >> 3, MAX_COEFF_THRESH)
-        let v = _mm256_srli_epi16::<3>(_mm256_abs_epi16(v));
-        _mm256_min_epi16(v, _mm256_set1_epi16(MAX_COEFF_THRESH as i16))
-    };
-    let mut counters = Counters::new();
-    let mut blocks = &DSP_SCAN[start_block..end_block];
-    while let Some((scan, two)) = next_blocks(&mut blocks) {
-        let mut out = [0i16; 32];
-        if two {
-            let reference = &reference[scan..];
-            let src = [
-                load_rows_of_two(reference, 0),
-                load_rows_of_two(reference, 2),
-            ];
-            let (block0, block1) = transform_two(src, &pred[scan..]);
-            store_s16x16(&mut out, bins(block0));
-            store_s16x16(&mut out[16..], bins(block1));
-            counters.add(&out);
-        } else {
-            sse2::ftransform(&reference[scan..], &pred[scan..], &mut out);
-            let block = bins(load_s16x16(&out));
-            store_s16x16(&mut out, block);
-            counters.add(&out[..16]);
-        }
-    }
-    counters.histogram()
 }
 
 //------------------------------------------------------------------------------
@@ -768,21 +728,6 @@ fn transform_modes(src: &[u8], preds: &[u8], out: &mut I4Coeffs) {
     }
 }
 
-#[target_feature(enable = "avx2")]
-fn quantize_modes(
-    coeffs: &mut I4Coeffs,
-    levels: &mut I4Coeffs,
-    mtx: &Vp8Matrix,
-) -> [u8; NUM_BMODES] {
-    let mut counts = [0; NUM_BMODES];
-    let blocks = coeffs.iter_mut().zip(levels);
-    for (count, (coeffs, levels)) in counts.iter_mut().zip(blocks) {
-        let levels = do_quantize_block(coeffs, levels, Some(&mtx.sharpen), mtx);
-        *count = count_non_zero(levels) as u8;
-    }
-    counts
-}
-
 /// The sum of the four 32-bit values of each lane.
 #[inline]
 #[target_feature(enable = "avx2")]
@@ -970,10 +915,12 @@ pub(super) const TABLE: EncDsp = EncDsp {
     quantize_block_wht: kernel!(quantize_block_wht(i: &mut [i16; 16], o: &mut [i16; 16], m: &Vp8Matrix) -> bool),
     trellis_quantize_block: kernel!(trellis_quantize_block(i: &mut [i16; 16], o: &mut [i16; 16], t: &Trellis) -> u32),
     transform_modes: kernel!(transform_modes(s: &[u8], p: &[u8], o: &mut I4Coeffs)),
-    quantize_modes: kernel!(quantize_modes(c: &mut I4Coeffs, l: &mut I4Coeffs, m: &Vp8Matrix) -> [u8; NUM_BMODES]),
+    // Level with 256 bits on wide cores and well ahead on narrow ones.
+    quantize_modes: super::sse41::TABLE.quantize_modes,
     score_modes: kernel!(score_modes(s: &[u8], p: &[u8], c: &I4Coeffs, w: Option<&[u16; 16]>, o: &mut I4Scores)),
     sse_modes: kernel!(sse_modes(s: &[u8], p: &[u8]) -> [i32; NUM_BMODES]),
-    collect_histogram: kernel!(collect_histogram(r: &[u8], p: &[u8], s: usize, e: usize) -> Vp8Histogram),
+    // Likewise.
+    collect_histogram: super::sse41::TABLE.collect_histogram,
     get_residual_cost: kernel!(get_residual_cost(c: usize, r: &Vp8Residual) -> i32),
     last_non_zero: kernel!(last_non_zero(c: &[i16; 16]) -> i32),
     ssim_get: kernel!(ssim_get(a: &[u8], s: usize, b: &[u8], t: usize) -> f64),
