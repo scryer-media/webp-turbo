@@ -1,83 +1,85 @@
-//! Decoding a still image while its file arrives.
+//! Decoding a still picture while its file arrives.
 
-use std::io;
+use std::fmt;
 
-use super::format::{Output, Window};
-use super::memory::{self, Budget};
-use super::{DecodingError, MAX_CHUNK_PAYLOAD, OutputFormat, VP8X_CHUNK_SIZE, WebPDecodeOptions};
-use crate::decode::DecodeLimits;
-use crate::extended::{self, AlphaDecoder};
+use crate::decoder::format::Output;
+use crate::decoder::memory;
+use crate::error::{DecodeError, FourCc, Malformed, Unsupported};
+use crate::extended::AlphaDecoder;
 use crate::lossless::{ChunkData, LosslessImage};
 use crate::lossy::{self, LossyImage};
+
+use super::file::{self, ALPH, Canvas, MAX_CHUNK_PAYLOAD, VP8, VP8L, VP8X, VP8X_CHUNK_SIZE};
+use super::{DecodeLimits, DecodeOptions, OutputSize};
 
 /// Whether an [`IncrementalDecoder`] needs more data.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
-pub enum IncrementalStatus {
+pub enum Progress {
     /// All that there is was used, and the image is not finished.
     NeedsData,
     /// All rows are decoded. What follows in the file makes no difference.
     Complete,
 }
 
-/// Decodes a still image while its file arrives, for example over a network.
+/// Decodes a still picture while its file arrives, for example over a network.
 ///
-/// Each piece of the file is given to [`append`](Self::append), in order and of
-/// any size. The rows that are finished are in [`rows`](Self::rows) from then on,
-/// and do not change any more. Once the image is complete they are those that
-/// [`WebPDecoder::read_image`](crate::WebPDecoder::read_image) gives for the whole
-/// file.
+/// Each piece of the file is given to [`push`](Self::push), in order and of any
+/// size. The rows that are finished are in [`rows`](Self::rows) from then on, and do
+/// not change any more. Once the picture is complete they are what
+/// [`Image::to_pixels`](crate::Image::to_pixels) gives for the whole file.
 ///
 /// If the file is in one buffer that grows, [`update`](Self::update) takes that
 /// instead, which saves a copy of what is not used yet.
 ///
-/// The decoder goes on where it stopped, whatever the size of the pieces. It
-/// keeps the pixels, what it needs to decode a few rows, and as much of the file
-/// as is still needed: for a lossy image a few bytes, or everything from the
-/// first unfinished part on if the encoder has split it. Alpha is kept as it is
-/// in the file until it is used.
+/// The decoder goes on where it stopped, whatever the size of the pieces. It keeps
+/// the pixels, what it needs to decode a few rows, and as much of the file as is
+/// still needed: for a lossy picture a few bytes, or everything from the first
+/// unfinished part on if the encoder has split it. Alpha is kept as it is in the
+/// file until it is used.
 ///
-/// How soon rows come out depends on the file. In a lossy image the borders
-/// between blocks are smoothed and colors interpolated, so that the last rows of
-/// what was decoded wait for the next 16. A lossless image begins with tables
-/// that apply to all of it, which have to be there first.
+/// How soon rows come out depends on the file. In a lossy picture the borders
+/// between blocks are smoothed and colours interpolated, so that the last rows of
+/// what was decoded wait for the next 16. A lossless picture begins with tables that
+/// apply to all of it, which have to be there first.
 ///
-/// Animations are refused with [`DecodingError::UnsupportedFeature`], as they are
-/// by libwebp's incremental decoder. Metadata is passed over.
+/// Animations are [`Unsupported::IncrementalAnimation`], as they are for libwebp's
+/// incremental decoder. Metadata is passed over.
 ///
 /// ```
 /// use std::io::Read;
-/// use webp_turbo::{DecodingError, IncrementalDecoder, IncrementalStatus};
+/// use webp_turbo::{DecodeLimits, DecodeOptions, IncrementalDecoder, PixelFormat, Progress};
 ///
-/// fn show(mut source: impl Read) -> Result<Vec<u8>, DecodingError> {
-///     let mut decoder = IncrementalDecoder::new();
+/// fn show(mut source: impl Read) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+///     let options = DecodeOptions::new(PixelFormat::Rgba8);
+///     let mut decoder = IncrementalDecoder::new(DecodeLimits::default(), &options);
 ///     let mut piece = [0; 4096];
 ///     let mut shown = 0;
 ///     loop {
 ///         let len = source.read(&mut piece)?;
 ///         if len == 0 {
-///             // The file ends before the image does, unless this succeeds.
+///             // The file ends before the picture does, unless this succeeds.
 ///             decoder.finish()?;
 ///             break;
 ///         }
-///         let status = decoder.append(&piece[..len])?;
+///         let progress = decoder.push(&piece[..len])?;
 ///         if decoder.num_rows() > shown {
 ///             // Draw the rows from `shown` on, which are in `decoder.rows()`.
 ///             shown = decoder.num_rows();
 ///         }
-///         if status == IncrementalStatus::Complete {
+///         if progress == Progress::Complete {
 ///             break;
 ///         }
 ///     }
 ///     Ok(decoder.into_pixels())
 /// }
 /// # let file = std::fs::File::open("tests/images/gallery1/1.webp")?;
-/// # assert_eq!(show(file)?.len(), 550 * 368 * 3);
-/// # Ok::<(), DecodingError>(())
+/// # assert_eq!(show(file)?.len(), 550 * 368 * 4);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 pub struct IncrementalDecoder {
-    options: WebPDecodeOptions,
-    memory_limit: usize,
+    limits: DecodeLimits,
+    options: DecodeOptions,
     /// How the data comes, once it has.
     source: Option<Source>,
     /// How much of the file has come.
@@ -90,17 +92,27 @@ pub struct IncrementalDecoder {
     num_used: usize,
 
     stage: Stage,
-    /// The width and height of the image.
+    /// The width and height of the picture.
     size: Option<(u32, u32)>,
-    output: Option<(OutputFormat, Output)>,
+    output: Option<Output>,
     /// All the pixels of the output, once there are any.
     pixels: Vec<u8>,
     num_rows: usize,
 }
 
+impl fmt::Debug for IncrementalDecoder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IncrementalDecoder")
+            .field("size", &self.size)
+            .field("num_rows", &self.num_rows)
+            .field("is_complete", &matches!(self.stage, Stage::Complete))
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Source {
-    Append,
+    Push,
     Update,
 }
 
@@ -111,7 +123,6 @@ enum Stage {
     /// A chunk of a file with a VP8X chunk.
     Chunks {
         riff_end: u64,
-        has_alpha: bool,
         alpha: Option<Vec<u8>>,
     },
     /// The rest of an ALPH chunk, of which `data` has the first bytes.
@@ -134,14 +145,42 @@ struct Chunk {
     /// Where its data is in the file.
     start: usize,
     end: usize,
-    /// What the VP8X chunk says, or that there is an ALPH chunk.
-    has_alpha: bool,
     /// The data of the ALPH chunk.
     alpha: Option<Vec<u8>>,
     /// How much data there has to be to read the headers, as far as is known.
     needed: usize,
     /// The memory that decoding takes, once it started.
     memory: usize,
+}
+
+impl Chunk {
+    const fn kind(&self) -> FourCc {
+        if self.is_lossy { VP8 } else { VP8L }
+    }
+}
+
+/// Whether the file ends in a chunk.
+struct ChunkEnd {
+    kind: FourCc,
+    is_cut: bool,
+}
+
+impl ChunkEnd {
+    fn new(chunk: &Chunk, data: &Data<'_>) -> Self {
+        Self {
+            kind: chunk.kind(),
+            is_cut: data.is_last && data.end() < chunk.end,
+        }
+    }
+
+    /// The error for the chunk that decoding its data gave.
+    fn error(&self, error: DecodeError) -> DecodeError {
+        if self.is_cut {
+            file::cut_error(self.kind, error)
+        } else {
+            error
+        }
+    }
 }
 
 enum Image {
@@ -183,15 +222,14 @@ impl<'a> Data<'a> {
     }
 }
 
-fn unexpected_end() -> DecodingError {
-    io::Error::from(io::ErrorKind::UnexpectedEof).into()
-}
+/// The file ends where another chunk is needed.
+const CUT: DecodeError = DecodeError::Truncated { within: None };
 
 /// The name and size of the chunk whose header this is.
-fn chunk_header(header: &[u8]) -> ([u8; 4], u64) {
+fn chunk_header(header: &[u8]) -> (FourCc, u64) {
     let (name, size) = header.split_at(4);
     let size = u32::from_le_bytes([size[0], size[1], size[2], size[3]]);
-    ([name[0], name[1], name[2], name[3]], size.into())
+    (FourCc([name[0], name[1], name[2], name[3]]), size.into())
 }
 
 /// A place in the file. Where a `usize` cannot hold it, no data gets there.
@@ -199,28 +237,16 @@ fn place(position: u64) -> usize {
     usize::try_from(position).unwrap_or(usize::MAX)
 }
 
-impl Default for IncrementalDecoder {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl IncrementalDecoder {
     /// A decoder for one file.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::new_with_options(WebPDecodeOptions::default())
-    }
-
-    /// A decoder for one file that decodes it as `options` say.
     ///
-    /// Whether a [part of the image](WebPDecodeOptions::crop) is inside it is
-    /// known once its size is.
+    /// Whether the picture is within the limits, and the options go with it, is known
+    /// once its size is.
     #[must_use]
-    pub fn new_with_options(options: WebPDecodeOptions) -> Self {
+    pub fn new(limits: impl Into<DecodeLimits>, options: &DecodeOptions) -> Self {
         Self {
-            options,
-            memory_limit: usize::MAX,
+            limits: limits.into(),
+            options: *options,
             source: None,
             len: 0,
             first_byte: 0,
@@ -234,41 +260,44 @@ impl IncrementalDecoder {
         }
     }
 
-    /// Sets the most bytes of memory that the decoder may take. There is no
-    /// limit by default.
-    ///
-    /// Everything counts that the decoder holds: the pixels, what it keeps of the
-    /// file, and what decoding takes. An image that needs more fails with
-    /// [`DecodingError::MemoryLimitExceeded`].
-    pub fn set_memory_limit(&mut self, limit: usize) {
-        self.memory_limit = limit;
-    }
-
     /// Takes the next piece of the file and decodes as far as possible.
     ///
-    /// After an error, which is one that the image has whatever follows, the
-    /// decoder takes no more data. The rows that were finished stay.
-    pub fn append(&mut self, data: &[u8]) -> Result<IncrementalStatus, DecodingError> {
-        self.set_source(Source::Append)?;
-        let result = self.append_data(data);
+    /// Memory counts towards [the limit](DecodeLimits::with_max_memory) for all that
+    /// the decoder holds: the pixels, what it keeps of the file, and what decoding
+    /// takes.
+    ///
+    /// # Errors
+    ///
+    /// What is wrong with the file, or with the options for it, as far as it shows.
+    /// That does not change with what follows, so the decoder takes no more data then
+    /// and gives [`Failed`](DecodeError::Failed). The rows that were finished stay.
+    ///
+    /// [`InputMode`](DecodeError::InputMode) after [`update`](Self::update), which
+    /// changes nothing.
+    pub fn push(&mut self, data: &[u8]) -> Result<Progress, DecodeError> {
+        self.set_source(Source::Push)?;
+        let result = self.push_data(data);
         self.finish_step(result)
     }
 
-    /// Takes all of the file that there is so far, and decodes as far as
-    /// possible.
+    /// Takes all of the file that there is so far, and decodes as far as possible.
     ///
-    /// `data` starts with what it was the last time. It cannot be used together
-    /// with [`append`](Self::append), whose errors it has.
-    pub fn update(&mut self, data: &[u8]) -> Result<IncrementalStatus, DecodingError> {
+    /// `file` starts with what it was the last time. This cannot be used together
+    /// with [`push`](Self::push).
+    ///
+    /// # Errors
+    ///
+    /// Those of [`push`](Self::push), with
+    /// [`InputMode`](DecodeError::InputMode) after that or if `file` is shorter than
+    /// it was.
+    pub fn update(&mut self, file: &[u8]) -> Result<Progress, DecodeError> {
         self.set_source(Source::Update)?;
-        if data.len() < self.len {
-            return Err(DecodingError::InvalidParameter(
-                "The file is shorter than it was".to_owned(),
-            ));
+        if file.len() < self.len {
+            return Err(DecodeError::InputMode);
         }
-        self.len = data.len();
+        self.len = file.len();
         let result = self.advance(Data {
-            bytes: data,
+            bytes: file,
             base: 0,
             is_last: false,
             held: 0,
@@ -276,19 +305,26 @@ impl IncrementalDecoder {
         self.finish_step(result)
     }
 
-    /// Says that there is no more data.
+    /// Says that there is no more data. There is no need to if the picture is
+    /// [complete](Progress::Complete).
     ///
-    /// If the image is not complete, that is an error, unless
-    /// [`WebPDecoder`](crate::WebPDecoder) accepts a file that ends here: only
-    /// bytes that make no difference may be missing. After
-    /// [`update`](Self::update) none may.
-    pub fn finish(&mut self) -> Result<(), DecodingError> {
+    /// # Errors
+    ///
+    /// [`Truncated`](DecodeError::Truncated) if the picture is not complete, unless
+    /// it is decoded from a slice that ends here, too: only bytes that make no
+    /// difference may be missing. After [`update`](Self::update) none may.
+    pub fn finish(&mut self) -> Result<(), DecodeError> {
         if matches!(self.stage, Stage::Complete) {
             return Ok(());
         }
         self.check_failed()?;
         let result = if self.source == Some(Source::Update) {
-            Err(unexpected_end())
+            Err(match &self.stage {
+                Stage::Headers(chunk) | Stage::Image(chunk, _) => DecodeError::Truncated {
+                    within: Some(chunk.kind()),
+                },
+                _ => CUT,
+            })
         } else {
             let input = std::mem::take(&mut self.input);
             let bytes = &input[self.num_used..];
@@ -300,35 +336,25 @@ impl IncrementalDecoder {
             })
         };
         match self.finish_step(result)? {
-            IncrementalStatus::Complete => Ok(()),
-            IncrementalStatus::NeedsData => {
+            Progress::Complete => Ok(()),
+            Progress::NeedsData => {
                 self.stage = Stage::Failed;
-                Err(unexpected_end())
+                Err(CUT)
             }
         }
     }
 
-    /// The width and height of the image, once they are known. A
-    /// [part to decode](WebPDecodeOptions::crop) does not change them.
+    /// The width and height of the picture, once they are known. A
+    /// [crop](DecodeOptions::with_crop) does not change them.
     #[must_use]
     pub const fn dimensions(&self) -> Option<(u32, u32)> {
         self.size
     }
 
-    /// The width and height in pixels of what is decoded, the image or
-    /// [a part of it](WebPDecodeOptions::crop), once they are known.
+    /// The size of what is decoded, once it is known.
     #[must_use]
-    pub fn output_dimensions(&self) -> Option<(u32, u32)> {
-        let (_, output) = self.output?;
-        Some((output.window.width as u32, output.window.height as u32))
-    }
-
-    /// The layout of the pixels, once it is known. Unless it was
-    /// [chosen](WebPDecodeOptions::output_format), it is [`OutputFormat::Rgba`] if
-    /// the image has alpha and [`OutputFormat::Rgb`] if not.
-    #[must_use]
-    pub fn output_format(&self) -> Option<OutputFormat> {
-        self.output.map(|(format, _)| format)
+    pub fn output_size(&self) -> Option<OutputSize> {
+        OutputSize::of(self.output.as_ref()?).ok()
     }
 
     /// How many rows are finished, from the top.
@@ -337,14 +363,13 @@ impl IncrementalDecoder {
         self.num_rows as u32
     }
 
-    /// The pixels of the rows that are finished, without padding.
+    /// The rows that are finished.
     #[must_use]
     pub fn rows(&self) -> &[u8] {
         &self.pixels[..self.len_of_rows()]
     }
 
-    /// The pixels of the rows that are finished, which is all of them if the image
-    /// is complete.
+    /// The rows that are finished, which is all of them if the picture is complete.
     #[must_use]
     pub fn into_pixels(mut self) -> Vec<u8> {
         self.pixels.truncate(self.len_of_rows());
@@ -352,34 +377,56 @@ impl IncrementalDecoder {
     }
 
     fn len_of_rows(&self) -> usize {
+        // There are as many pixels as that.
         self.output
-            .map_or(0, |(_, output)| self.num_rows * output.stride())
+            .and_then(|output| output.len_of(self.num_rows).ok())
+            .unwrap_or(0)
     }
 
-    fn check_failed(&self) -> Result<(), DecodingError> {
+    /// The memory that can still be allocated beside `held` bytes.
+    fn left_beside(&self, held: usize) -> usize {
+        usize::try_from(self.limits.max_memory())
+            .unwrap_or(usize::MAX)
+            .saturating_sub(held)
+    }
+
+    fn too_much(&self, held: usize, more: usize) -> DecodeError {
+        DecodeError::TooMuchMemory {
+            needed: held.saturating_add(more) as u64,
+            limits: self.limits,
+        }
+    }
+
+    /// Notes the size of the picture, which has to be within the limits.
+    fn set_size(&mut self, width: u32, height: u32) -> Result<(), DecodeError> {
+        if !self.limits.allow(width, height) {
+            return Err(DecodeError::TooLarge {
+                width,
+                height,
+                limits: self.limits,
+            });
+        }
+        self.size = Some((width, height));
+        Ok(())
+    }
+
+    fn check_failed(&self) -> Result<(), DecodeError> {
         if matches!(self.stage, Stage::Failed) {
-            return Err(DecodingError::InvalidParameter(
-                "There was an error before".to_owned(),
-            ));
+            return Err(DecodeError::Failed);
         }
         Ok(())
     }
 
-    fn set_source(&mut self, source: Source) -> Result<(), DecodingError> {
+    fn set_source(&mut self, source: Source) -> Result<(), DecodeError> {
         self.check_failed()?;
         if *self.source.get_or_insert(source) != source {
-            return Err(DecodingError::InvalidParameter(
-                "Data was both appended and updated".to_owned(),
-            ));
+            return Err(DecodeError::InputMode);
         }
         Ok(())
     }
 
     /// Frees what is not needed any more after the last step or an error.
-    fn finish_step(
-        &mut self,
-        result: Result<(), DecodingError>,
-    ) -> Result<IncrementalStatus, DecodingError> {
+    fn finish_step(&mut self, result: Result<(), DecodeError>) -> Result<Progress, DecodeError> {
         if result.is_err() {
             self.stage = Stage::Failed;
         }
@@ -389,19 +436,19 @@ impl IncrementalDecoder {
         }
         result?;
         Ok(match self.stage {
-            Stage::Complete => IncrementalStatus::Complete,
-            _ => IncrementalStatus::NeedsData,
+            Stage::Complete => Progress::Complete,
+            _ => Progress::NeedsData,
         })
     }
 
-    fn append_data(&mut self, data: &[u8]) -> Result<(), DecodingError> {
+    fn push_data(&mut self, data: &[u8]) -> Result<(), DecodeError> {
         if matches!(self.stage, Stage::Complete) {
             return Ok(());
         }
         let base = self.len;
         self.len = base
             .checked_add(data.len())
-            .ok_or(DecodingError::ImageTooLarge)?;
+            .ok_or(DecodeError::OutOfMemory)?;
         if self.input.is_empty() {
             // Most of it may not have to be kept.
             self.advance(Data {
@@ -438,7 +485,7 @@ impl IncrementalDecoder {
     }
 
     /// Adds to what is kept of the file.
-    fn keep(&mut self, data: &[u8]) -> Result<(), DecodingError> {
+    fn keep(&mut self, data: &[u8]) -> Result<(), DecodeError> {
         let (len, capacity) = (self.input.len(), self.input.capacity());
         if data.len() > capacity - len {
             // Only once half of it is free, so that a byte is moved rarely.
@@ -448,15 +495,16 @@ impl IncrementalDecoder {
             }
             let least = self.input.len() + data.len();
             if least > capacity {
-                let left = self.memory_limit.saturating_sub(self.memory_held());
+                let held = self.memory_held();
+                let left = self.left_beside(held);
                 // The old one is there until its bytes are moved.
                 if least > left {
-                    return Err(DecodingError::MemoryLimitExceeded);
+                    return Err(self.too_much(held, least));
                 }
                 let new = least.max(2 * capacity).min(left);
                 self.input
                     .try_reserve_exact(new - self.input.len())
-                    .map_err(|_| DecodingError::MemoryLimitExceeded)?;
+                    .map_err(|_| DecodeError::OutOfMemory)?;
             }
         }
         self.input.extend_from_slice(data);
@@ -481,7 +529,7 @@ impl IncrementalDecoder {
     }
 
     /// Does all that can be done with the data there is.
-    fn advance(&mut self, data: Data<'_>) -> Result<(), DecodingError> {
+    fn advance(&mut self, data: Data<'_>) -> Result<(), DecodeError> {
         loop {
             // An error leaves this.
             self.stage = match std::mem::replace(&mut self.stage, Stage::Failed) {
@@ -489,14 +537,12 @@ impl IncrementalDecoder {
                     Some(stage) => stage,
                     None => return self.wait(Stage::Start, &data),
                 },
-                Stage::Chunks {
-                    riff_end,
-                    has_alpha,
-                    alpha,
-                } => match self.read_chunk(riff_end, has_alpha, alpha, &data)? {
-                    (stage, true) => stage,
-                    (stage, false) => return self.wait(stage, &data),
-                },
+                Stage::Chunks { riff_end, alpha } => {
+                    match self.read_chunk(riff_end, alpha, &data)? {
+                        (stage, true) => stage,
+                        (stage, false) => return self.wait(stage, &data),
+                    }
+                }
                 Stage::Alpha {
                     riff_end,
                     data: alpha,
@@ -505,12 +551,17 @@ impl IncrementalDecoder {
                     stage @ Stage::Alpha { .. } => return self.wait(stage, &data),
                     stage => stage,
                 },
-                Stage::Headers(chunk) => match self.read_headers(chunk, &data)? {
-                    stage @ Stage::Headers(_) => return self.wait(stage, &data),
-                    stage => stage,
-                },
+                Stage::Headers(chunk) => {
+                    let end = ChunkEnd::new(&chunk, &data);
+                    let stage = self.read_headers(chunk, &data).map_err(|e| end.error(e))?;
+                    if matches!(stage, Stage::Headers(_)) {
+                        return self.wait(stage, &data);
+                    }
+                    stage
+                }
                 Stage::Image(chunk, image) => {
-                    self.stage = self.decode(chunk, image, &data)?;
+                    let end = ChunkEnd::new(&chunk, &data);
+                    self.stage = self.decode(chunk, image, &data).map_err(|e| end.error(e))?;
                     return Ok(());
                 }
                 stage => {
@@ -522,11 +573,14 @@ impl IncrementalDecoder {
     }
 
     /// Goes on with `stage` when there is more data.
-    fn wait(&mut self, stage: Stage, data: &Data<'_>) -> Result<(), DecodingError> {
+    fn wait(&mut self, stage: Stage, data: &Data<'_>) -> Result<(), DecodeError> {
         if data.is_last {
             return Err(match stage {
-                Stage::Chunks { .. } | Stage::Alpha { .. } => DecodingError::ChunkMissing,
-                _ => unexpected_end(),
+                Stage::Headers(chunk) => DecodeError::Truncated {
+                    within: Some(chunk.kind()),
+                },
+                Stage::Alpha { .. } => DecodeError::Truncated { within: Some(ALPH) },
+                _ => CUT,
             });
         }
         self.stage = stage;
@@ -535,66 +589,51 @@ impl IncrementalDecoder {
 
     /// Reads the headers of the file and its first chunk, and all of a VP8X chunk.
     /// `None` if they are not there yet.
-    fn read_start(&mut self, data: &Data<'_>) -> Result<Option<Stage>, DecodingError> {
-        let Some(header) = data.get(0, 12) else {
+    fn read_start(&mut self, data: &Data<'_>) -> Result<Option<Stage>, DecodeError> {
+        // Nothing was used yet, so this is the start of the file.
+        let Some(riff_end) = file::riff_end(data.bytes)? else {
             return Ok(None);
         };
-        let (name, riff_size) = chunk_header(header);
-        if name != *b"RIFF" {
-            return Err(DecodingError::ChunkHeaderInvalid(name));
-        }
-        if header[8..] != *b"WEBP" {
-            let name = [header[8], header[9], header[10], header[11]];
-            return Err(DecodingError::WebpSignatureInvalid(name));
-        }
-        // There has to be room for the signature and the header of a chunk.
-        if !(12..=MAX_CHUNK_PAYLOAD).contains(&riff_size) {
-            return Err(DecodingError::InvalidChunkSize);
-        }
         let Some(header) = data.get(12, 8) else {
             return Ok(None);
         };
-        let (name, size) = chunk_header(header);
+        let (kind, size) = chunk_header(header);
         let start = 20;
-        let riff_end = 8 + riff_size;
-        if start + size > riff_end {
-            return Err(DecodingError::InvalidChunkSize);
+        if size > MAX_CHUNK_PAYLOAD || start + size + size % 2 > riff_end {
+            return Err(Malformed::ChunkSize(kind).into());
         }
-        match &name {
-            b"VP8 " | b"VP8L" => {
+        match kind {
+            VP8 | VP8L => {
                 self.first_byte = place(start);
                 Ok(Some(Stage::Headers(Chunk {
-                    is_lossy: name == *b"VP8 ",
+                    is_lossy: kind == VP8,
                     start: place(start),
                     end: place(start + size),
-                    has_alpha: false,
                     alpha: None,
                     needed: 0,
                     memory: 0,
                 })))
             }
-            b"VP8X" => {
+            VP8X => {
                 if size != VP8X_CHUNK_SIZE {
-                    return Err(DecodingError::InvalidChunkSize);
+                    return Err(Malformed::ChunkSize(kind).into());
                 }
-                let Some(mut fields) = data.get(place(start), size as usize) else {
+                let fields = data.get(place(start), size as usize);
+                let Some(fields) = fields.and_then(|fields| fields.first_chunk()) else {
                     return Ok(None);
                 };
-                let info = extended::read_extended_header(&mut fields)?;
-                if info.animation {
-                    return Err(DecodingError::UnsupportedFeature(
-                        "Incremental decoding of animations".to_owned(),
-                    ));
+                let canvas = Canvas::new(fields)?;
+                if canvas.is_animated {
+                    return Err(Unsupported::IncrementalAnimation.into());
                 }
-                self.size = Some((info.canvas_width, info.canvas_height));
+                self.set_size(canvas.width, canvas.height)?;
                 self.first_byte = place(start + size);
                 Ok(Some(Stage::Chunks {
                     riff_end,
-                    has_alpha: info.alpha,
                     alpha: None,
                 }))
             }
-            _ => Err(DecodingError::ChunkHeaderInvalid(name)),
+            _ => Err(Malformed::MisplacedChunk(kind).into()),
         }
     }
 
@@ -603,38 +642,29 @@ impl IncrementalDecoder {
     fn read_chunk(
         &mut self,
         riff_end: u64,
-        has_alpha: bool,
         alpha: Option<Vec<u8>>,
         data: &Data<'_>,
-    ) -> Result<(Stage, bool), DecodingError> {
+    ) -> Result<(Stage, bool), DecodeError> {
         let position = self.first_byte as u64;
         if position >= riff_end {
-            return Err(DecodingError::ChunkMissing);
+            return Err(Malformed::MissingImage.into());
         }
         if position + 8 > riff_end {
-            return Err(DecodingError::InvalidChunkSize);
+            return Err(Malformed::FileSize.into());
         }
-        let mut stage = Stage::Chunks {
-            riff_end,
-            has_alpha,
-            alpha,
-        };
+        let mut stage = Stage::Chunks { riff_end, alpha };
         let Some(header) = data.get(self.first_byte, 8) else {
             return Ok((stage, false));
         };
-        let (name, size) = chunk_header(header);
+        let (kind, size) = chunk_header(header);
         let start = position + 8;
         let next = start + size + size % 2;
         if size > MAX_CHUNK_PAYLOAD || next > riff_end {
-            return Err(DecodingError::InvalidChunkSize);
+            return Err(Malformed::ChunkSize(kind).into());
         }
-        let is_image = matches!(&name, b"VP8 " | b"VP8L");
+        let is_image = matches!(kind, VP8 | VP8L);
         // Alpha is not read if the pixels have none.
-        let reads_alpha = self
-            .options
-            .output_format
-            .is_none_or(OutputFormat::has_alpha);
-        if name == *b"ALPH" && reads_alpha {
+        if kind == ALPH && self.options.format().has_alpha() {
             self.first_byte = place(start);
             // The last one counts.
             stage = Stage::Alpha {
@@ -643,19 +673,14 @@ impl IncrementalDecoder {
                 size: place(size),
             };
             return Ok((stage, true));
-        } else if is_image
-            && let Stage::Chunks {
-                alpha, has_alpha, ..
-            } = stage
-        {
+        } else if is_image && let Stage::Chunks { alpha, .. } = stage {
             self.first_byte = place(start);
             stage = Stage::Headers(Chunk {
-                is_lossy: name == *b"VP8 ",
+                is_lossy: kind == VP8,
                 start: place(start),
                 end: place(start + size),
-                has_alpha,
                 // A lossless image has its own.
-                alpha: alpha.filter(|_| name == *b"VP8 "),
+                alpha: alpha.filter(|_| kind == VP8),
                 needed: 0,
                 memory: 0,
             });
@@ -673,7 +698,7 @@ impl IncrementalDecoder {
         mut alpha: Vec<u8>,
         size: usize,
         data: &Data<'_>,
-    ) -> Result<Stage, DecodingError> {
+    ) -> Result<Stage, DecodeError> {
         let left = size - alpha.len();
         let end = self.first_byte.saturating_add(left);
         let bytes = data.chunk(self.first_byte, end).bytes;
@@ -682,13 +707,13 @@ impl IncrementalDecoder {
             // The size is not to be trusted, so the buffer grows with what comes.
             let new = least.max(2 * alpha.capacity()).min(size);
             let held = self.memory_held().saturating_add(data.held);
-            let left = self.memory_limit.saturating_sub(held);
-            if new > left.saturating_sub(alpha.capacity()) {
-                return Err(DecodingError::MemoryLimitExceeded);
+            let held = held.saturating_add(alpha.capacity());
+            if new > self.left_beside(held) {
+                return Err(self.too_much(held, new));
             }
             alpha
                 .try_reserve_exact(new - alpha.len())
-                .map_err(|_| DecodingError::MemoryLimitExceeded)?;
+                .map_err(|_| DecodeError::OutOfMemory)?;
         }
         alpha.extend_from_slice(bytes);
         self.first_byte += bytes.len();
@@ -702,14 +727,13 @@ impl IncrementalDecoder {
         self.first_byte = self.first_byte.saturating_add(size % 2);
         Ok(Stage::Chunks {
             riff_end,
-            has_alpha: true,
             alpha: Some(alpha),
         })
     }
 
     /// Reads what is in front of the pixels in the chunk of the image. Returns
     /// [`Stage::Headers`] if that is not there yet.
-    fn read_headers(&mut self, mut chunk: Chunk, data: &Data<'_>) -> Result<Stage, DecodingError> {
+    fn read_headers(&mut self, mut chunk: Chunk, data: &Data<'_>) -> Result<Stage, DecodeError> {
         let len = chunk.end - chunk.start;
         let bytes = data.chunk(chunk.start, chunk.end).bytes;
         let is_complete = data.is_last || bytes.len() == len;
@@ -718,7 +742,7 @@ impl IncrementalDecoder {
         }
 
         let output = match self.output {
-            Some((_, output)) => output,
+            Some(output) => output,
             None => {
                 let least = if chunk.is_lossy { 10 } else { 5 };
                 if !is_complete && bytes.len() < least {
@@ -727,7 +751,7 @@ impl IncrementalDecoder {
                 self.read_size(&chunk, bytes)?
             }
         };
-        let (width, height) = self.size.ok_or(DecodingError::InconsistentImageSizes)?;
+        let (width, height) = self.size.ok_or(Malformed::ImageSize)?;
         let output_len = output.len()?;
 
         // What is left for decoding.
@@ -745,20 +769,11 @@ impl IncrementalDecoder {
         let held = (self.memory_held() as u64)
             .saturating_add((data.held + alpha_len) as u64)
             .saturating_add(output_len as u64);
-        let limit = self.memory_limit;
-        let mut budget = if limit == usize::MAX {
-            Budget::UNLIMITED
-        } else {
-            memory::budget(
-                DecodeLimits::new(u64::MAX).with_max_memory(limit as u64),
-                held,
-                least,
-            )?
-        };
+        let mut budget = memory::budget(self.limits, held, least)?;
         let before = budget.left();
 
         let image = if chunk.is_lossy {
-            let method = self.options.lossy_upsampling;
+            let method = self.options.upsampling().into();
             let Some(image) = LossyImage::new(bytes, len, width, height, &output, method)? else {
                 return Ok(Stage::Headers(chunk));
             };
@@ -800,35 +815,22 @@ impl IncrementalDecoder {
     }
 
     /// Finds out what the output is from the start of the image.
-    fn read_size(&mut self, chunk: &Chunk, bytes: &[u8]) -> Result<Output, DecodingError> {
-        let mut has_alpha = chunk.has_alpha;
+    fn read_size(&mut self, chunk: &Chunk, bytes: &[u8]) -> Result<Output, DecodeError> {
         let size = if chunk.is_lossy {
             lossy::frame_size(bytes)?
         } else {
-            let (&[signature, a, b, c, d], _) = bytes
-                .split_first_chunk::<5>()
-                .ok_or(DecodingError::BitStreamError)?;
-            if signature != 0x2f {
-                return Err(DecodingError::LosslessSignatureInvalid(signature));
-            }
-            let header = u32::from_le_bytes([a, b, c, d]);
-            has_alpha |= (header >> 28) & 1 != 0;
-            ((header & 0x3fff) + 1, ((header >> 14) & 0x3fff) + 1)
+            let (width, height, _) = file::lossless_header(bytes)?;
+            (width, height)
         };
         // The size of a VP8X chunk comes first.
-        let (width, height) = *self.size.get_or_insert(size);
-        if (width, height) != size {
-            return Err(DecodingError::InconsistentImageSizes);
+        if self.size.is_none() {
+            self.set_size(size.0, size.1)?;
+        } else if self.size != Some(size) {
+            return Err(Malformed::ImageSize.into());
         }
-        let default = if has_alpha {
-            OutputFormat::Rgba
-        } else {
-            OutputFormat::Rgb
-        };
-        let format = self.options.output_format.unwrap_or(default);
-        let window = Window::new(self.options.crop, width, height, chunk.is_lossy)?;
-        let output = Output::new(format.layout(), window);
-        self.output = Some((format, output));
+        let (width, height) = size;
+        let output = self.options.output(width, height, chunk.is_lossy)?;
+        self.output = Some(output);
         Ok(output)
     }
 
@@ -838,7 +840,7 @@ impl IncrementalDecoder {
         chunk: Chunk,
         mut image: Image,
         data: &Data<'_>,
-    ) -> Result<Stage, DecodingError> {
+    ) -> Result<Stage, DecodeError> {
         let bytes = data.chunk(chunk.start, chunk.end);
         let is_complete = data.is_last || data.end() >= chunk.end;
         let first_byte = match &mut image {
@@ -858,7 +860,7 @@ impl IncrementalDecoder {
                 image.first_byte()
             }
         };
-        let height = self.output.map_or(0, |(_, output)| output.window.height);
+        let height = self.output.map_or(0, |output| output.window.height);
         if self.num_rows == height {
             return Ok(Stage::Complete);
         }

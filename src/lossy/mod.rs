@@ -112,7 +112,7 @@ pub(crate) fn decode_pixels(
 /// `output` says, into `buf`. All pixels are opaque.
 ///
 /// Fails if the frame has another size, before anything is written, or if
-/// `buf` is not exactly large enough. The first rows can have been written when
+/// `buf` is not large enough. The first rows can have been written when
 /// a later error is found.
 pub(crate) fn decode_pixels_into(
     data: &[u8],
@@ -151,10 +151,10 @@ fn decode_rows(
     buf: &mut [u8],
 ) -> Result<(), DecodeError> {
     let (expected, actual) = (output.len()?, buf.len());
-    if actual != expected {
+    if actual < expected {
         return Err(DecodeError::BufferLength { expected, actual });
     }
-    let mut writer = io::PixelWriter::new(output.window, output.layout.format, method)?;
+    let mut writer = io::PixelWriter::new(output, method)?;
     let mut sink = io::PixelSink {
         writer: &mut writer,
         dst: buf,
@@ -196,7 +196,7 @@ impl LossyImage {
         };
         Ok(Some(Self {
             frame: vp8::PartialFrame::new(headers, &output.window)?,
-            writer: io::PixelWriter::new(output.window, output.layout.format, method)?,
+            writer: io::PixelWriter::new(output, method)?,
         }))
     }
 

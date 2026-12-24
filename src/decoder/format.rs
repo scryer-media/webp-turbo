@@ -144,24 +144,67 @@ impl Window {
 pub(crate) struct Output {
     pub(crate) layout: PixelLayout,
     pub(crate) window: Window,
+    /// The bytes from one row to the next. What is between two rows is left
+    /// alone.
+    pub(crate) stride: usize,
 }
 
 impl Output {
+    /// Rows without padding.
     pub(crate) const fn new(layout: PixelLayout, window: Window) -> Self {
-        Self { layout, window }
+        Self {
+            layout,
+            window,
+            stride: window.width * layout.bytes(),
+        }
+    }
+
+    /// Rows that begin `stride` bytes apart.
+    pub(crate) const fn with_stride(self, stride: usize) -> Result<Self, DecodeError> {
+        let expected = self.row_len();
+        if stride < expected {
+            return Err(DecodeError::Stride {
+                expected,
+                actual: stride,
+            });
+        }
+        Ok(Self { stride, ..self })
     }
 
     /// The number of bytes in a row.
-    pub(crate) const fn stride(&self) -> usize {
+    pub(crate) const fn row_len(&self) -> usize {
         self.window.width * self.layout.bytes()
     }
 
-    /// The number of bytes. Fails if a `usize` cannot hold it.
-    pub(crate) fn len(&self) -> Result<usize, DecodeError> {
-        let Window { width, height, .. } = self.window;
-        width
-            .checked_mul(height)
-            .and_then(|pixels| pixels.checked_mul(self.layout.bytes()))
-            .ok_or(DecodeError::OutOfMemory)
+    /// Whether there is nothing between the rows.
+    pub(crate) const fn is_contiguous(&self) -> bool {
+        self.stride == self.row_len()
+    }
+
+    /// The number of bytes in the first `rows` rows, but for what follows the
+    /// last. Fails if a `usize` cannot hold it.
+    pub(crate) const fn len_of(&self, rows: usize) -> Result<usize, DecodeError> {
+        let Some(others) = rows.checked_sub(1) else {
+            return Ok(0);
+        };
+        if let Some(len) = others.checked_mul(self.stride)
+            && let Some(len) = len.checked_add(self.row_len())
+        {
+            return Ok(len);
+        }
+        Err(DecodeError::OutOfMemory)
+    }
+
+    /// The number of bytes in all rows. Fails if a `usize` cannot hold it.
+    pub(crate) const fn len(&self) -> Result<usize, DecodeError> {
+        self.len_of(self.window.height)
+    }
+
+    /// The part of `buf` that is for the pixels. Fails if it is too short.
+    pub(crate) fn part_of<'b>(&self, buf: &'b mut [u8]) -> Result<&'b mut [u8], DecodeError> {
+        let expected = self.len()?;
+        let actual = buf.len();
+        buf.get_mut(..expected)
+            .ok_or(DecodeError::BufferLength { expected, actual })
     }
 }

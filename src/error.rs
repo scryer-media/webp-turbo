@@ -81,7 +81,8 @@ pub enum DecodeError {
         /// The height of the picture.
         height: u32,
     },
-    /// An incremental decoder was given data by both of its methods.
+    /// An incremental decoder was given data by both of its methods, or less of the
+    /// file than before.
     InputMode,
     /// An incremental decoder that has failed was used again.
     Failed,
@@ -253,9 +254,9 @@ impl fmt::Display for DecodeError {
                 "crop of {}x{} at {},{} is empty or not inside the WebP picture of {width}x{height}",
                 crop.width, crop.height, crop.left, crop.top
             ),
-            Self::InputMode => {
-                f.write_str("an incremental decoder takes its data by push or by update, not both")
-            }
+            Self::InputMode => f.write_str(
+                "an incremental decoder takes its data by push alone, or as a file that grows",
+            ),
             Self::Failed => f.write_str("the incremental decoder has failed before"),
         }
     }

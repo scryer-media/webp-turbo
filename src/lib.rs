@@ -6,10 +6,12 @@
 // Increase recursion limit for the `quick_error!` macro.
 #![recursion_limit = "256"]
 
-pub use decode::{Crop, Crop as CropRect, DecodeLimits};
+pub use decode::{
+    Animation, Compression, Crop, Crop as CropRect, DecodeLimits, DecodeOptions, FrameInfo, Image,
+    IncrementalDecoder, OutputSize, Progress, RgbaImage, Upsampling, decode, read,
+};
 pub use decoder::{
-    DecodingError, IncrementalDecoder, IncrementalStatus, LoopCount, OutputFormat,
-    UpsamplingMethod, WebPDecodeOptions, WebPDecoder,
+    DecodingError, LoopCount, OutputFormat, UpsamplingMethod, WebPDecodeOptions, WebPDecoder,
 };
 pub use enc::{
     AlphaFiltering, Config as EncoderConfig, ConfigField, FilterType, ImageHint, InvalidConfig,
@@ -17,7 +19,7 @@ pub use enc::{
 };
 pub use encoder::{ColorType, EncoderParams, EncodingError, WebPEncoder};
 pub use error::{DecodeError, FourCc, LosslessError, Malformed, Unsupported, Vp8Error};
-pub use pixel::Rgba;
+pub use pixel::{AlphaOutput, PixelFormat, Rgba};
 // The module itself keeps its internal animation encoder under the names of
 // the public one.
 pub use container::api as mux;

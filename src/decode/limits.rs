@@ -91,6 +91,13 @@ impl DecodeLimits {
     pub const fn max_memory(&self) -> u64 {
         self.max_memory
     }
+
+    /// Whether a picture of this size is within the limits.
+    pub(crate) fn allow(&self, width: u32, height: u32) -> bool {
+        width <= self.max_width
+            && height <= self.max_height
+            && u64::from(width) * u64::from(height) <= self.max_pixels
+    }
 }
 
 impl Default for DecodeLimits {

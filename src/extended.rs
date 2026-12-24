@@ -258,13 +258,16 @@ impl AlphaSink<'_> {
                 self.previous.extend_from_slice(last);
             }
         }
-        let Output { layout, window } = self.output;
+        let Output {
+            layout,
+            window,
+            stride,
+        } = *self.output;
         let (above, height) = window.clip_rows(first_row, rows.len() / width);
         if height == 0 {
             return;
         }
         let kernels = alpha::kernels();
-        let stride = self.output.stride();
         let rows = &rows[above * width + window.left..];
         let pixels = &mut self.pixels[(first_row + above - window.top) * stride..];
         let alpha = &mut pixels[layout.alpha_offset()..];

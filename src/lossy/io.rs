@@ -11,7 +11,7 @@
 //! Where the decoded rows go: into the caller's pixels, or into planes.
 
 use crate::decoder::UpsamplingMethod;
-use crate::decoder::format::Window;
+use crate::decoder::format::{Output, Window};
 use crate::decoder::memory::zeros;
 use crate::dsp::dec::yuv::{ChromaRows, PixelFormat, RowPair, YuvDsp};
 use crate::error::DecodeError;
@@ -87,6 +87,8 @@ pub(super) struct PixelWriter {
     window: Window,
     width: usize,
     height: usize,
+    /// The bytes in a row, and from one to the next.
+    row_len: usize,
     stride: usize,
     tmp: Unfinished,
     /// How many rows are written.
@@ -102,21 +104,19 @@ pub(super) struct PixelSink<'a> {
 }
 
 impl PixelWriter {
-    /// The first row and column of `window` are even.
-    pub(super) fn new(
-        window: Window,
-        format: PixelFormat,
-        method: UpsamplingMethod,
-    ) -> Result<Self, DecodeError> {
+    /// The first row and column of the output are even.
+    pub(super) fn new(output: &Output, method: UpsamplingMethod) -> Result<Self, DecodeError> {
+        let window = output.window;
         let Window { width, height, .. } = window;
         Ok(PixelWriter {
             dsp: YuvDsp::get(),
-            format,
+            format: output.layout.format,
             method,
             window,
             width,
             height,
-            stride: width * format.bytes(),
+            row_len: output.row_len(),
+            stride: output.stride,
             tmp: Unfinished {
                 y: zeros(width)?,
                 u: zeros(width.div_ceil(2))?,
@@ -136,7 +136,7 @@ impl PixelWriter {
         let y_end = rows.top + rows.height;
         for y in rows.top..y_end {
             let (u, v) = rows.chroma(y);
-            let dst = &mut dst[y * self.stride..][..self.stride];
+            let dst = &mut dst[y * self.stride..][..self.row_len];
             self.dsp
                 .sample_row(self.format, rows.luma(y), u, v, dst, self.width);
         }
@@ -146,14 +146,15 @@ impl PixelWriter {
     /// Fancy upsampling.
     fn emit_fancy(&mut self, rows: &Rows<'_>, dst: &mut [u8]) {
         let y_end = rows.top + rows.height;
-        let (dsp, format, width, stride) = (self.dsp, self.format, self.width, self.stride);
+        let (dsp, format, width) = (self.dsp, self.format, self.width);
+        let (row_len, stride) = (self.row_len, self.stride);
         let mut y = rows.top;
         let (mut cur_u, mut cur_v) = rows.chroma(y);
         if y == 0 {
             // First line is special cased. We mirror the u/v samples at boundary.
             let top = RowPair {
                 y: rows.luma(0),
-                dst: &mut dst[..stride],
+                dst: &mut dst[..row_len],
             };
             let uv = ChromaRows {
                 top_u: cur_u,
@@ -167,11 +168,11 @@ impl PixelWriter {
             let (above, below) = dst[(y - 1) * stride..].split_at_mut(stride);
             let top = RowPair {
                 y: &self.tmp.y,
-                dst: above,
+                dst: &mut above[..row_len],
             };
             let bottom = RowPair {
                 y: rows.luma(y),
-                dst: &mut below[..stride],
+                dst: &mut below[..row_len],
             };
             let uv = ChromaRows {
                 top_u: &self.tmp.u,
@@ -189,11 +190,11 @@ impl PixelWriter {
             let (above, below) = dst[(y - 1) * stride..].split_at_mut(stride);
             let top = RowPair {
                 y: rows.luma(y - 1),
-                dst: above,
+                dst: &mut above[..row_len],
             };
             let bottom = RowPair {
                 y: rows.luma(y),
-                dst: &mut below[..stride],
+                dst: &mut below[..row_len],
             };
             let uv = ChromaRows {
                 top_u,
@@ -216,7 +217,7 @@ impl PixelWriter {
             // Process the very last row of even-sized picture
             let top = RowPair {
                 y: rows.luma(y_end - 1),
-                dst: &mut dst[(y_end - 1) * stride..][..stride],
+                dst: &mut dst[(y_end - 1) * stride..][..row_len],
             };
             let uv = ChromaRows {
                 top_u: cur_u,

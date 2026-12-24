@@ -170,10 +170,11 @@ impl<'a> LosslessDecoder<'a> {
         mut inspect: impl FnMut(Rows<'_, BYTES>),
     ) -> Result<(), DecodeError> {
         num_pixels(width, height)?;
-        let buf = output_rows(buf, &output)?;
-        let is_full = output.window == Window::full(width, height);
+        let buf = output.part_of(buf)?;
+        // Some ways to decode need all the bytes of the output for themselves.
+        let is_whole = output.window == Window::full(width, height) && output.is_contiguous();
         let (width, height) = (width as usize, height as usize);
-        let (mut br, mut dec) = if is_full {
+        let (mut br, mut dec) = if is_whole {
             let decoded =
                 self.decode_indexed(width, height, output.layout, buf, |palette, packed| {
                     inspect(Rows::Indices(palette, packed));
@@ -185,7 +186,7 @@ impl<'a> LosslessDecoder<'a> {
         } else {
             self.read_headers(width, height)?
         };
-        if is_full && BYTES == 4 && dec.can_be_in_place(width, height) {
+        if is_whole && BYTES == 4 && dec.can_be_in_place(width, height) {
             // Unless the buffer is not aligned.
             if let Some(pixels) = dsp::as_pixels(buf) {
                 return dec.decode_in_place(&mut br, width, height, output.layout, pixels);
@@ -375,14 +376,11 @@ fn put_rows(output: &Output, width: usize, first_row: usize, rows: &[u32], buf: 
         return;
     }
     let rows = &rows[above * width..][..rows_in * width];
-    let out = &mut buf[(first_row + above - window.top) * output.stride()..];
-    if window.width == width {
+    let out = &mut buf[(first_row + above - window.top) * output.stride..];
+    if window.width == width && output.is_contiguous() {
         return dsp::convert_bgra(kernels, output.layout, rows, out);
     }
-    for (row, out) in rows
-        .chunks_exact(width)
-        .zip(out.chunks_exact_mut(output.stride()))
-    {
+    for (row, out) in rows.chunks_exact(width).zip(out.chunks_mut(output.stride)) {
         let row = &row[window.left..window.right()];
         dsp::convert_bgra(kernels, output.layout, row, out);
     }
@@ -397,14 +395,6 @@ fn num_pixels(width: u32, height: u32) -> Result<usize, DecodeError> {
         return Err(Malformed::ImageSize.into());
     }
     Ok(width as usize * height as usize)
-}
-
-/// The part of `buf` that is written.
-fn output_rows<'b>(buf: &'b mut [u8], output: &Output) -> Result<&'b mut [u8], DecodeError> {
-    let expected = output.len()?;
-    let actual = buf.len();
-    buf.get_mut(..expected)
-        .ok_or(DecodeError::BufferLength { expected, actual })
 }
 
 //------------------------------------------------------------------------------

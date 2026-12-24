@@ -20,6 +20,9 @@ at the commit it was taken from, `9a82a7f` (just after v0.2.5).
 - The decoder writes other layouts than RGB and RGBA, premultiplied ones among
   them (`OutputFormat`).
 - The decoder can decode a part of an image (`CropRect`).
+- `read` and `decode` take a file as a slice, with limits (`DecodeLimits`) that
+  every caller states, and report errors as values that can be compared
+  (`DecodeError`).
 - `IncrementalDecoder` decodes a still image while its file arrives.
 - The `mux` module encodes animations and edits containers.
 - The `_benchmarks` feature is gone. The crate has no features.
@@ -89,11 +92,21 @@ Decoding:
  - Added `CropRect`, `WebPDecoder::set_crop`, `WebPDecoder::output_dimensions`
    and `WebPDecodeOptions::crop`, which decode a part of a still image. Rows
    below it are not decoded, and what is around it is not converted.
- - Added `IncrementalDecoder` and `IncrementalStatus`: a still image is decoded
-   while its file arrives, in pieces (`append`) or in a buffer that grows
-   (`update`), and the rows that are finished can be used at once. It takes the
-   layout, the part and the memory limit, and gives the pixels that
-   `WebPDecoder` gives. Animations are refused.
+ - Added `read`, which gives an `Image` for the bytes of a file, and `decode`,
+   which gives its RGBA pixels at once. The size, the kind of compression, the
+   metadata and an estimate of the memory (`Image::memory_estimate`) are known
+   before anything is decoded. An animation is decoded to its first frame.
+ - Added `DecodeLimits`, which both take: the most pixels, columns, rows and
+   bytes of memory. The default is 100 million pixels.
+ - Added `DecodeOptions` with `PixelFormat`, `AlphaOutput`, `Crop` and
+   `Upsampling`, and a stride: rows can be written into a larger buffer, whose
+   padding is left alone.
+ - Added `Animation`, from `Image::animation`: each frame is written as a whole
+   canvas, with its number, time and duration (`FrameInfo`).
+ - Added `IncrementalDecoder` and `Progress`: a still image is decoded while its
+   file arrives, in pieces (`push`) or in a buffer that grows (`update`), and the
+   rows that are finished can be used at once. It takes the limits and options of
+   an `Image`, and gives the same pixels. Animations are refused.
  - The blocks of a lossy macroblock are reconstructed together, and its
    vertical edges are filtered together.
  - The flags for unchanged coefficient probabilities in a lossy frame header

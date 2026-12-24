@@ -18,10 +18,8 @@ use format::{Output, Window};
 use memory::{Budget, copied, set_len, zeros};
 
 pub use format::OutputFormat;
-pub use incremental::{IncrementalDecoder, IncrementalStatus};
 
 pub(crate) mod format;
-mod incremental;
 pub(crate) mod memory;
 
 quick_error! {

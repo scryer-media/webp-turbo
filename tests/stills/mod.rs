@@ -3,7 +3,10 @@
 use std::path::Path;
 
 use libwebp_oracle::decode::Mode;
-use webp_turbo::{AlphaFiltering, ColorType, EncoderConfig, FilterType, OutputFormat, WebPEncoder};
+use webp_turbo::{
+    AlphaFiltering, AlphaOutput, ColorType, DecodeOptions, EncoderConfig, FilterType, OutputFormat,
+    PixelFormat, WebPEncoder,
+};
 
 /// Numbers with a fixed seed.
 pub struct Rng(pub u32);
@@ -28,6 +31,23 @@ pub const FORMATS: [(OutputFormat, Mode); 8] = [
     (OutputFormat::BgraPremultiplied, Mode::BgraPremultiplied),
     (OutputFormat::ArgbPremultiplied, Mode::ArgbPremultiplied),
 ];
+
+/// The options for a layout.
+#[allow(dead_code)]
+pub fn options(format: OutputFormat) -> DecodeOptions {
+    let (format, alpha) = match format {
+        OutputFormat::Rgb => (PixelFormat::Rgb8, AlphaOutput::Straight),
+        OutputFormat::Rgba => (PixelFormat::Rgba8, AlphaOutput::Straight),
+        OutputFormat::Bgr => (PixelFormat::Bgr8, AlphaOutput::Straight),
+        OutputFormat::Bgra => (PixelFormat::Bgra8, AlphaOutput::Straight),
+        OutputFormat::Argb => (PixelFormat::Argb8, AlphaOutput::Straight),
+        OutputFormat::RgbaPremultiplied => (PixelFormat::Rgba8, AlphaOutput::Premultiplied),
+        OutputFormat::BgraPremultiplied => (PixelFormat::Bgra8, AlphaOutput::Premultiplied),
+        OutputFormat::ArgbPremultiplied => (PixelFormat::Argb8, AlphaOutput::Premultiplied),
+        _ => panic!("{format:?}"),
+    };
+    DecodeOptions::new(format).with_alpha(alpha)
+}
 
 /// The still images among the test files.
 pub fn files() -> Vec<(String, Vec<u8>)> {

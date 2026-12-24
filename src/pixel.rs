@@ -1,5 +1,77 @@
 //! What a pixel looks like to the caller.
 
+use crate::dsp::dec::yuv::{PixelFormat as Order, PixelLayout};
+
+/// The channels of a pixel, 8 bits each, in the order they have in memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum PixelFormat {
+    /// Red, green, blue.
+    Rgb8,
+    /// Red, green, blue, alpha.
+    Rgba8,
+    /// Blue, green, red.
+    Bgr8,
+    /// Blue, green, red, alpha. This is what most surfaces of browsers and
+    /// toolkits have.
+    Bgra8,
+    /// Alpha, red, green, blue.
+    Argb8,
+}
+
+impl PixelFormat {
+    /// The number of bytes of a pixel, 3 or 4.
+    ///
+    /// ```
+    /// use webp_turbo::PixelFormat;
+    ///
+    /// assert_eq!(PixelFormat::Bgr8.bytes_per_pixel(), 3);
+    /// assert_eq!(PixelFormat::Rgba8.bytes_per_pixel(), 4);
+    /// ```
+    #[must_use]
+    pub const fn bytes_per_pixel(self) -> usize {
+        self.order().bytes()
+    }
+
+    /// Whether the pixels have an alpha channel.
+    #[must_use]
+    pub const fn has_alpha(self) -> bool {
+        self.bytes_per_pixel() == 4
+    }
+
+    const fn order(self) -> Order {
+        match self {
+            Self::Rgb8 => Order::Rgb,
+            Self::Rgba8 => Order::Rgba,
+            Self::Bgr8 => Order::Bgr,
+            Self::Bgra8 => Order::Bgra,
+            Self::Argb8 => Order::Argb,
+        }
+    }
+
+    pub(crate) const fn layout(self, alpha: AlphaOutput) -> PixelLayout {
+        match alpha {
+            AlphaOutput::Premultiplied if self.has_alpha() => {
+                PixelLayout::premultiplied(self.order())
+            }
+            _ => PixelLayout::straight(self.order()),
+        }
+    }
+}
+
+/// Whether the colours of decoded pixels are multiplied by alpha.
+///
+/// It makes no difference to a [`PixelFormat`] without alpha.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum AlphaOutput {
+    /// The colours are as they are in the file.
+    #[default]
+    Straight,
+    /// The colours are multiplied by alpha, with the rounding of libwebp.
+    Premultiplied,
+}
+
 /// A colour of 8 bits a channel, whose red, green and blue are not multiplied by
 /// its alpha.
 ///

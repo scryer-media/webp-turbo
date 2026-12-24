@@ -194,3 +194,26 @@ pub(crate) fn alpha(width: u32, height: u32, info: u8) -> u64 {
         rows + u64::from(width.div_ceil(8)) * u64::from(height.min(32))
     }
 }
+
+/// About the most memory to decode the first `height` rows of a VP8L chunk from a
+/// common encoder. The codes can take more.
+pub(crate) fn lossless_estimate(width: u32, height: u32) -> u64 {
+    let (width, pixels) = (u64::from(width), u64::from(width) * u64::from(height));
+    // As many pixels as a copy can reach back, as many again so that they are
+    // moved rarely, and the rows that the transforms are undone in.
+    let window = pixels.min(2 * (width * 16).max(1 << 20) + width + (1 << 12));
+    let rows = 17 * width;
+    // The data of transforms, a value for four by four pixels or fewer.
+    let tiles = pixels / 8;
+    // A few codes at least, and more of them the larger the image is.
+    let codes = (64 << 10) + pixels / 2;
+    4 * (window + rows + tiles) + codes
+}
+
+/// The same for an ALPH chunk that starts with `info`.
+pub(crate) fn alpha_estimate(width: u32, height: u32, info: u8) -> u64 {
+    if info & 0b11 == 0 {
+        return alpha(width, height, info) + u64::from(width);
+    }
+    lossless_estimate(width, height) + 17 * u64::from(width)
+}
