@@ -515,7 +515,7 @@ The machine was doing other work at the time, so the ratios are more reliable th
 milliseconds. In Node.js 26, whose engine is V8, the portable code takes 1.4 times the CPU
 time of `simd128` to decode lossy files and 1.9 times to encode them at method 4, and about
 the same to decode lossless ones. The most used kernels have since been written for
-WebAssembly directly: the build measured above takes 1.13 to 1.27 times their CPU time for
+WebAssembly directly: the build measured above takes 1.06 to 1.27 times their CPU time for
 lossy decoding, lossy encoding and sharp YUV, and 1.01 to 1.06 times for lossless files.
 All of this is for engines on an ARM processor. libwebp compiled to WebAssembly was not
 part of the comparison.
