@@ -46,6 +46,8 @@ fuzz_target!(|file: &[u8]| {
     let mut decoder = IncrementalDecoder::new(limits, &options);
     let mut rest = file;
     let mut num_rows = 0;
+    // How much of the pixels was compared.
+    let mut checked = 0;
     let mut result = Ok(());
     while !rest.is_empty() && result.is_ok() {
         rng ^= rng << 13;
@@ -57,8 +59,14 @@ fuzz_target!(|file: &[u8]| {
         result = decoder.push(piece).map(|_| ());
         assert!(decoder.num_rows() >= num_rows, "rows went away");
         num_rows = decoder.num_rows();
-        if let Ok(expected) = &expected {
-            assert!(expected.starts_with(decoder.rows()), "other rows");
+        // Those from before are compared again at the end, once.
+        let rows = decoder.rows();
+        if let Ok(expected) = &expected
+            && rows.len() > checked
+        {
+            let expected = expected.get(checked..rows.len());
+            assert!(expected == Some(&rows[checked..]), "other rows");
+            checked = rows.len();
         }
     }
     let result = result.and_then(|()| decoder.finish());
