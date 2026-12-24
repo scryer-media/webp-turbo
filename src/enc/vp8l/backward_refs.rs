@@ -27,7 +27,8 @@ use super::{
 };
 use crate::{
     dsp::lossless_enc::{
-        closest_tag, find_last_tag, prefetch, prefix_encode_bits, same_tags, vector_mismatch,
+        closest_tag, find_last_tag, prefetch, prefix_encode_bits, same_tags, sub_sample_size,
+        vector_mismatch,
     },
     enc::EncodeError,
 };
@@ -111,6 +112,19 @@ impl CopyAfter {
     fn len(self) -> usize {
         self.distance_length as usize & MAX_LENGTH
     }
+}
+
+/// Some symbols that follow each other, for [`BackwardRefs::for_each_piece`].
+pub(super) enum Piece<'a> {
+    /// Pixels that are not in a copy, from a position on.
+    Singles {
+        pos: usize,
+        pixels: &'a [u32],
+    },
+    Copy {
+        distance: u32,
+        len: u32,
+    },
 }
 
 /// The symbols of an image, in order.
@@ -224,17 +238,12 @@ impl BackwardRefs {
     }
 
     /// Calls a function for each symbol. `argb` is the image they are for.
-    #[inline]
+    #[cfg(test)]
     pub(super) fn for_each(&self, argb: &[u32], mut f: impl FnMut(PixOrCopy)) {
         let mut pos = 0;
         self.for_each_run(|singles, copy| {
             for (i, &pixel) in (pos..).zip(&argb[pos..pos + singles]) {
-                let is_cached = self.cache_bits != 0 && self.cached[i / 64] >> (i % 64) & 1 != 0;
-                f(if is_cached {
-                    PixOrCopy::CacheIdx(hash_pix(pixel, 32 - self.cache_bits) as u16)
-                } else {
-                    PixOrCopy::Literal(pixel)
-                });
+                f(self.single(i, pixel));
             }
             pos += singles;
             if let Some(copy) = copy {
@@ -243,6 +252,80 @@ impl BackwardRefs {
                     distance: copy.distance(),
                     len: copy.len() as u16,
                 });
+            }
+        });
+    }
+
+    /// Whether there is no colour cache, so that each pixel that is not in a copy
+    /// is a literal.
+    #[inline]
+    pub(super) fn has_no_cache(&self) -> bool {
+        self.cache_bits == 0
+    }
+
+    /// The symbol of a pixel that is not in a copy, whose position is `i`.
+    #[inline]
+    pub(super) fn single(&self, i: usize, pixel: u32) -> PixOrCopy {
+        let is_cached = self.cache_bits != 0 && self.cached[i / 64] >> (i % 64) & 1 != 0;
+        if is_cached {
+            PixOrCopy::CacheIdx(hash_pix(pixel, 32 - self.cache_bits) as u16)
+        } else {
+            PixOrCopy::Literal(pixel)
+        }
+    }
+
+    /// Calls a function for each copy, and for the pixels between them in
+    /// pieces, each of which is in one row of a tile. It gets the index of the
+    /// tile too. If `tile_bits` is 0, there is one tile of any width.
+    #[inline(always)]
+    pub(super) fn for_each_piece(
+        &self,
+        argb: &[u32],
+        width: usize,
+        tile_bits: u32,
+        mut f: impl FnMut(usize, Piece<'_>),
+    ) {
+        let tiles_per_row = sub_sample_size(width, tile_bits);
+        let (mut x, mut y, mut pos) = (0, 0, 0);
+        self.for_each_run(|singles, copy| {
+            let mut pixels = &argb[pos..pos + singles];
+            while !pixels.is_empty() {
+                let (mut tile, mut len) = (0, pixels.len());
+                if tile_bits != 0 {
+                    let column = x >> tile_bits;
+                    tile = (y >> tile_bits) * tiles_per_row + column;
+                    let tile_end = ((column + 1) << tile_bits).min(width);
+                    len = len.min(tile_end - x);
+                    x += len;
+                    if x == width {
+                        x = 0;
+                        y += 1;
+                    }
+                }
+                let (piece, rest) = pixels.split_at(len);
+                f(tile, Piece::Singles { pos, pixels: piece });
+                pos += len;
+                pixels = rest;
+            }
+            if let Some(copy) = copy {
+                let (distance, len) = (copy.distance(), copy.len());
+                pos += len;
+                let mut tile = 0;
+                if tile_bits != 0 {
+                    tile = (y >> tile_bits) * tiles_per_row + (x >> tile_bits);
+                    x += len;
+                    while x >= width {
+                        x -= width;
+                        y += 1;
+                    }
+                }
+                f(
+                    tile,
+                    Piece::Copy {
+                        distance,
+                        len: len as u32,
+                    },
+                );
             }
         });
     }

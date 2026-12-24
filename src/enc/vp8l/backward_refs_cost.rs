@@ -720,7 +720,11 @@ fn find_cheapest_symbols(
             for (&color, &found) in argb[i..end].iter().zip(&matches[i..end]) {
                 let len = match_length(found);
                 let slot = &mut cost_manager.costs[i % NUM_COSTS];
-                if match_offset(found) != offset || len < 2 || i + len - 1 > reach || *slot < prev_cost {
+                if match_offset(found) != offset
+                    || len < 2
+                    || i + len - 1 > reach
+                    || *slot < prev_cost
+                {
                     break;
                 }
                 if *slot > prev_cost {

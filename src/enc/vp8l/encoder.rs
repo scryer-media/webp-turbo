@@ -20,7 +20,7 @@ use super::{
     },
     Source,
     backward_refs::{
-        BackwardRefs, HashChain, LZ77_BOX, LZ77_RLE, LZ77_STANDARD, MAX_COLOR_CACHE_BITS,
+        BackwardRefs, HashChain, LZ77_BOX, LZ77_RLE, LZ77_STANDARD, MAX_COLOR_CACHE_BITS, Piece,
         PixOrCopy, get_backward_references,
     },
     bit_writer::BitWriter,
@@ -591,6 +591,56 @@ fn write_huffman_code_with_extra_bits(
     bw.put_bits((bits << depth) | symbol, depth + n_bits);
 }
 
+/// The code of a component and its length.
+#[inline]
+fn code_of(code: &HuffmanTreeCode, component: u8) -> (u32, u32) {
+    let index = usize::from(component);
+    (
+        u32::from(code.codes[index]),
+        u32::from(code.code_lengths[index]),
+    )
+}
+
+/// Writes two codes of up to 15 bits at once.
+#[inline]
+fn write_two_codes(bw: &mut BitWriter, first: (u32, u32), second: (u32, u32)) {
+    bw.put_bits(first.0 | second.0 << first.1, first.1 + second.1);
+}
+
+#[inline]
+fn write_literal(bw: &mut BitWriter, codes: &HuffmanCodes, pixel: u32) {
+    let [blue, green, red, alpha] = pixel.to_le_bytes();
+    write_two_codes(bw, code_of(&codes[0], green), code_of(&codes[1], red));
+    write_two_codes(bw, code_of(&codes[2], blue), code_of(&codes[3], alpha));
+}
+
+/// Writes pixels as literals. With a palette only their green takes bits.
+#[inline]
+fn write_literals(bw: &mut BitWriter, codes: &HuffmanCodes, pixels: &[u32]) {
+    let first = pixels[0];
+    let different = pixels.iter().fold(0, |bits, &pixel| bits | pixel ^ first);
+    let [blue, _, red, alpha] = first.to_le_bytes();
+    let others = [(1, red), (2, blue), (3, alpha)];
+    if different & 0xFFFF_00FF == 0
+        && others
+            .iter()
+            .all(|&(i, value)| code_of(&codes[i], value).1 == 0)
+    {
+        let green = |pixel: u32| code_of(&codes[0], (pixel >> 8) as u8);
+        let mut pairs = pixels.chunks_exact(2);
+        for pair in &mut pairs {
+            write_two_codes(bw, green(pair[0]), green(pair[1]));
+        }
+        for &pixel in pairs.remainder() {
+            write_two_codes(bw, green(pixel), (0, 0));
+        }
+    } else {
+        for &pixel in pixels {
+            write_literal(bw, codes, pixel);
+        }
+    }
+}
+
 /// Writes the symbols of an image. The index of the codes of each tile is in
 /// bits 8 to 23 of `histogram_symbols`.
 fn store_image_to_bit_mask(
@@ -602,50 +652,26 @@ fn store_image_to_bit_mask(
     histogram_symbols: &[u32],
     huffman_codes: &[HuffmanCodes],
 ) -> Result<(), EncodeError> {
-    let histo_xsize = if histo_bits > 0 {
-        sub_sample_size(width, histo_bits)
-    } else {
-        1
-    };
-    let tile_mask = if histo_bits == 0 {
-        0
-    } else {
-        usize::MAX << histo_bits
-    };
-    let codes_at =
-        |index: usize| &huffman_codes[((histogram_symbols[index] >> 8) & 0xFFFF) as usize];
-    // x and y trace the position in the image.
-    let (mut x, mut y) = (0, 0);
-    let (mut tile_x, mut tile_y) = (0, 0);
-    let mut codes = codes_at(0);
-    refs.for_each(argb, |v| {
-        if tile_x != x & tile_mask || tile_y != y & tile_mask {
-            tile_x = x & tile_mask;
-            tile_y = y & tile_mask;
-            codes = codes_at((y >> histo_bits) * histo_xsize + (x >> histo_bits));
-        }
-        match v {
-            PixOrCopy::Literal(pixel) => {
-                let [blue, green, red, alpha] = pixel.to_le_bytes();
-                // Two codes of up to 15 bits at once.
-                let code = |i: usize, component: u8| {
-                    let index = usize::from(component);
-                    let depth = u32::from(codes[i].code_lengths[index]);
-                    (u32::from(codes[i].codes[index]), depth)
-                };
-                for (first, second) in [
-                    (code(0, green), code(1, red)),
-                    (code(2, blue), code(3, alpha)),
-                ] {
-                    bw.put_bits(first.0 | second.0 << first.1, first.1 + second.1);
+    refs.for_each_piece(argb, width, histo_bits, |tile, piece| {
+        let codes = &huffman_codes[((histogram_symbols[tile] >> 8) & 0xFFFF) as usize];
+        match piece {
+            Piece::Singles { pixels, .. } if refs.has_no_cache() => {
+                write_literals(bw, codes, pixels);
+            }
+            Piece::Singles { pos, pixels } => {
+                for (i, &pixel) in (pos..).zip(pixels) {
+                    match refs.single(i, pixel) {
+                        PixOrCopy::CacheIdx(code) => {
+                            let literal_ix =
+                                NUM_LITERAL_CODES + NUM_LENGTH_CODES + usize::from(code);
+                            write_huffman_code(bw, &codes[0], literal_ix);
+                        }
+                        _ => write_literal(bw, codes, pixel),
+                    }
                 }
             }
-            PixOrCopy::CacheIdx(code) => {
-                let literal_ix = NUM_LITERAL_CODES + NUM_LENGTH_CODES + usize::from(code);
-                write_huffman_code(bw, &codes[0], literal_ix);
-            }
-            PixOrCopy::Copy { distance, len } => {
-                let (code, n_bits, bits) = prefix_encode(u32::from(len));
+            Piece::Copy { distance, len } => {
+                let (code, n_bits, bits) = prefix_encode(len);
                 write_huffman_code_with_extra_bits(
                     bw,
                     &codes[0],
@@ -662,11 +688,6 @@ fn store_image_to_bit_mask(
                 write_huffman_code(bw, &codes[4], code as usize);
                 bw.put_bits(bits, n_bits);
             }
-        }
-        x += v.len();
-        while x >= width {
-            x -= width;
-            y += 1;
         }
     });
     if bw.error() {

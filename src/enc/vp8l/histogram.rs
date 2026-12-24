@@ -16,7 +16,7 @@
 use std::{borrow::Cow, ops::Range};
 
 use super::{
-    backward_refs::{BackwardRefs, PixOrCopy},
+    backward_refs::{BackwardRefs, Piece, PixOrCopy},
     try_vec,
 };
 use crate::{
@@ -131,6 +131,54 @@ fn add_symbol(counts: &mut [u32], v: PixOrCopy, distance_modifier: impl Fn(u32) 
     }
 }
 
+/// Counts pixels as literals, which is less work if only their green differs, as
+/// with a palette.
+#[inline]
+fn add_literals(counts: &mut [u32], pixels: &[u32]) {
+    let (counts, literal) = counts.split_at_mut(LITERAL_START);
+    let literal = &mut literal[..NUM_LITERAL_CODES];
+    let first = pixels[0];
+    let different = pixels.iter().fold(0, |bits, &pixel| bits | pixel ^ first);
+    if different & 0xFFFF_00FF == 0 {
+        let number = pixels.len() as u32;
+        counts[ALPHA_START + (first >> 24) as usize] += number;
+        counts[RED_START + ((first >> 16) & 0xFF) as usize] += number;
+        counts[BLUE_START + (first & 0xFF) as usize] += number;
+        for &pixel in pixels {
+            literal[((pixel >> 8) & 0xFF) as usize] += 1;
+        }
+    } else {
+        for &pixel in pixels {
+            counts[ALPHA_START + (pixel >> 24) as usize] += 1;
+            counts[RED_START + ((pixel >> 16) & 0xFF) as usize] += 1;
+            literal[((pixel >> 8) & 0xFF) as usize] += 1;
+            counts[BLUE_START + (pixel & 0xFF) as usize] += 1;
+        }
+    }
+}
+
+/// Counts the symbols of a piece, after a change to their distances.
+#[inline]
+fn add_piece(
+    counts: &mut [u32],
+    refs: &BackwardRefs,
+    piece: Piece<'_>,
+    distance_modifier: impl Fn(u32) -> u32,
+) {
+    match piece {
+        Piece::Singles { pixels, .. } if refs.has_no_cache() => add_literals(counts, pixels),
+        Piece::Singles { pos, pixels } => {
+            for (i, &pixel) in (pos..).zip(pixels) {
+                add_symbol(counts, refs.single(i, pixel), &distance_modifier);
+            }
+        }
+        Piece::Copy { distance, len } => {
+            let len = len as u16;
+            add_symbol(counts, PixOrCopy::Copy { distance, len }, distance_modifier);
+        }
+    }
+}
+
 impl Histogram<'static> {
     /// An empty histogram.
     pub(super) fn new(cache_bits: u32) -> Result<Histogram<'static>, EncodeError> {
@@ -147,7 +195,9 @@ impl Histogram<'static> {
         distance_modifier: impl Fn(u32) -> u32,
     ) -> Result<Histogram<'static>, EncodeError> {
         let mut counts = try_vec(num_counts(cache_bits), 0)?;
-        refs.for_each(argb, |v| add_symbol(&mut counts, v, &distance_modifier));
+        refs.for_each_piece(argb, 1, 0, |_, piece| {
+            add_piece(&mut counts, refs, piece, &distance_modifier);
+        });
         Ok(Histogram::from_counts(Cow::Owned(counts)))
     }
 }
@@ -625,20 +675,10 @@ fn histogram_build(
     counts: &mut [u32],
 ) {
     debug_assert!(histo_bits > 0);
-    let histo_xsize = sub_sample_size(xsize, histo_bits);
     let num_counts = num_counts(cache_bits);
-    let mut x = 0;
-    let mut y = 0;
-    backward_refs.for_each(argb, |v| {
-        let ix = (y >> histo_bits) * histo_xsize + (x >> histo_bits);
-        let counts = &mut counts[ix * num_counts..][..num_counts];
-        let v_len = v.len();
-        add_symbol(counts, v, |distance| distance);
-        x += v_len;
-        while x >= xsize {
-            x -= xsize;
-            y += 1;
-        }
+    backward_refs.for_each_piece(argb, xsize, histo_bits, |tile, piece| {
+        let counts = &mut counts[tile * num_counts..][..num_counts];
+        add_piece(counts, backward_refs, piece, |distance| distance);
     });
 }
 
