@@ -125,7 +125,7 @@ impl Input {
             for x in 0..width {
                 let (left, top) = (x / scale, y / scale);
                 let (fx, fy) = (x % scale, y % scale);
-                let noise = (x * 7919 ^ y * 104_729) % (scale * scale);
+                let noise = ((x * 7919) ^ (y * 104_729)) % (scale * scale);
                 for c in 0..4 {
                     let upper = at(left, top, c) * (scale - fx) + at(left + 1, top, c) * fx;
                     let lower = at(left, top + 1, c) * (scale - fx) + at(left + 1, top + 1, c) * fx;

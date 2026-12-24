@@ -715,7 +715,11 @@ fn pixels(kind: &str, width: usize, height: usize) -> Vec<u8> {
                     [(x * 4) as u8, (y * 6) as u8, alpha / 2, alpha]
                 }
                 "holes" => {
-                    let alpha = if (x / 5 + y / 3) % 2 == 0 { 255 } else { 0 };
+                    let alpha = if (x / 5 + y / 3).is_multiple_of(2) {
+                        255
+                    } else {
+                        0
+                    };
                     [(noise % 64) as u8, (x * 4) as u8, (y * 6) as u8, alpha]
                 }
                 "one colour" => [10, 20, 30, 255],
@@ -754,14 +758,18 @@ fn encode(
 /// A shape that moves over a background, so that frames cover a part of it.
 fn animation(lossless: bool, mixed: bool, alpha: bool, count: usize) -> Vec<u8> {
     let (width, height) = (40, 28);
-    let mut options = AnimEncoderOptions::default();
-    options.allow_mixed = mixed;
-    options.kmin = 2;
-    options.kmax = 4;
+    let options = AnimEncoderOptions {
+        allow_mixed: mixed,
+        kmin: 2,
+        kmax: 4,
+        ..AnimEncoderOptions::default()
+    };
     let mut encoder = AnimEncoder::new(width as u32, height as u32, options).unwrap();
-    let mut config = EncoderConfig::default();
-    config.lossless = lossless;
-    config.quality = 60.0;
+    let config = EncoderConfig {
+        lossless,
+        quality: 60.0,
+        ..EncoderConfig::default()
+    };
     let background = pixels(if alpha { "holes" } else { "photo" }, width, height);
     for n in 0..count {
         let mut frame = background.clone();

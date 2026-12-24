@@ -61,6 +61,10 @@ pub(crate) struct YuvKernels {
     /// linear light. Converts as many pixels from the left as suit the
     /// instruction set, a multiple of 16 and maybe none, and returns their
     /// number. Each luma row is as wide as the picture.
+    #[allow(
+        clippy::type_complexity,
+        reason = "the type is the signature of the kernel"
+    )]
     pub(crate) convert_rows: fn(
         rows: [&[u8]; 2],
         bytes: PixelBytes,
@@ -210,6 +214,10 @@ mod tests {
                                 assert_eq!(y, rgb_to_y(r, g, b, YUV_HALF), "{bytes:?}");
                             }
                         }
+                        #[allow(
+                            clippy::needless_range_loop,
+                            reason = "the index is used for several arrays in step"
+                        )]
                         for i in 0..done / 2 {
                             let [r, g, b] = [r, g, b].map(|c| {
                                 let at = 2 * i * step + c;

@@ -152,7 +152,7 @@ impl Image {
     }
 
     fn has_alpha(&self) -> bool {
-        self.channels % 2 == 0
+        self.channels.is_multiple_of(2)
     }
 
     fn color(&self) -> ColorType {
@@ -897,6 +897,7 @@ impl Cases<'_> {
                 }
             }
         }
+        #[allow(clippy::type_complexity)] // a list of settings, each with its alpha
         let others: [(fn(&mut EncoderConfig), Alpha); 10] = [
             (|c| c.use_sharp_yuv = true, Alpha::None),
             (|c| (c.preprocessing, c.quality) = (2, 10.0), Alpha::None),
@@ -1080,7 +1081,7 @@ impl Cases<'_> {
         for index in 0..count {
             let rng = &mut self.rng;
             let (config, target_bits) = random_config(rng, lossless);
-            let transparent = index % 3 == 0 || (!lossless && index % 3 == 1);
+            let transparent = index.is_multiple_of(3) || (!lossless && index % 3 == 1);
             let alpha = if transparent {
                 rng.pick(&ALPHAS)
             } else {
@@ -1364,7 +1365,7 @@ fn render(source: &Image, animation: &Animation, config: &EncoderConfig) -> Movi
                 image.data.fill(0);
                 patch(&mut rng, &mut image, index % 4 == 3);
             }
-            (Scene::Repeat, Some(last)) if index % 3 != 0 => image = last.clone(),
+            (Scene::Repeat, Some(last)) if !index.is_multiple_of(3) => image = last.clone(),
             (Scene::Repeat, _) => patch(&mut rng, &mut image, false),
             (Scene::Pixel, Some(last)) => {
                 image = last.clone();
@@ -2358,7 +2359,7 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Options, Stri
             "--seed" => options.seed = number(args.next(), &arg)?,
             "--budget" => {
                 options.budget = number(args.next(), &arg)?;
-                if !(options.budget > 0.0) {
+                if options.budget.is_nan() || options.budget <= 0.0 {
                     return Err("--budget takes a time above 0".into());
                 }
             }

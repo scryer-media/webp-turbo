@@ -352,7 +352,7 @@ mod tests {
 
     #[test]
     fn palettes_are_collected_up_to_256_colours() {
-        let argb: Vec<u32> = (0..512).map(|i| 0xFF00_0000 | (511 - i) / 2).collect();
+        let argb: Vec<u32> = (0..512).map(|i| 0xFF00_0000 | ((511 - i) / 2)).collect();
         let palette = get_color_palette(source(16, &argb)).unwrap();
         assert_eq!(
             palette,

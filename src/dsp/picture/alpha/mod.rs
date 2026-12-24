@@ -36,6 +36,10 @@ pub(crate) struct AlphaKernels {
         fn(rgba4444: &mut [u8], width: usize, height: usize, stride: usize),
     /// Stores an alpha plane into every fourth byte of `dst`. Returns whether
     /// any value was not opaque.
+    #[allow(
+        clippy::type_complexity,
+        reason = "the type is the signature of the kernel"
+    )]
     pub(crate) dispatch_alpha: fn(
         alpha: &[u8],
         alpha_stride: usize,
@@ -56,6 +60,10 @@ pub(crate) struct AlphaKernels {
     ),
     /// Copies every fourth byte of `argb` to an alpha plane. Returns whether
     /// every value was opaque.
+    #[allow(
+        clippy::type_complexity,
+        reason = "the type is the signature of the kernel"
+    )]
     pub(crate) extract_alpha: fn(
         argb: &[u8],
         argb_stride: usize,

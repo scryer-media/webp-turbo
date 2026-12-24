@@ -78,7 +78,7 @@ impl Image {
             for x in 0..width {
                 argb.push(match content {
                     Content::Gradient => {
-                        let (r, g, b) = (x * 2 & 0xFF, (x + y) & 0xFF, y * 3 & 0xFF);
+                        let (r, g, b) = ((x * 2) & 0xFF, (x + y) & 0xFF, (y * 3) & 0xFF);
                         0xFF00_0000 | (r << 16 | g << 8 | b) as u32
                     }
                     Content::Noise => noise.next() | 0xFF00_0000,

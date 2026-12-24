@@ -163,7 +163,7 @@ pub mod api {
             let pixels = (0..40).flat_map(|y| (0..48).map(move |x| (x, y)));
             pixels
                 .flat_map(|(x, y)| {
-                    let bar = (x + step * 6) / 10 % 2 == 0 && y > 8;
+                    let bar = ((x + step * 6) / 10).is_multiple_of(2) && y > 8;
                     let grey = (x * 2 + y) as u8;
                     if bar {
                         [220, 40, 90, 255]

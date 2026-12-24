@@ -720,11 +720,11 @@ fn backward_references_hash_chain_follow_chosen_path(
             i = end;
         } else {
             let mut v = PixOrCopy::Literal(argb[i]);
-            if let Some(hashers) = &mut hashers {
-                if let Some(idx) = hashers.find_or_insert(argb[i]) {
-                    // push pixel as a color cache index
-                    v = PixOrCopy::CacheIdx(idx as u16);
-                }
+            if let Some(hashers) = &mut hashers
+                && let Some(idx) = hashers.find_or_insert(argb[i])
+            {
+                // push pixel as a color cache index
+                v = PixOrCopy::CacheIdx(idx as u16);
             }
             refs.push(v)?;
             i += 1;

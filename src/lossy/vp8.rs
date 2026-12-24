@@ -332,6 +332,10 @@ fn get_large_value(br: &mut BitReader<'_>, p: &TokenProbas) -> i32 {
         let bit0 = usize::from(br.get_bit(p[9 + bit1]));
         let cat = 2 * bit1 + bit0;
         let mut v = 0;
+        #[allow(
+            clippy::misrefactored_assign_op,
+            reason = "the value is doubled, then the bit is added, as libwebp writes it"
+        )]
         for &proba in CAT3456[cat] {
             v += v + i32::from(br.get_bit(proba));
         }
@@ -393,6 +397,10 @@ fn nz_code_bits(nz_coeffs: u32, nz: usize, dc_nz: bool) -> u32 {
 }
 
 /// Reads the coefficients of a macroblock. True if there are none.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the caller lends separate parts of the decoder"
+)]
 fn parse_residuals(
     dsp: &DecDsp,
     proba: &Proba,

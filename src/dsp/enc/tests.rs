@@ -361,6 +361,10 @@ fn quantisation_matches_libwebp() {
 
 /// libwebp's `TrellisQuantizeBlock`, which it does not export, step by step.
 /// The coefficient before the first one becomes zero.
+#[allow(
+    clippy::needless_range_loop,
+    reason = "the index is used for several arrays in step"
+)]
 fn reference_trellis(
     input: &mut [i16; 16],
     out: &mut [i16; 16],
@@ -379,7 +383,7 @@ fn reference_trellis(
         lambda * i64::from(cost::bit_cost(bit, probas[band(n)][ctx][0]))
     };
 
-    let original = std::mem::replace(input, [0; 16]);
+    let original = std::mem::take(input);
     *out = [0; 16];
     let thresh = i32::from(mtx.q[1]) * i32::from(mtx.q[1]) / 4;
     let interesting = |n: &usize| i32::from(original[usize::from(ZIGZAG[*n])]).pow(2) > thresh;

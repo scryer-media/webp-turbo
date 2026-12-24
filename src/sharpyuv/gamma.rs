@@ -125,6 +125,10 @@ impl DirectTables {
     }
 
     #[inline]
+    #[allow(
+        clippy::wrong_self_convention,
+        reason = "the counterpart of `to_linear`: the value is linear, `self` holds the tables"
+    )]
     pub(super) fn from_linear(&self, v: u16) -> u16 {
         let entry = self.from_linear[usize::from(v >> STEP_BITS)];
         let x = u32::from(v) % (1 << STEP_BITS);
@@ -176,9 +180,12 @@ fn log10f(x: f32) -> f32 {
 }
 
 // The constants of BT.709 and its relatives.
+#[allow(clippy::excessive_precision, reason = "the digits are libwebp's")]
 const ALPHA_709: f32 = 0.09929682680944;
+#[allow(clippy::excessive_precision, reason = "the digits are libwebp's")]
 const BETA_709: f32 = 0.018053968510807;
 
+#[allow(clippy::excessive_precision, reason = "the digits are libwebp's")]
 fn to_linear_709(gamma: f32) -> f32 {
     if gamma < 0. {
         0.
@@ -191,6 +198,7 @@ fn to_linear_709(gamma: f32) -> f32 {
     }
 }
 
+#[allow(clippy::excessive_precision, reason = "the digits are libwebp's")]
 fn from_linear_709(linear: f32) -> f32 {
     if linear < 0. {
         0.
@@ -203,6 +211,7 @@ fn from_linear_709(linear: f32) -> f32 {
     }
 }
 
+#[allow(clippy::excessive_precision, reason = "the digits are libwebp's")]
 fn to_linear_smpte240(gamma: f32) -> f32 {
     if gamma < 0. {
         0.
@@ -215,6 +224,7 @@ fn to_linear_smpte240(gamma: f32) -> f32 {
     }
 }
 
+#[allow(clippy::excessive_precision, reason = "the digits are libwebp's")]
 fn from_linear_smpte240(linear: f32) -> f32 {
     if linear < 0. {
         0.
@@ -245,6 +255,7 @@ fn from_linear_log100(linear: f32) -> f32 {
     }
 }
 
+#[allow(clippy::excessive_precision, reason = "the digits are libwebp's")]
 fn to_linear_log100_sqrt10(gamma: f32) -> f32 {
     // As above, with the interval [0, 0.00316227766].
     const MID_INTERVAL: f32 = 0.00316227766 / 2.;
@@ -255,6 +266,7 @@ fn to_linear_log100_sqrt10(gamma: f32) -> f32 {
     }
 }
 
+#[allow(clippy::excessive_precision, reason = "the digits are libwebp's")]
 fn from_linear_log100_sqrt10(linear: f32) -> f32 {
     if linear < 0.00316227766 {
         0.
@@ -263,6 +275,7 @@ fn from_linear_log100_sqrt10(linear: f32) -> f32 {
     }
 }
 
+#[allow(clippy::excessive_precision, reason = "the digits are libwebp's")]
 fn to_linear_iec61966(gamma: f32) -> f32 {
     if gamma <= -4.5 * BETA_709 {
         powf((-gamma + ALPHA_709) / -1.09929682680944, 1. / 0.45)
@@ -273,6 +286,7 @@ fn to_linear_iec61966(gamma: f32) -> f32 {
     }
 }
 
+#[allow(clippy::excessive_precision, reason = "the digits are libwebp's")]
 fn from_linear_iec61966(linear: f32) -> f32 {
     if linear <= -BETA_709 {
         -1.09929682680944 * powf(-linear, 0.45) + ALPHA_709
@@ -283,6 +297,7 @@ fn from_linear_iec61966(linear: f32) -> f32 {
     }
 }
 
+#[allow(clippy::excessive_precision, reason = "the digits are libwebp's")]
 fn to_linear_bt1361(gamma: f32) -> f32 {
     if gamma < -0.25 {
         -0.25
@@ -293,6 +308,7 @@ fn to_linear_bt1361(gamma: f32) -> f32 {
     }
 }
 
+#[allow(clippy::excessive_precision, reason = "the digits are libwebp's")]
 fn from_linear_bt1361(linear: f32) -> f32 {
     if linear < -0.25 {
         -0.25
@@ -325,16 +341,19 @@ fn from_linear_pq(linear: f32) -> f32 {
     }
 }
 
+#[allow(clippy::excessive_precision, reason = "the digits are libwebp's")]
 fn to_linear_smpte428(gamma: f32) -> f32 {
     powf(gamma.max(0.), 2.6) / 0.91655527974030934
 }
 
+#[allow(clippy::excessive_precision, reason = "the digits are libwebp's")]
 fn from_linear_smpte428(linear: f32) -> f32 {
     powf(0.91655527974030934 * linear.max(0.), 1. / 2.6)
 }
 
 // The conversion in BT.2100 needs all of R, G and B. This is a plain gamma
 // correction instead.
+#[allow(clippy::excessive_precision, reason = "the digits are libwebp's")]
 fn to_linear_hlg(gamma: f32) -> f32 {
     if gamma < 0. {
         0.
@@ -346,6 +365,7 @@ fn to_linear_hlg(gamma: f32) -> f32 {
     }
 }
 
+#[allow(clippy::excessive_precision, reason = "the digits are libwebp's")]
 fn from_linear_hlg(linear: f32) -> f32 {
     let linear = powf(linear, 1. / 1.2);
     if linear < 0. {
@@ -398,6 +418,10 @@ impl Gamma {
 
     /// The stored value for some light.
     #[inline]
+    #[allow(
+        clippy::wrong_self_convention,
+        reason = "the counterpart of `to_linear`: the value is linear, `self` holds the tables"
+    )]
     pub(super) fn from_linear(&self, v: u32) -> u16 {
         if self.transfer == TransferFunction::Srgb {
             return fixed_point_interpolation(
@@ -433,6 +457,10 @@ impl Gamma {
         roundf(linear * 65535.) as u32
     }
 
+    #[allow(
+        clippy::wrong_self_convention,
+        reason = "the counterpart of `to_linear`: the value is linear, `self` holds the tables"
+    )]
     fn from_linear_f32(&self, v: u32) -> u16 {
         let linear = v as f32 / 65535.;
         let gamma = match self.transfer {

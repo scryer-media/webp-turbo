@@ -993,10 +993,10 @@ fn add_single_literal(
     refs: &mut BackwardRefs,
 ) -> Result<(), EncodeError> {
     let mut v = PixOrCopy::Literal(pixel);
-    if let Some(hashers) = hashers {
-        if let Some(key) = hashers.find_or_insert(pixel) {
-            v = PixOrCopy::CacheIdx(key as u16);
-        }
+    if let Some(hashers) = hashers
+        && let Some(key) = hashers.find_or_insert(pixel)
+    {
+        v = PixOrCopy::CacheIdx(key as u16);
     }
     refs.push(v)
 }

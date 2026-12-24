@@ -1143,10 +1143,10 @@ fn disto16x16(a: &[u8], b: &[u8], w: &[u16; 16]) -> i32 {
         }
         let first = |in_ab: __m128i| _mm_unpacklo_epi8(in_ab, zero);
         let second = |in_ab: __m128i| _mm_unpackhi_epi8(in_ab, zero);
-        let d0 = ttransform(low.map(|v| first(v)), w);
-        let d1 = ttransform(low.map(|v| second(v)), w);
-        let d2 = ttransform(high.map(|v| first(v)), w);
-        let d3 = ttransform(high.map(|v| second(v)), w);
+        let d0 = ttransform(low.map(&first), w);
+        let d1 = ttransform(low.map(&second), w);
+        let d2 = ttransform(high.map(first), w);
+        let d3 = ttransform(high.map(second), w);
         sum = _mm_add_epi32(sum, abs_sums(d0, d1, d2, d3));
     }
     horizontal_add32b(sum)

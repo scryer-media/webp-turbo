@@ -403,6 +403,10 @@ fn the_portable_kernels_give_known_values() {
     // A first coefficient of 80 adds (80 + 4) >> 3 to every pixel.
     let coeffs: [i16; 64] = std::array::from_fn(|i| if i % 16 == 0 { 80 } else { 0 });
     let block = &coeffs.as_chunks::<16>().0[0];
+    #[allow(
+        clippy::type_complexity,
+        reason = "each entry is a size and the transform to call"
+    )]
     let transforms: [(usize, &dyn Fn(&mut [u8])); 5] = [
         (4, &|b| dsp.transform_one(block, b, OFF)),
         (4, &|b| dsp.transform_ac3(block, b, OFF)),

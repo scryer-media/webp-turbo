@@ -29,6 +29,10 @@ pub(crate) struct SharpYuvKernels {
     /// Interpolates a row at twice the width from the nearer row `a` and the
     /// farther row `b`, and adds `best_y`, clipped to `bit_depth` bits. `out`
     /// has two values for each pair of neighbours in `a`.
+    #[allow(
+        clippy::type_complexity,
+        reason = "the type is the signature of the kernel"
+    )]
     pub(crate) filter_row:
         fn(a: &[i16], b: &[i16], best_y: &[u16], out: &mut [u16], bit_depth: u32),
     /// The luma of a row of RGB, whose three channels follow each other in
@@ -47,9 +51,17 @@ pub(crate) struct SharpYuvKernels {
     /// channels from that, one for two pixels: the dot product with the first
     /// three coefficients plus the fourth, shifted down by `descale` with
     /// rounding and clipped.
+    #[allow(
+        clippy::type_complexity,
+        reason = "the type is the signature of the kernel"
+    )]
     pub(crate) luma_bytes:
         fn(luma: &[u16], chroma: [&[i16]; 3], coeffs: &[i32; 4], descale: u32, dst: &mut [u8]),
     /// U and V from the differences, likewise.
+    #[allow(
+        clippy::type_complexity,
+        reason = "the type is the signature of the kernel"
+    )]
     pub(crate) chroma_bytes:
         fn(chroma: [&[i16]; 3], coeffs: [&[i32; 4]; 2], descale: u32, dst: [&mut [u8]; 2]),
 }

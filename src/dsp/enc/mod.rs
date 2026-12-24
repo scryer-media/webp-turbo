@@ -84,6 +84,10 @@ pub(crate) const I4HU4: usize = I4HD4 + 4;
 pub(crate) const NUM_BMODES: usize = 10;
 /// Where each two of them that are next to each other start, from the first one
 /// on, in the order of the modes.
+#[allow(
+    clippy::eq_op,
+    reason = "each entry is an offset from the first mode, the first one's too"
+)]
 const I4_PAIRS: [usize; NUM_BMODES / 2] = [
     I4DC4 - I4DC4,
     I4VE4 - I4DC4,

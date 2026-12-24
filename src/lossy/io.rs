@@ -173,7 +173,7 @@ impl<'a> PixelSink<'a> {
             self.tmp.y.copy_from_slice(&rows.luma(y_end - 1)[..width]);
             self.tmp.u.copy_from_slice(&cur_u[..half]);
             self.tmp.v.copy_from_slice(&cur_v[..half]);
-        } else if y_end % 2 == 0 {
+        } else if y_end.is_multiple_of(2) {
             // Process the very last row of even-sized picture
             let top = RowPair {
                 y: rows.luma(y_end - 1),

@@ -258,6 +258,10 @@ fn add_green_to_blue_and_red(argb: u32) -> u32 {
 /// The largest difference between each pixel and its four neighbours, for a
 /// run of `width` pixels that starts at `start` in the image. The first and
 /// the last of the run have none.
+#[allow(
+    clippy::needless_range_loop,
+    reason = "the index is a position in several rows of the image"
+)]
 fn max_diffs_for_row(
     width: usize,
     stride: usize,

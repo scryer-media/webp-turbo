@@ -69,6 +69,10 @@ impl GammaTables {
     /// Converts the sum of four linear values to the sum of four 8-bit ones,
     /// which is what the chroma kernels take.
     #[inline]
+    #[allow(
+        clippy::wrong_self_convention,
+        reason = "the counterpart of `to_linear`: the value is linear, `self` holds the tables"
+    )]
     fn from_linear(&self, v: u32) -> u16 {
         let position = (v >> (GAMMA_TAB_FIX + 2)) as usize;
         let x = v & ((GAMMA_TAB_SCALE << 2) - 1);

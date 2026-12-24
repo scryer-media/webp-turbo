@@ -85,6 +85,10 @@ fn variable_level_cost(level: usize, probas: &[u8; NUM_PROBAS]) -> i32 {
 }
 
 /// Computes the level costs if the probabilities have changed.
+#[allow(
+    clippy::needless_range_loop,
+    reason = "the index is used for several arrays in step"
+)]
 pub(super) fn calculate_level_costs(proba: &mut Proba) {
     if !proba.dirty {
         return; // nothing to do.

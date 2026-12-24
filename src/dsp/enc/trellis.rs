@@ -253,7 +253,7 @@ pub(super) fn trellis_quantize_block(
     };
     let thresh = mtx.q[1] / 2;
     let (mut nonzero, mut interesting) = (0, 0);
-    let original = std::mem::replace(input, [0; 16]);
+    let original = std::mem::take(input);
     for (n, &j) in ZIGZAG.iter().enumerate() {
         let j = usize::from(j);
         let v = original[j].unsigned_abs();

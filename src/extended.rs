@@ -301,7 +301,9 @@ mod tests {
 
     #[test]
     fn raw_alpha_is_unfiltered() {
-        let data: Vec<u8> = (0..35 * 90).map(|i: u32| (i * i * 37 >> 3) as u8).collect();
+        let data: Vec<u8> = (0..35 * 90)
+            .map(|i: u32| ((i * i * 37) >> 3) as u8)
+            .collect();
         for filter in 0..4 {
             for width in [1, 5, 35] {
                 let height = data.len() / width;

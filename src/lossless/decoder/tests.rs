@@ -296,9 +296,9 @@ fn a_short_buffer_or_a_wrong_size_is_an_error() {
         decode(9, 17, 17 * 9 * 4),
         Err(DecodingError::InconsistentImageSizes)
     ));
-    let mut data = &payload[..4];
+    let data = &payload[..4];
     assert!(matches!(
-        LosslessDecoder::new(&mut data).decode_frame(17, 9, false, &mut [0; 17 * 9 * 4]),
+        LosslessDecoder::new(data).decode_frame(17, 9, false, &mut [0; 17 * 9 * 4]),
         Err(DecodingError::BitStreamError)
     ));
 }
@@ -314,7 +314,7 @@ fn far_copies_in_a_large_image() {
     let mut pixels: Vec<[u8; 4]> = Vec::new();
     for i in 0..width * height {
         let noise = xorshift(&mut rng);
-        let pixel = if i >= 1040 * width && noise % 1000 != 0 {
+        let pixel = if i >= 1040 * width && !noise.is_multiple_of(1000) {
             pixels[i - 1040 * width]
         } else {
             let [r, g, b, _] = (noise & 0x0007_0f07).to_le_bytes();

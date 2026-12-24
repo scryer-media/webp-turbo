@@ -41,7 +41,7 @@ fn tables() -> Vec<(&'static str, YuvDsp)> {
 }
 
 fn row(len: usize, seed: &mut u32) -> Vec<u8> {
-    let extremes = *seed % 3 == 0;
+    let extremes = seed.is_multiple_of(3);
     (0..len)
         .map(|_| {
             *seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);

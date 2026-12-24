@@ -350,6 +350,7 @@ fn interpolate_two_rows(
     }
 }
 
+#[allow(clippy::too_many_arguments, reason = "the signature is libwebp's")]
 fn convert_wrgb_to_yuv<D: Sample>(
     kernels: &SharpYuvKernels,
     best_y: &[u16],

@@ -113,11 +113,9 @@ impl PassStats {
 const SKIP_PROBA_THRESHOLD: u8 = 250; // value below which using skip_proba is OK.
 
 fn calc_skip_proba(nb: u64, total: u64) -> u8 {
-    if total == 0 {
-        255
-    } else {
-        (total.saturating_sub(nb) * 255 / total) as u8
-    }
+    (total.saturating_sub(nb) * 255)
+        .checked_div(total)
+        .map_or(255, |proba| proba as u8)
 }
 
 // Returns the bit-cost for coding the skip probability.

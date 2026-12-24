@@ -643,7 +643,7 @@ fn tag_searches_match_plain_code() {
             .iter()
             .zip(&positions)
             .filter(|&(_, &position)| position >= min_position)
-            .map(|(value, position)| (value ^ tag).leading_zeros() / 8 << 28 | position)
+            .map(|(value, position)| (((value ^ tag).leading_zeros() / 8) << 28) | position)
             .max()
             .unwrap_or(0);
         assert_eq!(closest_tag(&tags, &positions, tag, min_position), expected);

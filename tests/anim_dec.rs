@@ -186,7 +186,7 @@ fn picture(rng: &mut Rng, width: u32, height: u32) -> Vec<u32> {
                 1 => rng.argb(255),
                 // Transparent pixels with a colour.
                 2 => rng.argb((x / 5 + y / 3) % 2 * 255),
-                3 => color | (x * 9 + y * 5) % 256 << 24,
+                3 => color | (((x * 9 + y * 5) % 256) << 24),
                 _ => {
                     let alpha = 1 + rng.below(20);
                     rng.argb(alpha)

@@ -78,6 +78,10 @@ const FREQ_SHARPENING: [u8; 16] = [
 // Initialize quantization parameters
 
 /// Fills in the matrix from its first two steps. Returns the average quantizer.
+#[allow(
+    clippy::needless_range_loop,
+    reason = "the index is used for several arrays in step"
+)]
 fn expand_matrix(m: &mut Vp8Matrix, kind: usize) -> i32 {
     for i in 0..2 {
         m.iq[i] = ((1 << QFIX) / u32::from(m.q[i])) as u16;
@@ -218,6 +222,10 @@ fn segments_are_equivalent(s1: &SegmentInfo, s2: &SegmentInfo) -> bool {
     s1.quant == s2.quant && s1.fstrength == s2.fstrength
 }
 
+#[allow(
+    clippy::needless_range_loop,
+    reason = "the index is used for several arrays in step"
+)]
 fn simplify_segments(enc: &mut Encoder) {
     let mut map = [0u8, 1, 2, 3];
     let num_segments = enc.segment_hdr.num_segments;
@@ -625,6 +633,10 @@ fn correct_dc_values(
     }
 }
 
+#[allow(
+    clippy::needless_range_loop,
+    reason = "the index is used for several arrays in step"
+)]
 fn store_diffusion_errors(it: &mut Iterator, enc: &mut Encoder, rd: &ModeScore) {
     let Some(top_derr) = &mut enc.top_derr else {
         return;
@@ -701,6 +713,10 @@ fn swap_out(it: &mut Iterator) {
     std::mem::swap(&mut it.yuv_out, &mut it.yuv_out2);
 }
 
+#[allow(
+    clippy::needless_range_loop,
+    reason = "the index is used for several arrays in step"
+)]
 fn pick_best_intra16(it: &mut Iterator, enc: &mut Encoder, rd: &mut ModeScore) {
     let segment = usize::from(enc.mb_info[it.mb].segment);
     let dqm = &enc.dqm[segment];
@@ -814,6 +830,10 @@ fn trellis_quantize_modes(
     nonzero
 }
 
+#[allow(
+    clippy::needless_range_loop,
+    reason = "the index is used for several arrays in step"
+)]
 fn pick_best_intra4(it: &mut Iterator, enc: &mut Encoder, rd: &mut ModeScore) -> bool {
     let dqm = &enc.dqm[usize::from(enc.mb_info[it.mb].segment)];
     let lambda = dqm.lambda_i4;
