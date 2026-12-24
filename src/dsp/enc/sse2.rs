@@ -15,9 +15,13 @@
 // place of each cost with vectors, and the fixed costs are part of the others;
 // the source of a 4x4 block is loaded and transformed once for its ten
 // predictions; what is around the trellis search is new; the quantisation of two
-// blocks counts their levels; bounds are checked once for a block.
+// blocks counts their levels; bounds are checked once for a block; what `avx2.rs`
+// compiles again is always inlined.
 
 //! The lossy encoder's kernels for x86 SSE2.
+
+// `intra4_trials` is for `sse41.rs` too, where `weighted_sums` is unsafe.
+#![allow(unused_unsafe)]
 
 #[cfg(target_arch = "x86")]
 use std::arch::x86::*;
@@ -33,6 +37,43 @@ use super::*;
 /// highest to the lowest.
 pub(super) const fn shuffle(z: i32, y: i32, x: i32, w: i32) -> i32 {
     (z << 6) | (y << 4) | (x << 2) | w
+}
+
+//------------------------------------------------------------------------------
+// Kernels for more than one instruction set
+//
+// A function with `#[target_feature]` cannot be `#[inline(always)]`, and one that
+// is only `#[inline]` may stay a call. Called from a kernel of a newer set, it
+// would then be the code of the older set. So what is compiled again for AVX2 has
+// its body in an `#[inline(always)]` function that names no instruction set and
+// takes that of its caller, and so have the larger parts of it. A closure in a
+// body has no instruction set either, and may stay a call: use none for what
+// needs more than SSE2.
+
+/// Defines kernels as such bodies compiled for an instruction set, which has to
+/// include the one that the bodies need.
+macro_rules! compile_for {
+    ($feature:literal: $($name:ident = $body:path = ($($arg:ident: $ty:ty),*) $(-> $ret:ty)?;)*) => {
+        $(
+            #[inline]
+            #[target_feature(enable = $feature)]
+            pub(super) fn $name($($arg: $ty),*) $(-> $ret)? {
+                // SAFETY: this function has the instructions that the body needs.
+                unsafe { $body($($arg),*) }
+            }
+        )*
+    };
+}
+pub(super) use compile_for;
+
+compile_for! { "sse2":
+    ftransform = ftransform_body = (src: &[u8], reference: &[u8], out: &mut [i16]);
+    ftransform_wht = ftransform_wht_body = (input: &[i16; 256], out: &mut [i16; 16]);
+    intra16_preds = intra16_preds_body = (dst: &mut [u8], left: Option<&[u8]>, top: Option<&[u8]>);
+    intra_chroma_preds = intra_chroma_preds_body =
+        (dst: &mut [u8], left: Option<&[u8]>, top: Option<&[u8]>);
+    get_residual_cost = get_residual_cost_body = (ctx0: usize, res: &Vp8Residual) -> i32;
+    last_non_zero = last_non_zero_body = (coeffs: &[i16; 16]) -> i32;
 }
 
 //------------------------------------------------------------------------------
@@ -401,122 +442,128 @@ pub(super) fn itransform(reference: &[u8], input: &[i16], dst: &mut [u8], do_two
     }
 }
 
-#[inline]
-#[target_feature(enable = "sse2")]
-fn ftransform_pass1(in01: __m128i, in23: __m128i) -> (__m128i, __m128i) {
-    let k937 = _mm_set1_epi32(937);
-    let k1812 = _mm_set1_epi32(1812);
+#[inline(always)]
+unsafe fn ftransform_pass1(in01: __m128i, in23: __m128i) -> (__m128i, __m128i) {
+    // SAFETY: the caller has SSE2.
+    unsafe {
+        let k937 = _mm_set1_epi32(937);
+        let k1812 = _mm_set1_epi32(1812);
 
-    let k88p = _mm_set_epi16(8, 8, 8, 8, 8, 8, 8, 8);
-    let k88m = _mm_set_epi16(-8, 8, -8, 8, -8, 8, -8, 8);
-    let k5352_2217p = _mm_set_epi16(2217, 5352, 2217, 5352, 2217, 5352, 2217, 5352);
-    let k5352_2217m = _mm_set_epi16(-5352, 2217, -5352, 2217, -5352, 2217, -5352, 2217);
+        let k88p = _mm_set_epi16(8, 8, 8, 8, 8, 8, 8, 8);
+        let k88m = _mm_set_epi16(-8, 8, -8, 8, -8, 8, -8, 8);
+        let k5352_2217p = _mm_set_epi16(2217, 5352, 2217, 5352, 2217, 5352, 2217, 5352);
+        let k5352_2217m = _mm_set_epi16(-5352, 2217, -5352, 2217, -5352, 2217, -5352, 2217);
 
-    // in01 = 00 01 10 11 02 03 12 13
-    // in23 = 20 21 30 31 22 23 32 33
-    let shuf01_p = _mm_shufflehi_epi16::<{ shuffle(2, 3, 0, 1) }>(in01);
-    let shuf23_p = _mm_shufflehi_epi16::<{ shuffle(2, 3, 0, 1) }>(in23);
-    // 00 01 10 11 03 02 13 12
-    // 20 21 30 31 23 22 33 32
-    let s01 = _mm_unpacklo_epi64(shuf01_p, shuf23_p);
-    let s32 = _mm_unpackhi_epi64(shuf01_p, shuf23_p);
-    // 00 01 10 11 20 21 30 31
-    // 03 02 13 12 23 22 33 32
-    let a01 = _mm_add_epi16(s01, s32);
-    let a32 = _mm_sub_epi16(s01, s32);
-    // [d0 + d3 | d1 + d2 | ...] = [a0 a1 | a0' a1' | ... ]
-    // [d0 - d3 | d1 - d2 | ...] = [a3 a2 | a3' a2' | ... ]
+        // in01 = 00 01 10 11 02 03 12 13
+        // in23 = 20 21 30 31 22 23 32 33
+        let shuf01_p = _mm_shufflehi_epi16::<{ shuffle(2, 3, 0, 1) }>(in01);
+        let shuf23_p = _mm_shufflehi_epi16::<{ shuffle(2, 3, 0, 1) }>(in23);
+        // 00 01 10 11 03 02 13 12
+        // 20 21 30 31 23 22 33 32
+        let s01 = _mm_unpacklo_epi64(shuf01_p, shuf23_p);
+        let s32 = _mm_unpackhi_epi64(shuf01_p, shuf23_p);
+        // 00 01 10 11 20 21 30 31
+        // 03 02 13 12 23 22 33 32
+        let a01 = _mm_add_epi16(s01, s32);
+        let a32 = _mm_sub_epi16(s01, s32);
+        // [d0 + d3 | d1 + d2 | ...] = [a0 a1 | a0' a1' | ... ]
+        // [d0 - d3 | d1 - d2 | ...] = [a3 a2 | a3' a2' | ... ]
 
-    let tmp0 = _mm_madd_epi16(a01, k88p); // [ (a0 + a1) << 3, ... ]
-    let tmp2 = _mm_madd_epi16(a01, k88m); // [ (a0 - a1) << 3, ... ]
-    let tmp1_1 = _mm_madd_epi16(a32, k5352_2217p);
-    let tmp3_1 = _mm_madd_epi16(a32, k5352_2217m);
-    let tmp1_2 = _mm_add_epi32(tmp1_1, k1812);
-    let tmp3_2 = _mm_add_epi32(tmp3_1, k937);
-    let tmp1 = _mm_srai_epi32::<9>(tmp1_2);
-    let tmp3 = _mm_srai_epi32::<9>(tmp3_2);
-    let s03 = _mm_packs_epi32(tmp0, tmp2);
-    let s12 = _mm_packs_epi32(tmp1, tmp3);
-    let s_lo = _mm_unpacklo_epi16(s03, s12); // 0 1 0 1 0 1...
-    let s_hi = _mm_unpackhi_epi16(s03, s12); // 2 3 2 3 2 3
-    let v23 = _mm_unpackhi_epi32(s_lo, s_hi);
-    let out01 = _mm_unpacklo_epi32(s_lo, s_hi);
-    let out32 = _mm_shuffle_epi32::<{ shuffle(1, 0, 3, 2) }>(v23); // 3 2 3 2 3 2..
-    (out01, out32)
+        let tmp0 = _mm_madd_epi16(a01, k88p); // [ (a0 + a1) << 3, ... ]
+        let tmp2 = _mm_madd_epi16(a01, k88m); // [ (a0 - a1) << 3, ... ]
+        let tmp1_1 = _mm_madd_epi16(a32, k5352_2217p);
+        let tmp3_1 = _mm_madd_epi16(a32, k5352_2217m);
+        let tmp1_2 = _mm_add_epi32(tmp1_1, k1812);
+        let tmp3_2 = _mm_add_epi32(tmp3_1, k937);
+        let tmp1 = _mm_srai_epi32::<9>(tmp1_2);
+        let tmp3 = _mm_srai_epi32::<9>(tmp3_2);
+        let s03 = _mm_packs_epi32(tmp0, tmp2);
+        let s12 = _mm_packs_epi32(tmp1, tmp3);
+        let s_lo = _mm_unpacklo_epi16(s03, s12); // 0 1 0 1 0 1...
+        let s_hi = _mm_unpackhi_epi16(s03, s12); // 2 3 2 3 2 3
+        let v23 = _mm_unpackhi_epi32(s_lo, s_hi);
+        let out01 = _mm_unpacklo_epi32(s_lo, s_hi);
+        let out32 = _mm_shuffle_epi32::<{ shuffle(1, 0, 3, 2) }>(v23); // 3 2 3 2 3 2..
+        (out01, out32)
+    }
 }
 
-#[inline]
-#[target_feature(enable = "sse2")]
-fn ftransform_pass2(v01: __m128i, v32: __m128i, out: &mut [i16]) {
-    let zero = _mm_setzero_si128();
-    let seven = _mm_set1_epi16(7);
-    let k5352_2217 = _mm_set_epi16(5352, 2217, 5352, 2217, 5352, 2217, 5352, 2217);
-    let k2217_5352 = _mm_set_epi16(2217, -5352, 2217, -5352, 2217, -5352, 2217, -5352);
-    let k12000_plus_one = _mm_set1_epi32(12000 + (1 << 16));
-    let k51000 = _mm_set1_epi32(51000);
+#[inline(always)]
+unsafe fn ftransform_pass2(v01: __m128i, v32: __m128i, out: &mut [i16]) {
+    // SAFETY: the caller has SSE2.
+    unsafe {
+        let zero = _mm_setzero_si128();
+        let seven = _mm_set1_epi16(7);
+        let k5352_2217 = _mm_set_epi16(5352, 2217, 5352, 2217, 5352, 2217, 5352, 2217);
+        let k2217_5352 = _mm_set_epi16(2217, -5352, 2217, -5352, 2217, -5352, 2217, -5352);
+        let k12000_plus_one = _mm_set1_epi32(12000 + (1 << 16));
+        let k51000 = _mm_set1_epi32(51000);
 
-    // Same operations are done on the (0,3) and (1,2) pairs.
-    // a3 = v0 - v3
-    // a2 = v1 - v2
-    let a32 = _mm_sub_epi16(v01, v32);
-    let a22 = _mm_unpackhi_epi64(a32, a32);
+        // Same operations are done on the (0,3) and (1,2) pairs.
+        // a3 = v0 - v3
+        // a2 = v1 - v2
+        let a32 = _mm_sub_epi16(v01, v32);
+        let a22 = _mm_unpackhi_epi64(a32, a32);
 
-    let b23 = _mm_unpacklo_epi16(a22, a32);
-    let c1 = _mm_madd_epi16(b23, k5352_2217);
-    let c3 = _mm_madd_epi16(b23, k2217_5352);
-    let d1 = _mm_add_epi32(c1, k12000_plus_one);
-    let d3 = _mm_add_epi32(c3, k51000);
-    let e1 = _mm_srai_epi32::<16>(d1);
-    let e3 = _mm_srai_epi32::<16>(d3);
-    // f1 = ((b3 * 5352 + b2 * 2217 + 12000) >> 16)
-    // f3 = ((b3 * 2217 - b2 * 5352 + 51000) >> 16)
-    let f1 = _mm_packs_epi32(e1, e1);
-    let f3 = _mm_packs_epi32(e3, e3);
-    // g1 = f1 + (a3 != 0);
-    // The compare will return (0xffff, 0) for (==0, !=0). To turn that into the
-    // desired (0, 1), we add one earlier through k12000_plus_one.
-    // -> g1 = f1 + 1 - (a3 == 0)
-    let g1 = _mm_add_epi16(f1, _mm_cmpeq_epi16(a32, zero));
+        let b23 = _mm_unpacklo_epi16(a22, a32);
+        let c1 = _mm_madd_epi16(b23, k5352_2217);
+        let c3 = _mm_madd_epi16(b23, k2217_5352);
+        let d1 = _mm_add_epi32(c1, k12000_plus_one);
+        let d3 = _mm_add_epi32(c3, k51000);
+        let e1 = _mm_srai_epi32::<16>(d1);
+        let e3 = _mm_srai_epi32::<16>(d3);
+        // f1 = ((b3 * 5352 + b2 * 2217 + 12000) >> 16)
+        // f3 = ((b3 * 2217 - b2 * 5352 + 51000) >> 16)
+        let f1 = _mm_packs_epi32(e1, e1);
+        let f3 = _mm_packs_epi32(e3, e3);
+        // g1 = f1 + (a3 != 0);
+        // The compare will return (0xffff, 0) for (==0, !=0). To turn that into the
+        // desired (0, 1), we add one earlier through k12000_plus_one.
+        // -> g1 = f1 + 1 - (a3 == 0)
+        let g1 = _mm_add_epi16(f1, _mm_cmpeq_epi16(a32, zero));
 
-    // a0 = v0 + v3
-    // a1 = v1 + v2
-    let a01 = _mm_add_epi16(v01, v32);
-    let a01_plus_7 = _mm_add_epi16(a01, seven);
-    let a11 = _mm_unpackhi_epi64(a01, a01);
-    let c0 = _mm_add_epi16(a01_plus_7, a11);
-    let c2 = _mm_sub_epi16(a01_plus_7, a11);
-    // d0 = (a0 + a1 + 7) >> 4;
-    // d2 = (a0 - a1 + 7) >> 4;
-    let d0 = _mm_srai_epi16::<4>(c0);
-    let d2 = _mm_srai_epi16::<4>(c2);
+        // a0 = v0 + v3
+        // a1 = v1 + v2
+        let a01 = _mm_add_epi16(v01, v32);
+        let a01_plus_7 = _mm_add_epi16(a01, seven);
+        let a11 = _mm_unpackhi_epi64(a01, a01);
+        let c0 = _mm_add_epi16(a01_plus_7, a11);
+        let c2 = _mm_sub_epi16(a01_plus_7, a11);
+        // d0 = (a0 + a1 + 7) >> 4;
+        // d2 = (a0 - a1 + 7) >> 4;
+        let d0 = _mm_srai_epi16::<4>(c0);
+        let d2 = _mm_srai_epi16::<4>(c2);
 
-    store_s16(out, _mm_unpacklo_epi64(d0, g1));
-    store_s16(&mut out[8..], _mm_unpacklo_epi64(d2, f3));
+        store_s16(out, _mm_unpacklo_epi64(d0, g1));
+        store_s16(&mut out[8..], _mm_unpacklo_epi64(d2, f3));
+    }
 }
 
-#[inline]
-#[target_feature(enable = "sse2")]
-pub(super) fn ftransform(src: &[u8], reference: &[u8], out: &mut [i16]) {
-    // One check for each buffer.
-    let (src, reference) = (&src[..3 * BPS + 4], &reference[..3 * BPS + 4]);
-    let out = &mut out[..16];
-    let zero = _mm_setzero_si128();
-    // Two rows as 16b, their pixels in the order 00 01 10 11 02 03 12 13.
-    let rows = |src: &[u8], y: usize| {
-        let row0 = load4(&src[y * BPS..]);
-        let row1 = load4(&src[(y + 1) * BPS..]);
-        _mm_unpacklo_epi8(_mm_unpacklo_epi16(row0, row1), zero)
-    };
+#[inline(always)]
+pub(super) unsafe fn ftransform_body(src: &[u8], reference: &[u8], out: &mut [i16]) {
+    // SAFETY: the caller has SSE2.
+    unsafe {
+        // One check for each buffer.
+        let (src, reference) = (&src[..3 * BPS + 4], &reference[..3 * BPS + 4]);
+        let out = &mut out[..16];
+        let zero = _mm_setzero_si128();
+        // Two rows as 16b, their pixels in the order 00 01 10 11 02 03 12 13.
+        let rows = |src: &[u8], y: usize| {
+            let row0 = load4(&src[y * BPS..]);
+            let row1 = load4(&src[(y + 1) * BPS..]);
+            _mm_unpacklo_epi8(_mm_unpacklo_epi16(row0, row1), zero)
+        };
 
-    // Compute the difference.
-    let row01 = _mm_sub_epi16(rows(src, 0), rows(reference, 0));
-    let row23 = _mm_sub_epi16(rows(src, 2), rows(reference, 2));
+        // Compute the difference.
+        let row01 = _mm_sub_epi16(rows(src, 0), rows(reference, 0));
+        let row23 = _mm_sub_epi16(rows(src, 2), rows(reference, 2));
 
-    // First pass
-    let (v01, v32) = ftransform_pass1(row01, row23);
+        // First pass
+        let (v01, v32) = ftransform_pass1(row01, row23);
 
-    // Second pass
-    ftransform_pass2(v01, v32, out);
+        // Second pass
+        ftransform_pass2(v01, v32, out);
+    }
 }
 
 #[inline]
@@ -554,59 +601,66 @@ fn ftransform2_rows(src: [__m128i; 4], reference: &[u8], out: &mut [i16]) {
     let shuf01h = _mm_unpackhi_epi32(diff0, diff1);
     let shuf23h = _mm_unpackhi_epi32(diff2, diff3);
 
-    // First pass
-    let (v01l, v32l) = ftransform_pass1(shuf01l, shuf23l);
-    let (v01h, v32h) = ftransform_pass1(shuf01h, shuf23h);
+    // SAFETY: this function has SSE2.
+    unsafe {
+        // First pass
+        let (v01l, v32l) = ftransform_pass1(shuf01l, shuf23l);
+        let (v01h, v32h) = ftransform_pass1(shuf01h, shuf23h);
 
-    // Second pass
-    ftransform_pass2(v01l, v32l, out);
-    ftransform_pass2(v01h, v32h, &mut out[16..]);
+        // Second pass
+        ftransform_pass2(v01l, v32l, out);
+        ftransform_pass2(v01h, v32h, &mut out[16..]);
+    }
 }
 
-#[inline]
-#[target_feature(enable = "sse2")]
-fn ftransform_wht_row(input: &[i16]) -> __m128i {
-    let mult = _mm_set_epi16(-1, 1, -1, 1, 1, 1, 1, 1);
-    let src0 = _mm_cvtsi32_si128(input[0].into());
-    let src1 = _mm_cvtsi32_si128(input[16].into());
-    let src2 = _mm_cvtsi32_si128(input[2 * 16].into());
-    let src3 = _mm_cvtsi32_si128(input[3 * 16].into());
-    let a01 = _mm_unpacklo_epi16(src0, src1); // A0 A1 | ...
-    let a23 = _mm_unpacklo_epi16(src2, src3); // A2 A3 | ...
-    let b0 = _mm_adds_epi16(a01, a23); // a0 | a1 | ...
-    let b1 = _mm_subs_epi16(a01, a23); // a3 | a2 | ...
-    let c0 = _mm_unpacklo_epi32(b0, b1); // a0 | a1 | a3 | a2 | ...
-    let c1 = _mm_unpacklo_epi32(b1, b0); // a3 | a2 | a0 | a1 | ...
-    let d = _mm_unpacklo_epi64(c0, c1); // a0 a1 a3 a2 a3 a2 a0 a1
-    _mm_madd_epi16(d, mult)
+#[inline(always)]
+unsafe fn ftransform_wht_row(input: &[i16]) -> __m128i {
+    // SAFETY: the caller has SSE2.
+    unsafe {
+        let mult = _mm_set_epi16(-1, 1, -1, 1, 1, 1, 1, 1);
+        let src0 = _mm_cvtsi32_si128(input[0].into());
+        let src1 = _mm_cvtsi32_si128(input[16].into());
+        let src2 = _mm_cvtsi32_si128(input[2 * 16].into());
+        let src3 = _mm_cvtsi32_si128(input[3 * 16].into());
+        let a01 = _mm_unpacklo_epi16(src0, src1); // A0 A1 | ...
+        let a23 = _mm_unpacklo_epi16(src2, src3); // A2 A3 | ...
+        let b0 = _mm_adds_epi16(a01, a23); // a0 | a1 | ...
+        let b1 = _mm_subs_epi16(a01, a23); // a3 | a2 | ...
+        let c0 = _mm_unpacklo_epi32(b0, b1); // a0 | a1 | a3 | a2 | ...
+        let c1 = _mm_unpacklo_epi32(b1, b0); // a3 | a2 | a0 | a1 | ...
+        let d = _mm_unpacklo_epi64(c0, c1); // a0 a1 a3 a2 a3 a2 a0 a1
+        _mm_madd_epi16(d, mult)
+    }
 }
 
-#[inline]
-#[target_feature(enable = "sse2")]
-pub(super) fn ftransform_wht(input: &[i16; 256], out: &mut [i16; 16]) {
-    // Input is 12b signed.
-    // Rows are 14b signed.
-    let row0 = ftransform_wht_row(input);
-    let row1 = ftransform_wht_row(&input[64..]);
-    let row2 = ftransform_wht_row(&input[2 * 64..]);
-    let row3 = ftransform_wht_row(&input[3 * 64..]);
+#[inline(always)]
+pub(super) unsafe fn ftransform_wht_body(input: &[i16; 256], out: &mut [i16; 16]) {
+    // SAFETY: the caller has SSE2.
+    unsafe {
+        // Input is 12b signed.
+        // Rows are 14b signed.
+        let row0 = ftransform_wht_row(input);
+        let row1 = ftransform_wht_row(&input[64..]);
+        let row2 = ftransform_wht_row(&input[2 * 64..]);
+        let row3 = ftransform_wht_row(&input[3 * 64..]);
 
-    // The a* are 15b signed.
-    let a0 = _mm_add_epi32(row0, row2);
-    let a1 = _mm_add_epi32(row1, row3);
-    let a2 = _mm_sub_epi32(row1, row3);
-    let a3 = _mm_sub_epi32(row0, row2);
-    let a0a3 = _mm_packs_epi32(a0, a3);
-    let a1a2 = _mm_packs_epi32(a1, a2);
+        // The a* are 15b signed.
+        let a0 = _mm_add_epi32(row0, row2);
+        let a1 = _mm_add_epi32(row1, row3);
+        let a2 = _mm_sub_epi32(row1, row3);
+        let a3 = _mm_sub_epi32(row0, row2);
+        let a0a3 = _mm_packs_epi32(a0, a3);
+        let a1a2 = _mm_packs_epi32(a1, a2);
 
-    // The b* are 16b signed.
-    let b0b1 = _mm_add_epi16(a0a3, a1a2);
-    let b3b2 = _mm_sub_epi16(a0a3, a1a2);
-    let tmp_b2b3 = _mm_unpackhi_epi64(b3b2, b3b2);
-    let b2b3 = _mm_unpacklo_epi64(tmp_b2b3, b3b2);
+        // The b* are 16b signed.
+        let b0b1 = _mm_add_epi16(a0a3, a1a2);
+        let b3b2 = _mm_sub_epi16(a0a3, a1a2);
+        let tmp_b2b3 = _mm_unpackhi_epi64(b3b2, b3b2);
+        let b2b3 = _mm_unpacklo_epi64(tmp_b2b3, b3b2);
 
-    store_s16(out, _mm_srai_epi16::<1>(b0b1));
-    store_s16(&mut out[8..], _mm_srai_epi16::<1>(b2b3));
+        store_s16(out, _mm_srai_epi16::<1>(b0b1));
+        store_s16(&mut out[8..], _mm_srai_epi16::<1>(b2b3));
+    }
 }
 
 //------------------------------------------------------------------------------
@@ -701,13 +755,15 @@ fn collect_histogram(
 // Intra predictions
 
 /// Fills a `SIZE` by `SIZE` block with rows of `values`.
-#[inline]
-#[target_feature(enable = "sse2")]
-fn put<const SIZE: usize>(dst: &mut [u8], values: __m128i) {
-    // One check for all the rows.
-    let dst = &mut dst[..(SIZE - 1) * BPS + SIZE];
-    for y in 0..SIZE {
-        store_row::<SIZE>(&mut dst[y * BPS..], values);
+#[inline(always)]
+unsafe fn put<const SIZE: usize>(dst: &mut [u8], values: __m128i) {
+    // SAFETY: the caller has SSE2.
+    unsafe {
+        // One check for all the rows.
+        let dst = &mut dst[..(SIZE - 1) * BPS + SIZE];
+        for y in 0..SIZE {
+            store_row::<SIZE>(&mut dst[y * BPS..], values);
+        }
     }
 }
 
@@ -727,76 +783,86 @@ fn load_row<const SIZE: usize>(src: &[u8]) -> __m128i {
     if SIZE == 8 { load8(src) } else { load16(src) }
 }
 
-#[inline]
-#[target_feature(enable = "sse2")]
-fn vertical_pred<const SIZE: usize>(dst: &mut [u8], top: Option<&[u8]>) {
-    // One `put` for both cases, which keeps this small enough to be inlined.
-    let values = match top {
-        Some(top) => load_row::<SIZE>(top),
-        None => _mm_set1_epi8(127),
-    };
-    put::<SIZE>(dst, values);
-}
-
-#[inline]
-#[target_feature(enable = "sse2")]
-fn horizontal_pred<const SIZE: usize>(dst: &mut [u8], left: Option<&[u8]>) {
-    let Some(left) = left else {
-        return put::<SIZE>(dst, _mm_set1_epi8(129u8 as i8));
-    };
-    let dst = &mut dst[..(SIZE - 1) * BPS + SIZE];
-    for (y, &v) in left[1..=SIZE].iter().enumerate() {
-        store_row::<SIZE>(&mut dst[y * BPS..], _mm_set1_epi8(v as i8));
+#[inline(always)]
+unsafe fn vertical_pred<const SIZE: usize>(dst: &mut [u8], top: Option<&[u8]>) {
+    // SAFETY: the caller has SSE2.
+    unsafe {
+        // One `put` for both cases, which keeps this small enough to be inlined.
+        let values = match top {
+            Some(top) => load_row::<SIZE>(top),
+            None => _mm_set1_epi8(127),
+        };
+        put::<SIZE>(dst, values);
     }
 }
 
-#[inline]
-#[target_feature(enable = "sse2")]
-fn tm<const SIZE: usize>(dst: &mut [u8], left: &[u8], top: &[u8]) {
-    let dst = &mut dst[..(SIZE - 1) * BPS + SIZE];
-    let zero = _mm_setzero_si128();
-    let top_values = load_row::<SIZE>(top);
-    let top_base_0 = _mm_unpacklo_epi8(top_values, zero);
-    let top_base_1 = _mm_unpackhi_epi8(top_values, zero);
-    for (y, &v) in left[1..=SIZE].iter().enumerate() {
-        let base = _mm_set1_epi16(i16::from(v) - i16::from(left[0]));
-        let out_0 = _mm_add_epi16(base, top_base_0);
-        let out_1 = _mm_add_epi16(base, top_base_1);
-        store_row::<SIZE>(&mut dst[y * BPS..], _mm_packus_epi16(out_0, out_1));
+#[inline(always)]
+unsafe fn horizontal_pred<const SIZE: usize>(dst: &mut [u8], left: Option<&[u8]>) {
+    // SAFETY: the caller has SSE2.
+    unsafe {
+        let Some(left) = left else {
+            return put::<SIZE>(dst, _mm_set1_epi8(129u8 as i8));
+        };
+        let dst = &mut dst[..(SIZE - 1) * BPS + SIZE];
+        for (y, &v) in left[1..=SIZE].iter().enumerate() {
+            store_row::<SIZE>(&mut dst[y * BPS..], _mm_set1_epi8(v as i8));
+        }
     }
 }
 
-#[inline]
-#[target_feature(enable = "sse2")]
-fn true_motion<const SIZE: usize>(dst: &mut [u8], left: Option<&[u8]>, top: Option<&[u8]>) {
-    match (left, top) {
-        (Some(left), Some(top)) => tm::<SIZE>(dst, left, top),
-        (Some(_), None) => horizontal_pred::<SIZE>(dst, left),
-        // true motion without left samples (hence: with default 129 value)
-        // is equivalent to VE prediction where you just copy the top samples.
-        // Note that if top samples are not available, the default value is
-        // then 129, and not 127 as in the VerticalPred case.
-        (None, Some(_)) => vertical_pred::<SIZE>(dst, top),
-        (None, None) => put::<SIZE>(dst, _mm_set1_epi8(129u8 as i8)),
+#[inline(always)]
+unsafe fn tm<const SIZE: usize>(dst: &mut [u8], left: &[u8], top: &[u8]) {
+    // SAFETY: the caller has SSE2.
+    unsafe {
+        let dst = &mut dst[..(SIZE - 1) * BPS + SIZE];
+        let zero = _mm_setzero_si128();
+        let top_values = load_row::<SIZE>(top);
+        let top_base_0 = _mm_unpacklo_epi8(top_values, zero);
+        let top_base_1 = _mm_unpackhi_epi8(top_values, zero);
+        for (y, &v) in left[1..=SIZE].iter().enumerate() {
+            let base = _mm_set1_epi16(i16::from(v) - i16::from(left[0]));
+            let out_0 = _mm_add_epi16(base, top_base_0);
+            let out_1 = _mm_add_epi16(base, top_base_1);
+            store_row::<SIZE>(&mut dst[y * BPS..], _mm_packus_epi16(out_0, out_1));
+        }
     }
 }
 
-#[inline]
-#[target_feature(enable = "sse2")]
-fn dc_mode<const SIZE: usize>(dst: &mut [u8], left: Option<&[u8]>, top: Option<&[u8]>) {
-    let shift = if SIZE == 8 { 3 } else { 4 };
-    let sum = |side: &[u8]| horizontal_add8b(load_row::<SIZE>(side));
-    let dc = match (left, top) {
-        // top and left present
-        (Some(left), Some(top)) => (sum(top) + sum(&left[1..]) + (1 << shift)) >> (shift + 1),
-        // top, but no left
-        (None, Some(top)) => (sum(top) + (1 << (shift - 1))) >> shift,
-        // left but no top
-        (Some(left), None) => (sum(&left[1..]) + (1 << (shift - 1))) >> shift,
-        // no top, no left, nothing.
-        (None, None) => 0x80,
-    };
-    put::<SIZE>(dst, _mm_set1_epi8(dc as i8));
+#[inline(always)]
+unsafe fn true_motion<const SIZE: usize>(dst: &mut [u8], left: Option<&[u8]>, top: Option<&[u8]>) {
+    // SAFETY: the caller has SSE2.
+    unsafe {
+        match (left, top) {
+            (Some(left), Some(top)) => tm::<SIZE>(dst, left, top),
+            (Some(_), None) => horizontal_pred::<SIZE>(dst, left),
+            // true motion without left samples (hence: with default 129 value)
+            // is equivalent to VE prediction where you just copy the top samples.
+            // Note that if top samples are not available, the default value is
+            // then 129, and not 127 as in the VerticalPred case.
+            (None, Some(_)) => vertical_pred::<SIZE>(dst, top),
+            (None, None) => put::<SIZE>(dst, _mm_set1_epi8(129u8 as i8)),
+        }
+    }
+}
+
+#[inline(always)]
+unsafe fn dc_mode<const SIZE: usize>(dst: &mut [u8], left: Option<&[u8]>, top: Option<&[u8]>) {
+    // SAFETY: the caller has SSE2.
+    unsafe {
+        let shift = if SIZE == 8 { 3 } else { 4 };
+        let sum = |side: &[u8]| horizontal_add8b(load_row::<SIZE>(side));
+        let dc = match (left, top) {
+            // top and left present
+            (Some(left), Some(top)) => (sum(top) + sum(&left[1..]) + (1 << shift)) >> (shift + 1),
+            // top, but no left
+            (None, Some(top)) => (sum(top) + (1 << (shift - 1))) >> shift,
+            // left but no top
+            (Some(left), None) => (sum(&left[1..]) + (1 << (shift - 1))) >> shift,
+            // no top, no left, nothing.
+            (None, None) => 0x80,
+        };
+        put::<SIZE>(dst, _mm_set1_epi8(dc as i8));
+    }
 }
 
 //------------------------------------------------------------------------------
@@ -940,29 +1006,37 @@ pub(super) fn intra4_preds(dst: &mut [u8], edge: &[u8]) {
 }
 
 // Chroma 8x8 prediction (paragraph 12.2)
-#[inline]
-#[target_feature(enable = "sse2")]
-pub(super) fn intra_chroma_preds(dst: &mut [u8], left: Option<&[u8]>, top: Option<&[u8]>) {
-    // U block, then V block
-    for (x, left_at) in [(0, 0), (8, 16)] {
-        let dst = &mut dst[x..];
-        let left = left.map(|left| &left[left_at..]);
-        let top = top.map(|top| &top[x..]);
-        dc_mode::<8>(&mut dst[C8DC8..], left, top);
-        vertical_pred::<8>(&mut dst[C8VE8..], top);
-        horizontal_pred::<8>(&mut dst[C8HE8..], left);
-        true_motion::<8>(&mut dst[C8TM8..], left, top);
+#[inline(always)]
+pub(super) unsafe fn intra_chroma_preds_body(
+    dst: &mut [u8],
+    left: Option<&[u8]>,
+    top: Option<&[u8]>,
+) {
+    // SAFETY: the caller has SSE2.
+    unsafe {
+        // U block, then V block
+        for (x, left_at) in [(0, 0), (8, 16)] {
+            let dst = &mut dst[x..];
+            let left = left.map(|left| &left[left_at..]);
+            let top = top.map(|top| &top[x..]);
+            dc_mode::<8>(&mut dst[C8DC8..], left, top);
+            vertical_pred::<8>(&mut dst[C8VE8..], top);
+            horizontal_pred::<8>(&mut dst[C8HE8..], left);
+            true_motion::<8>(&mut dst[C8TM8..], left, top);
+        }
     }
 }
 
 // luma 16x16 prediction (paragraph 12.3)
-#[inline]
-#[target_feature(enable = "sse2")]
-pub(super) fn intra16_preds(dst: &mut [u8], left: Option<&[u8]>, top: Option<&[u8]>) {
-    dc_mode::<16>(&mut dst[I16DC16..], left, top);
-    vertical_pred::<16>(&mut dst[I16VE16..], top);
-    horizontal_pred::<16>(&mut dst[I16HE16..], left);
-    true_motion::<16>(&mut dst[I16TM16..], left, top);
+#[inline(always)]
+pub(super) unsafe fn intra16_preds_body(dst: &mut [u8], left: Option<&[u8]>, top: Option<&[u8]>) {
+    // SAFETY: the caller has SSE2.
+    unsafe {
+        dc_mode::<16>(&mut dst[I16DC16..], left, top);
+        vertical_pred::<16>(&mut dst[I16VE16..], top);
+        horizontal_pred::<16>(&mut dst[I16HE16..], left);
+        true_motion::<16>(&mut dst[I16TM16..], left, top);
+    }
 }
 
 //------------------------------------------------------------------------------
@@ -1321,56 +1395,60 @@ fn quantize2_blocks(input: &mut [i16; 32], out: &mut [i16; 32], mtx: &Vp8Matrix)
 //------------------------------------------------------------------------------
 // Cost of coefficients
 
-#[inline]
-#[target_feature(enable = "sse2")]
-pub(super) fn last_non_zero(coeffs: &[i16; 16]) -> i32 {
-    // Use SSE2 to compare 16 values with a single instruction.
-    let m0 = _mm_packs_epi16(load_s16(coeffs), load_s16(&coeffs[8..]));
-    let m1 = _mm_cmpeq_epi8(m0, _mm_setzero_si128());
-    // Get the comparison results as a bitmask into 16bits. Negate the mask to get
-    // the position of entries that are not equal to zero.
-    let mask = 0xffff ^ _mm_movemask_epi8(m1) as u32;
-    // The position of the most significant non-zero bit indicates the position of
-    // the last non-zero value.
-    31 - mask.leading_zeros() as i32
+#[inline(always)]
+pub(super) unsafe fn last_non_zero_body(coeffs: &[i16; 16]) -> i32 {
+    // SAFETY: the caller has SSE2.
+    unsafe {
+        // Use SSE2 to compare 16 values with a single instruction.
+        let m0 = _mm_packs_epi16(load_s16(coeffs), load_s16(&coeffs[8..]));
+        let m1 = _mm_cmpeq_epi8(m0, _mm_setzero_si128());
+        // Get the comparison results as a bitmask into 16bits. Negate the mask to get
+        // the position of entries that are not equal to zero.
+        let mask = 0xffff ^ _mm_movemask_epi8(m1) as u32;
+        // The position of the most significant non-zero bit indicates the position of
+        // the last non-zero value.
+        31 - mask.leading_zeros() as i32
+    }
 }
 
-#[inline]
-#[target_feature(enable = "sse2")]
-pub(super) fn get_residual_cost(ctx0: usize, res: &Vp8Residual) -> i32 {
-    const POSITION: [u16; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
-    // Levels do not exceed MAX_LEVEL. The mask makes sure that they are
-    // positive: the absolute value of -32768 is not. This matters to the signed
-    // comparisons below, and to the unchecked reads.
-    let mask = _mm_set1_epi16(MAX_LEVEL as i16);
-    let e0 = _mm_and_si128(abs16(load_s16(res.coeffs)), mask);
-    let e1 = _mm_and_si128(abs16(load_s16(&res.coeffs[8..])), mask);
+#[inline(always)]
+pub(super) unsafe fn get_residual_cost_body(ctx0: usize, res: &Vp8Residual) -> i32 {
+    // SAFETY: the caller has SSE2.
+    unsafe {
+        const POSITION: [u16; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+        // Levels do not exceed MAX_LEVEL. The mask makes sure that they are
+        // positive: the absolute value of -32768 is not. This matters to the signed
+        // comparisons below, and to the unchecked reads.
+        let mask = _mm_set1_epi16(MAX_LEVEL as i16);
+        let e0 = _mm_and_si128(abs16(load_s16(res.coeffs)), mask);
+        let e1 = _mm_and_si128(abs16(load_s16(&res.coeffs[8..])), mask);
 
-    // The context of a coefficient is the previous level, clamped to [0..2].
-    // The clamped levels and contexts give the place of the cost at once.
-    let two = _mm_set1_epi16(2);
-    let (c0, c1) = (_mm_min_epi16(e0, two), _mm_min_epi16(e1, two));
-    let ctx0to7 = _mm_slli_si128::<2>(c0);
-    let ctx8to15 = _mm_or_si128(_mm_slli_si128::<2>(c1), _mm_srli_si128::<14>(c0));
-    let end = _mm_set1_epi16((res.last + 1) as i16);
-    let place = |e: __m128i, ctx: __m128i, n: usize| {
-        let level = _mm_min_epi16(e, _mm_set1_epi16(MAX_VARIABLE_LEVEL as i16));
-        let level = _mm_add_epi16(level, load_u16(&BAND_START[n..]));
-        let ctx = _mm_mullo_epi16(ctx, _mm_set1_epi16(CTX_STRIDE as i16));
-        let is_coded = _mm_cmpgt_epi16(end, load_u16(&POSITION[n..]));
-        _mm_and_si128(_mm_add_epi16(level, ctx), is_coded)
-    };
-    let mut places = [0u16; 16];
-    store_u16(&mut places, place(e0, ctx0to7, 0));
-    store_u16(&mut places[8..], place(e1, ctx8to15, 8));
-    let shared = _mm_cmpgt_epi16(
-        _mm_max_epi16(e0, e1),
-        _mm_set1_epi16(MAX_VARIABLE_LEVEL as i16 - 1),
-    );
-    let has_shared = _mm_movemask_epi8(shared) != 0;
-    // SAFETY: a place is 0 or the sum of the start of a band, a context of at
-    // most 2 and a level of at most `MAX_VARIABLE_LEVEL`, as `CostArray` has them.
-    unsafe { residual_cost_at(ctx0, res, &mut places, has_shared) }
+        // The context of a coefficient is the previous level, clamped to [0..2].
+        // The clamped levels and contexts give the place of the cost at once.
+        let two = _mm_set1_epi16(2);
+        let (c0, c1) = (_mm_min_epi16(e0, two), _mm_min_epi16(e1, two));
+        let ctx0to7 = _mm_slli_si128::<2>(c0);
+        let ctx8to15 = _mm_or_si128(_mm_slli_si128::<2>(c1), _mm_srli_si128::<14>(c0));
+        let end = _mm_set1_epi16((res.last + 1) as i16);
+        let place = |e: __m128i, ctx: __m128i, n: usize| {
+            let level = _mm_min_epi16(e, _mm_set1_epi16(MAX_VARIABLE_LEVEL as i16));
+            let level = _mm_add_epi16(level, load_u16(&BAND_START[n..]));
+            let ctx = _mm_mullo_epi16(ctx, _mm_set1_epi16(CTX_STRIDE as i16));
+            let is_coded = _mm_cmpgt_epi16(end, load_u16(&POSITION[n..]));
+            _mm_and_si128(_mm_add_epi16(level, ctx), is_coded)
+        };
+        let mut places = [0u16; 16];
+        store_u16(&mut places, place(e0, ctx0to7, 0));
+        store_u16(&mut places[8..], place(e1, ctx8to15, 8));
+        let shared = _mm_cmpgt_epi16(
+            _mm_max_epi16(e0, e1),
+            _mm_set1_epi16(MAX_VARIABLE_LEVEL as i16 - 1),
+        );
+        let has_shared = _mm_movemask_epi8(shared) != 0;
+        // SAFETY: a place is 0 or the sum of the start of a band, a context of at
+        // most 2 and a level of at most `MAX_VARIABLE_LEVEL`, as `CostArray` has them.
+        unsafe { residual_cost_at(ctx0, res, &mut places, has_shared) }
+    }
 }
 
 //------------------------------------------------------------------------------
@@ -1541,7 +1619,8 @@ macro_rules! intra4_trials {
             let row = |y: usize| load4(&src[y * BPS..]);
             let texture = weights.map(|w| {
                 let row = |y: usize| _mm_unpacklo_epi8(row(y), zero);
-                let [sum, _] = weighted_sums([row(0), row(1), row(2), row(3)], w);
+                // SAFETY: this function has the instructions it needs.
+                let [sum, _] = unsafe { weighted_sums([row(0), row(1), row(2), row(3)], w) };
                 (w, _mm_set1_epi32(horizontal_add32b(sum)))
             });
             // The sixteen pixels.
@@ -1580,7 +1659,8 @@ macro_rules! intra4_trials {
                         _mm_unpacklo_epi8(bottom, zero),
                         _mm_unpackhi_epi8(bottom, zero),
                     ];
-                    let [a_sum, b_sum] = weighted_sums(rows, w);
+                    // SAFETY: as above.
+                    let [a_sum, b_sum] = unsafe { weighted_sums(rows, w) };
                     // abs(sum - source) >> 5
                     let diff = _mm_sub_epi32(two_sums(a_sum, b_sum), source);
                     let sign = _mm_srai_epi32::<31>(diff);

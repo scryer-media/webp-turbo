@@ -11,8 +11,9 @@ use std::arch::x86::*;
 use std::arch::x86_64::*;
 
 use super::sse2::{
-    self, POSITION_BITS, horizontal_add8b, horizontal_add16b, horizontal_add32b, itransform_one,
-    load_u16, load4, load7, load8, load16, shuffle, store_two_s32, store8, store16, two_sums,
+    self, POSITION_BITS, compile_for, horizontal_add8b, horizontal_add16b, horizontal_add32b,
+    itransform_one, load_u16, load4, load7, load8, load16, shuffle, store_two_s32, store8, store16,
+    two_sums,
 };
 use super::ssim::{DistoStats, ssim_from_stats};
 use super::trellis::{MAX_TWICE_LEVEL, TrellisCoeffs, positions, search};
@@ -734,23 +735,18 @@ fn ssim_get(src1: &[u8], stride1: usize, src2: &[u8], stride2: usize) -> f64 {
 //------------------------------------------------------------------------------
 // The SSE2 and SSE4.1 kernels, compiled for AVX2
 
-macro_rules! compile_again {
-    ($name:ident = $module:ident($($arg:ident: $ty:ty),*) $(-> $ret:ty)?) => {
-        #[target_feature(enable = "avx2")]
-        fn $name($($arg: $ty),*) $(-> $ret)? {
-            super::$module::$name($($arg),*)
-        }
-    };
+compile_for! { "avx2":
+    ftransform = sse2::ftransform_body = (src: &[u8], reference: &[u8], out: &mut [i16]);
+    ftransform_wht = sse2::ftransform_wht_body = (input: &[i16; 256], out: &mut [i16; 16]);
+    intra4_preds = sse41::intra4_preds_body = (dst: &mut [u8], edge: &[u8]);
+    intra16_preds = sse2::intra16_preds_body =
+        (dst: &mut [u8], left: Option<&[u8]>, top: Option<&[u8]>);
+    intra_chroma_preds = sse2::intra_chroma_preds_body =
+        (dst: &mut [u8], left: Option<&[u8]>, top: Option<&[u8]>);
+    disto4x4 = sse41::disto4x4_body = (a: &[u8], b: &[u8], w: &[u16; 16]) -> i32;
+    get_residual_cost = sse2::get_residual_cost_body = (ctx0: usize, res: &Vp8Residual) -> i32;
+    last_non_zero = sse2::last_non_zero_body = (coeffs: &[i16; 16]) -> i32;
 }
-
-compile_again!(ftransform = sse2(s: &[u8], r: &[u8], o: &mut [i16]));
-compile_again!(ftransform_wht = sse2(i: &[i16; 256], o: &mut [i16; 16]));
-compile_again!(intra4_preds = sse41(d: &mut [u8], e: &[u8]));
-compile_again!(intra16_preds = sse2(d: &mut [u8], l: Option<&[u8]>, t: Option<&[u8]>));
-compile_again!(intra_chroma_preds = sse2(d: &mut [u8], l: Option<&[u8]>, t: Option<&[u8]>));
-compile_again!(disto4x4 = sse41(a: &[u8], b: &[u8], w: &[u16; 16]) -> i32);
-compile_again!(get_residual_cost = sse2(c: usize, r: &Vp8Residual) -> i32);
-compile_again!(last_non_zero = sse2(c: &[i16; 16]) -> i32);
 
 //------------------------------------------------------------------------------
 // All predictions of a 4x4 block
