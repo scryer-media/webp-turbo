@@ -192,7 +192,20 @@ pub(crate) fn vector_mismatch(array1: &[u32], array2: &[u32]) -> usize {
         }
     }
     let start = if array1.len() < 4 { 0 } else { 4 };
-    start + (dsp().vector_mismatch)(&array1[start..], &array2[start..])
+    // Where every CPU has the best kernel, there is nothing to look up.
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon"
+    ))]
+    let kernel = neon_more::vector_mismatch;
+    #[cfg(not(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon"
+    )))]
+    let kernel = dsp().vector_mismatch;
+    start + kernel(&array1[start..], &array2[start..])
 }
 
 /// The number of tiles of `1 << sampling_bits` that cover `size`.

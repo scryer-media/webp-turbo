@@ -86,9 +86,9 @@ fn get_combined_entropy_unrefined(
     }
 }
 
-fn vector_mismatch(array1: &[u32], array2: &[u32]) -> usize {
-    // SAFETY: only `init` hands this function out, and its caller promises
-    // NEON.
+pub(super) fn vector_mismatch(array1: &[u32], array2: &[u32]) -> usize {
+    // SAFETY: either `init` handed this function out, and its caller promises
+    // NEON, or it is called directly, in a build for CPUs that all have NEON.
     unsafe { vector_mismatch_neon(array1, array2) }
 }
 
