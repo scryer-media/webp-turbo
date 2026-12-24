@@ -54,7 +54,7 @@ pub(super) fn accumulate_rgba_sse41(
     let done = steps.len();
     for (i, sums) in steps.iter_mut().enumerate() {
         let (linear, total) = linear_sums(step_rows(rows, i), channels, gamma);
-        let rgb = linear.map(|linear| from_linear.convert(linear));
+        let rgb = each!(channel in [0, 1, 2] => from_linear.convert(linear[channel]));
         store_sums(rgb, total, sums);
     }
     let rows = rows.map(|row| &row[8 * STEP * done..]);
@@ -99,11 +99,15 @@ fn linear_sums(
     // Loops, and not closures used more than once, which stay calls.
     let mut halves = [[_mm_setzero_si128(); 4]; 2];
     for (half, at) in halves.iter_mut().zip([0, 8]) {
-        let rows = rows.map(|row| &row[at..][..8]);
-        let alpha = rows.map(|row| {
-            let v: [i16; 8] = std::array::from_fn(|i| row[i][a % 4].into());
-            load_s16x8(&v, 0)
-        });
+        let rows = [&rows[0][at..][..8], &rows[1][at..][..8]];
+        let mut alpha = [_mm_setzero_si128(); 2];
+        for (alpha, row) in alpha.iter_mut().zip(rows) {
+            let mut v = [0i16; 8];
+            for (v, pixel) in v.iter_mut().zip(row) {
+                *v = pixel[a % 4].into();
+            }
+            *alpha = load_s16x8(&v, 0);
+        }
         let total = sum(alpha, [ones; 2]);
         // This is INV_ALPHA: a quotient that is not whole is further below the
         // next whole number than the rounding to 24 bits can take it.
@@ -115,12 +119,14 @@ fn linear_sums(
             _mm_cmpeq_epi32(total, _mm_set1_epi32(4 * 0xFF)),
         );
         for (channel, c) in half.iter_mut().zip([r, g, b]) {
-            let linear = rows.map(|row| {
-                let v: [i16; 8] = std::array::from_fn(|i| {
-                    gamma.gamma_to_linear[usize::from(row[i][c % 4])] as i16
-                });
-                load_s16x8(&v, 0)
-            });
+            let mut linear = [_mm_setzero_si128(); 2];
+            for (linear, row) in linear.iter_mut().zip(rows) {
+                let mut v = [0i16; 8];
+                for (v, pixel) in v.iter_mut().zip(row) {
+                    *v = gamma.gamma_to_linear[usize::from(pixel[c % 4])] as i16;
+                }
+                *linear = load_s16x8(&v, 0);
+            }
             let weighted = sum(linear, alpha);
             // The products fit 32 bits.
             const SHIFT: i32 = ALPHA_FIX as i32 - 2;
