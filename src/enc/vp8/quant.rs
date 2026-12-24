@@ -13,6 +13,8 @@
 
 //! Quantisation, trellis search and the choice of the prediction modes.
 
+use std::hint::select_unpredictable;
+
 use super::cost::{get_cost_luma4, get_cost_luma16, get_cost_uv};
 use super::filter::filter_strength_from_delta;
 use super::iterator::Iterator;
@@ -889,10 +891,12 @@ fn pick_best_intra4(it: &mut Iterator, enc: &mut Encoder, rd: &mut ModeScore) ->
             rd_tmp.r += min_cost(nonzero[mode].into());
             rd_tmp.set_score(lambda);
         }
-        for (mode, rd_tmp) in trials.iter().enumerate() {
-            if rd_tmp.score < trials[first].score {
-                first = mode;
-            }
+        // Which mode is ahead cannot be predicted, so there is no branch on it.
+        let mut lowest = trials[0].score;
+        for (mode, rd_tmp) in trials.iter().enumerate().skip(1) {
+            let lower = rd_tmp.score < lowest;
+            first = select_unpredictable(lower, mode, first);
+            lowest = select_unpredictable(lower, rd_tmp.score, lowest);
         }
 
         // The best mode has the lowest score, and is the first one of those that
@@ -908,15 +912,23 @@ fn pick_best_intra4(it: &mut Iterator, enc: &mut Encoder, rd: &mut ModeScore) ->
         };
         let mut best = first;
         let mut rd_i4 = finish(first);
-        for mode in 0..NUM_BMODES {
-            let beats = |score: Score, rd_i4: &RdScore, best: usize| {
-                score < rd_i4.score || (score == rd_i4.score && mode < best)
-            };
-            if mode == first || !beats(trials[mode].score, &rd_i4, best) {
+        let beats = |mode: usize, score: Score, rd_i4: &RdScore, best: usize| {
+            (score < rd_i4.score) | ((score == rd_i4.score) & (mode < best))
+        };
+        // The modes that are left, a bit each.
+        let mut others = 0u32;
+        for (mode, rd_tmp) in trials.iter().enumerate() {
+            others |= u32::from(beats(mode, rd_tmp.score, &rd_i4, best)) << mode;
+        }
+        others &= !(1 << first);
+        while others != 0 {
+            let mode = others.trailing_zeros() as usize;
+            others &= others - 1;
+            if !beats(mode, trials[mode].score, &rd_i4, best) {
                 continue;
             }
             let rd_tmp = finish(mode);
-            if beats(rd_tmp.score, &rd_i4, best) {
+            if beats(mode, rd_tmp.score, &rd_i4, best) {
                 rd_i4 = rd_tmp;
                 best = mode;
             }
