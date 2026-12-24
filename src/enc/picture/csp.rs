@@ -7,11 +7,12 @@
 //
 // Changes from the original: translated to Rust; the inverse-alpha table is
 // computed rather than written out; the random numbers for dithering are made
-// many at a time.
+// many at a time; long parts of rows whose colors have no alpha weights are
+// converted as opaque ones are.
 
 //! Importing pixels and converting between ARGB and YUV 4:2:0.
 
-use std::borrow::Cow;
+use std::{borrow::Cow, ops::Range};
 
 use super::{
     alloc::{plane_fits, validate_size, zeroed},
@@ -130,7 +131,7 @@ impl Source<'_> {
     fn luma(&self, y: usize, x: usize, dst: &mut [u8]) {
         let kernels = yuv::kernels();
         let row = &self.row(y, x + dst.len())[x * self.step..];
-        let [r, g, b] = self.rgb;
+        let [r, _, b] = self.rgb;
         if let Some((argb, stride)) = self.argb {
             (kernels.argb_to_y)(&argb[y * stride + x..][..dst.len()], dst);
         } else if self.step == 3 && r < b {
@@ -138,8 +139,22 @@ impl Source<'_> {
         } else if self.step == 3 {
             (kernels.bgr24_to_y)(row, dst);
         } else {
-            for (p, dst) in row.chunks_exact(self.step).zip(dst) {
-                *dst = rgb_to_y(p[r].into(), p[g].into(), p[b].into(), YUV_HALF);
+            const PIXELS: usize = 64;
+            let mut argb = [0; PIXELS];
+            let pixels = row.as_chunks::<4>().0.chunks(PIXELS);
+            for (pixels, dst) in pixels.zip(dst.chunks_mut(PIXELS)) {
+                let argb = &mut argb[..dst.len()];
+                // Whole pixels where possible, which the compiler does several of
+                // at a time. The fourth byte is not used.
+                let pixels = pixels.iter().zip(&mut *argb);
+                match self.rgb {
+                    [0, 1, 2] => pixels.for_each(|(&p, v)| *v = u32::from_be_bytes(p) >> 8),
+                    [2, 1, 0] => pixels.for_each(|(&p, v)| *v = u32::from_le_bytes(p)),
+                    [r, g, b] => {
+                        pixels.for_each(|(p, v)| *v = u32::from_be_bytes([0, p[r], p[g], p[b]]))
+                    }
+                }
+                (kernels.argb_to_y)(argb, dst);
             }
         }
     }
@@ -318,6 +333,36 @@ fn dithered_uv(rgb: &[u16], u: &mut [u8], v: &mut [u8], random: &mut Random) {
 /// is not worth its cost.
 const MIN_DIMENSION_SHARP: usize = 4;
 
+/// The next columns from `x` on where the alpha of a 2x2 block may be neither
+/// all 0 nor all 255, so that its colors have weights. Between them are long
+/// parts without any, or else converting those apart is not worth it.
+fn weighted_columns(alpha: [&[u8]; 2], x: usize) -> Range<usize> {
+    const COLUMNS: usize = 16;
+    const APART: usize = 4;
+    let width = alpha[0].len();
+    let [(row0, rest), (row1, _)] = alpha.map(|row| row[x..].as_chunks::<COLUMNS>());
+    let mut weighted = row0.iter().zip(row1).map(|(a0, a1)| {
+        let (a0, a1) = (u128::from_ne_bytes(*a0), u128::from_ne_bytes(*a1));
+        (a0 | a1) != 0 && (a0 & a1) != u128::MAX
+    });
+    // What is left at the end counts as weighted: that is always right.
+    let tail = width - rest.len()..width;
+    let Some(start) = weighted.position(|weighted| weighted) else {
+        return tail;
+    };
+    let (mut end, mut plain) = (start + 1, 0);
+    for weighted in weighted {
+        plain += 1;
+        if weighted {
+            end += plain;
+            plain = 0;
+        } else if plain == APART {
+            return x + start * COLUMNS..x + end * COLUMNS;
+        }
+    }
+    x + start * COLUMNS..width
+}
+
 /// `ImportYUVAFromRGBA`. The caller has checked that the source holds `width`
 /// by `height` pixels, neither of them zero.
 fn import_yuva(
@@ -395,63 +440,68 @@ fn import_yuva(
         let row0 = source.row(y, width);
         let row1 = source.row(y + rows - 1, width);
 
-        // Most of the width at once, as if it were opaque.
-        let done = match pixel_bytes {
-            Some(bytes) if rows == 2 => {
-                let (y0, y1) = luma.split_at_mut(width);
-                convert_rows([row0, row1], bytes, gamma, [y0, y1], u, v)
-            }
-            _ => 0,
-        };
         let rows_alpha = alpha_offset.filter(|&offset| {
             let argb = &source.pixels[y * source.stride + offset..];
             let alpha = &mut picture.a[y * width..][..rows * width];
             !extract_alpha(argb, source.stride, width, rows, alpha, width)
         });
-        if let Some(offset) = rows_alpha {
-            // Chroma changes where the alpha of a block is neither all 0 nor
-            // all 255.
-            const COLUMNS: usize = 16;
-            let (a0, a1) = picture.a[y * width..][..rows * width].split_at(width);
-            for x in (0..done).step_by(COLUMNS) {
-                let (a0, a1) = (&a0[x..][..COLUMNS], &a1[x..][..COLUMNS]);
-                let (mut any, mut all) = (0, 0xFF);
-                for (&a0, &a1) in a0.iter().zip(a1) {
-                    any |= a0 | a1;
-                    all &= a0 & a1;
-                }
-                if any != 0 && all != 0xFF {
-                    let [row0, row1] = [row0, row1].map(|row| &row[4 * x..][..4 * COLUMNS]);
-                    let sums = &mut sums[..2 * COLUMNS];
-                    accumulate_rgba(gamma, source.rgb, offset, row0, row1, sums);
-                    let uv = x / 2..(x + COLUMNS) / 2;
-                    rgba32_to_uv(sums, &mut u[uv.clone()], &mut v[uv]);
+
+        // Columns from an even one on, whose alpha is that at `alpha`, if it
+        // has to be taken into account.
+        let mut convert = |columns: Range<usize>, alpha: Option<usize>| {
+            let (mut x, end) = (columns.start, columns.end);
+            if let Some(bytes) = pixel_bytes
+                && alpha.is_none()
+                && rows == 2
+            {
+                let (y0, y1) = luma.split_at_mut(width);
+                let rows = [row0, row1].map(|row| &row[x * source.step..end * source.step]);
+                let uv = x / 2..end.div_ceil(2);
+                let y = [&mut y0[x..end], &mut y1[x..end]];
+                x += convert_rows(rows, bytes, gamma, y, &mut u[uv.clone()], &mut v[uv]);
+            }
+            if x == end {
+                return;
+            }
+            for (row, luma) in luma.chunks_exact_mut(width).enumerate() {
+                match &mut random {
+                    // All of the row: without `pixel_bytes` there are no parts.
+                    Some(random) => source.dithered_luma(y + row, random, luma),
+                    None => source.luma(y + row, x, &mut luma[x..end]),
                 }
             }
-        }
-        if done == width {
+            let [row0, row1] = [row0, row1].map(|row| &row[x * source.step..end * source.step]);
+            let uv = x / 2..end.div_ceil(2);
+            let (u, v) = (&mut u[uv.clone()], &mut v[uv]);
+            let sums = &mut sums[..4 * u.len()];
+            if let Some(offset) = alpha {
+                accumulate_rgba(gamma, source.rgb, offset, row0, row1, sums);
+            } else if source.step == 3 {
+                accumulate_rgb::<3>(gamma, source.rgb, row0, row1, sums);
+            } else {
+                accumulate_rgb::<4>(gamma, source.rgb, row0, row1, sums);
+            }
+            match &mut random {
+                Some(random) => dithered_uv(sums, u, v, random),
+                None => rgba32_to_uv(sums, u, v),
+            }
+        };
+        if rows_alpha.is_none() || pixel_bytes.is_none() {
+            convert(0..width, rows_alpha);
             continue;
         }
-
-        for (row, luma) in luma.chunks_exact_mut(width).enumerate() {
-            match &mut random {
-                Some(random) => source.dithered_luma(y + row, random, luma),
-                None => source.luma(y + row, done, &mut luma[done..]),
+        let alpha = &picture.a[y * width..][..rows * width];
+        let alpha = [&alpha[..width], &alpha[(rows - 1) * width..]];
+        let mut x = 0;
+        while x < width {
+            let weighted = weighted_columns(alpha, x);
+            if x < weighted.start {
+                convert(x..weighted.start, None);
             }
-        }
-        let [row0, row1] = [row0, row1].map(|row| &row[done * source.step..]);
-        let (u, v) = (&mut u[done / 2..], &mut v[done / 2..]);
-        let sums = &mut sums[..4 * u.len()];
-        if let Some(offset) = rows_alpha {
-            accumulate_rgba(gamma, source.rgb, offset, row0, row1, sums);
-        } else if source.step == 3 {
-            accumulate_rgb::<3>(gamma, source.rgb, row0, row1, sums);
-        } else {
-            accumulate_rgb::<4>(gamma, source.rgb, row0, row1, sums);
-        }
-        match &mut random {
-            Some(random) => dithered_uv(sums, u, v, random),
-            None => rgba32_to_uv(sums, u, v),
+            x = weighted.end;
+            if !weighted.is_empty() {
+                convert(weighted, rows_alpha);
+            }
         }
     }
     Ok(picture)
@@ -766,6 +816,45 @@ mod tests {
                             "{width}x{height}, image {index}, {theirs:?} {how}"
                         );
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn long_parts_without_weights_match_libwebp() {
+        let mut random = TestRandom::new(5);
+        for (width, height) in [(333, 7), (512, 4), (81, 1), (160, 5)] {
+            for _ in 0..8 {
+                let mut image = random.bytes(4 * width * height);
+                // Parts of all lengths, some of which start in one row only.
+                for row in image.chunks_exact_mut(4 * width) {
+                    let mut pixels = row.as_chunks_mut::<4>().0;
+                    while !pixels.is_empty() {
+                        let length = 1 + random.below(120) as usize;
+                        let (part, rest) = pixels.split_at_mut(length.min(pixels.len()));
+                        match random.below(5) {
+                            0 => part.iter_mut().for_each(|p| p[3] = 0),
+                            1 => {}
+                            _ => part.iter_mut().for_each(|p| p[3] = 0xFF),
+                        }
+                        pixels = rest;
+                    }
+                }
+                for (layout, theirs) in [
+                    (PixelLayout::Rgba, Layout::Rgba),
+                    (PixelLayout::Bgra, Layout::Bgra),
+                ] {
+                    let expected =
+                        oracle::import(theirs, width, height, &image, 4 * width, false).unwrap();
+                    let conversion = YuvConversion::Plain;
+                    let direct =
+                        Picture::import_yuva(width, height, &image, 4 * width, layout, conversion);
+                    let mut picture =
+                        Picture::import(width, height, &image, 4 * width, layout, true).unwrap();
+                    picture.argb_to_yuva(conversion).unwrap();
+                    assert!(pixels(&direct.unwrap()) == expected, "{width}, {layout:?}");
+                    assert!(pixels(&picture) == expected, "{width}, ARGB, {layout:?}");
                 }
             }
         }
