@@ -218,6 +218,9 @@ struct Declared {
     /// It is `#[cold]` or never returns, so a call to it is not where the time
     /// goes.
     rare: bool,
+    /// It is a table or other data: an address taken from the table of
+    /// addresses, not a function to run.
+    data: bool,
 }
 
 /// A function in the assembly.
@@ -359,9 +362,11 @@ fn check(
                 needed.is_subset(&others) || Level::of(&others) == Some(level)
             });
             let rare = other.is_some_and(|other| other.rare);
+            let data = other.is_some_and(|other| other.data);
             let callee = short(callee);
             if !has_all
                 && !rare
+                && !data
                 && !LIBRARY.contains(&callee.as_str())
                 && !callee.starts_with("__rust")
                 && !allow(&plain(&callee))
@@ -537,12 +542,30 @@ fn read_ir(text: &str) -> Vec<(String, Declared)> {
                 Declared {
                     features: features.map(str::to_owned).collect(),
                     rare: words.any(|word| word == "cold" || word == "noreturn"),
+                    data: false,
                 },
             );
         }
     }
     let mut functions = Vec::new();
     for line in text.lines() {
+        // @name = external constant ..., @"name" = internal global ...
+        if let Some(rest) = line.strip_prefix('@') {
+            let symbol = match rest.strip_prefix('"') {
+                Some(quoted) => quoted.split('"').next(),
+                None => rest.split(' ').next(),
+            };
+            if let Some(symbol) = symbol
+                && rest.contains(" = ")
+            {
+                let data = Declared {
+                    data: true,
+                    ..Declared::default()
+                };
+                functions.push((symbol.to_owned(), data));
+            }
+            continue;
+        }
         if !line.starts_with("define ") && !line.starts_with("declare ") {
             continue;
         }
@@ -739,6 +762,17 @@ mod tests {
         assert_eq!(calls(elf, false), expect(&["here", "there"], 3));
         let apple = "_kernel:\n\tcbz\tx0, LBB0_1\nLBB0_1:\n\tbl\t_there\n\tb\t_here\n";
         assert_eq!(calls(apple, true), expect(&["here", "there"], 3));
+    }
+
+    #[test]
+    fn data_in_the_ir_is_not_a_function() {
+        let ir = "@table = external constant [4 x i8]\n\
+                  declare void @helper() #0\n\
+                  attributes #0 = { cold }\n";
+        let read = read_ir(ir);
+        let found = |name: &str| read.iter().find(|(symbol, _)| symbol == name);
+        assert!(found("table").is_some_and(|(_, declared)| declared.data));
+        assert!(found("helper").is_some_and(|(_, declared)| !declared.data && declared.rare));
     }
 
     #[test]
