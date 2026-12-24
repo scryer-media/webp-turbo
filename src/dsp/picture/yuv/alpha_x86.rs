@@ -26,12 +26,15 @@ pub(super) fn accumulate_rgba_sse2(
     let done = steps.len();
     for (i, sums) in steps.iter_mut().enumerate() {
         let (linear, total) = linear_sums(step_rows(rows, i), channels, gamma);
-        let rgb = linear.map(|linear| {
+        let mut rgb = linear;
+        for channel in &mut rgb {
             let mut values = [0; STEP];
-            store_u16x8(&mut values, 0, linear);
-            values = values.map(|v| gamma.from_linear(v.into()));
-            load_u16x8(&values, 0)
-        });
+            store_u16x8(&mut values, 0, *channel);
+            for v in &mut values {
+                *v = gamma.from_linear((*v).into());
+            }
+            *channel = load_u16x8(&values, 0);
+        }
         store_sums(rgb, total, sums);
     }
     let rows = rows.map(|row| &row[8 * STEP * done..]);
@@ -93,7 +96,9 @@ fn linear_sums(
             _mm_madd_epi16(v[1], weights[1]),
         )
     };
-    let half = |at: usize| {
+    // Loops, and not closures used more than once, which stay calls.
+    let mut halves = [[_mm_setzero_si128(); 4]; 2];
+    for (half, at) in halves.iter_mut().zip([0, 8]) {
         let rows = rows.map(|row| &row[at..][..8]);
         let alpha = rows.map(|row| {
             let v: [i16; 8] = std::array::from_fn(|i| row[i][a % 4].into());
@@ -109,7 +114,7 @@ fn linear_sums(
             _mm_cmpeq_epi32(total, _mm_setzero_si128()),
             _mm_cmpeq_epi32(total, _mm_set1_epi32(4 * 0xFF)),
         );
-        let channel = |c: usize| {
+        for (channel, c) in half.iter_mut().zip([r, g, b]) {
             let linear = rows.map(|row| {
                 let v: [i16; 8] = std::array::from_fn(|i| {
                     gamma.gamma_to_linear[usize::from(row[i][c % 4])] as i16
@@ -126,14 +131,14 @@ fn linear_sums(
             );
             let odd = _mm_slli_epi64::<32>(_mm_srli_epi64::<SHIFT>(odd));
             let weighted = _mm_or_si128(even, odd);
-            _mm_or_si128(
+            *channel = _mm_or_si128(
                 _mm_and_si128(plain, sum(linear, [ones; 2])),
                 _mm_andnot_si128(plain, weighted),
-            )
-        };
-        [channel(r), channel(g), channel(b), total]
-    };
-    let ([r0, g0, b0, a0], [r1, g1, b1, a1]) = (half(0), half(8));
+            );
+        }
+        half[3] = total;
+    }
+    let [[r0, g0, b0, a0], [r1, g1, b1, a1]] = halves;
     // All values are at most 4 * 4095.
     (
         [

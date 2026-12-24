@@ -118,6 +118,7 @@ fn ttransform(rows: [__m128i; 4], w: &[u16; 16]) -> __m128i {
 #[inline]
 #[target_feature(enable = "sse4.1")]
 pub(super) fn disto4x4(a: &[u8], b: &[u8], w: &[u16; 16]) -> i32 {
+    let (a, b) = (&a[..3 * BPS + 4], &b[..3 * BPS + 4]);
     // Load and combine inputs (we'll do two transforms in parallel).
     let row = |y: usize| {
         let in_ab = _mm_unpacklo_epi32(load4(&a[y * BPS..]), load4(&b[y * BPS..]));
@@ -302,6 +303,7 @@ const fn two_lookups<const N: usize>(table: [[u8; 16]; N]) -> [[[u8; 16]; 2]; N]
 /// All predictions of a 4x4 block, by table lookups in the averages of two and
 /// of three neighbouring pixels of its edge. `edge` has 16 bytes, of which 13
 /// are used.
+#[inline]
 #[target_feature(enable = "sse4.1")]
 pub(super) fn intra4_preds(dst: &mut [u8], edge: &[u8]) {
     // Entries of the averages of pixels n - 1 and n (n), and of those centred on

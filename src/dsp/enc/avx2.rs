@@ -107,9 +107,13 @@ fn load_rows_twice(src: &[u8], y: usize) -> __m256i {
 /// they do for what the encoder makes; the SSE2 version has the same limit.
 /// Gives the pixels of the first block in the low lane, and those of the second
 /// in the high one.
+///
+/// Every caller has its own `CALLER`, so that this is inlined: the compiler makes
+/// a call of a function of this size when there is more than one use of it.
 #[inline]
 #[target_feature(enable = "avx2")]
-fn itransform_blocks(reference: &[u8], input: &[i16]) -> __m256i {
+fn itransform_blocks<const CALLER: usize>(reference: &[u8], input: &[i16]) -> __m256i {
+    let (reference, input) = (&reference[..3 * BPS + 8], &input[..32]);
     const K1: i16 = sse2::K1;
     const K2: i16 = sse2::K2;
     let k1k2 = both(_mm_set_epi16(K2, K2, K2, K2, K1, K1, K1, K1));
@@ -181,7 +185,8 @@ fn itransform_blocks(reference: &[u8], input: &[i16]) -> __m256i {
 #[inline]
 #[target_feature(enable = "avx2")]
 fn itransform_two(reference: &[u8], input: &[i16], dst: &mut [u8]) {
-    let rows = itransform_blocks(reference, input);
+    let dst = &mut dst[..3 * BPS + 8];
+    let rows = itransform_blocks::<0>(reference, input);
     let block0 = _mm256_castsi256_si128(rows);
     let block1 = _mm256_extracti128_si256::<1>(rows);
     let rows01 = _mm_unpacklo_epi32(block0, block1);
@@ -208,6 +213,7 @@ fn itransform(reference: &[u8], input: &[i16], dst: &mut [u8], do_two: bool) {
 #[inline]
 #[target_feature(enable = "avx2")]
 fn transform_two(src: [__m256i; 2], reference: &[u8]) -> (__m256i, __m256i) {
+    let reference = &reference[..3 * BPS + 8];
     // Compute the difference.
     // 00 01 02 03   10 11 12 13
     let diff01 = _mm256_sub_epi16(src[0], load_rows_of_two(reference, 0));
@@ -294,6 +300,7 @@ fn transform_two(src: [__m256i; 2], reference: &[u8]) -> (__m256i, __m256i) {
 
 #[target_feature(enable = "avx2")]
 fn ftransform2(src: &[u8], reference: &[u8], out: &mut [i16]) {
+    let (src, out) = (&src[..3 * BPS + 8], &mut out[..32]);
     let src = [load_rows_of_two(src, 0), load_rows_of_two(src, 2)];
     let (block0, block1) = transform_two(src, reference);
     store_s16x16(out, block0);
@@ -450,13 +457,14 @@ fn ttransform(rows: [__m256i; 4], w: __m256i) -> __m256i {
 fn disto16x16(a: &[u8], b: &[u8], w: &[u16; 16]) -> i32 {
     let (a, b) = (&a[..15 * BPS + 16], &b[..15 * BPS + 16]);
     let w = load_u16x16(w);
-    // The distortions of four blocks, each as two parts to add, one in the same
+    // The distortions of four blocks each, as two parts to add, one in the same
     // place of the other half of its lane.
-    let four_blocks = |y: usize| {
+    let mut parts = [_mm256_setzero_si256(); 4];
+    for (n, part) in parts.iter_mut().enumerate() {
         let mut low = [_mm256_setzero_si256(); 4];
         let mut high = low;
         for i in 0..4 {
-            let at = (y + i) * BPS;
+            let at = (4 * n + i) * BPS;
             let (a, b) = (load16(&a[at..]), load16(&b[at..]));
             // Blocks 0 and 1, then 2 and 3, each lane with four pixels of `a`
             // and the four of `b`.
@@ -464,14 +472,15 @@ fn disto16x16(a: &[u8], b: &[u8], w: &[u16; 16]) -> i32 {
             high[i] = _mm256_cvtepu8_epi16(_mm_unpackhi_epi32(a, b));
         }
         // Lanes: d0 d0 d2 d2   d1 d1 d3 d3
-        _mm256_hadd_epi32(ttransform(low, w), ttransform(high, w))
-    };
-    let mut sum = _mm256_setzero_si256();
-    for y in [0, 8] {
-        // The whole distortion of eight blocks, one in each place.
-        let blocks = _mm256_hadd_epi32(four_blocks(y), four_blocks(y + 4));
-        sum = _mm256_add_epi32(sum, _mm256_srli_epi32::<5>(_mm256_abs_epi32(blocks)));
+        *part = _mm256_hadd_epi32(ttransform(low, w), ttransform(high, w));
     }
+    // The whole distortions of eight blocks, one in each place.
+    let blocks0 = _mm256_hadd_epi32(parts[0], parts[1]);
+    let blocks8 = _mm256_hadd_epi32(parts[2], parts[3]);
+    let sum = _mm256_add_epi32(
+        _mm256_srli_epi32::<5>(_mm256_abs_epi32(blocks0)),
+        _mm256_srli_epi32::<5>(_mm256_abs_epi32(blocks8)),
+    );
     horizontal_add32b(add_lanes_epi32(sum))
 }
 
@@ -720,6 +729,7 @@ compile_again!(last_non_zero = sse2(c: &[i16; 16]) -> i32);
 #[inline]
 #[target_feature(enable = "avx2")]
 fn load4x4_twice(src: &[u8]) -> [__m256i; 2] {
+    let src = &src[..3 * BPS + 4];
     [load_rows_twice(src, 0), load_rows_twice(src, 2)]
 }
 
@@ -794,7 +804,7 @@ fn score_modes(
     let disto = out.disto.as_chunks_mut::<2>().0.iter_mut();
     let pairs = coeffs.as_chunks::<2>().0.iter().zip(I4_PAIRS);
     for (((coeffs, pair), samples), (sse, disto)) in pairs.zip(samples).zip(sse.zip(disto)) {
-        let blocks = itransform_blocks(&preds[pair..], coeffs.as_flattened());
+        let blocks = itransform_blocks::<1>(&preds[pair..], coeffs.as_flattened());
         store16(
             samples[0].as_flattened_mut(),
             _mm256_castsi256_si128(blocks),

@@ -12,9 +12,10 @@
 // squared errors are accumulated 16 bytes a step; the texture distortion of a
 // macroblock takes four blocks at a time; the histogram transforms blocks in
 // pairs and only counts the bins that matter; the residual cost computes the
-// place of each cost with vectors, and the fixed costs are part of the others; the source of a 4x4 block is loaded and
-// transformed once for its ten predictions; what is around the trellis search
-// is new; the quantisation of two blocks counts their levels.
+// place of each cost with vectors, and the fixed costs are part of the others;
+// the source of a 4x4 block is loaded and transformed once for its ten
+// predictions; what is around the trellis search is new; the quantisation of two
+// blocks counts their levels; bounds are checked once for a block.
 
 //! The lossy encoder's kernels for x86 SSE2.
 
@@ -222,6 +223,9 @@ pub(super) const K2: i16 = -30068;
 #[inline]
 #[target_feature(enable = "sse2")]
 pub(super) fn itransform_one(reference: &[u8], input: &[i16], dst: &mut [u8]) {
+    // One check for each buffer.
+    let (reference, input) = (&reference[..3 * BPS + 4], &input[..16]);
+    let dst = &mut dst[..3 * BPS + 4];
     let k1k2 = _mm_set_epi16(K2, K2, K2, K2, K1, K1, K1, K1);
     let k2k1 = _mm_set_epi16(K1, K1, K1, K1, K2, K2, K2, K2);
     let zero = _mm_setzero_si128();
@@ -310,6 +314,7 @@ pub(super) fn itransform_one(reference: &[u8], input: &[i16], dst: &mut [u8]) {
 #[inline]
 #[target_feature(enable = "sse2")]
 pub(super) fn itransform_rows(input: &[i16]) -> [__m128i; 4] {
+    let input = &input[..32];
     let k1 = _mm_set1_epi16(K1);
     let k2 = _mm_set1_epi16(K2);
 
@@ -372,6 +377,8 @@ pub(super) fn itransform_rows(input: &[i16]) -> [__m128i; 4] {
 #[inline]
 #[target_feature(enable = "sse2")]
 fn itransform_two(reference: &[u8], input: &[i16], dst: &mut [u8]) {
+    let reference = &reference[..3 * BPS + 8];
+    let dst = &mut dst[..3 * BPS + 8];
     // Add inverse transform to 'reference' and store.
     let zero = _mm_setzero_si128();
     for (y, t) in itransform_rows(input).into_iter().enumerate() {
@@ -490,6 +497,9 @@ fn ftransform_pass2(v01: __m128i, v32: __m128i, out: &mut [i16]) {
 #[inline]
 #[target_feature(enable = "sse2")]
 pub(super) fn ftransform(src: &[u8], reference: &[u8], out: &mut [i16]) {
+    // One check for each buffer.
+    let (src, reference) = (&src[..3 * BPS + 4], &reference[..3 * BPS + 4]);
+    let out = &mut out[..16];
     let zero = _mm_setzero_si128();
     // Two rows as 16b, their pixels in the order 00 01 10 11 02 03 12 13.
     let rows = |src: &[u8], y: usize| {
@@ -512,6 +522,7 @@ pub(super) fn ftransform(src: &[u8], reference: &[u8], out: &mut [i16]) {
 #[inline]
 #[target_feature(enable = "sse2")]
 pub(super) fn ftransform2(src: &[u8], reference: &[u8], out: &mut [i16]) {
+    let src = &src[..3 * BPS + 8];
     let zero = _mm_setzero_si128();
     let row = |y: usize| _mm_unpacklo_epi8(load8(&src[y * BPS..]), zero);
     ftransform2_rows([row(0), row(1), row(2), row(3)], reference, out);
@@ -522,6 +533,8 @@ pub(super) fn ftransform2(src: &[u8], reference: &[u8], out: &mut [i16]) {
 #[inline]
 #[target_feature(enable = "sse2")]
 fn ftransform2_rows(src: [__m128i; 4], reference: &[u8], out: &mut [i16]) {
+    let reference = &reference[..3 * BPS + 8];
+    let out = &mut out[..32];
     let zero = _mm_setzero_si128();
     // Load ref, convert to 16b and compute the difference.
     // -> 00 01 02 03  00' 01' 02' 03'
@@ -691,6 +704,8 @@ fn collect_histogram(
 #[inline]
 #[target_feature(enable = "sse2")]
 fn put<const SIZE: usize>(dst: &mut [u8], values: __m128i) {
+    // One check for all the rows.
+    let dst = &mut dst[..(SIZE - 1) * BPS + SIZE];
     for y in 0..SIZE {
         store_row::<SIZE>(&mut dst[y * BPS..], values);
     }
@@ -715,10 +730,12 @@ fn load_row<const SIZE: usize>(src: &[u8]) -> __m128i {
 #[inline]
 #[target_feature(enable = "sse2")]
 fn vertical_pred<const SIZE: usize>(dst: &mut [u8], top: Option<&[u8]>) {
-    match top {
-        Some(top) => put::<SIZE>(dst, load_row::<SIZE>(top)),
-        None => put::<SIZE>(dst, _mm_set1_epi8(127)),
-    }
+    // One `put` for both cases, which keeps this small enough to be inlined.
+    let values = match top {
+        Some(top) => load_row::<SIZE>(top),
+        None => _mm_set1_epi8(127),
+    };
+    put::<SIZE>(dst, values);
 }
 
 #[inline]
@@ -727,6 +744,7 @@ fn horizontal_pred<const SIZE: usize>(dst: &mut [u8], left: Option<&[u8]>) {
     let Some(left) = left else {
         return put::<SIZE>(dst, _mm_set1_epi8(129u8 as i8));
     };
+    let dst = &mut dst[..(SIZE - 1) * BPS + SIZE];
     for (y, &v) in left[1..=SIZE].iter().enumerate() {
         store_row::<SIZE>(&mut dst[y * BPS..], _mm_set1_epi8(v as i8));
     }
@@ -735,6 +753,7 @@ fn horizontal_pred<const SIZE: usize>(dst: &mut [u8], left: Option<&[u8]>) {
 #[inline]
 #[target_feature(enable = "sse2")]
 fn tm<const SIZE: usize>(dst: &mut [u8], left: &[u8], top: &[u8]) {
+    let dst = &mut dst[..(SIZE - 1) * BPS + SIZE];
     let zero = _mm_setzero_si128();
     let top_values = load_row::<SIZE>(top);
     let top_base_0 = _mm_unpacklo_epi8(top_values, zero);
@@ -1116,6 +1135,7 @@ fn ttransform(rows: [__m128i; 4], w: &[u16; 16]) -> __m128i {
 #[inline]
 #[target_feature(enable = "sse2")]
 fn disto4x4(a: &[u8], b: &[u8], w: &[u16; 16]) -> i32 {
+    let (a, b) = (&a[..3 * BPS + 4], &b[..3 * BPS + 4]);
     // Load and combine inputs (we'll do two transforms in parallel).
     let row = |y: usize| {
         let in_ab = _mm_unpacklo_epi32(load4(&a[y * BPS..]), load4(&b[y * BPS..]));
@@ -1435,6 +1455,7 @@ fn ssim_get(src1: &[u8], stride1: usize, src2: &[u8], stride2: usize) -> f64 {
 #[inline]
 #[target_feature(enable = "sse2")]
 fn load4x4_twice(src: &[u8]) -> [__m128i; 4] {
+    let src = &src[..3 * BPS + 4];
     let row = |y: usize| {
         let row = _mm_unpacklo_epi8(load4(&src[y * BPS..]), _mm_setzero_si128());
         _mm_unpacklo_epi64(row, row)
