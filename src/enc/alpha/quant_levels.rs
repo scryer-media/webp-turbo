@@ -5,7 +5,7 @@
 // The licence is in LICENSE-BSD-3-Clause and the patent grant in PATENTS, at
 // the root of this crate.
 //
-// Changes from the original: translated to Rust.
+// Changes from the original: translated to Rust; flat parts are done 16 at a time.
 
 //! Reducing the number of levels of a plane.
 
@@ -23,10 +23,7 @@ const ERROR_THRESHOLD: f64 = 1e-4;
 /// the sum of the squared errors.
 pub(super) fn quantize_levels(data: &mut [u8], num_levels: usize) -> u64 {
     debug_assert!((2..=NUM_SYMBOLS).contains(&num_levels));
-    let mut freq = [0_u64; NUM_SYMBOLS];
-    for &v in &*data {
-        freq[usize::from(v)] += 1;
-    }
+    let freq = histogram(data);
     let num_levels_in = freq.iter().filter(|&&freq| freq > 0).count();
     if num_levels_in <= num_levels {
         return 0; // Nothing to do.
@@ -88,10 +85,38 @@ pub(super) fn quantize_levels(data: &mut [u8], num_levels: usize) -> u64 {
     for s in min_s..=max_s {
         map[s] = (inv_q_level[q_level[s]] + 0.5) as u8;
     }
-    for v in data {
+    let (chunks, rest) = data.as_chunks_mut::<16>();
+    for chunk in chunks {
+        if *chunk == [chunk[0]; 16] {
+            *chunk = [map[usize::from(chunk[0])]; 16];
+        } else {
+            *chunk = chunk.map(|v| map[usize::from(v)]);
+        }
+    }
+    for v in rest {
         *v = map[usize::from(*v)];
     }
     err as u64
+}
+
+/// How often each value occurs. Alpha is mostly flat, and counting the same value
+/// over and over is slow.
+pub(super) fn histogram(data: &[u8]) -> [u64; NUM_SYMBOLS] {
+    let mut freq = [0; NUM_SYMBOLS];
+    let (chunks, rest) = data.as_chunks::<16>();
+    for chunk in chunks {
+        if *chunk == [chunk[0]; 16] {
+            freq[usize::from(chunk[0])] += 16;
+        } else {
+            for &v in chunk {
+                freq[usize::from(v)] += 1;
+            }
+        }
+    }
+    for &v in rest {
+        freq[usize::from(v)] += 1;
+    }
+    freq
 }
 
 #[cfg(test)]
@@ -106,13 +131,17 @@ mod tests {
         let mut random = Random::new(15);
         for len in [1, 7, 300, 5000] {
             for bound in [2, 40, 256] {
-                let data: Vec<u8> = (0..len)
+                let mut data: Vec<u8> = (0..len)
                     .map(|_| {
                         // Low values are more common than high ones.
                         let v = random.below(bound) * random.below(bound) / bound;
                         v as u8
                     })
                     .collect();
+                // The second half has flat parts.
+                for part in data[len / 2..].chunks_mut(50) {
+                    part.fill(part[0]);
+                }
                 for num_levels in [2, 3, 9, 16, 24, 200, 256] {
                     let (expected, sse) = oracle::quantize_levels(&data, num_levels);
                     let mut ours = data.clone();

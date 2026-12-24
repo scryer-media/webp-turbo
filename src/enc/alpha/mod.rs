@@ -18,7 +18,10 @@ mod quant_levels;
 
 use std::borrow::Cow;
 
-use self::{filter::estimate_best_filter, quant_levels::quantize_levels};
+use self::{
+    filter::estimate_best_filter,
+    quant_levels::{histogram, quantize_levels},
+};
 use super::{AlphaFiltering, Config, EncodeError, Picture, picture::zeroed, vp8l};
 use crate::dsp::picture::{
     alpha,
@@ -113,11 +116,7 @@ fn encode_with_filter(
 }
 
 fn num_colors(data: &[u8]) -> usize {
-    let mut used = [false; 256];
-    for &v in data {
-        used[usize::from(v)] = true;
-    }
-    used.iter().filter(|&&used| used).count()
+    histogram(data).iter().filter(|&&count| count > 0).count()
 }
 
 /// `GetFilterMap`: whether to try each filter, by its stored number.
