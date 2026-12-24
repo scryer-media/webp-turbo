@@ -31,16 +31,37 @@ pub(super) fn predictor_add(mode: usize, input: &[u32], upper: &[u32], left: u32
     out.split_off(1)
 }
 
-pub(super) fn convert_bgra_to_rgb(src: &[u32]) -> Vec<u8> {
-    src.iter()
-        .flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8])
-        .collect()
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Mode {
+    Rgb,
+    Rgba,
+    Bgr,
+    Bgra,
+    Argb,
+    RgbaPremultiplied,
+    BgraPremultiplied,
+    ArgbPremultiplied,
 }
 
-pub(super) fn convert_bgra_to_rgba(src: &[u32]) -> Vec<u8> {
-    src.iter()
-        .flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8, (p >> 24) as u8])
-        .collect()
+pub(super) fn convert_from_bgra(src: &[u32], mode: Mode) -> Vec<u8> {
+    let premultiplied = matches!(
+        mode,
+        Mode::RgbaPremultiplied | Mode::BgraPremultiplied | Mode::ArgbPremultiplied
+    );
+    let convert = |pixel: &u32| {
+        let [mut b, mut g, mut r, a] = pixel.to_le_bytes();
+        if premultiplied {
+            [b, g, r] = [b, g, r].map(|v| (u32::from(v) * u32::from(a) * 32897 >> 23) as u8);
+        }
+        match mode {
+            Mode::Rgb => vec![r, g, b],
+            Mode::Bgr => vec![b, g, r],
+            Mode::Rgba | Mode::RgbaPremultiplied => vec![r, g, b, a],
+            Mode::Bgra | Mode::BgraPremultiplied => vec![b, g, r, a],
+            Mode::Argb | Mode::ArgbPremultiplied => vec![a, r, g, b],
+        }
+    };
+    src.iter().flat_map(convert).collect()
 }
 
 pub(super) fn inverse_transform(

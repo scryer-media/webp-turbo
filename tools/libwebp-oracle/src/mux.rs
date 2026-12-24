@@ -4,6 +4,7 @@ use std::ffi::{c_char, c_int, c_void};
 use std::marker::PhantomData;
 use std::{ptr, slice};
 
+use crate::decode::Mode;
 use crate::sys::{
     self, WebPAnimDecoder, WebPAnimEncoder, WebPAnimEncoderOptions, WebPChunkId, WebPConfig,
     WebPData, WebPEncodingError, WebPMemoryWriter, WebPMux, WebPMuxAnimBlend, WebPMuxAnimDispose,
@@ -491,9 +492,20 @@ impl Drop for AnimDecoder<'_> {
 impl<'a> AnimDecoder<'a> {
     /// `WebPAnimDecoderNew`. `None` when libwebp refuses the file.
     pub fn new(file: &'a [u8]) -> Option<AnimDecoder<'a>> {
-        // SAFETY: null options stand for the defaults, and `file` outlives the
-        // decoder, which keeps a pointer to it.
-        let decoder = unsafe { sys::WebPAnimDecoderNew(&data(file), ptr::null()) };
+        AnimDecoder::with_mode(file, Mode::Rgba)
+    }
+
+    /// The same with a layout for the canvas. `None` also when libwebp does not
+    /// have it for animations.
+    pub fn with_mode(file: &'a [u8], mode: Mode) -> Option<AnimDecoder<'a>> {
+        let options = sys::WebPAnimDecoderOptions {
+            color_mode: mode.csp(),
+            use_threads: 0,
+            padding: [0; 7],
+        };
+        // SAFETY: the options are read during the call only, and `file`
+        // outlives the decoder, which keeps a pointer to it.
+        let decoder = unsafe { sys::WebPAnimDecoderNew(&data(file), &options) };
         if decoder.is_null() {
             return None;
         }

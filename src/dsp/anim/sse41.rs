@@ -9,6 +9,7 @@ use super::{AnimKernels, portable};
 /// Only for CPUs with SSE4.1: `select` hands this out after checking.
 pub(super) static KERNELS: AnimKernels = AnimKernels {
     blend_row: |frame, canvas| (sse2::KERNELS.blend_row)(frame, canvas),
+    blend_row_premultiplied: portable::blend_row_premultiplied,
     // SAFETY: (both) this table is private to `anim` and only returned when the
     // CPU has SSE4.1, the one feature these functions need.
     rgb_to_rgba: |rgb, rgba| unsafe { rgb_to_rgba(rgb, rgba) },

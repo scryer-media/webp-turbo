@@ -7,8 +7,8 @@
 // the root of this crate.
 //
 // Changes from the original: translated to Rust; the output format is a type
-// parameter instead of a macro argument, and is RGB, RGBA or BGRA only; pairs
-// of pixels are upsampled sixteen at a time, in numbers of 16 bits.
+// parameter instead of a macro argument, and is never of 16 bits; pairs of
+// pixels are upsampled sixteen at a time, in numbers of 16 bits.
 
 //! The upsampler and the sampler in plain Rust.
 
@@ -50,7 +50,9 @@ pub(super) trait Format {
 
 pub(super) struct Rgb;
 pub(super) struct Rgba;
+pub(super) struct Bgr;
 pub(super) struct Bgra;
+pub(super) struct Argb;
 
 impl Format for Rgb {
     const STEP: usize = 3;
@@ -71,6 +73,16 @@ impl Format for Rgba {
     }
 }
 
+impl Format for Bgr {
+    const STEP: usize = 3;
+
+    #[inline(always)]
+    fn put(y: u8, u: u8, v: u8, dst: &mut [u8]) {
+        let [r, g, b] = yuv_to_rgb(y, u, v);
+        dst[..3].copy_from_slice(&[b, g, r]);
+    }
+}
+
 impl Format for Bgra {
     const STEP: usize = 4;
 
@@ -78,6 +90,16 @@ impl Format for Bgra {
     fn put(y: u8, u: u8, v: u8, dst: &mut [u8]) {
         let [r, g, b] = yuv_to_rgb(y, u, v);
         dst[..4].copy_from_slice(&[b, g, r, 255]);
+    }
+}
+
+impl Format for Argb {
+    const STEP: usize = 4;
+
+    #[inline(always)]
+    fn put(y: u8, u: u8, v: u8, dst: &mut [u8]) {
+        let [r, g, b] = yuv_to_rgb(y, u, v);
+        dst[..4].copy_from_slice(&[255, r, g, b]);
     }
 }
 

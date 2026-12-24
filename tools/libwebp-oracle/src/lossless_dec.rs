@@ -5,8 +5,10 @@
 
 use std::ffi::c_int;
 
+use crate::decode::Mode;
+use crate::sys::WEBP_CSP_MODE;
+
 type PredictorAddSub = unsafe extern "C" fn(*const u32, *const u32, c_int, *mut u32);
-type Convert = unsafe extern "C" fn(*const u32, c_int, *mut u8);
 type ExtractGreen = unsafe extern "C" fn(*const u32, *mut u8, c_int);
 
 /// `VP8LTransform`.
@@ -23,9 +25,8 @@ unsafe extern "C" {
     fn VP8LDspInit();
     fn WebPInitAlphaProcessing();
     static VP8LPredictorsAdd_C: [Option<PredictorAddSub>; 16];
-    static VP8LConvertBGRAToRGB: Option<Convert>;
-    static VP8LConvertBGRAToRGBA: Option<Convert>;
     static WebPExtractGreen: Option<ExtractGreen>;
+    fn VP8LConvertFromBGRA(src: *const u32, num_pixels: c_int, mode: WEBP_CSP_MODE, dst: *mut u8);
     fn VP8LInverseTransform(
         transform: *const RawTransform,
         row_start: c_int,
@@ -108,28 +109,15 @@ pub fn predictor_add(mode: usize, input: &[u32], upper: &[u32], left: u32) -> Ve
     out.split_off(1)
 }
 
-/// `VP8LConvertBGRAToRGB`.
-pub fn convert_bgra_to_rgb(src: &[u32]) -> Vec<u8> {
-    let mut out = vec![0; 3 * src.len()];
-    // SAFETY: the pointer is filled by `VP8LDspInit`; `out` has three bytes
-    // per pixel.
+/// `VP8LConvertFromBGRA`.
+pub fn convert_from_bgra(src: &[u32], mode: Mode) -> Vec<u8> {
+    let mut out = vec![0; mode.bytes() * src.len()];
+    // SAFETY: the kernels are filled in by the two calls, and `out` has the
+    // bytes of the mode for each pixel.
     unsafe {
         VP8LDspInit();
-        let convert = VP8LConvertBGRAToRGB.expect("filled by VP8LDspInit");
-        convert(src.as_ptr(), int(src.len()), out.as_mut_ptr());
-    }
-    out
-}
-
-/// `VP8LConvertBGRAToRGBA`.
-pub fn convert_bgra_to_rgba(src: &[u32]) -> Vec<u8> {
-    let mut out = vec![0; 4 * src.len()];
-    // SAFETY: the pointer is filled by `VP8LDspInit`; `out` has four bytes per
-    // pixel.
-    unsafe {
-        VP8LDspInit();
-        let convert = VP8LConvertBGRAToRGBA.expect("filled by VP8LDspInit");
-        convert(src.as_ptr(), int(src.len()), out.as_mut_ptr());
+        WebPInitAlphaProcessing();
+        VP8LConvertFromBGRA(src.as_ptr(), int(src.len()), mode.csp(), out.as_mut_ptr());
     }
     out
 }

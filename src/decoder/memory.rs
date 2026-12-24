@@ -17,6 +17,11 @@ impl Budget {
     /// More than there is.
     pub(crate) const UNLIMITED: Self = Self(usize::MAX);
 
+    /// How many bytes are left.
+    pub(crate) const fn left(self) -> usize {
+        self.0
+    }
+
     /// Counts room for `len` values, which is to be allocated next. Fails if it
     /// is too much.
     pub(crate) fn take<T>(&mut self, len: usize) -> Result<(), DecodingError> {
@@ -89,8 +94,9 @@ pub(super) fn copied_chunk(len: u64) -> u64 {
     2 * len + 64
 }
 
-/// The most memory to decode a VP8 chunk to pixels.
-pub(super) fn lossy(width: u32) -> u64 {
+/// The most memory to decode a VP8 chunk, of `width` pixels in a row, to
+/// `output_width` of them.
+pub(super) fn lossy(width: u32, output_width: u32) -> u64 {
     // Everything is a row or a few of them, whatever the height.
     let macroblocks = u64::from(width).div_ceil(16);
     let per_macroblock = 4 // prediction modes above, `intra_t`
@@ -101,19 +107,20 @@ pub(super) fn lossy(width: u32) -> u64 {
         + (8 + 16) * 16 // luma: 8 rows kept for the strong filter, and 16
         + 2 * (4 + 8) * 8; // chroma: two planes with half of that
     // `Unfinished`: a row of luma and of each chroma plane for the upsampling.
-    let unfinished = u64::from(width) + 2 * u64::from(width).div_ceil(2);
+    let unfinished = u64::from(output_width) + 2 * u64::from(output_width).div_ceil(2);
     macroblocks * per_macroblock + unfinished
 }
 
-/// The least memory to decode a VP8L chunk, so that an image that is far too
-/// large is refused before anything is done for it.
+/// The least memory to decode the first `height` rows of a VP8L chunk, so that an
+/// image that is far too large is refused before anything is done for it.
 pub(super) fn lossless(width: u32, height: u32) -> u64 {
     // Up to eight pixels are packed in one byte, and those are where the pixels
     // go in the end, but for 16 rows.
     u64::from(width.div_ceil(8)) * u64::from(height.min(16))
 }
 
-/// The least memory to decode an ALPH chunk that starts with `info`.
+/// The least memory to decode the first `height` rows of an ALPH chunk that
+/// starts with `info`.
 pub(super) fn alpha(width: u32, height: u32, info: u8) -> u64 {
     // Some rows at a time.
     let rows = u64::from(width) * u64::from(height.min(16));

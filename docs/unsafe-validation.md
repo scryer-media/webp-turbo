@@ -124,10 +124,12 @@ under Wasmtime require the output of the portable kernels from them.
 cancelled or is skipped, and `ci-complete` requires it.
 
 The `fuzz` lane is short: a fixed seed and a number of runs that take a minute
-or two. The three targets that read files, `decode_still`, `decode_animated` and
-`mux_read`, start from the images under `tests/images/` and the tags in
-`fuzz/webp.dict`; random bytes do not get past the headers. The two that decode
-do it twice: from memory, then through a reader with a small buffer, with the
+or two. The four targets that read files, `decode_still`, `decode_incremental`,
+`decode_animated` and `mux_read`, start from the images under `tests/images/` and
+the tags in `fuzz/webp.dict`; random bytes do not get past the headers.
+`decode_incremental` gives the file to the decoder in pieces of random sizes and
+compares the result with decoding it at once. `decode_still` and
+`decode_animated` decode twice: from memory, then through a reader with a small buffer, with the
 other upsampling and, for two inputs in three, a memory limit and larger images.
 The animations are then also put on a background color. For a longer run:
 
@@ -230,11 +232,11 @@ CPU. Its `unsafe` calls the kernels it has selected, after the length checks.
 | `neon.rs` | NEON | Blending of a row (`blend_row`), `rgb_to_rgba`, `rgba_to_rgb` | `portable.rs`; for blending, `do_alpha_blending` in `src/alpha_blending.rs` | `every_pair_of_alphas_blends_as_single_pixels_do`, `a_row_is_blended_as_its_pixels`, `rounding_is_that_of_libwebp`, `alpha_is_added_and_dropped` |
 | `sse2.rs` | SSE2 | The same | As above | As above |
 | `sse41.rs` | SSE4.1 | `rgb_to_rgba`, `rgba_to_rgb` | `portable.rs` | `alpha_is_added_and_dropped` |
-| `avx2.rs` | AVX2 | What `sse2.rs` has | As for `neon.rs` | As for `neon.rs` |
-| `avx512.rs` | AVX-512 | What `sse2.rs` has | As for `neon.rs` | As for `neon.rs` |
+| `avx2.rs` | AVX2 | What `sse2.rs` has. `blend_row_premultiplied` is the portable one compiled for AVX2 | As for `neon.rs` | As for `neon.rs`, `premultiplied_pixels_blend_as_single_ones_do` |
+| `avx512.rs` | AVX-512 | What `avx2.rs` has, with the portable `blend_row_premultiplied` compiled for AVX-512 | As for `neon.rs` | As for `avx2.rs` |
 
-`tests/anim_dec.rs` compares whole composed canvases with those of libwebp's
-`WebPAnimDecoder`.
+`tests/anim_dec.rs` and `tests/output.rs` compare whole composed canvases with
+those of libwebp's `WebPAnimDecoder`.
 
 ### `src/dsp/dec`
 
@@ -262,9 +264,9 @@ damaged stream has, to the portable kernel.
 
 | Kernel file | Instruction set | Implements | Equals | Test |
 | --- | --- | --- | --- | --- |
-| `neon.rs` | NEON | Upsampling and sampling to RGB, RGBA and BGRA | `upsample_line_pair` and `sample_row` in `portable.rs` | `rows_of_every_length_match_libwebp`, `every_colour_converts_as_in_libwebp` |
+| `neon.rs` | NEON | Upsampling and sampling to RGB, RGBA, BGR, BGRA and ARGB | `upsample_line_pair` and `sample_row` in `portable.rs` | `rows_of_every_length_match_libwebp`, `every_colour_converts_as_in_libwebp` |
 | `sse2.rs` | SSE2 | The same | As above | As above |
-| `sse41.rs` | SSE4.1 | Upsampling and sampling to RGB | As above | As above |
+| `sse41.rs` | SSE4.1 | Upsampling and sampling to RGB and BGR | As above | As above |
 | `avx2.rs` | AVX2 | What `sse2.rs` has | As above | As above |
 | `avx512.rs` | AVX-512 | What `sse2.rs` has | As above | As above |
 
@@ -284,10 +286,10 @@ damaged stream has, to the portable kernel.
 | Kernel file | Instruction set | Implements | Equals | Test |
 | --- | --- | --- | --- | --- |
 | `mod.rs` | None | The loops over rows, blocks of rows and tiles of the inverse transforms, colour indexing among them, through pointers; aligned bytes as pixels (`as_pixels`), RGBA output to pixels and the calls that give each byte its colour | libwebp; for the output, `convert_bgra_to_rgba` | `row_transforms_match_libwebp`, `predictors_in_blocks_match_libwebp`, `color_indexing_matches_libwebp`, `palettes_match_two_steps_of_libwebp`, `the_portable_kernels_give_known_pixels`, `pixel_kernels_match_libwebp`, `bytes_are_pixels_if_they_are_aligned` |
-| `portable.rs` | None | Predictors 0 to 13, subtract-green and colour transform inverses, RGB and RGBA output, the RGB or RGBA colour of each byte, all through pointers | libwebp | `predictors_match_libwebp`, `pixel_kernels_match_libwebp`, `row_transforms_match_libwebp`, `palettes_match_two_steps_of_libwebp`, `the_portable_kernels_give_known_pixels` |
+| `portable.rs` | None | Predictors 0 to 13, subtract-green and colour transform inverses, RGB, BGR and RGBA output, the colour of 3 or 4 bytes of each byte, all through pointers | libwebp | `predictors_match_libwebp`, `pixel_kernels_match_libwebp`, `row_transforms_match_libwebp`, `palettes_match_two_steps_of_libwebp`, `the_portable_kernels_give_known_pixels` |
 | `neon.rs` | NEON | What `portable.rs` has, with colours looked up only among up to 128, and predictors 6, 7 and 11 to 13 for blocks of 4, 8 and 16 rows. The sum of absolute differences in predictor 11 is one instruction in assembly, without memory | `portable.rs`; the blocks, the same predictors row by row | `predictors_match_libwebp`, `pixel_kernels_match_libwebp`, `row_transforms_match_libwebp`, `predictors_in_blocks_match_libwebp`, `colours_are_looked_up_as_by_the_portable_kernel` |
 | `sse2.rs` | SSE2 | What `portable.rs` has, but for looking up colours. Predictors 5 to 7 and 10 to 13 are used at every x86 level. Predictors 6, 7 and 11 to 13 for blocks of 4 and 8 rows | `portable.rs`; the blocks, the same predictors row by row | As above, `predictors_12_and_13_work_on_bytes`, `averages_work_on_inverted_bytes` |
-| `sse41.rs` | SSE4.1 | Colour transform inverse, RGB output, the RGB or RGBA colour of each byte among up to 64 | `portable.rs` | `pixel_kernels_match_libwebp`, `row_transforms_match_libwebp`, `colours_are_looked_up_as_by_the_portable_kernel` |
+| `sse41.rs` | SSE4.1 | Colour transform inverse, RGB and BGR output, the RGB or RGBA colour of each byte among up to 64 | `portable.rs` | `pixel_kernels_match_libwebp`, `row_transforms_match_libwebp`, `colours_are_looked_up_as_by_the_portable_kernel` |
 | `avx2.rs` | AVX2 | Predictors 0 to 4, 8 and 9, subtract-green and colour transform inverses, RGBA output; the RGB or RGBA colour of each byte among up to 64 and predictors 6, 7 and 11 to 13 for blocks of 8 and 16 rows, both used with AVX-512 too | `portable.rs`; the blocks, the same predictors row by row | `predictors_match_libwebp`, `pixel_kernels_match_libwebp`, `row_transforms_match_libwebp`, `predictors_in_blocks_match_libwebp`, `colours_are_looked_up_as_by_the_portable_kernel` |
 | `avx512.rs` | AVX-512 | Predictors 0 to 4, 8 and 9, subtract-green and colour transform inverses, RGB and RGBA output | `portable.rs` | As above |
 

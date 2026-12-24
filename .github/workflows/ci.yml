@@ -324,6 +324,9 @@ jobs:
           - target: decode_still
             seeds: tests/images/gallery1 tests/images/gallery2 tests/images/regression
             args: -runs=3000 -max_total_time=180 -max_len=65536 -dict=fuzz/webp.dict
+          - target: decode_incremental
+            seeds: tests/images/gallery1 tests/images/gallery2 tests/images/regression
+            args: -runs=3000 -max_total_time=180 -max_len=65536 -dict=fuzz/webp.dict
           - target: decode_animated
             seeds: tests/images/animated
             args: -runs=10000 -max_total_time=180 -max_len=65536 -dict=fuzz/webp.dict

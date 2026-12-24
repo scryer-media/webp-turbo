@@ -8,6 +8,9 @@ use super::*;
 pub(super) enum Layout {
     Rgb,
     Rgba,
+    Bgr,
+    Bgra,
+    Argb,
 }
 
 impl Layout {
@@ -15,6 +18,9 @@ impl Layout {
         match self {
             Layout::Rgb => PixelFormat::Rgb,
             Layout::Rgba => PixelFormat::Rgba,
+            Layout::Bgr => PixelFormat::Bgr,
+            Layout::Bgra => PixelFormat::Bgra,
+            Layout::Argb => PixelFormat::Argb,
         }
     }
 }

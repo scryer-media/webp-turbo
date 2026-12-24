@@ -10,10 +10,10 @@
 
 use std::io::Cursor;
 
-use webp_turbo::{ColorType, EncoderConfig, UpsamplingMethod, WebPDecoder, WebPEncoder};
-
-const WIDTH: u32 = 131;
-const HEIGHT: u32 = 101;
+use webp_turbo::{
+    ColorType, CropRect, EncoderConfig, IncrementalDecoder, OutputFormat, UpsamplingMethod,
+    WebPDecodeOptions, WebPDecoder, WebPEncoder,
+};
 
 /// FNV-1a, 64 bits.
 fn checksum(bytes: &[u8]) -> u64 {
@@ -31,12 +31,26 @@ enum Look {
     Transparent,
     /// Bars and steps in eleven colours.
     Drawing,
+    /// A corner of the first.
+    Corner,
+}
+
+impl Look {
+    /// The width and height.
+    fn size(self) -> (u32, u32) {
+        if self == Look::Corner {
+            (31, 23)
+        } else {
+            (131, 101)
+        }
+    }
 }
 
 /// The picture as RGBA. Whole numbers only, so that it is the same everywhere.
 fn picture(look: Look) -> Vec<u8> {
     let mut noise = 0x2545_f491_u32;
-    let pixels = (0..HEIGHT).flat_map(|y| (0..WIDTH).map(move |x| (x, y)));
+    let (width, height) = look.size();
+    let pixels = (0..height).flat_map(|y| (0..width).map(move |x| (x, y)));
     pixels
         .flat_map(|(x, y)| {
             noise ^= noise << 13;
@@ -55,7 +69,7 @@ fn picture(look: Look) -> Vec<u8> {
                 255 - x + grain / 2 + edge / 2,
             ];
             let alpha = match (look, x / 26) {
-                (Look::Photo, _) | (_, 0) => 255,
+                (Look::Photo | Look::Corner, _) | (_, 0) => 255,
                 (_, 1) => 0,
                 (_, 2) => 2 * y,
                 (_, 3) => noise >> 24,
@@ -232,6 +246,16 @@ const CASES: &[Case] = &[
         ],
     ),
     case(
+        "lossless, most effort",
+        Look::Corner,
+        |c| (c.lossless, c.method, c.quality) = (true, 6, 100.0),
+        [
+            0xc567_3907_70d0_cf5c,
+            0x1440_231d_19fa_0e9b,
+            0x1440_231d_19fa_0e9b,
+        ],
+    ),
+    case(
         "lossless drawing",
         Look::Drawing,
         |c| c.lossless = true,
@@ -275,15 +299,16 @@ const CASES: &[Case] = &[
 
 fn encode(config: &EncoderConfig, look: Look, rgba: &[u8]) -> Vec<u8> {
     let mut file = Vec::new();
+    let (width, height) = look.size();
     let mut encoder = WebPEncoder::new(&mut file);
     encoder.set_config(config.clone());
     if look == Look::Transparent {
         encoder
-            .encode(rgba, WIDTH, HEIGHT, ColorType::Rgba8)
+            .encode(rgba, width, height, ColorType::Rgba8)
             .unwrap();
     } else {
         encoder
-            .encode(&opaque(rgba), WIDTH, HEIGHT, ColorType::Rgb8)
+            .encode(&opaque(rgba), width, height, ColorType::Rgb8)
             .unwrap();
     }
     file
@@ -332,6 +357,7 @@ fn check_with_libwebp(
     c.alpha_quality = config.alpha_quality.into();
     c.near_lossless = config.near_lossless.into();
     let rgb = opaque(rgba);
+    let (width, height) = case.look.size();
     let source = if case.look == Look::Transparent {
         Source::Rgba(rgba)
     } else {
@@ -341,9 +367,9 @@ fn check_with_libwebp(
     let theirs = if config.use_sharp_yuv {
         let argb = |&[r, g, b, a]: &[u8; 4]| u32::from_be_bytes([a, r, g, b]);
         let argb: Vec<u32> = rgba.as_chunks().0.iter().map(argb).collect();
-        libwebp_oracle::mux::encode_argb(&c, WIDTH, HEIGHT, &argb).unwrap()
+        libwebp_oracle::mux::encode_argb(&c, width, height, &argb).unwrap()
     } else {
-        libwebp_oracle::encode(&c, WIDTH, HEIGHT, source).unwrap()
+        libwebp_oracle::encode(&c, width, height, source).unwrap()
     };
     assert!(file == theirs, "{}: not libwebp's file", case.name);
     let theirs = libwebp_oracle::decode_rgba(file).unwrap().data;
@@ -370,6 +396,184 @@ fn files_and_pixels_have_known_checksums() {
         let actual = [&file, &smooth, &plain].map(|bytes| checksum(bytes));
         if actual != case.expected {
             wrong.push(format!("{}: {actual:#018x?}", case.name));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Decoding a picture into another layout, or a part of it.
+struct View {
+    look: Look,
+    lossless: bool,
+    format: OutputFormat,
+    /// Left, top, width and height.
+    crop: Option<(u32, u32, u32, u32)>,
+    upsampling: UpsamplingMethod,
+    /// The checksum of the pixels.
+    expected: u64,
+}
+
+const fn view(
+    look: Look,
+    lossless: bool,
+    format: OutputFormat,
+    crop: Option<(u32, u32, u32, u32)>,
+    expected: u64,
+) -> View {
+    View {
+        look,
+        lossless,
+        format,
+        crop,
+        upsampling: UpsamplingMethod::Bilinear,
+        expected,
+    }
+}
+
+const PART: Option<(u32, u32, u32, u32)> = Some((13, 18, 97, 71));
+
+const VIEWS: &[View] = &[
+    view(
+        Look::Photo,
+        false,
+        OutputFormat::Bgr,
+        None,
+        0xd3bf_3fd7_2978_7188,
+    ),
+    view(
+        Look::Photo,
+        false,
+        OutputFormat::Rgb,
+        PART,
+        0x8447_d96c_9117_6b6a,
+    ),
+    View {
+        upsampling: UpsamplingMethod::Simple,
+        ..view(
+            Look::Photo,
+            false,
+            OutputFormat::Argb,
+            PART,
+            0xa5a3_8f61_af13_68d0,
+        )
+    },
+    view(
+        Look::Transparent,
+        false,
+        OutputFormat::Bgra,
+        None,
+        0x46f0_bbb3_50a6_7580,
+    ),
+    view(
+        Look::Transparent,
+        false,
+        OutputFormat::BgraPremultiplied,
+        PART,
+        0x5a97_2d03_33b5_2899,
+    ),
+    view(
+        Look::Transparent,
+        false,
+        OutputFormat::ArgbPremultiplied,
+        None,
+        0xc6e2_ee39_1d67_53d7,
+    ),
+    view(
+        Look::Transparent,
+        true,
+        OutputFormat::Bgr,
+        None,
+        0xf959_8f79_023c_55ee,
+    ),
+    view(
+        Look::Transparent,
+        true,
+        OutputFormat::Argb,
+        PART,
+        0x932f_841a_ec0e_fe82,
+    ),
+    view(
+        Look::Transparent,
+        true,
+        OutputFormat::RgbaPremultiplied,
+        None,
+        0x1471_8a0d_977d_cb2b,
+    ),
+    view(
+        Look::Drawing,
+        true,
+        OutputFormat::Bgra,
+        None,
+        0x293c_1639_6254_b6d6,
+    ),
+    view(
+        Look::Drawing,
+        true,
+        OutputFormat::Bgr,
+        PART,
+        0x51e5_baf5_c375_1644,
+    ),
+];
+
+/// The pixels libwebp reads.
+#[cfg(not(target_family = "wasm"))]
+fn viewed_by_libwebp(view: &View, file: &[u8]) -> Vec<u8> {
+    use libwebp_oracle::decode::{Mode, Request, decode};
+
+    let mode = match view.format {
+        OutputFormat::Rgb => Mode::Rgb,
+        OutputFormat::Bgr => Mode::Bgr,
+        OutputFormat::Bgra => Mode::Bgra,
+        OutputFormat::Argb => Mode::Argb,
+        OutputFormat::RgbaPremultiplied => Mode::RgbaPremultiplied,
+        OutputFormat::BgraPremultiplied => Mode::BgraPremultiplied,
+        OutputFormat::ArgbPremultiplied => Mode::ArgbPremultiplied,
+        _ => unreachable!("no view has it"),
+    };
+    let mut request = Request::new(mode);
+    request.crop = view.crop;
+    request.no_fancy_upsampling = matches!(view.upsampling, UpsamplingMethod::Simple);
+    decode(file, &request).unwrap().data
+}
+
+/// At once, and in pieces of 100 bytes as if the file were still arriving.
+#[test]
+fn layouts_parts_and_pieces_have_known_checksums() {
+    let mut wrong = Vec::new();
+    for (i, view) in VIEWS.iter().enumerate() {
+        let config = EncoderConfig {
+            lossless: view.lossless,
+            method: 2,
+            ..EncoderConfig::default()
+        };
+        let file = encode(&config, view.look, &picture(view.look));
+        let mut options = WebPDecodeOptions::default();
+        options.output_format = Some(view.format);
+        options.crop = view.crop.map(|(x, y, w, h)| CropRect::new(x, y, w, h));
+        options.lossy_upsampling = view.upsampling;
+        let mut decoder =
+            WebPDecoder::new_with_options(Cursor::new(&file), options.clone()).unwrap();
+        let mut pixels = vec![0; decoder.output_buffer_size().unwrap()];
+        decoder.read_image(&mut pixels).unwrap();
+        #[cfg(not(target_family = "wasm"))]
+        assert!(
+            pixels == viewed_by_libwebp(view, &file),
+            "{i}: not libwebp's pixels"
+        );
+
+        let mut decoder = IncrementalDecoder::new_with_options(options);
+        for piece in file.chunks(100) {
+            decoder.append(piece).unwrap();
+        }
+        decoder.finish().unwrap();
+        assert!(
+            decoder.into_pixels() == pixels,
+            "{i}: other pixels in pieces"
+        );
+
+        let actual = checksum(&pixels);
+        if actual != view.expected {
+            wrong.push(format!("{i}: {actual:#018x}"));
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
