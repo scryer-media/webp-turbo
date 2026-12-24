@@ -4,8 +4,10 @@ Time and memory for decoding and encoding with this crate and with libwebp 1.6.0
 on 2026-12-24. Every file that this crate wrote had the size of libwebp's.
 
 - **Source:** version 0.3.0 before its release, git tree
-  `4e10665f9c37db54304783b6ad8c2575493a5798`. It had SVE2 kernels, removed since,
-  which took as long as the dot product kernels to within about 1 %.
+  `f933c63a4ed7fce4ff168b842f94703d907b0b06` on the Intel machine and
+  `4e10665f9c37db54304783b6ad8c2575493a5798` on the others. The Graviton4 build
+  still had SVE2 kernels, removed since, which performed the same as the dot product
+  kernels used now.
 - **libwebp:** built from the source in `libwebp-sys`, optimised. It chooses its own
   best kernels for the CPU.
 - **Compiler:** Rust 1.97.1
@@ -26,18 +28,18 @@ was pinned to one core, except with two threads.
 
 | | wall MP/s | libwebp | ratio | CPU ms/MP | libwebp | ratio | peak MB | libwebp | ratio |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Decode, lossy | 166.1 | 141.1 | 1.18 | 6.0 | 7.1 | 1.18 | 32 | 32 | 1.01 |
-| Decode, lossless | 168.9 | 71.0 | 2.38 | 5.9 | 14.1 | 2.38 | 41 | 73 | 1.79 |
-| Encode, lossy, method 0 | 119.8 | 62.8 | 1.91 | 8.4 | 15.9 | 1.91 | 43 | 44 | 1.02 |
-| Encode, lossy, method 2 | 78.5 | 36.1 | 2.17 | 12.7 | 27.8 | 2.18 | 42 | 44 | 1.03 |
-| Encode, lossy, method 4 | 31.0 | 14.9 | 2.08 | 32.3 | 67.1 | 2.08 | 56 | 59 | 1.04 |
-| Encode, lossy, method 6 | 19.2 | 8.0 | 2.40 | 52.1 | 125.0 | 2.40 | 56 | 58 | 1.04 |
-| Encode, lossy, method 4, sharp YUV | 24.0 | 8.1 | 2.97 | 41.8 | 124.0 | 2.97 | 100 | 132 | 1.33 |
-| Encode, lossy, method 4, with alpha | 13.1 | 7.0 | 1.86 | 76.1 | 141.8 | 1.86 | 108 | 190 | 1.76 |
-| The same, two threads | 19.6 | 11.1 | 1.77 | 79.7 | 145.8 | 1.83 | 110 | 191 | 1.73 |
-| Encode, lossless, method 0 | 13.8 | 5.5 | 2.51 | 72.6 | 182.2 | 2.51 | 119 | 189 | 1.59 |
-| Encode, lossless, method 4 | 5.5 | 2.2 | 2.56 | 180.6 | 461.8 | 2.56 | 119 | 323 | 2.71 |
-| Encode, lossless, method 6 | 5.3 | 2.2 | 2.46 | 188.6 | 463.8 | 2.46 | 85 | 181 | 2.14 |
+| Decode, lossy | 142.8 | 122.0 | 1.17 | 7.0 | 8.2 | 1.17 | 32 | 32 | 1.01 |
+| Decode, lossless | 143.1 | 61.4 | 2.33 | 7.0 | 16.3 | 2.33 | 41 | 73 | 1.79 |
+| Encode, lossy, method 0 | 111.6 | 58.8 | 1.90 | 9.0 | 17.0 | 1.90 | 44 | 44 | 1.01 |
+| Encode, lossy, method 2 | 73.4 | 33.8 | 2.17 | 13.6 | 29.6 | 2.17 | 42 | 44 | 1.02 |
+| Encode, lossy, method 4 | 29.1 | 13.9 | 2.09 | 34.4 | 71.8 | 2.09 | 57 | 59 | 1.03 |
+| Encode, lossy, method 6 | 17.9 | 7.4 | 2.43 | 55.9 | 135.4 | 2.42 | 56 | 58 | 1.03 |
+| Encode, lossy, method 4, sharp YUV | 21.7 | 7.1 | 3.03 | 46.2 | 140.1 | 3.03 | 99 | 132 | 1.33 |
+| Encode, lossy, method 4, with alpha | 11.8 | 6.3 | 1.87 | 84.9 | 158.8 | 1.87 | 108 | 190 | 1.75 |
+| The same, two threads | 16.9 | 9.4 | 1.79 | 92.1 | 169.6 | 1.84 | 110 | 190 | 1.72 |
+| Encode, lossless, method 0 | 12.0 | 4.9 | 2.44 | 83.4 | 203.3 | 2.44 | 119 | 189 | 1.59 |
+| Encode, lossless, method 4 | 4.8 | 1.9 | 2.53 | 209.8 | 530.5 | 2.53 | 119 | 323 | 2.71 |
+| Encode, lossless, method 6 | 4.6 | 1.9 | 2.39 | 215.7 | 516.5 | 2.39 | 85 | 181 | 2.14 |
 
 ## AWS Graviton4
 
