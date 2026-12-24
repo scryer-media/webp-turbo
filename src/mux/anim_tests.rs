@@ -1,27 +1,16 @@
 //! The animation encoder against libwebp's, with libwebp's still encoder in
 //! both, so that every difference is in the choice of frames.
 
+use libwebp_oracle::Yuva;
 use libwebp_oracle::mux as oracle;
 use libwebp_oracle::mux::AnimPicture;
-use libwebp_oracle::{Yuva, sys};
 
 use super::anim::refine_rect;
 use super::tests::Rng;
 use super::{AnimEncodeError, AnimEncoder, AnimEncoderOptions, AnimParams, Mux};
+use crate::enc::test_util::to_libwebp;
 use crate::enc::{Config, ConfigField, EncodeError, Picture};
 use crate::encoder::EncodingError;
-
-/// The settings that these tests vary, as libwebp's own struct.
-fn to_libwebp(config: &Config) -> sys::WebPConfig {
-    let mut c = libwebp_oracle::config();
-    c.lossless = config.lossless.into();
-    c.quality = config.quality;
-    c.method = config.method.into();
-    c.filter_strength = config.filter_strength.into();
-    c.autofilter = config.autofilter.into();
-    c.exact = config.exact.into();
-    c
-}
 
 fn encode(config: &Config, picture: &Picture) -> Result<Vec<u8>, EncodeError> {
     assert_eq!(picture.argb_stride, picture.width);
