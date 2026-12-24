@@ -1337,6 +1337,9 @@ impl HashChain {
 /// in `chain`. The settings are the width of the image, the number of
 /// candidates, the size of the window, and whether to leave out the matches
 /// next to each pixel.
+///
+/// It is not inlined, so that the loop has the registers to itself.
+#[inline(never)]
 fn find_matches(
     argb: &[u32],
     chain: &mut [u32],
