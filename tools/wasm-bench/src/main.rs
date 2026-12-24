@@ -36,13 +36,12 @@ wasm-bench <decode|encode> [--runs N] [settings] <files>
   --sharp-yuv  convert to YUV the slower, sharper way";
 
 struct Image {
-    file: Vec<u8>,
     pixels: Vec<u8>,
     size: (u32, u32),
     color: ColorType,
 }
 
-fn decode(file: &[u8]) -> Result<(Vec<u8>, (u32, u32), ColorType), String> {
+fn decode(file: &[u8]) -> Result<Image, String> {
     let mut decoder = WebPDecoder::new(Cursor::new(file)).map_err(|e| e.to_string())?;
     let mut pixels = vec![0; decoder.output_buffer_size().ok_or("too large")?];
     decoder.read_image(&mut pixels).map_err(|e| e.to_string())?;
@@ -51,7 +50,11 @@ fn decode(file: &[u8]) -> Result<(Vec<u8>, (u32, u32), ColorType), String> {
     } else {
         ColorType::Rgb8
     };
-    Ok((pixels, decoder.dimensions(), color))
+    Ok(Image {
+        pixels,
+        size: decoder.dimensions(),
+        color,
+    })
 }
 
 fn encode(image: &Image, config: &EncoderConfig) -> Result<Vec<u8>, String> {
@@ -87,13 +90,11 @@ fn run() -> Result<(), String> {
             "--sharp-yuv" => config.use_sharp_yuv = true,
             path => {
                 let file = fs::read(path).map_err(|e| format!("{path}: {e}"))?;
-                let (pixels, size, color) = decode(&file).map_err(|e| format!("{path}: {e}"))?;
-                images.push(Image {
-                    file,
-                    pixels: if encodes { pixels } else { Vec::new() },
-                    size,
-                    color,
-                });
+                let mut image = decode(&file).map_err(|e| format!("{path}: {e}"))?;
+                if !encodes {
+                    image.pixels = Vec::new();
+                }
+                images.push((file, image));
             }
         }
     }
@@ -106,11 +107,11 @@ fn run() -> Result<(), String> {
     for run in 0..=runs {
         let start = Instant::now();
         bytes = 0;
-        for image in &images {
+        for (file, image) in &images {
             bytes += if encodes {
                 black_box(encode(image, &config)?).len()
             } else {
-                black_box(decode(&image.file)?).0.len()
+                black_box(decode(file)?).pixels.len()
             };
         }
         if run > 0 {
@@ -120,7 +121,7 @@ fn run() -> Result<(), String> {
     times.sort_by(f64::total_cmp);
     let pixels: u64 = images
         .iter()
-        .map(|image| u64::from(image.size.0) * u64::from(image.size.1))
+        .map(|(_, image)| u64::from(image.size.0) * u64::from(image.size.1))
         .sum();
     let time = times[runs / 2];
     print!(
