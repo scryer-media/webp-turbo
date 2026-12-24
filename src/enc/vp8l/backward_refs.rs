@@ -75,7 +75,7 @@ pub(super) enum PixOrCopy {
 
 impl PixOrCopy {
     /// The number of pixels it stands for.
-    #[inline]
+    #[cfg(test)]
     pub(super) fn len(self) -> usize {
         match self {
             PixOrCopy::Copy { len, .. } => usize::from(len),
@@ -1397,16 +1397,22 @@ fn find_matches(
         // matching to the left, we have the best matches for the
         // left-extended pixels.
         let mut max_base_position = base_position;
+        let mut several = true;
         loop {
             debug_assert!(best_length <= MAX_LENGTH);
             debug_assert!(best_distance <= WINDOW_SIZE);
             // What follows, for several pixels at once where the intervals
-            // are long.
-            while best_length >= AT_ONCE
+            // are long. Where some differ, they are so near that it is not worth
+            // trying again.
+            while several
+                && best_length >= AT_ONCE
                 && let Some(before) = base_position.checked_sub(best_distance + AT_ONCE)
-                && argb[before..].first_chunk::<AT_ONCE>()
-                    == argb[before + best_distance..].first_chunk()
             {
+                several = argb[before..].first_chunk::<AT_ONCE>()
+                    == argb[before + best_distance..].first_chunk();
+                if !several {
+                    break;
+                }
                 let step = if best_length + AT_ONCE <= MAX_LENGTH {
                     1
                 } else if best_length == MAX_LENGTH && best_distance == 1 {
