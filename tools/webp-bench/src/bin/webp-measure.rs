@@ -34,7 +34,10 @@
 //! information on macOS, or the second field of `/proc/self/statm` on Linux.
 //!
 //! `WEBP_TURBO_CPU` limits the kernels of this crate and not those of
-//! libwebp.
+//! libwebp. `--libwebp-c` makes libwebp use its C code only, which is what to
+//! compare `WEBP_TURBO_CPU=portable` with. On 64-bit Arm that code has to be
+//! compiled in, with `CFLAGS=-DWEBP_DSP_OMIT_C_CODE=0` in the environment of
+//! `cargo`.
 
 use std::hint::black_box;
 use std::io::{Cursor, Read, Write};
@@ -62,6 +65,7 @@ webp-measure encode compare [--runs N] [settings] <files or directories>
                and 5 times or more
   --one        decode or encode a single file once, for its peak memory
   --raw        print tab-separated numbers
+  --libwebp-c  let libwebp use its C code only, and no vector code
 
   --quality Q  encoding quality, 0 to 100 (default 75)
   --method M   encoding method, 0 to 6 (default 4)
@@ -615,6 +619,7 @@ struct Options {
     runs: Option<usize>,
     one: bool,
     raw: bool,
+    libwebp_c: bool,
     paths: Vec<PathBuf>,
 }
 
@@ -643,6 +648,7 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Options, Stri
         runs: None,
         one: false,
         raw: false,
+        libwebp_c: false,
         paths: Vec::new(),
     };
     let encode = operation == Operation::Encode;
@@ -696,6 +702,7 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Options, Stri
             "--mt" if encode => options.settings.threads = true,
             "--one" => options.one = true,
             "--raw" => options.raw = true,
+            "--libwebp-c" => options.libwebp_c = true,
             _ if arg.starts_with('-') => return Err(format!("unknown option {arg}")),
             _ => options.paths.push(arg.into()),
         }
@@ -757,6 +764,12 @@ fn megabytes(bytes: u64) -> f64 {
 
 /// Measures with one library in this process.
 fn run_library(options: &Options, library: Library) -> Result<bool, String> {
+    if options.libwebp_c && !libwebp_oracle::lossy_dec::use_c_code() {
+        return Err(
+            "libwebp was built without its C code; build with CFLAGS=-DWEBP_DSP_OMIT_C_CODE=0"
+                .into(),
+        );
+    }
     if options.one {
         let path = &options.paths[0];
         let increase = if options.operation == Operation::Encode {
@@ -845,6 +858,7 @@ fn child(
     let output = Command::new(program)
         .args([operation, "--raw", "--lib", library.name()])
         .args(settings)
+        .args(options.libwebp_c.then_some("--libwebp-c"))
         .args(args)
         .args(paths)
         .output()

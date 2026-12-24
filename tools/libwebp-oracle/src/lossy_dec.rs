@@ -436,6 +436,32 @@ pub fn use_c_transforms() {
     });
 }
 
+/// Makes libwebp use none of its vector code from here on, in the whole process,
+/// and says whether it can: on 64-bit Arm the C code is only there in a build with
+/// `CFLAGS=-DWEBP_DSP_OMIT_C_CODE=0`. To be called before anything else of
+/// libwebp's.
+pub fn use_c_code() -> bool {
+    type CpuInfo = Option<unsafe extern "C" fn(c_int) -> c_int>;
+    unsafe extern "C" {
+        static mut VP8GetCPUInfo: CpuInfo;
+    }
+    unsafe extern "C" fn no_features(_: c_int) -> c_int {
+        0
+    }
+    // SAFETY: the declaration is that of libwebp's src/dsp/cpu.h. The pointers are
+    // aligned and live, and are read and changed while nothing else of libwebp
+    // runs. The initialisers choose the kernels again when `VP8GetCPUInfo` is
+    // another function than before.
+    unsafe {
+        let transform = (&raw const VP8Transform).cast::<*const ()>();
+        VP8DspInit();
+        let vector = transform.read();
+        (&raw mut VP8GetCPUInfo).write(Some(no_features));
+        VP8DspInit();
+        transform.read() != vector
+    }
+}
+
 /// Decodes a file to RGBA with `no_fancy_upsampling` set: `WebPDecode`.
 pub fn decode_rgba_point_sampled(file: &[u8]) -> Option<crate::Rgba> {
     let mut config = crate::sys::WebPDecoderConfig::new().ok()?;
