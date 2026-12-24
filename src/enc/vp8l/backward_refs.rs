@@ -721,8 +721,9 @@ fn unpack_place(place: u32) -> (usize, usize) {
     ((place >> RANK_BITS) as usize, place as usize & MAX_RANK)
 }
 
-// A segment has at most WINDOW_SIZE positions and as many buckets as there are
-// hashes, and each position has fewer candidates than MAX_RANK.
+// A segment has at most half more than WINDOW_SIZE positions, and as many
+// buckets as there are hashes, and each position has fewer candidates than
+// MAX_RANK.
 const RANK_BITS: u32 = 11;
 const MAX_RANK: usize = (1 << RANK_BITS) - 1;
 
@@ -1495,7 +1496,14 @@ impl HashChain {
             && size > MIN_SIZE_FOR_BUCKETS
             && has_many_candidates(argb, xsize, window_size, iter_max, low_effort)?
         {
-            let len = window_size.max(HASH_SIZE).min(size - 1);
+            let len = window_size.max(HASH_SIZE);
+            // No second segment for a few positions: it has a table of buckets
+            // as large as that of the first.
+            let len = if size - 1 <= len + len / 2 {
+                size - 1
+            } else {
+                len
+            };
             let buckets = Buckets::new(argb, chain, len)?;
             find_matches(argb, chain, settings, buckets);
         } else if let Some(links) = GreenLinks::new(argb, chain, window_size)? {

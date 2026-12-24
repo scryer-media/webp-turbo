@@ -135,6 +135,8 @@ Memory:
  - The lossless encoder stores only the copies among its matches, sizes its
    tables by what the image needs, and transforms a picture in place when it
    can. At method 0 images with a palette take less.
+ - The match search of the lossless encoder uses one table where a second one
+   would hold only a few pixels.
  - An alpha plane that is stored uncompressed is kept in memory only once.
  - A lossless animation is encoded with one canvas less.
 
