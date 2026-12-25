@@ -26,7 +26,7 @@ that are intended.
 
 ```toml
 [dependencies]
-webp-turbo = "0.3"
+webp-turbo = "0.1"
 ```
 
 The build needs Rust 1.94 or newer and nothing else. There are no feature flags. A
@@ -488,7 +488,7 @@ The pictures are 48 posters and backdrops at original size, 256 megapixels in al
 decoding, and five of them for encoding. The rows for alpha and for lossless method 6
 are of one poster each. Each process was pinned to one core, and wall time was the
 same as CPU time. The figures are from 2026-12-24, before the
-release of 0.3.0. The build for Graviton4 had kernels for SVE2, since removed, which
+release of 0.1.0. The build for Graviton4 had kernels for SVE2, since removed, which
 took as long as those for the dot product. The conversion for sharp YUV has taken
 less memory since: on an Apple M5 Max the peak is now 56 MB, and libwebp's is 150 MB.
 So has an encode with alpha: there the peak is now 95 MB, and libwebp's is 203 MB.
