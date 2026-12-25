@@ -148,7 +148,7 @@ mod tests {
 
     #[test]
     fn bytes_differ_where_the_first_one_does() {
-        let bytes: Vec<u8> = (0..40).map(|i| i * 7).collect();
+        let bytes: Vec<u8> = (0..40u8).map(|i| i.wrapping_mul(7)).collect();
         for len in 0..bytes.len() {
             for different in 0..=len {
                 let mut other = bytes[..len].to_vec();
