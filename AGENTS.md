@@ -20,11 +20,12 @@ made for two reasons:
    architecture-specific code where it pays. image-webp forbids `unsafe`;
    this crate does not, and checks what it uses (see "Unsafe code").
 
-The Rust module paths and the public API started as image-webp's, so a
-consumer's migration is `image_webp::` → `webp_turbo::` plus the new calls.
-That compatibility is a courtesy this crate keeps while it costs nothing, not
-a rule: an API that the work needs to change, changes, with a version bump and
-a changelog entry like any other.
+The public API is this crate's own. It is not kept compatible with image-webp's,
+and follows the conventions of its sibling crates, so that a program that uses
+several of them finds the same names and the same order of arguments: files are
+slices, limits are stated by the caller, options are built with `with_…` methods,
+and errors are values. An API that the work needs to change, changes, with a
+version bump and a changelog entry like any other.
 
 ## Divergence rules
 
@@ -64,9 +65,8 @@ BSD-3-Clause, Google's. Both hold at once, so the rules are strict.
   in the crate archive. Do not edit them; replace them whole when the pinned
   libwebp commit moves and the upstream text has changed.
 - **One pinned libwebp commit.** The commit that ports are taken from and
-  compared against is recorded in `docs/libwebp.md` once the first port
-  lands. A port from a newer commit moves the pin for the whole crate in the
-  same change.
+  compared against is recorded in `docs/libwebp.md`. A port from a newer
+  commit moves the pin for the whole crate in the same change.
 - New dependencies must be MIT, Apache-2.0, BSD, ISC, Zlib or Unicode
   licensed. Anything else is refused.
 
@@ -75,9 +75,10 @@ BSD-3-Clause, Google's. Both hold at once, so the rules are strict.
 - **libwebp is the oracle.** Decoding matches libwebp's output for every
   image libwebp accepts. Where the two differ, this crate is wrong until the
   difference is shown to be a libwebp bug, and then the test says so.
-- **The encoder's output is always valid for libwebp.** Every encoder change
-  is covered by a test that decodes the result with libwebp and checks the
-  pixels: exact for lossless, within a stated quality bound for lossy.
+  Differences that are intended are listed in `docs/libwebp.md`.
+- **The encoder writes the files libwebp writes.** The same pixels and settings
+  give the same bytes, lossy and lossless. Every encoder change is covered by
+  a test that compares its output with libwebp's.
 - libwebp appears in this repository only as a dev-dependency. The published
   crate never links C.
 - The portable Rust path is complete on its own. Architecture-specific code
@@ -105,11 +106,12 @@ BSD-3-Clause, Google's. Both hold at once, so the rules are strict.
 
 ## Unsafe code
 
-The crate has no `unsafe` today. The first change that adds any also adds, in
-the same change: `docs/unsafe-validation.md` with an inventory of every
-`unsafe` block and what checks it, and CI lanes for Miri on the portable
-invariants and sanitizers or Valgrind on the native paths. Each block carries
-a written safety argument. Do not suppress a failure in one of those lanes.
+`unsafe` is allowed in `src/dsp/` and denied everywhere else. The rules for a
+kernel are in `docs/unsafe-validation.md`, with an inventory of the kernels and
+the tests that check them. A change that adds or removes a kernel updates the
+inventory in the same change. Each block carries a written safety argument. CI
+runs Miri on the portable kernels and AddressSanitizer on the native ones; do
+not suppress a failure in one of those lanes.
 
 ## Repository hygiene
 
@@ -126,13 +128,15 @@ a written safety argument. Do not suppress a failure in one of those lanes.
 - `cargo fmt --all`, `cargo clippy --locked --workspace --all-targets -- -D warnings`,
   `cargo nextest run --locked --workspace --no-fail-fast` and
   `cargo test --doc --locked --workspace --no-fail-fast` must pass before a
-  commit is proposed. The `_benchmarks` feature needs a nightly compiler and
-  is left out of all of them.
+  commit is proposed.
 - Any code change bumps the crate version, `Cargo.lock` and `CHANGELOG.md` in
   the same change. The bump is what `cargo semver-checks` says it is: the
   release workflow runs it against the published version and refuses a patch
-  bump that carries a breaking change. A new public enum is
-  `#[non_exhaustive]`.
+  bump that carries a breaking change.
+- A public enum whose set of variants may grow is `#[non_exhaustive]`: errors,
+  pixel formats, presets and encoder options. One whose set is closed by
+  nature, such as straight or premultiplied alpha, is left exhaustive so that a
+  `match` on it is checked, and its doc comment says why it cannot grow.
 - Use `cargo nextest run --no-fail-fast` for native test sweeps. Install
   `cargo-nextest` 0.9.143 as in CI. Run doctests separately with
   `cargo test --doc`.

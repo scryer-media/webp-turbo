@@ -3,7 +3,7 @@ name = "webp-turbo"
 version = "0.3.0"
 edition = "2024"
 license = "(MIT OR Apache-2.0) AND BSD-3-Clause"
-rust-version = "1.97.1"
+rust-version = "1.94"
 
 description = "WebP encoding and decoding in Rust; a fork of image-webp that ports libwebp's encoder and focuses on speed and compression"
 homepage = "https://github.com/scryer-media/webp-turbo"
@@ -17,22 +17,36 @@ include = ["/src", "LICENSE-APACHE", "LICENSE-MIT", "LICENSE-BSD-3-Clause", "PAT
 # `fuzz` is a cargo-fuzz crate with a workspace and a nightly toolchain of its
 # own.
 [workspace]
-members = ["xtask"]
+members = ["tools/libwebp-oracle", "tools/wasm-bench", "tools/webp-bench", "xtask"]
 exclude = ["fuzz"]
 resolver = "3"
 
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
+
 [dependencies]
-byteorder-lite = "0.1.0"
-quick-error = "2.0.1"
 
 [dev-dependencies]
 paste = "1.0.14"
 png = "0.17.12"
 rand = "0.8.5"
-# libwebp itself, built from C: the reference the tests compare against. It is
-# never a dependency of the published crate.
-webp = "0.3.0"
 
-[features]
-# Nightly-only `#[bench]` functions; never enabled by default.
-_benchmarks = []
+# libwebp itself, built from C: the reference the tests compare against. It is
+# never a dependency of the published crate, and has no version so that
+# `cargo publish` drops it. WebAssembly has no C toolchain here, so the tests
+# that need it are not compiled there.
+[target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
+libwebp-oracle = { path = "tools/libwebp-oracle" }
+
+# The reference is libwebp as it is shipped, optimised. That matters for more
+# than speed: on AArch64, GCC fuses a multiplication and an addition only when
+# it optimises, which changes the last bit of libwebp's logarithms.
+# Development and test builds carry no debug information: it made a build
+# folder several times larger. A panic still gives its file and line, and a
+# backtrace its function names. For a debugger, set
+# `CARGO_PROFILE_DEV_DEBUG=true` for that build.
+[profile.dev]
+debug = false
+
+[profile.dev.package.libwebp-sys]
+opt-level = 3

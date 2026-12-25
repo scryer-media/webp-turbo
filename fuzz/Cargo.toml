@@ -28,7 +28,37 @@ doc = false
 
 
 [[bin]]
+name = "decode_incremental"
+path = "fuzz_targets/decode_incremental.rs"
+test = false
+doc = false
+
+[[bin]]
 name = "decode_animated"
 path = "fuzz_targets/decode_animated.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "encode_lossy"
+path = "fuzz_targets/encode_lossy.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "encode_lossless"
+path = "fuzz_targets/encode_lossless.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "mux_read"
+path = "fuzz_targets/mux_read.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "anim_encode"
+path = "fuzz_targets/anim_encode.rs"
 test = false
 doc = false

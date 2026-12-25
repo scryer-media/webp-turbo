@@ -1,6 +1,4 @@
-use crate::decoder::DecodingError;
-
-use super::TreeNode;
+use crate::error::{DecodeError, Vp8Error};
 
 #[must_use]
 #[repr(transparent)]
@@ -75,14 +73,14 @@ impl ArithmeticDecoder {
         }
     }
 
-    pub(crate) fn init(&mut self, mut buf: Vec<[u8; 4]>, len: usize) -> Result<(), DecodingError> {
+    pub(crate) fn init(&mut self, mut buf: Vec<[u8; 4]>, len: usize) -> Result<(), DecodeError> {
         let mut final_bytes = [0; 3];
         let final_bytes_remaining = if len == 4 * buf.len() {
             0
         } else {
             // Pop the last chunk (which is partial), then get length.
             let Some(last_chunk) = buf.pop() else {
-                return Err(DecodingError::NotEnoughInitData);
+                return Err(Vp8Error::TooShort.into());
             };
             let len_rounded_down = 4 * buf.len();
             let num_bytes_popped = len - len_rounded_down;
@@ -129,7 +127,7 @@ impl ArithmeticDecoder {
         &self,
         acc: BitResultAccumulator,
         value_if_not_past_eof: T,
-    ) -> Result<T, DecodingError> {
+    ) -> Result<T, DecodeError> {
         // The accumulator does not store any state because doing so is
         // too computationally expensive. Passing it around is a bit of
         // formality (that is optimized out) to ensure we call `check` .
@@ -137,7 +135,7 @@ impl ArithmeticDecoder {
         let BitResultAccumulator = acc;
 
         if self.is_past_eof() {
-            Err(DecodingError::BitStreamError)
+            Err(Vp8Error::Data.into())
         } else {
             Ok(value_if_not_past_eof)
         }
@@ -177,53 +175,12 @@ impl ArithmeticDecoder {
 
     // Do not inline this because inlining seems to worsen performance.
     #[inline(never)]
-    pub(crate) fn read_sign(&mut self) -> BitResult<bool> {
-        if let Some(b) = self.fast().read_sign() {
-            return BitResult::ok(b);
-        }
-
-        self.cold_read_flag()
-    }
-
-    // Do not inline this because inlining seems to worsen performance.
-    #[inline(never)]
     pub(crate) fn read_literal(&mut self, n: u8) -> BitResult<u8> {
         if let Some(v) = self.fast().read_literal(n) {
             return BitResult::ok(v);
         }
 
         self.cold_read_literal(n)
-    }
-
-    // Do not inline this because inlining seems to worsen performance.
-    #[inline(never)]
-    pub(crate) fn read_optional_signed_value(&mut self, n: u8) -> BitResult<i32> {
-        if let Some(v) = self.fast().read_optional_signed_value(n) {
-            return BitResult::ok(v);
-        }
-
-        self.cold_read_optional_signed_value(n)
-    }
-
-    // This is generic and inlined just to skip the first bounds check.
-    #[inline]
-    pub(crate) fn read_with_tree<const N: usize>(&mut self, tree: &[TreeNode; N]) -> BitResult<i8> {
-        let first_node = tree[0];
-        self.read_with_tree_with_first_node(tree, first_node)
-    }
-
-    // Do not inline this because inlining significantly worsens performance.
-    #[inline(never)]
-    pub(crate) fn read_with_tree_with_first_node(
-        &mut self,
-        tree: &[TreeNode],
-        first_node: TreeNode,
-    ) -> BitResult<i8> {
-        if let Some(v) = self.fast().read_with_tree(tree, first_node) {
-            return BitResult::ok(v);
-        }
-
-        self.cold_read_with_tree(tree, usize::from(first_node.index))
     }
 
     // As a similar (but different) speedup to BitResult, the FastDecoder reads
@@ -344,47 +301,6 @@ impl ArithmeticDecoder {
 
         self.keep_accumulating(res, v)
     }
-
-    #[cold]
-    #[inline(never)]
-    fn cold_read_optional_signed_value(&mut self, n: u8) -> BitResult<i32> {
-        let mut res = self.start_accumulated_result();
-        let flag = self.cold_read_flag().or_accumulate(&mut res);
-        if !flag {
-            // We should not read further bits if the flag is not set.
-            return self.keep_accumulating(res, 0);
-        }
-        let magnitude = self.cold_read_literal(n).or_accumulate(&mut res);
-        let sign = self.cold_read_flag().or_accumulate(&mut res);
-
-        let value = if sign {
-            -i32::from(magnitude)
-        } else {
-            i32::from(magnitude)
-        };
-        self.keep_accumulating(res, value)
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn cold_read_with_tree(&mut self, tree: &[TreeNode], start: usize) -> BitResult<i8> {
-        let mut index = start;
-        let mut res = self.start_accumulated_result();
-
-        loop {
-            let node = tree[index];
-            let prob = node.prob;
-            let b = self.cold_read_bit(prob).or_accumulate(&mut res);
-            let t = if b { node.right } else { node.left };
-            let new_index = usize::from(t);
-            if new_index < tree.len() {
-                index = new_index;
-            } else {
-                let value = TreeNode::value_from_branch(t);
-                return self.keep_accumulating(res, value);
-            }
-        }
-    }
 }
 
 impl FastDecoder<'_> {
@@ -409,34 +325,8 @@ impl FastDecoder<'_> {
         self.commit_if_valid(value)
     }
 
-    fn read_sign(mut self) -> Option<bool> {
-        let value = self.fast_read_sign();
-        self.commit_if_valid(value)
-    }
-
     fn read_literal(mut self, n: u8) -> Option<u8> {
         let value = self.fast_read_literal(n);
-        self.commit_if_valid(value)
-    }
-
-    fn read_optional_signed_value(mut self, n: u8) -> Option<i32> {
-        let flag = self.fast_read_flag();
-        if !flag {
-            // We should not read further bits if the flag is not set.
-            return self.commit_if_valid(0);
-        }
-        let magnitude = self.fast_read_literal(n);
-        let sign = self.fast_read_flag();
-        let value = if sign {
-            -i32::from(magnitude)
-        } else {
-            i32::from(magnitude)
-        };
-        self.commit_if_valid(value)
-    }
-
-    fn read_with_tree(mut self, tree: &[TreeNode], first_node: TreeNode) -> Option<i8> {
-        let value = self.fast_read_with_tree(tree, first_node);
         self.commit_if_valid(value)
     }
 
@@ -552,61 +442,6 @@ impl FastDecoder<'_> {
         retval
     }
 
-    fn fast_read_sign(&mut self) -> bool {
-        let State {
-            mut chunk_index,
-            mut value,
-            mut range,
-            mut bit_count,
-        } = self.uncommitted_state;
-
-        if bit_count < 0 {
-            let chunk = self.chunks.get(chunk_index).copied();
-            // We ignore invalid data inside the `fast_` functions,
-            // but we increase `chunk_index` below, so we can check
-            // whether we read invalid data in `commit_if_valid`.
-            let chunk = chunk.unwrap_or_default();
-
-            let v = u32::from_be_bytes(chunk);
-            chunk_index += 1;
-            value <<= 32;
-            value |= u64::from(v);
-            bit_count += 32;
-        }
-
-        // Range is only 255 at the start of decoding. After reading any symbol, it is guaranteed
-        // to be at most 254. Sign bits are never the first symbol in a bit stream.
-        debug_assert!((128..=254).contains(&range));
-        let half_range = range / 2;
-        let split = range - half_range;
-        let bigsplit = u64::from(split) << bit_count;
-
-        let retval = if let Some(new_value) = value.checked_sub(bigsplit) {
-            range = half_range;
-            value = new_value;
-            true
-        } else {
-            range = split;
-            false
-        };
-
-        // Compute shift required to satisfy `range >= 128`.
-        // Since `range` lies in 64..127 it always requires a shift of 1.
-        // Apply that shift to `range` and `self.bitcount`.
-        debug_assert!((64..=127).contains(&range));
-        range <<= 1;
-        bit_count -= 1;
-
-        debug_assert!((128..=254).contains(&range));
-        self.uncommitted_state = State {
-            chunk_index,
-            value,
-            range,
-            bit_count,
-        };
-        retval
-    }
-
     fn fast_read_literal(&mut self, n: u8) -> u8 {
         let mut v = 0u8;
         for _ in 0..n {
@@ -614,18 +449,6 @@ impl FastDecoder<'_> {
             v = (v << 1) + u8::from(b);
         }
         v
-    }
-
-    fn fast_read_with_tree(&mut self, tree: &[TreeNode], mut node: TreeNode) -> i8 {
-        loop {
-            let prob = node.prob;
-            let b = self.fast_read_bit(prob);
-            let i = if b { node.right } else { node.left };
-            let Some(next_node) = tree.get(usize::from(i)) else {
-                return TreeNode::value_from_branch(i);
-            };
-            node = *next_node;
-        }
     }
 }
 

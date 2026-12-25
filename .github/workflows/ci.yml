@@ -58,7 +58,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           components: rustfmt
@@ -73,12 +73,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           components: clippy
-      # `_benchmarks` needs a nightly compiler, so the stable lanes build the
-      # default features, which are every other one.
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
   docs:
@@ -91,13 +89,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
       - run: cargo doc --locked --no-deps
 
-  # The tests compare against libwebp, which the `webp` dev-dependency builds
-  # from C on every runner.
+  # The tests compare against libwebp, which the `libwebp-oracle`
+  # dev-dependency builds from C on every runner.
   test:
     name: test (${{ matrix.os }})
     strategy:
@@ -110,7 +108,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
       - uses: taiki-e/install-action@b6b84cf49ebfe0176417bdce007c624f0db37f20 # v2.86.2
@@ -119,20 +117,202 @@ jobs:
       - run: cargo nextest run --locked --workspace --no-fail-fast
       - run: cargo test --doc --locked --workspace --no-fail-fast
 
-  wasm:
-    name: wasm
+  # The suite again with the newest instruction sets hidden, so that the kernels
+  # a modern runner would never choose are exercised. `avx512` and `dotprod`
+  # run on Linux only. See docs/unsafe-validation.md.
+  cpu-cap:
+    name: cpu-cap (${{ matrix.cap }}, ${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, macos-15-intel, windows-2025, windows-11-arm]
+        cap: [portable]
+        include:
+          - os: ubuntu-24.04
+            cap: sse2
+          - os: ubuntu-24.04
+            cap: sse41
+          - os: ubuntu-24.04
+            cap: avx2
+          - os: ubuntu-24.04
+            cap: avx512
+          - os: ubuntu-24.04-arm
+            cap: neon
+          - os: ubuntu-24.04-arm
+            cap: dotprod
+          - os: macos-15
+            cap: neon
+          - os: macos-15-intel
+            cap: sse2
+          - os: macos-15-intel
+            cap: sse41
+          - os: macos-15-intel
+            cap: avx2
+          - os: windows-2025
+            cap: sse2
+          - os: windows-2025
+            cap: sse41
+          - os: windows-2025
+            cap: avx2
+          - os: windows-11-arm
+            cap: neon
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      WEBP_TURBO_CPU: ${{ matrix.cap }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: taiki-e/install-action@b6b84cf49ebfe0176417bdce007c624f0db37f20 # v2.86.2
+        with:
+          tool: cargo-nextest@0.9.143
+      - run: cargo nextest run --locked --workspace --no-fail-fast
+
+  # Whether the vector kernels got the instructions they are compiled for. It
+  # reads what the compiler writes and links nothing, so one runner does all.
+  kernels:
+    name: kernels
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: x86_64-unknown-linux-gnu,aarch64-unknown-linux-gnu,x86_64-apple-darwin,aarch64-apple-darwin,wasm32-unknown-unknown
+      - run: |
+          cargo xtask kernels \
+            --target x86_64-unknown-linux-gnu --target aarch64-unknown-linux-gnu \
+            --target x86_64-apple-darwin --target aarch64-apple-darwin \
+            --target wasm32-unknown-unknown
+
+  # The crate has no features to leave the encoder or the decoder out: the
+  # linker does it. This fails if a program that only decodes, or only encodes,
+  # carries code of the other direction.
+  linked:
+    name: linked (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: wasm32-wasip1
+      - run: cargo xtask linked
+      - if: matrix.os == 'ubuntu-24.04'
+        run: cargo xtask linked --target wasm32-wasip1
+
+  # The pixel kernels, the only unsafe code in the crate, with every memory
+  # access checked. The C library the tests compare against is not
+  # instrumented.
+  unsafe-address:
+    name: unsafe-address (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      SANITIZER_TARGET: ${{ matrix.target }}
+      RUSTFLAGS: -Zsanitizer=address
+      # A real allocator returns null for a request it cannot meet, and the tests
+      # of that path need the same from the sanitizer, which would abort instead.
+      ASAN_OPTIONS: detect_leaks=1:halt_on_error=1:allocator_may_return_null=1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: ${{ env.NIGHTLY_TOOLCHAIN }}
+          components: rust-src
+      - uses: taiki-e/install-action@b6b84cf49ebfe0176417bdce007c624f0db37f20 # v2.86.2
+        with:
+          tool: cargo-nextest@0.9.143
+      - run: cargo "+$NIGHTLY_TOOLCHAIN" nextest run -Zbuild-std --target "$SANITIZER_TARGET" --locked -p webp-turbo --lib -E 'test(/^dsp::/)' --no-fail-fast
+
+  # Miri cannot call into C, so it takes only the tests named for the portable
+  # kernels. The end of the pattern keeps a module's name from counting.
+  unsafe-miri:
+    name: unsafe-miri
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      WEBP_TURBO_CPU: portable
+      MIRIFLAGS: -Zmiri-strict-provenance -Zmiri-env-forward=WEBP_TURBO_CPU
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: ${{ env.NIGHTLY_TOOLCHAIN }}
+          components: miri, rust-src
+      - uses: taiki-e/install-action@b6b84cf49ebfe0176417bdce007c624f0db37f20 # v2.86.2
+        with:
+          tool: cargo-nextest@0.9.143
+      - run: cargo "+$NIGHTLY_TOOLCHAIN" miri nextest run --locked -p webp-turbo --lib -E 'test(/^dsp::/) & test(/portable\w*$/)' --no-fail-fast
+
+  unsafe-complete:
+    name: unsafe-complete
+    if: always()
+    needs: [unsafe-address, unsafe-miri]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: python3 -c 'import json, os; assert all(j["result"] == "success" for j in json.loads(os.environ["RESULTS"]).values()), os.environ["RESULTS"]'
+
+  # The library compiled to WebAssembly, with its vector instructions and
+  # without. The tests compare the kernels with the portable ones, and whole
+  # images with checksums; there is no libwebp there.
+  wasm:
+    name: wasm (${{ matrix.simd }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - simd: simd128
+            flags: -C target-feature=+simd128
+          - simd: none
+            flags: ""
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      RUSTFLAGS: ${{ matrix.flags }}
+      CARGO_TARGET_WASM32_WASIP1_RUNNER: wasmtime --dir .
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           targets: wasm32-unknown-unknown, wasm32-wasip1
+      - uses: taiki-e/install-action@b6b84cf49ebfe0176417bdce007c624f0db37f20 # v2.86.2
+        with:
+          tool: wasmtime@47.0.3
       - run: cargo check --locked --lib --target wasm32-unknown-unknown
-      - run: cargo check --locked --lib --target wasm32-wasip1
+      - run: cargo test --locked --release --target wasm32-wasip1 -p webp-turbo --lib --test checksums --test decode
 
   msrv:
     name: msrv
@@ -144,32 +324,60 @@ jobs:
           persist-credentials: false
       - id: msrv
         run: python3 -c 'import tomllib, os; v=tomllib.load(open("Cargo.toml", "rb"))["package"]["rust-version"]; open(os.environ["GITHUB_OUTPUT"], "a").write("version="+v+"\n")'
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: ${{ steps.msrv.outputs.version }}
       - run: cargo check --locked --lib
 
-  # A short, seeded run of every fuzz target: enough to catch a target that no
-  # longer builds or that fails on its first inputs.
+  # A short run of every fuzz target with a fixed seed: enough to catch a target
+  # that no longer builds or that fails on its first inputs. The targets that
+  # read files start from the images under tests/, as random bytes do not get
+  # past the headers. libFuzzer writes new inputs to the first directory only,
+  # which is not tracked.
   fuzz:
     name: fuzz (${{ matrix.target }})
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
       FUZZ_TARGET: ${{ matrix.target }}
+      FUZZ_SEEDS: ${{ matrix.seeds }}
+      FUZZ_ARGS: ${{ matrix.args }}
     strategy:
       fail-fast: false
       matrix:
-        target: [decode_still, decode_animated]
+        include:
+          - target: decode_still
+            seeds: tests/images/gallery1 tests/images/gallery2 tests/images/regression
+            args: -runs=3000 -max_total_time=180 -max_len=65536 -dict=fuzz/webp.dict
+          - target: decode_incremental
+            seeds: tests/images/gallery1 tests/images/gallery2 tests/images/regression
+            args: -runs=3000 -max_total_time=180 -max_len=65536 -dict=fuzz/webp.dict
+          - target: decode_animated
+            seeds: tests/images/animated
+            args: -runs=10000 -max_total_time=180 -max_len=65536 -dict=fuzz/webp.dict
+          - target: mux_read
+            seeds: tests/images/animated tests/images/gallery2 tests/images/regression
+            args: -runs=1000000 -max_total_time=180 -max_len=65536 -dict=fuzz/webp.dict
+          - target: encode_lossy
+            args: -runs=2000 -max_len=16384
+          - target: encode_lossless
+            args: -runs=2000 -max_len=16384
+          - target: anim_encode
+            args: -runs=2000 -max_len=16384
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: ${{ env.NIGHTLY_TOOLCHAIN }}
       - run: cargo install cargo-fuzz --version 0.13.2 --locked
-      - run: cargo "+$NIGHTLY_TOOLCHAIN" fuzz run "$FUZZ_TARGET" -- -runs=2000 -seed=1 -max_len=16384 -rss_limit_mb=2048
+      - run: |
+          read -ra seeds <<< "$FUZZ_SEEDS"
+          read -ra args <<< "$FUZZ_ARGS"
+          mkdir -p "fuzz/corpus/$FUZZ_TARGET"
+          cargo "+$NIGHTLY_TOOLCHAIN" fuzz run "$FUZZ_TARGET" "fuzz/corpus/$FUZZ_TARGET" "${seeds[@]}" -- \
+            "${args[@]}" -seed=1 -timeout=10 -rss_limit_mb=2048
 
   package:
     name: package
@@ -179,7 +387,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
       - run: cargo package --locked -p webp-turbo
@@ -187,7 +395,7 @@ jobs:
   ci-complete:
     name: ci-complete
     if: always()
-    needs: [hygiene, fmt, clippy, docs, test, wasm, msrv, fuzz, package]
+    needs: [hygiene, fmt, clippy, docs, test, cpu-cap, kernels, linked, unsafe-address, unsafe-miri, unsafe-complete, wasm, msrv, fuzz, package]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

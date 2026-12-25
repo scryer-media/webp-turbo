@@ -1,36 +1,36 @@
-use super::lossless::LosslessDecoder;
-use crate::decoder::DecodingError;
-use byteorder_lite::ReadBytesExt;
-use std::io::{BufRead, Read};
+use super::lossless::AlphaImage;
+use crate::decode::format::{Band, Output, Window};
+use crate::decode::memory::Budget;
+use crate::dsp::dec::yuv::PixelLayout;
+use crate::error::{DecodeError, Malformed};
 
-use crate::alpha_blending::do_alpha_blending;
-
-#[derive(Debug, Clone)]
-pub(crate) struct WebPExtendedInfo {
-    pub(crate) alpha: bool,
-
-    pub(crate) canvas_width: u32,
-    pub(crate) canvas_height: u32,
-
-    #[allow(unused)]
-    pub(crate) icc_profile: bool,
-    pub(crate) exif_metadata: bool,
-    pub(crate) xmp_metadata: bool,
-    pub(crate) animation: bool,
-
-    pub(crate) background_color: Option<[u8; 4]>,
-    pub(crate) background_color_hint: [u8; 4],
-}
+use crate::{
+    dsp::anim,
+    dsp::picture::{
+        alpha,
+        filters::{self, FilterType},
+    },
+};
 
 /// Composites a frame onto a canvas.
 ///
 /// Starts by filling the rectangle occupied by the previous frame with the background
 /// color, if provided. Then copies or blends the frame onto the canvas.
+///
+/// As in libwebp, nothing is blended with what was cleared to transparent
+/// black: the pixels of the frame are taken as they are there.
+///
+/// The canvas has `canvas_bytes` per pixel, 4, or 3 if everything is opaque. So
+/// has the frame, which can have 3 on a canvas with 4, too. The colors are in the
+/// same order. In both, or in neither, they are `premultiplied` by alpha, which
+/// is the last byte. `clear_color` is a pixel of the canvas.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn composite_frame(
     canvas: &mut [u8],
     canvas_width: u32,
     canvas_height: u32,
+    canvas_bytes: usize,
+    premultiplied: bool,
     clear_color: Option<[u8; 4]>,
     frame: &[u8],
     frame_offset_x: u32,
@@ -44,42 +44,37 @@ pub(crate) fn composite_frame(
     previous_frame_offset_x: u32,
     previous_frame_offset_y: u32,
 ) {
+    let kernels = anim::kernels();
+    let blend_row = if premultiplied {
+        kernels.blend_row_premultiplied
+    } else {
+        kernels.blend_row
+    };
     let frame_is_full_size = frame_offset_x == 0
         && frame_offset_y == 0
         && frame_width == canvas_width
         && frame_height == canvas_height;
 
+    let frame_bytes = if frame_has_alpha { 4 } else { 3 };
     if frame_is_full_size && !frame_use_alpha_blending {
-        if frame_has_alpha {
+        if frame_bytes == canvas_bytes {
             canvas.copy_from_slice(frame);
         } else {
-            for (input, output) in frame.chunks_exact(3).zip(canvas.chunks_exact_mut(4)) {
-                output[..3].copy_from_slice(input);
-                output[3] = 255;
-            }
+            (kernels.rgb_to_rgba)(frame, canvas);
         }
         return;
     }
 
-    // Clear rectangle occupied by previous frame.
-    // The canvas is always RGBA (4 bytes/pixel) regardless of whether the
-    // current frame carries alpha, so we always clear with 4-byte pixels.
+    // Clear rectangle occupied by previous frame, whatever the format of this one.
     if let Some(clear_color) = clear_color {
-        if frame_is_full_size {
-            for pixel in canvas.chunks_exact_mut(4) {
-                pixel.copy_from_slice(&clear_color);
-            }
-        } else {
-            for y in 0..previous_frame_height as usize {
-                for x in 0..previous_frame_width as usize {
-                    let canvas_index = ((x + previous_frame_offset_x as usize)
-                        + (y + previous_frame_offset_y as usize) * canvas_width as usize)
-                        * 4;
-
-                    let output = &mut canvas[canvas_index..][..4];
-                    output.copy_from_slice(&clear_color);
-                }
-            }
+        let start = previous_frame_offset_x as usize * canvas_bytes;
+        let len = previous_frame_width as usize * canvas_bytes;
+        let rows = canvas
+            .chunks_exact_mut(canvas_width as usize * canvas_bytes)
+            .skip(previous_frame_offset_y as usize)
+            .take(previous_frame_height as usize);
+        for row in rows {
+            fill(&mut row[start..][..len], canvas_bytes, clear_color);
         }
     }
 
@@ -87,29 +82,41 @@ pub(crate) fn composite_frame(
     let height = frame_height.min(canvas_height.saturating_sub(frame_offset_y)) as usize;
 
     if frame_has_alpha && frame_use_alpha_blending {
-        for y in 0..height {
-            for x in 0..width {
-                let frame_index = (x + y * frame_width as usize) * 4;
-                let canvas_index = ((x + frame_offset_x as usize)
-                    + (y + frame_offset_y as usize) * canvas_width as usize)
-                    * 4;
-
-                let input = &frame[frame_index..][..4];
-                let output = &mut canvas[canvas_index..][..4];
-
-                let blended =
-                    do_alpha_blending(input.try_into().unwrap(), output.try_into().unwrap());
-                output.copy_from_slice(&blended);
-            }
-        }
-    } else if frame_has_alpha {
+        // The columns of the frame that were cleared, in the rows that were.
+        // `FindBlendRangeAtRow` gives the others.
+        let column = |x: u32| (x.saturating_sub(frame_offset_x) as usize).min(width);
+        let cleared_columns = column(previous_frame_offset_x)
+            ..column(previous_frame_offset_x.saturating_add(previous_frame_width));
+        let cleared_rows = if clear_color == Some([0; 4]) {
+            previous_frame_offset_y..previous_frame_offset_y.saturating_add(previous_frame_height)
+        } else {
+            0..0
+        };
         for y in 0..height {
             let frame_index = (y * frame_width as usize) * 4;
+            let canvas_y = y + frame_offset_y as usize;
+            let canvas_index = (frame_offset_x as usize + canvas_y * canvas_width as usize) * 4;
+            let frame = &frame[frame_index..][..width * 4];
+            let canvas = &mut canvas[canvas_index..][..width * 4];
+
+            if cleared_rows.contains(&(canvas_y as u32)) {
+                let (start, end) = (cleared_columns.start * 4, cleared_columns.end * 4);
+                blend_row(&frame[..start], &mut canvas[..start]);
+                canvas[start..end].copy_from_slice(&frame[start..end]);
+                blend_row(&frame[end..], &mut canvas[end..]);
+            } else {
+                blend_row(frame, canvas);
+            }
+        }
+    } else if frame_bytes == canvas_bytes {
+        for y in 0..height {
+            let frame_index = y * frame_width as usize * frame_bytes;
             let canvas_index = (frame_offset_x as usize
                 + (y + frame_offset_y as usize) * canvas_width as usize)
-                * 4;
+                * canvas_bytes;
 
-            canvas[canvas_index..][..width * 4].copy_from_slice(&frame[frame_index..][..width * 4]);
+            canvas[canvas_index..][..width * canvas_bytes]
+                .copy_from_slice(&frame[frame_index..][..width * frame_bytes]);
         }
     } else {
         for y in 0..height {
@@ -118,198 +125,380 @@ pub(crate) fn composite_frame(
                 + (y + frame_offset_y as usize) * canvas_width as usize)
                 * 4;
             let input = &frame[index..][..width * 3];
-            let output = &mut canvas[canvas_index..][..width * 4];
-
-            for (input, output) in input.chunks_exact(3).zip(output.chunks_exact_mut(4)) {
-                output[..3].copy_from_slice(input);
-                output[3] = 255;
-            }
+            (kernels.rgb_to_rgba)(input, &mut canvas[canvas_index..][..width * 4]);
         }
     }
 }
 
-pub(crate) fn get_alpha_predictor(
-    x: usize,
-    y: usize,
-    width: usize,
-    filtering_method: FilteringMethod,
-    image_slice: &[u8],
-) -> u8 {
-    match filtering_method {
-        FilteringMethod::None => 0,
-        FilteringMethod::Horizontal => {
-            if x == 0 && y == 0 {
-                0
-            } else if x == 0 {
-                let index = (y - 1) * width + x;
-                image_slice[index * 4 + 3]
-            } else {
-                let index = y * width + x - 1;
-                image_slice[index * 4 + 3]
-            }
-        }
-        FilteringMethod::Vertical => {
-            if x == 0 && y == 0 {
-                0
-            } else if y == 0 {
-                let index = y * width + x - 1;
-                image_slice[index * 4 + 3]
-            } else {
-                let index = (y - 1) * width + x;
-                image_slice[index * 4 + 3]
-            }
-        }
-        FilteringMethod::Gradient => {
-            let (left, top, top_left) = match (x, y) {
-                (0, 0) => (0, 0, 0),
-                (0, y) => {
-                    let above_index = (y - 1) * width + x;
-                    let val = image_slice[above_index * 4 + 3];
-                    (val, val, val)
-                }
-                (x, 0) => {
-                    let before_index = y * width + x - 1;
-                    let val = image_slice[before_index * 4 + 3];
-                    (val, val, val)
-                }
-                (x, y) => {
-                    let left_index = y * width + x - 1;
-                    let left = image_slice[left_index * 4 + 3];
-                    let top_index = (y - 1) * width + x;
-                    let top = image_slice[top_index * 4 + 3];
-                    let top_left_index = (y - 1) * width + x - 1;
-                    let top_left = image_slice[top_left_index * 4 + 3];
-
-                    (left, top, top_left)
-                }
-            };
-
-            let combination = i16::from(left) + i16::from(top) - i16::from(top_left);
-            i16::clamp(combination, 0, 255).try_into().unwrap()
-        }
-    }
-}
-
-pub(crate) fn read_extended_header<R: Read>(
-    reader: &mut R,
-) -> Result<WebPExtendedInfo, DecodingError> {
-    let chunk_flags = reader.read_u8()?;
-
-    let icc_profile = chunk_flags & 0b00100000 != 0;
-    let alpha = chunk_flags & 0b00010000 != 0;
-    let exif_metadata = chunk_flags & 0b00001000 != 0;
-    let xmp_metadata = chunk_flags & 0b00000100 != 0;
-    let animation = chunk_flags & 0b00000010 != 0;
-
-    // reserved bytes are ignored
-    let _reserved_bytes = read_3_bytes(reader)?;
-
-    let canvas_width = read_3_bytes(reader)? + 1;
-    let canvas_height = read_3_bytes(reader)? + 1;
-
-    //product of canvas dimensions cannot be larger than u32 max
-    if u32::checked_mul(canvas_width, canvas_height).is_none() {
-        return Err(DecodingError::ImageTooLarge);
-    }
-
-    let info = WebPExtendedInfo {
-        icc_profile,
-        alpha,
-        exif_metadata,
-        xmp_metadata,
-        animation,
-        canvas_width,
-        canvas_height,
-        background_color_hint: [0; 4],
-        background_color: None,
-    };
-
-    Ok(info)
-}
-
-pub(crate) fn read_3_bytes<R: Read>(reader: &mut R) -> Result<u32, DecodingError> {
-    let mut buffer: [u8; 3] = [0; 3];
-    reader.read_exact(&mut buffer)?;
-    let value: u32 =
-        (u32::from(buffer[2]) << 16) | (u32::from(buffer[1]) << 8) | u32::from(buffer[0]);
-    Ok(value)
-}
-
-#[derive(Debug)]
-pub(crate) struct AlphaChunk {
-    _preprocessing: bool,
-    pub(crate) filtering_method: FilteringMethod,
-    pub(crate) data: Vec<u8>,
-}
-
-#[derive(Debug, Copy, Clone)]
-pub(crate) enum FilteringMethod {
-    None,
-    Horizontal,
-    Vertical,
-    Gradient,
-}
-
-pub(crate) fn read_alpha_chunk<R: BufRead>(
-    reader: &mut R,
-    width: u16,
-    height: u16,
-) -> Result<AlphaChunk, DecodingError> {
-    let info_byte = reader.read_u8()?;
-
-    let preprocessing = (info_byte & 0b00110000) >> 4;
-    let filtering = (info_byte & 0b00001100) >> 2;
-    let compression = info_byte & 0b00000011;
-
-    let preprocessing = match preprocessing {
-        0 => false,
-        1 => true,
-        _ => return Err(DecodingError::InvalidAlphaPreprocessing),
-    };
-
-    let filtering_method = match filtering {
-        0 => FilteringMethod::None,
-        1 => FilteringMethod::Horizontal,
-        2 => FilteringMethod::Vertical,
-        3 => FilteringMethod::Gradient,
-        _ => unreachable!(),
-    };
-
-    let lossless_compression = match compression {
-        0 => false,
-        1 => true,
-        _ => return Err(DecodingError::InvalidCompressionMethod),
-    };
-
-    let data = if lossless_compression {
-        let mut decoder = LosslessDecoder::new(reader);
-
-        let mut data = vec![0; usize::from(width) * usize::from(height) * 4];
-        decoder.decode_frame(u32::from(width), u32::from(height), true, &mut data)?;
-
-        let mut green = vec![0; usize::from(width) * usize::from(height)];
-        for (rgba_val, green_val) in data.chunks_exact(4).zip(green.iter_mut()) {
-            *green_val = rgba_val[1];
-        }
-        green
+/// Fills pixels of `bytes_per_pixel`, 4 or 3, with a color, which has 4.
+pub(crate) fn fill(pixels: &mut [u8], bytes_per_pixel: usize, color: [u8; 4]) {
+    if bytes_per_pixel == 4 {
+        pixels.as_chunks_mut().0.fill(color);
     } else {
-        let mut framedata = vec![0; width as usize * height as usize];
-        reader.read_exact(&mut framedata)?;
-        framedata
-    };
+        let [first, second, third, _] = color;
+        pixels.as_chunks_mut().0.fill([first, second, third]);
+    }
+}
 
-    let chunk = AlphaChunk {
-        _preprocessing: preprocessing,
-        filtering_method,
+/// Copies the pixels of a canvas to as many of the same format, or without the
+/// alpha, which is the last of 4 bytes.
+pub(crate) fn copy_canvas(canvas: &[u8], buf: &mut [u8]) {
+    if buf.len() == canvas.len() {
+        buf.copy_from_slice(canvas);
+    } else {
+        (anim::kernels().rgba_to_rgb)(canvas, buf);
+    }
+}
+
+/// How many rows of alpha that is not compressed are decoded at a time.
+const RAW_ROWS: usize = 16;
+
+/// Decodes an ALPH chunk into the alpha channel of pixels, or to a plane of its own, a few
+/// rows at a time.
+///
+/// The filter of all rows down to the window's last is undone, as each is
+/// predicted from the one before.
+pub(crate) struct AlphaDecoder {
+    filter: FilterType,
+    width: usize,
+    output: Output,
+    /// Whether it is a plane: the rows of the image, without anything between them.
+    is_plane: bool,
+    /// The last row, which predicts the next one.
+    previous: Vec<u8>,
+    source: AlphaSource,
+    /// What is left of it.
+    memory: Budget,
+}
+
+enum AlphaSource {
+    Raw {
+        next_row: usize,
+        /// The filter is undone in a copy of a few rows.
+        rows: Vec<u8>,
+    },
+    Compressed(Box<AlphaImage>),
+}
+
+/// What an [`AlphaDecoder`] is made of beside the source of its rows.
+struct AlphaSink<'a> {
+    filter: FilterType,
+    width: usize,
+    output: &'a Output,
+    is_plane: bool,
+    previous: &'a mut Vec<u8>,
+    band: Band<'a>,
+}
+
+impl AlphaSink<'_> {
+    /// Takes the next `rows`, which are changed in place, for the pixels from
+    /// `first_row` on.
+    fn put(&mut self, first_row: usize, rows: &mut [u8]) {
+        let width = self.width;
+        if self.filter != FilterType::None {
+            let kernels = filters::kernels();
+            let mut previous = (first_row > 0).then_some(&self.previous[..]);
+            for row in rows.chunks_exact_mut(width) {
+                kernels.unfilter(self.filter, previous, row);
+                previous = Some(row);
+            }
+            if let Some(last) = rows.chunks_exact(width).next_back() {
+                self.previous.clear();
+                self.previous.extend_from_slice(last);
+            }
+        }
+        if self.is_plane {
+            let start = (first_row - self.band.first_row) * width;
+            self.band.pixels[start..][..rows.len()].copy_from_slice(rows);
+            return;
+        }
+        let Output {
+            layout,
+            window,
+            stride,
+        } = *self.output;
+        let (above, height) = window.clip_rows(first_row, rows.len() / width);
+        if height == 0 {
+            return;
+        }
+        let kernels = alpha::kernels();
+        let rows = &rows[above * width + window.left..];
+        let row = first_row + above - window.top - self.band.first_row;
+        let pixels = &mut self.band.pixels[row * stride..];
+        let alpha = &mut pixels[layout.alpha_offset()..];
+        let is_transparent =
+            (kernels.dispatch_alpha)(rows, width, window.width, height, alpha, stride);
+        if is_transparent && layout.premultiplied {
+            let alpha_first = layout.alpha_first();
+            (kernels.apply_alpha_multiply)(pixels, alpha_first, window.width, height, stride);
+        }
+    }
+}
+
+impl AlphaDecoder {
+    /// Reads the headers of a chunk with this `data`, for an image of `width` by
+    /// `height` pixels, neither of them 0.
+    pub(crate) fn new(
+        data: &[u8],
+        width: u32,
+        height: u32,
+        output: Output,
+        mut memory: Budget,
+    ) -> Result<Self, DecodeError> {
+        let (&info_byte, data) = data.split_first().ok_or(Malformed::Alpha)?;
+
+        let preprocessing = (info_byte & 0b00110000) >> 4;
+        let filtering = (info_byte & 0b00001100) >> 2;
+        let compression = info_byte & 0b00000011;
+
+        if preprocessing > 1 {
+            return Err(Malformed::Alpha.into());
+        }
+        let filter = match filtering {
+            1 => FilterType::Horizontal,
+            2 => FilterType::Vertical,
+            3 => FilterType::Gradient,
+            _ => FilterType::None,
+        };
+        if compression > 1 {
+            return Err(Malformed::Alpha.into());
+        }
+
+        let mut previous = Vec::new();
+        if filter != FilterType::None {
+            memory.reserve(&mut previous, width as usize)?;
+        }
+        let bottom = output.window.bottom();
+        let source = if compression == 1 {
+            memory.take::<AlphaImage>(1)?;
+            let image = AlphaImage::new(data, width, height, bottom, memory)?;
+            memory = image.memory_left();
+            AlphaSource::Compressed(Box::new(image))
+        } else {
+            if data.len() < width as usize * height as usize {
+                return Err(Malformed::Alpha.into());
+            }
+            let mut rows = Vec::new();
+            memory.reserve(&mut rows, width as usize * RAW_ROWS.min(bottom))?;
+            AlphaSource::Raw { next_row: 0, rows }
+        };
+        Ok(Self {
+            filter,
+            width: width as usize,
+            output,
+            is_plane: false,
+            previous,
+            source,
+            memory,
+        })
+    }
+
+    /// The same for all rows of the image as a plane, for which
+    /// [`decode`](Self::decode) gets the room.
+    pub(crate) fn new_plane(
+        data: &[u8],
+        width: u32,
+        height: u32,
+        memory: Budget,
+    ) -> Result<Self, DecodeError> {
+        // Its rows count, and not the layout.
+        let output = Output::new(PixelLayout::RGBA, Window::full(width, height));
+        let decoder = Self::new(data, width, height, output, memory)?;
+        Ok(Self {
+            is_plane: true,
+            ..decoder
+        })
+    }
+
+    /// Decodes the first `num_rows` rows of the output, but for those that were
+    /// decoded before, as [`decode`](Self::decode) does.
+    pub(crate) fn decode_rows(
+        &mut self,
+        data: &[u8],
+        num_rows: usize,
+        band: Band<'_>,
+    ) -> Result<(), DecodeError> {
+        self.decode(data, self.output.window.top + num_rows, band)
+    }
+
+    /// What is left of the memory it was given.
+    pub(crate) const fn memory_left(&self) -> Budget {
+        self.memory
+    }
+
+    /// Decodes the rows before `stop_row` of the image that were not yet,
+    /// from the same `data`. `band` has these rows, with their colors and no alpha yet.
+    pub(crate) fn decode(
+        &mut self,
+        data: &[u8],
+        stop_row: usize,
+        band: Band<'_>,
+    ) -> Result<(), DecodeError> {
+        let data = data.get(1..).unwrap_or_default();
+        let width = self.width;
+        let mut sink = AlphaSink {
+            filter: self.filter,
+            width,
+            output: &self.output,
+            is_plane: self.is_plane,
+            previous: &mut self.previous,
+            band,
+        };
+        match &mut self.source {
+            AlphaSource::Raw { next_row, rows } => {
+                while *next_row < stop_row {
+                    let end = (*next_row + RAW_ROWS).min(stop_row);
+                    rows.clear();
+                    rows.extend_from_slice(&data[*next_row * width..end * width]);
+                    sink.put(*next_row, rows);
+                    *next_row = end;
+                }
+                Ok(())
+            }
+            AlphaSource::Compressed(image) => {
+                image.decode(data, stop_row, &mut |first_row, rows| {
+                    sink.put(first_row, rows);
+                })
+            }
+        }
+    }
+}
+
+/// Decodes an ALPH chunk into the alpha channel of the pixels of `output`, which
+/// are opaque so far. The colors are left alone, or are multiplied if the layout
+/// says so. The first rows can have been written when a later error is found, but
+/// not when it takes more than `memory`.
+pub(crate) fn decode_alpha_chunk(
+    data: &[u8],
+    width: u32,
+    height: u32,
+    output: Output,
+    pixels: &mut [u8],
+    memory: Budget,
+) -> Result<(), DecodeError> {
+    let (expected, actual) = (output.len()?, pixels.len());
+    if actual < expected {
+        return Err(DecodeError::BufferLength { expected, actual });
+    }
+    if width == 0 || height == 0 {
+        return Ok(());
+    }
+    AlphaDecoder::new(data, width, height, output, memory)?.decode(
         data,
-    };
-
-    Ok(chunk)
+        output.window.bottom(),
+        Band::whole(pixels),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn decode_alpha(
+        data: &[u8],
+        width: u32,
+        height: u32,
+        rgba: &mut [u8],
+    ) -> Result<(), DecodeError> {
+        let output = Output::new(PixelLayout::RGBA, Window::full(width, height));
+        decode_alpha_chunk(data, width, height, output, rgba, Budget::UNLIMITED)
+    }
+
+    /// The prediction written out from the format's description, one value at
+    /// a time.
+    fn unfilter_reference(filter: u8, width: usize, data: &[u8]) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        for (i, &v) in data.iter().enumerate() {
+            let (x, y) = (i % width, i / width);
+            let at = |dx: usize, dy: usize| i32::from(out[i - dx - dy * width]);
+            let predictor = match (filter, x, y) {
+                (0, _, _) | (_, 0, 0) => 0,
+                (_, 0, _) => at(0, 1),
+                (_, _, 0) | (1, _, _) => at(1, 0),
+                (2, _, _) => at(0, 1),
+                _ => (at(1, 0) + at(0, 1) - at(1, 1)).clamp(0, 255),
+            };
+            out.push(v.wrapping_add(predictor as u8));
+        }
+        out
+    }
+
+    #[test]
+    fn raw_alpha_is_unfiltered() {
+        let data: Vec<u8> = (0..35 * 90)
+            .map(|i: u32| ((i * i * 37) >> 3) as u8)
+            .collect();
+        for filter in 0..4 {
+            for width in [1, 5, 35] {
+                let height = data.len() / width;
+                let mut file = vec![filter << 2];
+                file.extend_from_slice(&data);
+                let mut rgba = vec![200; 4 * data.len()];
+                decode_alpha(&file, width as u32, height as u32, &mut rgba).unwrap();
+                let expected = unfilter_reference(filter, width, &data);
+                for (i, (pixel, &alpha)) in rgba.chunks_exact(4).zip(&expected).enumerate() {
+                    let expected = [200, 200, 200, alpha];
+                    assert_eq!(pixel, expected, "filter {filter}, width {width}, pixel {i}");
+                }
+
+                // Neither a short chunk nor a short buffer will do.
+                let (width, height) = (width as u32, height as u32);
+                let short = &file[..file.len() - 1];
+                assert!(decode_alpha(short, width, height, &mut rgba).is_err());
+                let len = rgba.len() - 4;
+                assert!(decode_alpha(&file, width, height, &mut rgba[..len]).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn a_bad_alpha_header_is_an_error() {
+        let mut rgba = [200; 4];
+        for info in [2, 3, 2 << 4, 3 << 4] {
+            assert!(decode_alpha(&[info, 1], 1, 1, &mut rgba).is_err());
+        }
+        assert!(decode_alpha(&[], 1, 1, &mut rgba).is_err());
+        assert_eq!(rgba, [200; 4]);
+    }
+
+    #[test]
+    fn an_empty_alpha_plane_is_not_a_panic() {
+        let file = [3 << 2, 1, 2, 3];
+        for (width, height) in [(0, 3), (3, 0)] {
+            decode_alpha(&file, width, height, &mut []).unwrap();
+        }
+    }
+
+    /// Disposing of a frame clears its own rectangle, also when the next one
+    /// covers the canvas.
+    #[test]
+    fn a_fullsize_blended_frame_keeps_the_rest_of_the_canvas() {
+        let mut canvas = [7; 4 * 3 * 4];
+        let frame = [0; 4 * 3 * 4];
+        composite_frame(
+            &mut canvas,
+            4,
+            3,
+            4,
+            false,
+            Some([0; 4]),
+            &frame,
+            0,
+            0,
+            4,
+            3,
+            true,
+            true,
+            2,
+            1,
+            1,
+            2,
+        );
+        for (i, pixel) in canvas.chunks_exact(4).enumerate() {
+            let cleared = i / 4 == 2 && (1..3).contains(&(i % 4));
+            assert_eq!(pixel, [if cleared { 0 } else { 7 }; 4], "pixel {i}");
+        }
+    }
 
     /// Regression test: clearing the canvas for a non-alpha frame used 3-byte
     /// stride on the always-RGBA canvas, corrupting pixel alignment.
@@ -324,6 +513,8 @@ mod tests {
             &mut canvas,
             w,
             h,
+            4,
+            false,
             Some([0, 0, 0, 0]),
             &frame,
             0,
@@ -367,6 +558,8 @@ mod tests {
             &mut canvas,
             canvas_w,
             canvas_h,
+            4,
+            false,
             Some([0, 0, 0, 0]),
             &frame,
             0,
