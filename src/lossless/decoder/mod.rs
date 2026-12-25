@@ -2132,6 +2132,8 @@ fn decode_image_data<P: Pixel>(
     }
     *br = reader;
     metadata.color_cache = color_cache;
+    #[cfg(test)]
+    crate::decode::work::add_pixels((row * width + col) - (progress.row * width + progress.col));
     progress.row = row;
     progress.col = col;
     progress.pos = pos;

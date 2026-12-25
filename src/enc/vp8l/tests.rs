@@ -4,7 +4,7 @@ use std::borrow::Cow;
 
 use libwebp_oracle::{Source, sys};
 
-use super::{encode, encode_stream};
+use super::{encode, encode_levels};
 use crate::enc::{Config, EncodeError, Picture};
 
 /// SplitMix64.
@@ -156,16 +156,17 @@ impl Image {
         assert!(single == threaded, "threads change it, with {config:?}");
     }
 
+    /// The file that libwebp writes.
+    fn libwebp(&self, config: &Config) -> Vec<u8> {
+        let (width, height) = (self.width as u32, self.height as u32);
+        let source = self.rgba();
+        let config = to_libwebp(config);
+        libwebp_oracle::encode(&config, width, height, Source::Rgba(&source)).unwrap()
+    }
+
     fn check_as_is(&self, config: &Config) -> Vec<u8> {
         let ours = encode(config, Cow::Owned(self.picture())).unwrap();
-        let source = self.rgba();
-        let reference = libwebp_oracle::encode(
-            &to_libwebp(config),
-            self.width as u32,
-            self.height as u32,
-            Source::Rgba(&source),
-        )
-        .unwrap();
+        let reference = self.libwebp(config);
         if ours != reference {
             let at = ours.iter().zip(&reference).position(|(a, b)| a != b);
             panic!(
@@ -424,20 +425,142 @@ fn matches_across_segments_of_buckets_match_libwebp() {
     }
 }
 
-#[test]
-fn a_stream_is_a_file_without_its_headers() {
-    let image = Image::new(Content::Translucent, 33, 21);
-    let config = Config {
-        exact: true,
-        ..lossless(4, 75.0)
+/// Levels of an alpha plane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Levels {
+    /// A smooth gradient.
+    Smooth,
+    /// Any level.
+    Noise,
+    /// This many, in blocks and stripes.
+    Few(u32),
+    /// Shapes with soft edges on a clear ground, as those of text.
+    Shapes,
+    /// Flat areas beside noise, where a tile may be predicted from black.
+    Mixed,
+}
+
+impl Levels {
+    fn make(self, width: usize, height: usize) -> Vec<u8> {
+        let mut rng = Rng((width * 1000 + height) as u64);
+        let mut levels = Vec::new();
+        for y in 0..height {
+            for x in 0..width {
+                levels.push(match self {
+                    Levels::Smooth => (x * x / 90 + y * 2 + rng.below(3) as usize) as u8,
+                    Levels::Noise => rng.next() as u8,
+                    Levels::Few(n) => {
+                        let index = (x / 3 + y / 5 * 7 + x * y / 50) as u32 % n;
+                        (index * 255 / (n - 1).max(1)) as u8
+                    }
+                    Levels::Shapes => {
+                        let (dx, dy) = ((x % 23) as i32 - 11, (y % 17) as i32 - 8);
+                        ((90 - dx * dx - dy * dy) * 9).clamp(0, 255) as u8
+                    }
+                    Levels::Mixed if (x / 16 + y / 16) % 3 == 0 => {
+                        [0, 7, 90, 255][rng.below(4) as usize]
+                    }
+                    Levels::Mixed => (x / 16 * 20 + y / 40) as u8,
+                });
+            }
+        }
+        levels
+    }
+}
+
+/// The levels are those of a file whose pixels have them in their green, but
+/// for the headers.
+fn check_levels(levels: &[u8], width: usize, height: usize, config: &Config) {
+    let image = Image {
+        content: Content::Noise,
+        width,
+        height,
+        argb: levels.iter().map(|&level| u32::from(level) << 8).collect(),
     };
-    let file = encode(&config, Cow::Owned(image.picture())).unwrap();
-    let mut stream = vec![1, 2, 3];
-    encode_stream(&config, Cow::Owned(image.picture()), &mut stream).unwrap();
-    assert_eq!(stream[..3], [1, 2, 3]);
+    let file = image.libwebp(config);
     // The RIFF and chunk headers, the signature, and 32 bits of image header.
     let size = u32::from_le_bytes(file[16..20].try_into().unwrap()) as usize;
-    assert_eq!(stream[3..], file[25..20 + size]);
+    for levels in [Cow::Borrowed(levels), Cow::Owned(levels.to_vec())] {
+        let mut stream = vec![1, 2, 3];
+        encode_levels(config, levels, width, height, &mut stream).unwrap();
+        assert_eq!(stream[..3], [1, 2, 3]);
+        let equal = stream[3..] == file[25..20 + size];
+        assert!(equal, "{width}x{height}, method {}", config.method);
+    }
+}
+
+const LEVELS: [Levels; 9] = [
+    Levels::Smooth,
+    Levels::Noise,
+    Levels::Few(1),
+    Levels::Few(2),
+    Levels::Few(4),
+    Levels::Few(16),
+    Levels::Few(17),
+    Levels::Shapes,
+    Levels::Mixed,
+];
+
+fn levels_config(method: u8, quality: f32) -> Config {
+    Config {
+        exact: true,
+        ..lossless(method, quality)
+    }
+}
+
+#[test]
+fn levels_are_the_green_of_a_picture() {
+    for levels in LEVELS {
+        for (width, height) in [(1, 1), (1, 40), (57, 1), (33, 21), (130, 75)] {
+            let plane = levels.make(width, height);
+            for method in 0..=6 {
+                let config = levels_config(method, 8.0 * f32::from(method));
+                check_levels(&plane, width, height, &config);
+            }
+        }
+    }
+}
+
+#[test]
+fn levels_with_all_configurations_are_the_green_of_a_picture() {
+    for levels in LEVELS {
+        let plane = levels.make(70, 45);
+        for thread_level in [false, true] {
+            let config = Config {
+                thread_level,
+                ..levels_config(6, 100.0)
+            };
+            check_levels(&plane, 70, 45, &config);
+        }
+    }
+}
+
+#[test]
+fn many_levels_are_the_green_of_a_picture() {
+    // Above 65536 pixels, and above 1 << 18 for one.
+    for levels in [Levels::Smooth, Levels::Shapes, Levels::Mixed] {
+        check_levels(&levels.make(300, 230), 300, 230, &levels_config(4, 32.0));
+    }
+    let plane = Levels::Smooth.make(600, 450);
+    check_levels(&plane, 600, 450, &levels_config(1, 60.0));
+}
+
+#[test]
+fn levels_that_cannot_be_coded_are_refused() {
+    let config = levels_config(4, 32.0);
+    let encode = |len, width, height| {
+        encode_levels(&config, vec![0; len].into(), width, height, &mut vec![])
+    };
+    assert!(encode(12, 4, 3).is_ok());
+    assert!(matches!(encode(0, 0, 3), Err(EncodeError::BadDimension)));
+    assert!(matches!(
+        encode(1 << 14, 1 << 14, 1),
+        Err(EncodeError::BadDimension)
+    ));
+    assert!(matches!(
+        encode(11, 4, 3),
+        Err(EncodeError::InvalidConfiguration)
+    ));
 }
 
 #[test]

@@ -67,7 +67,7 @@ pub(crate) fn combined_streaks(x: &[u32], y: &[u32]) -> Streaks {
 /// the end.
 #[cfg(target_feature = "sse2")]
 #[inline]
-pub(crate) fn prefetch(values: &[u32], index: usize) {
+pub(crate) fn prefetch<T>(values: &[T], index: usize) {
     let address = values.as_ptr().wrapping_add(index);
     // SAFETY: the instruction is a hint, which any address may be given to. All
     // CPUs this function is built for have it, as SSE2 comes with SSE.

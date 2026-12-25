@@ -6,12 +6,12 @@
 // the root of this crate.
 //
 // Changes from the original: translated to Rust; a palette is
-// a `Vec`.
+// a `Vec`; the palette of an alpha plane comes from the levels that it has.
 
 //! Collects the colours of an image and puts them in an order that
 //! compresses well.
 
-use super::{Source, color_cache::hash_pix, try_vec};
+use super::{LEVEL_COLORS, Source, color_cache::hash_pix, pixels::Pixel, try_vec};
 use crate::{dsp::lossless_enc::sub_pixels, enc::EncodeError};
 
 /// The largest number of colours a palette holds.
@@ -113,6 +113,17 @@ pub(super) fn get_color_palette(pic: Source<'_>) -> Option<Vec<u32>> {
     Some(palette)
 }
 
+/// The same for the levels of an alpha plane, which are at most 256.
+pub(super) fn get_level_palette(levels: &[u8]) -> Vec<u32> {
+    let mut used = [false; 256];
+    for &level in levels {
+        used[usize::from(level)] = true;
+    }
+    let colors = LEVEL_COLORS.iter().zip(used);
+    let palette = colors.filter_map(|(&color, used)| used.then_some(color));
+    palette.collect()
+}
+
 // -----------------------------------------------------------------------------
 
 /// The palette has been sorted by alpha. This function checks if the other
@@ -199,7 +210,10 @@ fn co_occurrence_find_max(cooccurrence: &[u32], num_colors: usize) -> (usize, us
 }
 
 /// Builds the cooccurrence matrix.
-fn co_occurrence_build(pic: Source<'_>, palette: &[u32]) -> Result<Vec<u32>, EncodeError> {
+fn co_occurrence_build<P: Pixel>(
+    pic: Source<'_, P>,
+    palette: &[u32],
+) -> Result<Vec<u32>, EncodeError> {
     let num_colors = palette.len();
     let mut cooccurrence = try_vec(num_colors * num_colors, 0u32)?;
     let mut prev_pix = !pic.first_pixel();
@@ -233,8 +247,8 @@ fn co_occurrence_build(pic: Source<'_>, palette: &[u32]) -> Result<Vec<u32>, Enc
     Ok(cooccurrence)
 }
 
-fn palette_sort_modified_zeng(
-    pic: Source<'_>,
+fn palette_sort_modified_zeng<P: Pixel>(
+    pic: Source<'_, P>,
     palette_in: &[u32],
 ) -> Result<Vec<u32>, EncodeError> {
     let num_colors = palette_in.len();
@@ -318,9 +332,9 @@ fn palette_sort_modified_zeng(
 // -----------------------------------------------------------------------------
 
 /// Sorts a palette. `palette_sorted` is what [`get_color_palette`] returned.
-pub(super) fn palette_sort(
+pub(super) fn palette_sort<P: Pixel>(
     method: PaletteSorting,
-    pic: Source<'_>,
+    pic: Source<'_, P>,
     palette_sorted: &[u32],
 ) -> Result<Vec<u32>, EncodeError> {
     match method {
@@ -338,13 +352,13 @@ pub(super) fn palette_sort(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{super::pixels::Pixels, *};
 
     fn source(width: usize, argb: &[u32]) -> Source<'_> {
         Source {
             width,
             height: argb.len() / width,
-            argb,
+            pixels: Pixels::argb(argb),
             stride: width,
             clear_transparent: false,
         }

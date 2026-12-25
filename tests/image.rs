@@ -80,6 +80,7 @@ fn stills_can_be_written_or_returned() {
             (decoded.width, decoded.height),
             (image.width(), image.height())
         );
+        assert_eq!(decoded.format, PixelFormat::Rgba8);
         let straight = DecodeOptions::new(PixelFormat::Rgba8);
         assert!(decoded.pixels == image.to_pixels(&straight).unwrap());
         for alpha in [AlphaOutput::Straight, AlphaOutput::Premultiplied] {
@@ -89,6 +90,15 @@ fn stills_can_be_written_or_returned() {
             assert_eq!(image.rgba_len(), expected.len(), "{name}");
             image.write_rgba8(&mut pixels, alpha).unwrap();
             assert!(pixels == expected, "{name}");
+
+            let expected = pixels.len();
+            for actual in [0, expected - 1, expected + 1] {
+                let mut other = vec![5; actual];
+                let result = image.write_rgba8(&mut other, alpha);
+                let error = DecodeError::BufferLength { expected, actual };
+                assert_eq!(result, Err(error), "{name}");
+                assert!(other.iter().all(|&b| b == 5), "{name}");
+            }
         }
     }
 }

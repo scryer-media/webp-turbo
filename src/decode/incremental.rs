@@ -13,6 +13,8 @@ use crate::lossy::{self, LossyImage};
 use super::file::{self, ALPH, Canvas, MAX_CHUNK_PAYLOAD, VP8, VP8L, VP8X, VP8X_CHUNK_SIZE};
 use super::image::room_len;
 use super::rows::{PixelRows, TakeRows};
+#[cfg(test)]
+use super::work;
 use super::{DecodeLimits, DecodeOptions, OutputSize};
 
 /// Whether an [`IncrementalDecoder`] needs more data.
@@ -568,6 +570,8 @@ impl IncrementalDecoder {
         if data.len() > capacity - len {
             // Only once half of it is free, so that a byte is moved rarely.
             if self.num_used >= len - self.num_used {
+                #[cfg(test)]
+                work::add_bytes(len - self.num_used);
                 self.input.drain(..self.num_used);
                 self.num_used = 0;
             }
@@ -579,6 +583,8 @@ impl IncrementalDecoder {
                 if least > left {
                     return Err(self.too_much(held, least));
                 }
+                #[cfg(test)]
+                work::add_bytes(self.input.len());
                 let new = least.max(2 * capacity).min(left);
                 self.input
                     .try_reserve_exact(new - self.input.len())
@@ -921,6 +927,8 @@ impl IncrementalDecoder {
                 chunk.needed = (len / 8).max(8);
                 return Ok(Stage::Headers(chunk));
             }
+            #[cfg(test)]
+            work::add_bytes(have);
             budget.take::<LosslessImage>(1)?;
             let image = LosslessImage::new(bytes, is_complete, width, height, output, budget)?;
             let Some(mut image) = image else {

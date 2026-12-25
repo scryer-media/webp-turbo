@@ -15,7 +15,6 @@ pub(super) static KERNELS: AlphaKernels = AlphaKernels {
     apply_alpha_multiply,
     apply_alpha_multiply_4444,
     dispatch_alpha,
-    dispatch_alpha_to_green,
     extract_alpha,
     extract_green,
     has_alpha_8b,
@@ -161,27 +160,6 @@ fn dispatch_alpha(
         mask &= dispatch_alpha_row(&alpha[..width], dst);
     }
     mask != 0xFF
-}
-
-#[inline]
-pub(super) fn dispatch_alpha_to_green_row(alpha: &[u8], dst: &mut [u32]) {
-    for (&alpha, dst) in alpha.iter().zip(dst) {
-        *dst = u32::from(alpha) << 8;
-    }
-}
-
-fn dispatch_alpha_to_green(
-    alpha: &[u8],
-    alpha_stride: usize,
-    width: usize,
-    height: usize,
-    dst: &mut [u32],
-    dst_stride: usize,
-) {
-    let rows = alpha.chunks(alpha_stride).zip(dst.chunks_mut(dst_stride));
-    for (alpha, dst) in rows.take(height) {
-        dispatch_alpha_to_green_row(&alpha[..width], &mut dst[..width]);
-    }
 }
 
 /// Copies one row of alpha and returns the AND of its values.

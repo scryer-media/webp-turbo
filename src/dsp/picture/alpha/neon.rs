@@ -25,10 +25,6 @@ pub(super) static KERNELS: AlphaKernels = AlphaKernels {
         dispatch_alpha(alpha, alpha_stride, width, height, dst, dst_stride)
     },
     // SAFETY: as above.
-    dispatch_alpha_to_green: |alpha, alpha_stride, width, height, dst, dst_stride| unsafe {
-        dispatch_alpha_to_green(alpha, alpha_stride, width, height, dst, dst_stride)
-    },
-    // SAFETY: as above.
     extract_alpha: |argb, argb_stride, width, height, alpha, alpha_stride| unsafe {
         extract_alpha(argb, argb_stride, width, height, alpha, alpha_stride)
     },
@@ -150,28 +146,6 @@ fn dispatch_alpha(
         }
     }
     mask != 0xFF || !all_ones(mask8) || vminvq_u8(mask16) != 0xFF
-}
-
-#[target_feature(enable = "neon")]
-fn dispatch_alpha_to_green(
-    alpha: &[u8],
-    alpha_stride: usize,
-    width: usize,
-    height: usize,
-    dst: &mut [u32],
-    dst_stride: usize,
-) {
-    let zero = vdup_n_u8(0);
-    let rows = alpha.chunks(alpha_stride).zip(dst.chunks_mut(dst_stride));
-    for (alpha, dst) in rows.take(height) {
-        let (alpha, dst) = (&alpha[..width], &mut dst[..width]);
-        let mut i = 0;
-        while i + 8 <= width {
-            store_argb_x8(dst, i, uint8x8x4_t(zero, load_u8x8(alpha, i), zero, zero));
-            i += 8;
-        }
-        portable::dispatch_alpha_to_green_row(&alpha[i..], &mut dst[i..]);
-    }
 }
 
 #[target_feature(enable = "neon")]

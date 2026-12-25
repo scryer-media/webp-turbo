@@ -31,10 +31,6 @@ pub(super) static KERNELS: AlphaKernels = AlphaKernels {
         dispatch_alpha(alpha, alpha_stride, width, height, dst, dst_stride)
     },
     // SAFETY: as above.
-    dispatch_alpha_to_green: |alpha, alpha_stride, width, height, dst, dst_stride| unsafe {
-        dispatch_alpha_to_green(alpha, alpha_stride, width, height, dst, dst_stride)
-    },
-    // SAFETY: as above.
     extract_alpha: |argb, argb_stride, width, height, alpha, alpha_stride| unsafe {
         extract_alpha(argb, argb_stride, width, height, alpha, alpha_stride)
     },
@@ -138,34 +134,6 @@ fn dispatch_alpha(
         }
     }
     mask != 0xFF || !all_ones(mask16)
-}
-
-#[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]
-fn dispatch_alpha_to_green(
-    alpha: &[u8],
-    alpha_stride: usize,
-    width: usize,
-    height: usize,
-    dst: &mut [u32],
-    dst_stride: usize,
-) {
-    let zero = _mm_setzero_si128();
-    let rows = alpha.chunks(alpha_stride).zip(dst.chunks_mut(dst_stride));
-    for (alpha, dst) in rows.take(height) {
-        let (alpha, dst) = (&alpha[..width], &mut dst[..width]);
-        let mut i = 0;
-        while i + 16 <= width {
-            let a0 = load_u8x16(alpha, i);
-            let a1 = _mm_unpacklo_epi8(zero, a0); // Note the zero first.
-            let b1 = _mm_unpackhi_epi8(zero, a0);
-            store_u32x4(dst, i, _mm_unpacklo_epi16(a1, zero));
-            store_u32x4(dst, i + 4, _mm_unpackhi_epi16(a1, zero));
-            store_u32x4(dst, i + 8, _mm_unpacklo_epi16(b1, zero));
-            store_u32x4(dst, i + 12, _mm_unpackhi_epi16(b1, zero));
-            i += 16;
-        }
-        portable::dispatch_alpha_to_green_row(&alpha[i..], &mut dst[i..]);
-    }
 }
 
 #[cfg_attr(not(target_arch = "wasm32"), target_feature(enable = "sse2"))]

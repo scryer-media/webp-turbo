@@ -8,7 +8,8 @@
 // Changes from the original: translated to Rust; the
 // result is a buffer rather than part of the encoder, the caller chooses the
 // thread, and the statistics are not collected; uncompressed values are only
-// copied once; copies are not held while the last image is encoded.
+// copied once; copies are not held while the last image is encoded; the values
+// are encoded as they are, and not as the green of a picture.
 
 //! Encoding the alpha plane of a lossy image, ported from libwebp's
 //! `src/enc/alpha_enc.c` and the level quantisation in `src/utils/`.
@@ -23,10 +24,7 @@ use self::{
     quant_levels::{histogram, quantize_levels},
 };
 use super::{AlphaFilter, Config, EncodeError, Picture, picture::zeroed, vp8l};
-use crate::dsp::picture::{
-    alpha,
-    filters::{self, FilterType},
-};
+use crate::dsp::picture::filters::{self, FilterType};
 
 /// `ALPHA_LOSSLESS_COMPRESSION`, in the lowest two bits of the header. Zero
 /// is `ALPHA_NO_COMPRESSION`.
@@ -35,7 +33,7 @@ const LOSSLESS_COMPRESSION: u8 = 1;
 const PREPROCESSED_LEVELS: u8 = 1 << 4;
 
 /// Compresses the alpha values as a lossless image and appends it to `out`. The
-/// values are gone, if they are owned, as soon as they are pixels.
+/// values are gone, if they are owned, as soon as they are not needed.
 fn encode_lossless(
     data: Cow<'_, [u8]>,
     width: usize,
@@ -44,10 +42,6 @@ fn encode_lossless(
     use_quality_100: bool,
     out: &mut Vec<u8>,
 ) -> Result<(), EncodeError> {
-    let mut picture = Picture::alloc_argb(width, height)?;
-    let argb = &mut picture.argb;
-    (alpha::kernels().dispatch_alpha_to_green)(&data, width, width, height, argb, width);
-    drop(data);
     let config = Config {
         lossless: true,
         // The colours of transparent pixels must be kept: they are what is
@@ -64,7 +58,7 @@ fn encode_lossless(
         },
         ..Config::default()
     };
-    vp8l::encode_stream(&config, Cow::Owned(picture), out)
+    vp8l::encode_levels(&config, data, width, height, out)
 }
 
 /// The first byte of the payload, for uncompressed values.

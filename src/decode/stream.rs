@@ -7,7 +7,7 @@ use crate::decode::memory;
 use crate::error::{DecodeError, ReadError};
 
 use super::file::{self, Canvas, File};
-use super::image::{self, check_animation_options};
+use super::image::{self, DecodedPixels, check_animation_options};
 use super::incremental::Destination;
 use super::rows::{PixelRows, or_stop, until_stopped};
 use super::{DecodeLimits, DecodeOptions, Image, IncrementalDecoder, OutputSize, Progress};
@@ -16,27 +16,6 @@ use super::{DecodeLimits, DecodeOptions, Image, IncrementalDecoder, OutputSize, 
 const PIECE_LEN: usize = 16 * 1024;
 
 const ENDS_EARLY: DecodeError = DecodeError::Truncated { within: None };
-
-/// A picture that [`decode_from`] read, in the layout that was asked for.
-#[derive(Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct DecodedPixels {
-    /// The width in pixels, of the crop if there is one.
-    pub width: u32,
-    /// The height in pixels, of the crop if there is one.
-    pub height: u32,
-    /// The rows from top to bottom.
-    pub pixels: Vec<u8>,
-}
-
-impl fmt::Debug for DecodedPixels {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("DecodedPixels")
-            .field("width", &self.width)
-            .field("height", &self.height)
-            .finish_non_exhaustive()
-    }
-}
 
 /// Decodes a picture from a reader, such as a file or a socket.
 ///
@@ -103,6 +82,7 @@ pub fn decode_from(
     Ok(DecodedPixels {
         width: size.width,
         height: size.height,
+        format: options.format(),
         pixels,
     })
 }
@@ -283,18 +263,21 @@ pub fn read_from(
         check_size(&canvas, limits)?;
     }
     match image::headers(&start[..len], limits) {
+        Ok(file) => Image::with_headers(&start[..len], 0, file, limits).check_least_memory()?,
         // What is missing can still come.
-        Ok(_) | Err(DecodeError::Truncated { .. }) => {}
+        Err(DecodeError::Truncated { .. }) => {}
         Err(error) => return Err(error.into()),
     }
     let mut bytes = read_rest(&mut reader, start, len, limits)?;
     bytes.shrink_to_fit();
     let file = image::headers(&bytes, limits)?;
-    Ok(OwnedImage {
+    let image = OwnedImage {
         bytes,
         file,
         limits,
-    })
+    };
+    image.image().check_least_memory()?;
+    Ok(image)
 }
 
 /// A WebP file that [`read_from`] read, with its bytes.

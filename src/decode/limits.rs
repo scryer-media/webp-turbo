@@ -64,6 +64,7 @@ impl DecodeLimits {
     /// lossy one takes is known from its headers, but for a little that it may turn
     /// out not to need. For lossless data, which compressed alpha is too, what is
     /// allocated is counted, and one that takes too much is refused at that point.
+    /// [`read`](crate::read()) refuses a picture if every way to decode it takes too much.
     ///
     /// The pixels count where they are allocated here. A buffer that the caller
     /// provides does not, and neither does the file, unless it is read here, by

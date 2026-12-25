@@ -10,7 +10,8 @@
 // original started with a copy of all tiles; pairs of histograms whose sum costs
 // too much are recognised by lower bounds of its cost, before its entropy is
 // computed, and that starts with the populations of the fewest symbols; the
-// symbols of a tile are counted in pieces of a row.
+// symbols of a tile are counted in pieces of a row; the pixels are colours or
+// bytes that stand for them.
 
 //! Histograms of the symbols of a tile, and their clustering.
 
@@ -18,6 +19,7 @@ use std::{borrow::Cow, ops::Range};
 
 use super::{
     backward_refs::{BackwardRefs, Piece, PixOrCopy},
+    pixels::{Pixel, Pixels},
     try_vec,
 };
 use crate::{
@@ -137,21 +139,23 @@ fn add_symbol(counts: &mut [u32], v: PixOrCopy, distance_modifier: impl Fn(u32) 
 /// Counts pixels as literals, which is less work if only their green differs, as
 /// with a palette.
 #[inline]
-fn add_literals(counts: &mut [u32], pixels: &[u32]) {
+fn add_literals(counts: &mut [u32], pixels: impl ExactSizeIterator<Item = u32> + Clone) {
     let (counts, literal) = counts.split_at_mut(LITERAL_START);
     let literal = &mut literal[..NUM_LITERAL_CODES];
-    let first = pixels[0];
-    let different = pixels.iter().fold(0, |bits, &pixel| bits | pixel ^ first);
+    let Some(first) = pixels.clone().next() else {
+        return;
+    };
+    let different = pixels.clone().fold(0, |bits, pixel| bits | pixel ^ first);
     if different & 0xFFFF_00FF == 0 {
         let number = pixels.len() as u32;
         counts[ALPHA_START + (first >> 24) as usize] += number;
         counts[RED_START + ((first >> 16) & 0xFF) as usize] += number;
         counts[BLUE_START + (first & 0xFF) as usize] += number;
-        for &pixel in pixels {
+        for pixel in pixels {
             literal[((pixel >> 8) & 0xFF) as usize] += 1;
         }
     } else {
-        for &pixel in pixels {
+        for pixel in pixels {
             counts[ALPHA_START + (pixel >> 24) as usize] += 1;
             counts[RED_START + ((pixel >> 16) & 0xFF) as usize] += 1;
             literal[((pixel >> 8) & 0xFF) as usize] += 1;
@@ -162,17 +166,24 @@ fn add_literals(counts: &mut [u32], pixels: &[u32]) {
 
 /// Counts the symbols of a piece, after a change to their distances.
 #[inline]
-fn add_piece(
+fn add_piece<P: Pixel>(
     counts: &mut [u32],
+    argb: Pixels<'_, P>,
     refs: &BackwardRefs,
-    piece: Piece<'_>,
+    piece: Piece<'_, P>,
     distance_modifier: impl Fn(u32) -> u32,
 ) {
     match piece {
-        Piece::Singles { pixels, .. } if refs.has_no_cache() => add_literals(counts, pixels),
+        Piece::Singles { pixels, .. } if refs.has_no_cache() => {
+            add_literals(counts, pixels.iter().map(|&pixel| argb.color(pixel)));
+        }
         Piece::Singles { pos, pixels } => {
             for (i, &pixel) in (pos..).zip(pixels) {
-                add_symbol(counts, refs.single(i, pixel), &distance_modifier);
+                add_symbol(
+                    counts,
+                    refs.single(i, argb.color(pixel)),
+                    &distance_modifier,
+                );
             }
         }
         Piece::Copy { distance, len } => {
@@ -191,15 +202,15 @@ impl Histogram<'static> {
 
     /// The histogram of the symbols of an image, after a change to their
     /// distances.
-    pub(super) fn create(
-        argb: &[u32],
+    pub(super) fn create<P: Pixel>(
+        argb: Pixels<'_, P>,
         refs: &BackwardRefs,
         cache_bits: u32,
         distance_modifier: impl Fn(u32) -> u32,
     ) -> Result<Histogram<'static>, EncodeError> {
         let mut counts = try_vec(num_counts(cache_bits), 0)?;
         refs.for_each_piece(argb, 1, 0, |_, piece| {
-            add_piece(&mut counts, refs, piece, &distance_modifier);
+            add_piece(&mut counts, argb, refs, piece, &distance_modifier);
         });
         Ok(Histogram::from_counts(Cow::Owned(counts)))
     }
@@ -680,10 +691,10 @@ fn get_bin_id_for_entropy((min, max): (u64, u64), val: u64) -> usize {
 
 /// Construct the histograms from backward references. The counts of each tile
 /// are next to those of the previous one.
-fn histogram_build(
+fn histogram_build<P: Pixel>(
     xsize: usize,
     histo_bits: u32,
-    argb: &[u32],
+    argb: Pixels<'_, P>,
     backward_refs: &BackwardRefs,
     cache_bits: u32,
     counts: &mut [u32],
@@ -692,7 +703,7 @@ fn histogram_build(
     let num_counts = num_counts(cache_bits);
     backward_refs.for_each_piece(argb, xsize, histo_bits, |tile, piece| {
         let counts = &mut counts[tile * num_counts..][..num_counts];
-        add_piece(counts, backward_refs, piece, |distance| distance);
+        add_piece(counts, argb, backward_refs, piece, |distance| distance);
     });
 }
 
@@ -1137,10 +1148,10 @@ fn get_combine_cost_factor(histo_size: usize, quality: i32) -> i64 {
 /// Builds the histogram image: the clustered histograms of the tiles, and for
 /// each tile in `histogram_symbols` the one it uses.
 #[expect(clippy::too_many_arguments, reason = "the signature is libwebp's")]
-pub(super) fn get_histo_image_symbols(
+pub(super) fn get_histo_image_symbols<P: Pixel>(
     xsize: usize,
     ysize: usize,
-    argb: &[u32],
+    argb: Pixels<'_, P>,
     refs: &BackwardRefs,
     quality: i32,
     low_effort: bool,

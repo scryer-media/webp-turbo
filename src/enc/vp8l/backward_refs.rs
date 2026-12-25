@@ -16,21 +16,24 @@
 // qualities, where a sample of the image shows many positions with the same
 // hash, they are sorted into buckets, and tags tell which of them has the
 // longest match; where only the green differs, that is compared several pixels
-// at a time from bytes of its own.
+// at a time from bytes of its own; the pixels are colours or bytes that stand
+// for them.
 
 //! Finds the backward references of an image, and the size of its colour
 //! cache.
+
+use std::borrow::Cow;
 
 use super::{
     backward_refs_cost::trace_backwards,
     color_cache::{ColorCache, hash_pix},
     histogram::{ALPHA, BLUE, Histogram, LITERAL, NUM_LENGTH_CODES, NUM_LITERAL_CODES, RED},
+    pixels::{Pixel, Pixels},
     try_vec,
 };
 use crate::{
     dsp::lossless_enc::{
         closest_tag, find_last_tag, prefetch, prefix_encode_bits, same_tags, sub_sample_size,
-        vector_mismatch,
     },
     enc::EncodeError,
 };
@@ -117,11 +120,11 @@ impl CopyAfter {
 }
 
 /// Some symbols that follow each other, for [`BackwardRefs::for_each_piece`].
-pub(super) enum Piece<'a> {
+pub(super) enum Piece<'a, P> {
     /// Pixels that are not in a copy, from a position on.
     Singles {
         pos: usize,
-        pixels: &'a [u32],
+        pixels: &'a [P],
     },
     Copy {
         distance: u32,
@@ -280,12 +283,12 @@ impl BackwardRefs {
     /// pieces, each of which is in one row of a tile. It gets the index of the
     /// tile too. If `tile_bits` is 0, there is one tile of any width.
     #[inline(always)]
-    pub(super) fn for_each_piece(
+    pub(super) fn for_each_piece<P: Pixel>(
         &self,
-        argb: &[u32],
+        argb: Pixels<'_, P>,
         width: usize,
         tile_bits: u32,
-        mut f: impl FnMut(usize, Piece<'_>),
+        mut f: impl FnMut(usize, Piece<'_, P>),
     ) {
         let tiles_per_row = sub_sample_size(width, tile_bits);
         let (mut x, mut y, mut pos) = (0, 0, 0);
@@ -334,7 +337,11 @@ impl BackwardRefs {
 
     /// Finds the pixels that a cache of `1 << cache_bits` colours has when it is
     /// their turn. There was no cache before. For none, `cache_bits` is 0.
-    pub(super) fn use_cache(&mut self, argb: &[u32], cache_bits: u32) -> Result<(), EncodeError> {
+    pub(super) fn use_cache<P: Pixel>(
+        &mut self,
+        argb: Pixels<'_, P>,
+        cache_bits: u32,
+    ) -> Result<(), EncodeError> {
         debug_assert!(self.cache_bits == 0);
         if cache_bits == 0 {
             return Ok(());
@@ -350,11 +357,13 @@ impl BackwardRefs {
         let mut pos = 0;
         self.for_each_run(|singles, copy| {
             for (i, &pixel) in (pos..).zip(&argb[pos..pos + singles]) {
-                cached[i / 64] |= u64::from(colors.replace(pixel)) << (i % 64);
+                cached[i / 64] |= u64::from(colors.replace(argb.color(pixel))) << (i % 64);
             }
             pos += singles;
             let len = copy.map_or(0, CopyAfter::len);
-            for_each_change(&argb[pos..pos + len], |pixel| colors.insert(pixel));
+            for_each_change(&argb[pos..pos + len], |pixel| {
+                colors.insert(argb.color(pixel));
+            });
             pos += len;
         });
         self.cached = cached;
@@ -365,9 +374,9 @@ impl BackwardRefs {
 
 /// Calls a function for each pixel that is not the same as the one before it.
 #[inline(always)]
-fn for_each_change(pixels: &[u32], mut f: impl FnMut(u32)) {
+fn for_each_change<P: Pixel>(pixels: &[P], mut f: impl FnMut(P)) {
     let mut previous = match pixels {
-        [first, ..] => !first,
+        [first, ..] => !*first,
         [] => return,
     };
     let mut pixels = pixels;
@@ -423,8 +432,8 @@ pub(super) fn distance_to_plane_code(xsize: usize, dist: u32) -> u32 {
 /// this index is best_len_match, and the index itself otherwise.
 /// If no two elements are the same, it returns max_limit.
 #[inline]
-fn find_match_length(
-    argb: &[u32],
+fn find_match_length<P: Pixel>(
+    argb: &[P],
     pos1: usize,
     pos2: usize,
     best_len_match: usize,
@@ -435,7 +444,7 @@ fn find_match_length(
     if argb[pos1 + best_len_match] != argb[pos2 + best_len_match] {
         return 0;
     }
-    vector_mismatch(&argb[pos1..][..max_limit], &argb[pos2..][..max_limit])
+    P::mismatch(&argb[pos1..][..max_limit], &argb[pos2..][..max_limit])
 }
 
 // -----------------------------------------------------------------------------
@@ -535,10 +544,10 @@ impl FixedMatch {
 
     /// The length of the match of a position, which is at least `distance`.
     #[inline]
-    fn length_at(&mut self, argb: &[u32], position: usize) -> usize {
+    fn length_at<P: Pixel>(&mut self, argb: &[P], position: usize) -> usize {
         let pixels = &argb[position..self.position];
         let before = &argb[position - self.distance..][..pixels.len()];
-        let len = vector_mismatch(pixels, before);
+        let len = P::mismatch(pixels, before);
         if len < pixels.len() {
             self.end = position + len;
         }
@@ -593,14 +602,14 @@ struct Search {
 
 /// Finds the best match for a position among those before it that have the same
 /// hash.
-trait Finder {
+trait Finder<P: Pixel> {
     /// Returns the length and the distance of the best match: the one given, or
     /// the nearest of the longest ones if they are longer than that. `chain`
     /// has what the finder wrote there up to the position. The positions are to
     /// be given in descending order.
     fn find(
         &self,
-        argb: &[u32],
+        argb: Pixels<'_, P>,
         chain: &[u32],
         search: &Search,
         best: (usize, usize),
@@ -608,11 +617,11 @@ trait Finder {
 
     /// To be called for each position, before the match of that position
     /// replaces what is in `chain`.
-    fn reach(&mut self, argb: &[u32], chain: &mut [u32], position: usize);
+    fn reach(&mut self, argb: Pixels<'_, P>, chain: &mut [u32], position: usize);
 
     /// To be called instead for the lowest of some positions with nothing to
     /// find.
-    fn pass(&mut self, argb: &[u32], chain: &mut [u32], position: usize);
+    fn pass(&mut self, argb: Pixels<'_, P>, chain: &mut [u32], position: usize);
 }
 
 /// The size of an image from which on it may be worth setting up [`Buckets`].
@@ -628,8 +637,8 @@ const MIN_SIZE_FOR_BUCKETS: usize = 1 << 16;
 /// It is also not worth it for the indices of a palette with low effort: little
 /// else is in memory then, so that they would be a large part of all of it.
 #[inline(never)]
-fn has_many_candidates(
-    argb: &[u32],
+fn has_many_candidates<P: Pixel>(
+    argb: Pixels<'_, P>,
     xsize: usize,
     window_size: usize,
     max_candidates: usize,
@@ -652,20 +661,20 @@ fn has_many_candidates(
     let mut visits = 0;
     let part_start = |part| xsize + (size - xsize - len) * (2 * part + 1) / (2 * PARTS);
     if low_effort {
-        let first = argb[0];
-        let parts = (0..PARTS).flat_map(|part| &argb[part_start(part)..][..len]);
-        if parts.fold(0, |bits, &pixel| bits | pixel ^ first) & 0xFFFF_00FF == 0 {
+        let first = argb.color(argb[0]);
+        let parts = (0..PARTS).flat_map(|part| &argb.stored()[part_start(part)..][..len]);
+        if parts.fold(0, |bits, &pixel| bits | argb.color(pixel) ^ first) & 0xFFFF_00FF == 0 {
             return Ok(false);
         }
     }
     for part in 0..PARTS {
         let start = part_start(part);
-        let pixels = &argb[start..start + len];
+        let pixels = argb.part(start..start + len);
         let links = Links::new(pixels, matches)?;
         find_matches(pixels, matches, (xsize, 8, len, false), links);
         // How many positions have each hash.
         numbers.slots.fill(0);
-        let hash = |pair: &[u32]| get_pix_pair_hash64(pair[0], pair[1]);
+        let hash = |pair: &[P]| get_pix_pair_hash64(argb.color(pair[0]), argb.color(pair[1]));
         for pair in pixels.windows(2) {
             numbers.replace(hash(pair), |number| number + 1);
         }
@@ -771,9 +780,9 @@ impl Segment {
     ///
     /// `run` is the number of positions from `end` on whose pixel is the same
     /// as the next two.
-    fn fill(
+    fn fill<P: Pixel>(
         &mut self,
-        argb: &[u32],
+        argb: Pixels<'_, P>,
         chain: &mut [u32],
         start: usize,
         end: usize,
@@ -800,7 +809,7 @@ impl Segment {
                 *run as u32
             } else {
                 *run = 0;
-                following
+                argb.color(following)
             };
             after = Some(following);
             following = pixel;
@@ -810,7 +819,7 @@ impl Segment {
                 *code = NO_BUCKET;
                 continue;
             }
-            let hash = get_pix_pair_hash64(pixel, second);
+            let hash = get_pix_pair_hash64(argb.color(pixel), second);
             *code = hash as u32;
             let bucket = &mut self.buckets[hash];
             size += 1 + usize::from(bucket.len == 0);
@@ -825,11 +834,14 @@ impl Segment {
         // Give out the places. The buckets are in the order in which they are
         // met. While that is done, their length is that of what they have.
         let mut unused = 0;
-        let byte = |pos: usize| argb.get(pos).map_or(0, |&pixel| tag_byte(pixel));
+        let byte = |pos: usize| {
+            argb.get(pos)
+                .map_or(0, |&pixel| tag_byte(argb.color(pixel)))
+        };
         let mut following = byte(start + 2) << 8 | byte(start + 3);
         for (pos, code) in (start..end).zip(chain) {
             following = following << 8 | byte(pos + 4);
-            let tag = tag_byte(argb[pos]) << 24 | following & 0xFF_FFFF;
+            let tag = tag_byte(argb.color(argb[pos])) << 24 | following & 0xFF_FFFF;
             let hash = *code as usize;
             let Some(bucket) = self.buckets.get_mut(hash) else {
                 *code = 0;
@@ -882,8 +894,8 @@ type Candidates<'a> = (&'a [u32], &'a [u32]);
 impl Buckets {
     /// Writes the places of the last positions to `chain`. The segments have
     /// `len` positions, and room for `capacity`.
-    fn new(
-        argb: &[u32],
+    fn new<P: Pixel>(
+        argb: Pixels<'_, P>,
         chain: &mut [u32],
         len: usize,
         capacity: usize,
@@ -911,7 +923,7 @@ impl Buckets {
     /// Goes to the segment before the current one.
     #[cold]
     #[inline(never)]
-    fn advance(&mut self, argb: &[u32], chain: &mut [u32]) {
+    fn advance<P: Pixel>(&mut self, argb: Pixels<'_, P>, chain: &mut [u32]) {
         std::mem::swap(&mut self.current, &mut self.before);
         let end = self.current.start;
         if end != 0 {
@@ -948,11 +960,11 @@ impl Buckets {
     }
 }
 
-impl Finder for Buckets {
+impl<P: Pixel> Finder<P> for Buckets {
     #[inline]
     fn find(
         &self,
-        argb: &[u32],
+        argb: Pixels<'_, P>,
         chain: &[u32],
         &Search {
             base_position,
@@ -982,7 +994,8 @@ impl Finder for Buckets {
             // Without branches for what is hard to predict: whether there is
             // such a match, and how long it is.
             let pixels = |pos: usize| {
-                let [a, b, c, d] = *argb[pos..].first_chunk::<4>().unwrap_or(&[0; 4]);
+                let pixels = argb[pos..].first_chunk::<4>();
+                let [a, b, c, d] = pixels.map_or([0; 4], |pixels| pixels.map(Into::into));
                 let pair = |a: u32, b: u32| u64::from(a) | u64::from(b) << 32;
                 (pair(a, b), pair(c, d))
             };
@@ -1018,7 +1031,7 @@ impl Finder for Buckets {
                         if candidate < min_pos {
                             break 'candidates;
                         }
-                        prefetch(argb, candidate);
+                        prefetch(&argb, candidate);
                         same[number] = candidate;
                         number += 1;
                     }
@@ -1030,7 +1043,7 @@ impl Finder for Buckets {
                 if argb[candidate + best_length] != best_argb {
                     continue;
                 }
-                let curr_length = vector_mismatch(
+                let curr_length = P::mismatch(
                     &argb[candidate..][..max_len],
                     &argb[base_position..][..max_len],
                 );
@@ -1062,7 +1075,7 @@ impl Finder for Buckets {
                 if argb[candidate + best_length] != best_argb {
                     continue;
                 }
-                let curr_length = vector_mismatch(
+                let curr_length = P::mismatch(
                     &argb[candidate..][..max_len],
                     &argb[base_position..][..max_len],
                 );
@@ -1081,14 +1094,14 @@ impl Finder for Buckets {
     }
 
     #[inline]
-    fn pass(&mut self, argb: &[u32], chain: &mut [u32], position: usize) {
+    fn pass(&mut self, argb: Pixels<'_, P>, chain: &mut [u32], position: usize) {
         if position < self.current.start {
             self.advance(argb, chain);
         }
     }
 
     #[inline]
-    fn reach(&mut self, argb: &[u32], chain: &mut [u32], position: usize) {
+    fn reach(&mut self, argb: Pixels<'_, P>, chain: &mut [u32], position: usize) {
         self.pass(argb, chain, position);
         // What the search will read for the positions that follow, first that in
         // this segment, and once that is there, that in the one before.
@@ -1127,7 +1140,7 @@ impl Links {
     /// It is above any position.
     const NONE: u32 = u32::MAX;
 
-    fn new(argb: &[u32], chain: &mut [u32]) -> Result<Links, EncodeError> {
+    fn new<P: Pixel>(argb: Pixels<'_, P>, chain: &mut [u32]) -> Result<Links, EncodeError> {
         if argb.len() <= FewHashes::MAX_SIZE {
             let mut latest = FewHashes::new(argb.len())?;
             Links::link(argb, chain, |hash, pos| {
@@ -1146,9 +1159,15 @@ impl Links {
     /// Fills the chain. `latest` replaces the last position that had a hash, and
     /// returns it.
     #[inline(always)]
-    fn link(argb: &[u32], chain: &mut [u32], mut latest: impl FnMut(usize, u32) -> u32) {
+    fn link<P: Pixel>(
+        argb: Pixels<'_, P>,
+        chain: &mut [u32],
+        mut latest: impl FnMut(usize, u32) -> u32,
+    ) {
         const NONE: u32 = Links::NONE;
         let size = argb.len();
+        let hash_at =
+            |pos: usize| get_pix_pair_hash64(argb.color(argb[pos]), argb.color(argb[pos + 1]));
         let mut link = |chain: &mut [u32], pos: usize, hash_code: usize| {
             chain[pos] = latest(hash_code, pos as u32);
         };
@@ -1184,28 +1203,32 @@ impl Links {
                 }
                 // Process the rest of the hash chain.
                 while len > 0 {
-                    link(chain, pos, get_pix_pair_hash64(color, len as u32));
+                    link(
+                        chain,
+                        pos,
+                        get_pix_pair_hash64(argb.color(color), len as u32),
+                    );
                     len -= 1;
                     pos += 1;
                 }
                 argb_comp = false;
             } else {
                 // Just move one pixel forward.
-                link(chain, pos, get_pix_pair_hash64(argb[pos], argb[pos + 1]));
+                link(chain, pos, hash_at(pos));
                 pos += 1;
                 argb_comp = argb_comp_next;
             }
         }
         // Process the penultimate pixel.
-        link(chain, pos, get_pix_pair_hash64(argb[pos], argb[pos + 1]));
+        link(chain, pos, hash_at(pos));
     }
 }
 
-impl Finder for Links {
+impl<P: Pixel> Finder<P> for Links {
     #[inline]
     fn find(
         &self,
-        argb: &[u32],
+        argb: Pixels<'_, P>,
         chain: &[u32],
         &Search {
             base_position,
@@ -1238,7 +1261,7 @@ impl Finder for Links {
                 continue;
             }
 
-            let curr_length = vector_mismatch(
+            let curr_length = P::mismatch(
                 &argb[candidate..][..max_len],
                 &argb[base_position..][..max_len],
             );
@@ -1256,10 +1279,10 @@ impl Finder for Links {
     }
 
     #[inline]
-    fn reach(&mut self, _: &[u32], _: &mut [u32], _: usize) {}
+    fn reach(&mut self, _: Pixels<'_, P>, _: &mut [u32], _: usize) {}
 
     #[inline]
-    fn pass(&mut self, _: &[u32], _: &mut [u32], _: usize) {}
+    fn pass(&mut self, _: Pixels<'_, P>, _: &mut [u32], _: usize) {}
 }
 
 /// The hash chain for an image whose pixels only differ in the green channel, as
@@ -1267,31 +1290,41 @@ impl Finder for Links {
 ///
 /// Eight of them are compared at a time, which gives the length of most matches
 /// without branches that are hard to predict.
-struct GreenLinks {
+struct GreenLinks<'a> {
     window_size: usize,
     /// The first position that `green` has.
     start: usize,
     /// The green of the pixels of a window and the longest match after it, of as
     /// many more before them as [`GreenLinks::STEP`] tells, and
     /// [`GreenLinks::AT_ONCE`] zeros.
-    green: Vec<u8>,
+    /// If the pixels are bytes, it is all of them and nothing else.
+    green: Cow<'a, [u8]>,
 }
 
-impl GreenLinks {
+impl<'a> GreenLinks<'a> {
     const AT_ONCE: usize = 8;
     /// How many positions there are until the next window is needed.
     const STEP: usize = 1 << 18;
 
     /// Returns nothing if there is more than the green channel.
-    fn new(
-        argb: &[u32],
+    fn new<P: Pixel>(
+        argb: Pixels<'a, P>,
         chain: &mut [u32],
         window_size: usize,
-    ) -> Result<Option<GreenLinks>, EncodeError> {
+    ) -> Result<Option<GreenLinks<'a>>, EncodeError> {
         const OTHERS: u32 = 0xFFFF_00FF;
-        let first = argb[0];
-        let is_green = |pixels: &[u32]| {
-            pixels.iter().fold(0, |bits, &pixel| bits | pixel ^ first) & OTHERS == 0
+        if let Some(bytes) = P::bytes(argb.stored()) {
+            Links::new(argb, chain)?;
+            return Ok(Some(GreenLinks {
+                window_size,
+                start: 0,
+                green: Cow::Borrowed(bytes),
+            }));
+        }
+        let first = argb.color(argb[0]);
+        let is_green = |pixels: &[P]| {
+            let different = |bits, &pixel: &P| bits | argb.color(pixel) ^ first;
+            pixels.iter().fold(0, different) & OTHERS == 0
         };
         if !argb.chunks(256).all(is_green) {
             return Ok(None);
@@ -1301,7 +1334,7 @@ impl GreenLinks {
         let mut links = GreenLinks {
             window_size,
             start: argb.len(),
-            green: try_vec(len + GreenLinks::AT_ONCE, 0)?,
+            green: Cow::Owned(try_vec(len + GreenLinks::AT_ONCE, 0)?),
         };
         links.advance(argb, argb.len());
         Ok(Some(links))
@@ -1310,37 +1343,22 @@ impl GreenLinks {
     /// Gets the pixels for the positions before `end`.
     #[cold]
     #[inline(never)]
-    fn advance(&mut self, argb: &[u32], end: usize) {
-        let len = self.green.len() - GreenLinks::AT_ONCE;
+    fn advance<P: Pixel>(&mut self, argb: Pixels<'_, P>, end: usize) {
+        let green = self.green.to_mut();
+        let len = green.len() - GreenLinks::AT_ONCE;
         self.start = end.max(len) - len;
         let pixels = &argb[self.start..][..len];
-        for (green, &pixel) in self.green.iter_mut().zip(pixels) {
-            *green = (pixel >> 8) as u8;
+        for (green, &pixel) in green.iter_mut().zip(pixels) {
+            *green = (argb.color(pixel) >> 8) as u8;
         }
-    }
-
-    /// How many bytes are the same from the first on, `max_len` at most.
-    #[inline]
-    fn match_len(green1: &[u8], green2: &[u8], max_len: usize) -> usize {
-        let (first, second) = (&green1[..max_len], &green2[..max_len]);
-        let (chunks1, chunks2) = (first.as_chunks::<8>().0, second.as_chunks::<8>().0);
-        for (i, (&chunk1, &chunk2)) in chunks1.iter().zip(chunks2).enumerate() {
-            let different = u64::from_le_bytes(chunk1) ^ u64::from_le_bytes(chunk2);
-            if different != 0 {
-                return 8 * i + different.trailing_zeros() as usize / 8;
-            }
-        }
-        let start = 8 * chunks1.len();
-        let rest = first[start..].iter().zip(&second[start..]);
-        start + rest.take_while(|(a, b)| a == b).count()
     }
 }
 
-impl Finder for GreenLinks {
+impl<P: Pixel> Finder<P> for GreenLinks<'_> {
     #[inline]
     fn find(
         &self,
-        _: &[u32],
+        _: Pixels<'_, P>,
         chain: &[u32],
         &Search {
             base_position,
@@ -1405,7 +1423,7 @@ impl Finder for GreenLinks {
             if word(position + offset) != base_word && !is_near_end {
                 continue;
             }
-            let length = GreenLinks::match_len(&green[position..], &green[base..], max_len);
+            let length = u8::mismatch(&green[position..][..max_len], &green[base..][..max_len]);
             if best_length < length {
                 best_length = length;
                 best_distance = base - position;
@@ -1421,12 +1439,12 @@ impl Finder for GreenLinks {
     }
 
     #[inline]
-    fn reach(&mut self, argb: &[u32], chain: &mut [u32], position: usize) {
+    fn reach(&mut self, argb: Pixels<'_, P>, chain: &mut [u32], position: usize) {
         self.pass(argb, chain, position);
     }
 
     #[inline]
-    fn pass(&mut self, argb: &[u32], _: &mut [u32], position: usize) {
+    fn pass(&mut self, argb: Pixels<'_, P>, _: &mut [u32], position: usize) {
         if position < self.start + self.window_size && self.start != 0 {
             // A match may go on for as long as that after the position.
             self.advance(argb, (position + MAX_LENGTH).min(argb.len()));
@@ -1474,16 +1492,16 @@ impl HashChain {
 
     /// Finds the matches of the pixels of an image, which may be smaller than
     /// the one the chain was made for.
-    pub(super) fn fill(
+    pub(super) fn fill<P: Pixel>(
         &mut self,
         quality: i32,
-        argb: &[u32],
+        argb: Pixels<'_, P>,
         xsize: usize,
         ysize: usize,
         low_effort: bool,
     ) -> Result<(), EncodeError> {
         let size = xsize * ysize;
-        let argb = &argb[..size];
+        let argb = argb.part(0..size);
         let iter_max = get_max_iters_for_quality(quality) as usize;
         let window_size = get_window_size_for_hash_chain(quality, xsize);
         // It has what helps to find the candidates first. The matches replace
@@ -1532,11 +1550,11 @@ impl HashChain {
 ///
 /// It is not inlined, so that the loop has the registers to itself.
 #[inline(never)]
-fn find_matches(
-    argb: &[u32],
+fn find_matches<P: Pixel>(
+    argb: Pixels<'_, P>,
     chain: &mut [u32],
     (xsize, iter_max, window_size, low_effort): (usize, usize, usize, bool),
-    mut finder: impl Finder,
+    mut finder: impl Finder<P>,
 ) {
     const AT_ONCE: usize = 8;
     let size = argb.len();
@@ -1558,7 +1576,7 @@ fn find_matches(
             // Heuristic: use the comparison with the above line as an
             // initialization.
             if base_position >= xsize {
-                let curr_length = above.length_at(argb, base_position).min(max_len);
+                let curr_length = above.length_at(&argb, base_position).min(max_len);
                 if curr_length > best_length {
                     best_length = curr_length;
                     best_distance = xsize;
@@ -1566,7 +1584,7 @@ fn find_matches(
                 iter -= 1;
             }
             // Heuristic: compare to the previous pixel.
-            let curr_length = previous.length_at(argb, base_position).min(max_len);
+            let curr_length = previous.length_at(&argb, base_position).min(max_len);
             if curr_length > best_length {
                 best_length = curr_length;
                 best_distance = 1;
@@ -1666,10 +1684,10 @@ fn find_matches(
 
 // -----------------------------------------------------------------------------
 
-fn backward_references_rle(
+fn backward_references_rle<P: Pixel>(
     xsize: usize,
     ysize: usize,
-    argb: &[u32],
+    argb: &[P],
     refs: &mut BackwardRefs,
 ) -> Result<(), EncodeError> {
     let pix_count = xsize * ysize;
@@ -1784,10 +1802,10 @@ fn backward_references_lz77(
 /// Compute an LZ77 by forcing matches to happen within a given distance cost.
 /// We therefore limit the algorithm to the lowest 32 values in the PlaneCode
 /// definition. The matches are left in `hash_chain`.
-fn backward_references_lz77_box(
+fn backward_references_lz77_box<P: Pixel>(
     xsize: usize,
     ysize: usize,
-    argb: &[u32],
+    argb: &[P],
     hash_chain_best: &HashChain,
     hash_chain: &mut HashChain,
     refs: &mut BackwardRefs,
@@ -2043,8 +2061,8 @@ struct CacheCounts {
 ///
 /// Inlined, so that there is a loop for the usual `max`.
 #[inline(always)]
-fn count_with_caches(
-    argb: &[u32],
+fn count_with_caches<P: Pixel>(
+    argb: Pixels<'_, P>,
     refs: &BackwardRefs,
     max: u32,
 ) -> Result<CacheCounts, EncodeError> {
@@ -2057,7 +2075,8 @@ fn count_with_caches(
 
     let mut pos = 0;
     refs.for_each_run(|singles, copy| {
-        for &pix in &argb[pos..pos + singles] {
+        for &pixel in &argb[pos..pos + singles] {
+            let pix = argb.color(pixel);
             let key = hash_pix(pix, 32 - max);
             let size = caches.insert(pix, key);
             let [blue, green, red, alpha] = pix.to_le_bytes();
@@ -2079,7 +2098,8 @@ fn count_with_caches(
         // Update the color caches.
         let pixels = &argb[pos..pos + copy.len()];
         // Efficiency: insert only if the color changes.
-        for_each_change(pixels, |pix| {
+        for_each_change(pixels, |pixel| {
+            let pix = argb.color(pixel);
             caches.insert(pix, hash_pix(pix, 32 - max));
         });
         pos += pixels.len();
@@ -2095,8 +2115,8 @@ fn count_with_caches(
 /// `cache_bits_max` sets the maximum cache bits to use (passing 0 implies
 /// disabling the local color cache). The local color cache is also disabled for
 /// the lower (<= 25) quality.
-fn calculate_best_cache_size(
-    argb: &[u32],
+fn calculate_best_cache_size<P: Pixel>(
+    argb: Pixels<'_, P>,
     quality: i32,
     refs: &BackwardRefs,
     cache_bits_max: u32,
@@ -2173,16 +2193,20 @@ fn calculate_best_cache_size(
     Ok(best_cache_bits)
 }
 
-fn estimate_bits(argb: &[u32], refs: &BackwardRefs, cache_bits: u32) -> Result<u64, EncodeError> {
+fn estimate_bits<P: Pixel>(
+    argb: Pixels<'_, P>,
+    refs: &BackwardRefs,
+    cache_bits: u32,
+) -> Result<u64, EncodeError> {
     let histo = Histogram::create(argb, refs, cache_bits, |distance| distance)?;
     Ok(histo.estimate_bits())
 }
 
 #[expect(clippy::too_many_arguments, reason = "the signature is libwebp's")]
-fn get_backward_references_best(
+fn get_backward_references_best<P: Pixel>(
     width: usize,
     height: usize,
-    argb: &[u32],
+    argb: Pixels<'_, P>,
     quality: i32,
     lz77_types_to_try: u32,
     cache_bits_max: u32,
@@ -2203,7 +2227,7 @@ fn get_backward_references_best(
         }
         let refs_tmp = &mut refs[tmp];
         match lz77_type {
-            LZ77_RLE => backward_references_rle(width, height, argb, refs_tmp)?,
+            LZ77_RLE => backward_references_rle(width, height, &argb, refs_tmp)?,
             // Compute LZ77 with no cache (0 bits), as the ideal LZ77 with a
             // color cache is not that different in practice.
             LZ77_STANDARD => {
@@ -2211,7 +2235,7 @@ fn get_backward_references_best(
             }
             _ => {
                 let chain = hash_chain_box.insert(HashChain::new(width * height)?);
-                backward_references_lz77_box(width, height, argb, hash_chain, chain, refs_tmp)?;
+                backward_references_lz77_box(width, height, &argb, hash_chain, chain, refs_tmp)?;
             }
         }
 
@@ -2291,10 +2315,10 @@ fn get_backward_references_best(
 /// is returned. The symbols are in `refs[0]`, and those without a cache are in
 /// `refs[1]` if `do_no_cache`. The next slot is for temporary data.
 #[expect(clippy::too_many_arguments, reason = "the signature is libwebp's")]
-pub(super) fn get_backward_references(
+pub(super) fn get_backward_references<P: Pixel>(
     width: usize,
     height: usize,
-    argb: &[u32],
+    argb: Pixels<'_, P>,
     quality: i32,
     low_effort: bool,
     lz77_types_to_try: u32,
@@ -2303,7 +2327,7 @@ pub(super) fn get_backward_references(
     hash_chain: &HashChain,
     refs: &mut [BackwardRefs],
 ) -> Result<u32, EncodeError> {
-    let argb = &argb[..width * height];
+    let argb = argb.part(0..width * height);
     if low_effort {
         backward_references_lz77(width, height, hash_chain, &mut refs[0])?;
         backward_references_2d_locality(width, &mut refs[0]);
@@ -2325,7 +2349,7 @@ pub(super) fn get_backward_references(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{super::pixels::ColorTable, *};
 
     /// The pixels the symbols stand for, with distances in pixels.
     fn expand(image: &[u32], refs: &BackwardRefs) -> Vec<u32> {
@@ -2368,11 +2392,11 @@ mod tests {
                 for low_effort in [false, true] {
                     let settings = (100, iter_max, window_size, low_effort);
                     let mut expected = vec![0; size];
-                    let links = Links::new(&argb, &mut expected).unwrap();
-                    find_matches(&argb, &mut expected, settings, links);
+                    let links = Links::new(Pixels::argb(&argb), &mut expected).unwrap();
+                    find_matches(Pixels::argb(&argb), &mut expected, settings, links);
                     let mut chain = vec![0; size];
-                    let buckets = Buckets::new(&argb, &mut chain, len, len).unwrap();
-                    find_matches(&argb, &mut chain, settings, buckets);
+                    let buckets = Buckets::new(Pixels::argb(&argb), &mut chain, len, len).unwrap();
+                    find_matches(Pixels::argb(&argb), &mut chain, settings, buckets);
                     assert!(chain == expected);
                 }
             }
@@ -2390,13 +2414,13 @@ mod tests {
             for low_effort in [false, true] {
                 let settings = (xsize, iter_max, window_size, low_effort);
                 let mut expected = vec![0; argb.len()];
-                let links = Links::new(argb, &mut expected).unwrap();
-                find_matches(argb, &mut expected, settings, links);
+                let links = Links::new(Pixels::argb(argb), &mut expected).unwrap();
+                find_matches(Pixels::argb(argb), &mut expected, settings, links);
                 let mut chain = vec![0; argb.len()];
-                let links = GreenLinks::new(argb, &mut chain, window_size)
+                let links = GreenLinks::new(Pixels::argb(argb), &mut chain, window_size)
                     .unwrap()
                     .unwrap();
-                find_matches(argb, &mut chain, settings, links);
+                find_matches(Pixels::argb(argb), &mut chain, settings, links);
                 assert!(chain == expected, "{} pixels, {settings:?}", argb.len());
             }
         };
@@ -2427,7 +2451,7 @@ mod tests {
         check(&argb, 640, 8, 2000);
         // What differs in another channel is not for this.
         argb[size / 2] ^= 1;
-        let links = GreenLinks::new(&argb, &mut vec![0; size], 2000).unwrap();
+        let links = GreenLinks::new(Pixels::argb(&argb), &mut vec![0; size], 2000).unwrap();
         assert!(links.is_none());
     }
 
@@ -2435,7 +2459,7 @@ mod tests {
     fn plain_matches(argb: &[u32], xsize: usize, iter_max: usize, window_size: usize) -> Vec<u32> {
         let size = argb.len();
         let mut chain = vec![0; size];
-        let links = Links::new(argb, &mut chain).unwrap();
+        let links = Links::new(Pixels::argb(argb), &mut chain).unwrap();
         let mut pos = size - 2;
         while pos > 0 {
             let max_len = (size - 1 - pos).min(MAX_LENGTH);
@@ -2455,7 +2479,7 @@ mod tests {
                     max_len,
                     max_candidates: iter_max - usize::from(pos >= xsize) - 2,
                 };
-                best = links.find(argb, &chain, &search, best);
+                best = links.find(Pixels::argb(argb), &chain, &search, best);
             }
             let (mut length, distance) = best;
             let mut highest = pos;
@@ -2503,13 +2527,13 @@ mod tests {
                 let expected = plain_matches(&argb, xsize, iter_max, window_size);
                 let settings = (xsize, iter_max, window_size, false);
                 let mut chain = vec![0; argb.len()];
-                let links = Links::new(&argb, &mut chain).unwrap();
-                find_matches(&argb, &mut chain, settings, links);
+                let links = Links::new(Pixels::argb(&argb), &mut chain).unwrap();
+                find_matches(Pixels::argb(&argb), &mut chain, settings, links);
                 assert!(chain == expected, "links, width {xsize}");
                 // The window reaches into one other segment at most.
                 let len = window_size.max(argb.len() / 3).min(argb.len() - 1);
-                let buckets = Buckets::new(&argb, &mut chain, len, len).unwrap();
-                find_matches(&argb, &mut chain, settings, buckets);
+                let buckets = Buckets::new(Pixels::argb(&argb), &mut chain, len, len).unwrap();
+                find_matches(Pixels::argb(&argb), &mut chain, settings, buckets);
                 assert!(chain == expected, "buckets, width {xsize}");
 
                 // The references: each copy ends where the one that follows
@@ -2549,6 +2573,72 @@ mod tests {
         }
     }
 
+    /// What an image that is coded with these pixels has: the matches, the size
+    /// of the cache and the symbols of both ways, and the last histogram.
+    fn found<P: Pixel>(
+        argb: Pixels<'_, P>,
+        xsize: usize,
+        quality: i32,
+    ) -> (Vec<u32>, u32, [Vec<PixOrCopy>; 2], Vec<u32>) {
+        let ysize = argb.len() / xsize;
+        let mut hash_chain = HashChain::new(argb.len()).unwrap();
+        hash_chain.fill(quality, argb, xsize, ysize, false).unwrap();
+        let mut refs: [_; 3] = std::array::from_fn(|_| BackwardRefs::new(argb.len()));
+        let types = LZ77_STANDARD | LZ77_RLE | LZ77_BOX;
+        let cache_bits = get_backward_references(
+            xsize,
+            ysize,
+            argb,
+            quality,
+            false,
+            types,
+            MAX_COLOR_CACHE_BITS,
+            true,
+            &hash_chain,
+            &mut refs,
+        )
+        .unwrap();
+        let colors: Vec<u32> = argb.iter().map(|&pixel| argb.color(pixel)).collect();
+        let symbols = [&refs[0], &refs[1]].map(|refs| {
+            let mut symbols = Vec::new();
+            refs.for_each(&colors, |symbol| symbols.push(symbol));
+            symbols
+        });
+        let histogram = Histogram::create(argb, &refs[0], cache_bits, |distance| distance);
+        let counts = histogram.unwrap().population(LITERAL).to_vec();
+        (hash_chain.offset_length, cache_bits, symbols, counts)
+    }
+
+    #[test]
+    fn bytes_have_the_references_of_their_colours() {
+        let mut state = 1u32;
+        let mut random = |n: u32| {
+            state = state.wrapping_mul(0x915F_77F5).wrapping_add(0x2545_F491);
+            (state >> 8) % n
+        };
+        let tables: [ColorTable; 2] = [
+            std::array::from_fn(|i| 0xFF00_0000 | (i as u32) << 8),
+            // Any colours, each once.
+            std::array::from_fn(|i| (i as u32 + 1).wrapping_mul(0x9E37_79B1)),
+        ];
+        // The larger one has enough pixels for buckets.
+        for (xsize, size) in [(90, 9000), (300, 90_000)] {
+            for values in [3, 40, 256] {
+                let mut bytes: Vec<u8> = (0..size).map(|_| random(values) as u8).collect();
+                bytes.copy_within(1000..2500, 3500);
+                bytes[5000..7000].fill(1);
+                for colors in &tables {
+                    let argb: Vec<u32> = bytes.iter().map(|&i| colors[usize::from(i)]).collect();
+                    for quality in [32, 75, 100] {
+                        let expected = found(Pixels::argb(&argb), xsize, quality);
+                        let ours = found(Pixels::bytes(&bytes, colors), xsize, quality);
+                        assert!(ours == expected, "{size}, {values}, quality {quality}");
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn the_candidates_are_judged_from_parts_of_the_image() {
         let (xsize, size) = (500, 200_000);
@@ -2559,21 +2649,22 @@ mod tests {
         };
         // Pairs of few colours are everywhere, those of many are not.
         let few: Vec<u32> = (0..size).map(|_| random(30)).collect();
-        assert!(has_many_candidates(&few, xsize, WINDOW_SIZE, 76, false).unwrap());
+        assert!(has_many_candidates(Pixels::argb(&few), xsize, WINDOW_SIZE, 76, false).unwrap());
         let many: Vec<u32> = (0..size).map(|_| random(1 << 24)).collect();
-        assert!(!has_many_candidates(&many, xsize, WINDOW_SIZE, 76, false).unwrap());
+        assert!(!has_many_candidates(Pixels::argb(&many), xsize, WINDOW_SIZE, 76, false).unwrap());
         // Rows that are all the same only extend matches.
         let rows: Vec<u32> = (0..size).map(|i| few[i % xsize]).collect();
-        assert!(!has_many_candidates(&rows, xsize, WINDOW_SIZE, 76, false).unwrap());
+        assert!(!has_many_candidates(Pixels::argb(&rows), xsize, WINDOW_SIZE, 76, false).unwrap());
         // With a palette there are none for little effort.
         let indices: Vec<u32> = few.iter().map(|i| 0xFF00_0000 | i << 8).collect();
         for (low_effort, expected) in [(false, true), (true, false)] {
             let is_worth_it =
-                has_many_candidates(&indices, xsize, WINDOW_SIZE, 76, low_effort).unwrap();
+                has_many_candidates(Pixels::argb(&indices), xsize, WINDOW_SIZE, 76, low_effort)
+                    .unwrap();
             assert_eq!(is_worth_it, expected);
         }
         // The widest image has no parts to look at.
-        assert!(!has_many_candidates(&few, size, WINDOW_SIZE, 76, false).unwrap());
+        assert!(!has_many_candidates(Pixels::argb(&few), size, WINDOW_SIZE, 76, false).unwrap());
     }
 
     #[test]
@@ -2589,7 +2680,7 @@ mod tests {
         for quality in [0, 30, 60, 100] {
             for low_effort in [false, true] {
                 hash_chain
-                    .fill(quality, &argb, xsize, ysize, low_effort)
+                    .fill(quality, Pixels::argb(&argb), xsize, ysize, low_effort)
                     .unwrap();
                 let mut refs = BackwardRefs::new(argb.len());
                 backward_references_rle(xsize, ysize, &argb, &mut refs).unwrap();
@@ -2597,7 +2688,16 @@ mod tests {
                 backward_references_lz77(xsize, ysize, &hash_chain, &mut refs).unwrap();
                 assert!(expand(&argb, &refs) == argb);
                 let mut traced = BackwardRefs::new(argb.len());
-                trace_backwards(xsize, ysize, &argb, 0, &hash_chain, &refs, &mut traced).unwrap();
+                trace_backwards(
+                    xsize,
+                    ysize,
+                    Pixels::argb(&argb),
+                    0,
+                    &hash_chain,
+                    &refs,
+                    &mut traced,
+                )
+                .unwrap();
                 assert!(expand(&argb, &traced) == argb);
                 let mut chain = HashChain::new(argb.len()).unwrap();
                 backward_references_lz77_box(
@@ -2632,7 +2732,7 @@ mod tests {
         let size = FewHashes::MAX_SIZE;
         let argb: Vec<u32> = (0..size as u32).map(|i| i.wrapping_mul(i)).collect();
         let mut chain = vec![0; size];
-        Links::new(&argb, &mut chain).unwrap();
+        Links::new(Pixels::argb(&argb), &mut chain).unwrap();
         let mut latest = vec![Links::NONE; HASH_SIZE];
         for (pos, pair) in argb.windows(2).enumerate() {
             let hash = get_pix_pair_hash64(pair[0], pair[1]);
@@ -2648,11 +2748,13 @@ mod tests {
             .map(|i| (i.wrapping_mul(i / 9) % 40) << 8)
             .collect();
         let mut hash_chain = HashChain::new(argb.len()).unwrap();
-        hash_chain.fill(75, &argb, xsize, ysize, false).unwrap();
+        hash_chain
+            .fill(75, Pixels::argb(&argb), xsize, ysize, false)
+            .unwrap();
         for cache_bits in [0, 4] {
             let mut refs = BackwardRefs::new(argb.len());
             backward_references_lz77(xsize, ysize, &hash_chain, &mut refs).unwrap();
-            refs.use_cache(&argb, cache_bits).unwrap();
+            refs.use_cache(Pixels::argb(&argb), cache_bits).unwrap();
             assert_eq!(refs.has_no_cache(), cache_bits == 0);
             let mut symbols = Vec::new();
             let mut pos = 0;
@@ -2663,7 +2765,7 @@ mod tests {
             for tile_bits in [0, 3] {
                 let mut found = Vec::new();
                 let mut next = 0;
-                refs.for_each_piece(&argb, xsize, tile_bits, |tile, piece| {
+                refs.for_each_piece(Pixels::argb(&argb), xsize, tile_bits, |tile, piece| {
                     let expected = |pos: usize| match tile_bits {
                         0 => 0,
                         bits => {
@@ -2710,11 +2812,13 @@ mod tests {
             .map(|i| (i.wrapping_mul(i / 7) % 300).wrapping_mul(0x0101_4001))
             .collect();
         let mut hash_chain = HashChain::new(argb.len()).unwrap();
-        hash_chain.fill(75, &argb, xsize, ysize, false).unwrap();
+        hash_chain
+            .fill(75, Pixels::argb(&argb), xsize, ysize, false)
+            .unwrap();
         let mut plain = BackwardRefs::new(argb.len());
         backward_references_lz77(xsize, ysize, &hash_chain, &mut plain).unwrap();
         for max in [3, MAX_COLOR_CACHE_BITS] {
-            let counts = count_with_caches(&argb, &plain, max).unwrap();
+            let counts = count_with_caches(Pixels::argb(&argb), &plain, max).unwrap();
             for bits in 1..=max {
                 // The symbols, with every pixel put into the cache in turn.
                 let mut colors = vec![0; 1 << bits];
@@ -2738,7 +2842,7 @@ mod tests {
 
                 let mut refs = BackwardRefs::new(argb.len());
                 refs.clone_from(&plain).unwrap();
-                refs.use_cache(&argb, bits).unwrap();
+                refs.use_cache(Pixels::argb(&argb), bits).unwrap();
                 let mut symbols = Vec::new();
                 refs.for_each(&argb, |symbol| symbols.push(symbol));
                 assert!(symbols == expected, "{bits} bits");

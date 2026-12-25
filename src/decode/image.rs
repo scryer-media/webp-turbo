@@ -19,8 +19,9 @@ use super::{
 
 /// Reads the headers of a WebP file, still or animated. Nothing is decoded.
 ///
-/// `limits` hold for the size of the picture now, and for the memory whenever it
-/// is decoded. A number of pixels will do for them.
+/// `limits` hold for the size of the picture now. For the memory they hold whenever it is
+/// decoded, and now if no way to decode any of it would take little enough. A number of
+/// pixels will do for them.
 ///
 /// ```
 /// use webp_turbo::{AlphaOutput, DecodeLimits, read};
@@ -40,6 +41,11 @@ use super::{
 /// [`Unsupported`](DecodeError::Unsupported) for what is wrong with the file as far
 /// as its headers show it, and [`TooLarge`](DecodeError::TooLarge) if the picture is
 /// over the limits.
+///
+/// [`TooMuchMemory`](DecodeError::TooMuchMemory) if every way to decode it is over the
+/// limit for memory: all [outputs](DecodeOutput), and the smallest crop. A picture that is
+/// let through can still be refused for the output that is asked for. With no limit for
+/// memory, the size and the metadata of any picture can be read.
 pub fn read(file: &[u8], limits: impl Into<DecodeLimits>) -> Result<Image<'_>, DecodeError> {
     Image::new(file, 0, limits.into())
 }
@@ -60,6 +66,9 @@ pub(super) fn headers(bytes: &[u8], limits: DecodeLimits) -> Result<File, Decode
 
 /// Decodes a WebP file to RGBA. This is [`read`] and [`Image::to_rgba8`] in one.
 ///
+/// The [format](DecodedPixels::format) is always [`PixelFormat::Rgba8`]. The rows have no
+/// padding, and the colours are not multiplied by alpha.
+///
 /// ```
 /// # let file = std::fs::read("tests/images/gallery1/1.webp")?;
 /// // At most four million pixels.
@@ -72,33 +81,38 @@ pub(super) fn headers(bytes: &[u8], limits: DecodeLimits) -> Result<File, Decode
 /// # Errors
 ///
 /// Those of [`read`] and [`Image::to_rgba8`].
-pub fn decode(file: &[u8], limits: impl Into<DecodeLimits>) -> Result<RgbaImage, DecodeError> {
+pub fn decode(file: &[u8], limits: impl Into<DecodeLimits>) -> Result<DecodedPixels, DecodeError> {
     let image = read(file, limits)?;
-    Ok(RgbaImage {
+    Ok(DecodedPixels {
         width: image.width(),
         height: image.height(),
+        format: PixelFormat::Rgba8,
         pixels: image.to_rgba8(AlphaOutput::Straight)?,
     })
 }
 
-/// A decoded picture: red, green, blue and alpha, 8 bits each, in rows without
-/// padding. The colours are not multiplied by alpha.
+/// A picture that [`decode`] or [`decode_from`](crate::decode_from) gave.
+///
+/// The stride and what is done with alpha are those that were asked for.
 #[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
-pub struct RgbaImage {
-    /// The width in pixels.
+pub struct DecodedPixels {
+    /// The width in pixels, of the crop if there is one.
     pub width: u32,
-    /// The height in pixels.
+    /// The height in pixels, of the crop if there is one.
     pub height: u32,
+    /// The channels of a pixel and their order.
+    pub format: PixelFormat,
     /// The rows from top to bottom.
     pub pixels: Vec<u8>,
 }
 
-impl fmt::Debug for RgbaImage {
+impl fmt::Debug for DecodedPixels {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("RgbaImage")
+        f.debug_struct("DecodedPixels")
             .field("width", &self.width)
             .field("height", &self.height)
+            .field("format", &self.format)
             .finish_non_exhaustive()
     }
 }
@@ -138,7 +152,42 @@ impl<'a> Image<'a> {
         limits: DecodeLimits,
     ) -> Result<Self, DecodeError> {
         let file = headers(bytes, limits)?;
-        Ok(Self::with_headers(bytes, held, file, limits))
+        let image = Self::with_headers(bytes, held, file, limits);
+        image.check_least_memory()?;
+        Ok(image)
+    }
+
+    /// Refuses a picture that is over the limit for memory whatever it is decoded to.
+    pub(super) fn check_least_memory(&self) -> Result<(), DecodeError> {
+        memory::budget(self.limits, self.held, self.least_memory()).map(|_| ())
+    }
+
+    /// The least that is asked of the budget before anything is decoded, over all outputs.
+    fn least_memory(&self) -> u64 {
+        // One row, without alpha.
+        let least = |image: Chunk, width| match image.kind {
+            VP8L => memory::lossless(width, 1),
+            _ => memory::lossy(width, 0),
+        };
+        let frames = match &self.file.content {
+            Content::Still(still) => return least(still.image, self.width()),
+            Content::Animation(frames) => frames,
+        };
+        // Each output has the first frame. What is wrong with it shows when it is decoded.
+        let Ok(Some(frame)) = frames.find(self.bytes, frames.start) else {
+            return 0;
+        };
+        let Ok(image) = frame.image else {
+            return 0;
+        };
+        let size = (self.width(), self.height());
+        // A frame that is not all of the canvas is put on one.
+        let canvas = if (frame.width, frame.height) == size {
+            0
+        } else {
+            u64::from(size.0) * u64::from(size.1) * 3
+        };
+        canvas.max(least(image, frame.width))
     }
 
     /// `file` is what [`headers`] gave for `bytes`.
@@ -243,13 +292,18 @@ impl<'a> Image<'a> {
         self.to_pixels(&rgba8(alpha))
     }
 
-    /// Decodes to red, green, blue and alpha, in rows without padding, at the start
-    /// of `out`, which has at least [`rgba_len`](Self::rgba_len) bytes.
+    /// Decodes to red, green, blue and alpha, in rows without padding, to `out`, which has
+    /// exactly [`rgba_len`](Self::rgba_len) bytes.
     ///
     /// # Errors
     ///
-    /// Those of [`write_pixels`](Self::write_pixels).
+    /// [`BufferLength`](DecodeError::BufferLength) if `out` has any other length. It is
+    /// unchanged then. Otherwise those of [`write_pixels`](Self::write_pixels).
     pub fn write_rgba8(&self, out: &mut [u8], alpha: AlphaOutput) -> Result<(), DecodeError> {
+        let (expected, actual) = (self.rgba_len(), out.len());
+        if actual != expected {
+            return Err(DecodeError::BufferLength { expected, actual });
+        }
         self.write_pixels(out, &rgba8(alpha))
     }
 
@@ -291,8 +345,9 @@ impl<'a> Image<'a> {
         Ok(pixels)
     }
 
-    /// Decodes to `out`, which can be longer than the
-    /// [`output_size`](Self::output_size). The rest of it is left as it is.
+    /// Decodes to the start of `out`, which has at least as many bytes as the
+    /// [`len`](OutputSize::len) of [`output_size`](Self::output_size) for the same options.
+    /// The rest of it is left as it is, and so is the padding that a stride makes.
     ///
     /// ```
     /// use webp_turbo::{AlphaOutput, DecodeLimits, DecodeOptions, PixelFormat, read};

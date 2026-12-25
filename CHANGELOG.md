@@ -97,8 +97,8 @@ Containers:
 
 Decoding:
  - Added `read`, which gives an `Image` for the bytes of a file, and `decode`,
-   which gives its RGBA pixels at once (`RgbaImage`). The size, the kind of
-   compression, the metadata, the length of its RGBA pixels (`Image::rgba_len`) and an
+   which gives its RGBA pixels at once (`DecodedPixels`, with the width, the height
+   and the format). The size, the kind of compression, the metadata, the length of its RGBA pixels (`Image::rgba_len`) and an
    estimate of the memory (`Image::memory_estimate`, for each `DecodeOutput`) are
    known before anything is decoded. An animation is decoded to its
    first frame.
@@ -112,6 +112,8 @@ Decoding:
  - Added `DecodeOptions` with `PixelFormat`, `AlphaOutput`, `Crop` and
    `Upsampling`, and a stride: rows can be written into a larger buffer, whose
    padding is left alone.
+ - Added `Image::write_rgba8`, for a buffer of exactly `Image::rgba_len` bytes, and
+   `Image::write_pixels`, for one of at least the `len` that `Image::output_size` gives.
  - Added `Animation`, from `Image::animation`: each frame is written as a whole
    canvas, with its number, time and duration (`FrameInfo`). Times are in milliseconds,
    as `u64`, wherever they are given or taken.
@@ -119,9 +121,11 @@ Decoding:
    file arrives, in pieces (`push`) or in a buffer that grows (`update`), and the
    rows that are finished can be used at once. It takes the limits and options of
    an `Image`, and gives the same pixels. Animations are refused.
- - Added `decode_from`, which decodes from any `std::io::Read` and gives the pixels
-   with their width and height (`DecodedPixels`): a still image while it is read, in
-   pieces of 16 KiB, and an animation to its first frame once all of it is there.
+   Decoding takes a time in proportion to the file however small the pieces are:
+   what could not be decoded yet is tried again once there is an eighth more of it.
+ - Added `decode_from`, which decodes from any `std::io::Read` and gives
+   `DecodedPixels` in the format that the options ask for: a still image while it is
+   read, in pieces of 16 KiB, and an animation to its first frame once all of it is there.
    `read_from` reads a whole file and gives an `OwnedImage`, for the
    frames of an animation and metadata. Both hold what they read to the limit for
    memory. `ReadError` keeps the errors of the reader apart from those of the decoder.
@@ -196,12 +200,17 @@ Memory:
    tries to code an image, so that the allocator can reuse them.
  - An alpha plane that is stored uncompressed is kept in memory only once.
  - A lossless animation is encoded with one canvas less.
+ - An alpha plane is compressed from its values, at one byte a pixel instead of
+   four.
+ - A lossless image with a palette is encoded from indices of one byte a pixel
+   instead of four.
 
 Memory limit:
  - `DecodeLimits::with_max_memory` covers images and frames. What takes more than
    the limit is refused with `DecodeError::TooMuchMemory`: a lossy image from its
    headers, by an estimate that is never too low, and lossless data and compressed
-   alpha before the allocation that would exceed it. The buffers of the caller are
+   alpha before the allocation that would exceed it. `read` and `read_from` refuse a
+   picture if every way to decode it is over the limit. The buffers of the caller are
    not counted.
 
 Hardening:
@@ -237,7 +246,7 @@ Moving from image-webp:
 | `WebPDecoder::new(reader)` | `read_from(reader, limits)`, or `decode_from(reader, limits, &options)` for the pixels |
 | `dimensions()` | `width()`, `height()` |
 | `output_buffer_size()` | `output_size(&options)?.len` |
-| `read_image(&mut buf)` | `write_rgba8(&mut buf, alpha)`, or `write_pixels(&mut buf, &DecodeOptions::new(image.native_format()))` for the same layout |
+| `read_image(&mut buf)` | `write_rgba8(&mut buf, alpha)` with `rgba_len()` bytes, or `write_pixels(&mut buf, &DecodeOptions::new(image.native_format()))` for the same layout |
 | `set_lossy_upsampling(Bilinear)`, `(Simple)` | `DecodeOptions::with_upsampling(Upsampling::Fancy)`, `(Upsampling::Nearest)` |
 | `set_memory_limit(n)` | `DecodeLimits::default().with_max_memory(n)` |
 | `is_lossy()` | `compression()` |

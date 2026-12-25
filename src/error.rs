@@ -52,7 +52,8 @@ pub enum DecodeError {
         /// What the caller allows.
         limits: DecodeLimits,
     },
-    /// Decoding takes more memory than the caller allows.
+    /// Decoding takes more memory than the caller allows. [`read`](crate::read()) gives
+    /// this when it is so for every [`DecodeOutput`](crate::DecodeOutput).
     TooMuchMemory {
         /// The bytes it takes, as far as that was known when it was refused. It can
         /// take more: lossless data is refused at the first allocation that goes over
@@ -64,9 +65,10 @@ pub enum DecodeError {
     },
     /// An allocation failed.
     OutOfMemory,
-    /// The output buffer is too small.
+    /// The output buffer is too short, or has another length than
+    /// [`Image::write_rgba8`](crate::Image::write_rgba8) takes.
     BufferLength {
-        /// The bytes the output needs, at least.
+        /// The bytes the output needs.
         expected: usize,
         /// The bytes the buffer holds.
         actual: usize,

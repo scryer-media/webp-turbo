@@ -10,7 +10,8 @@
 // of written through a callback, and its headers are completed in place;
 // transparent pixels are replaced as they are read, which leaves the picture
 // as it is and needs no copy; a picture that is not needed afterwards is
-// transformed in place.
+// transformed in place; an alpha plane is coded from its bytes, without a picture
+// that has them in its green channel.
 
 //! The lossless encoder: libwebp's `src/enc/vp8l_enc.c`.
 
@@ -19,6 +20,7 @@ use std::borrow::Cow;
 use self::{
     bit_writer::BitWriter,
     palette::{MAX_PALETTE_SIZE, get_color_palette},
+    pixels::{ColorTable, Pixel, Pixels},
 };
 use super::{Config, EncodeError, Picture};
 
@@ -33,6 +35,7 @@ mod near_lossless;
 mod palette;
 #[cfg(all(test, not(target_family = "wasm")))]
 mod perf;
+mod pixels;
 mod predictor;
 #[cfg(all(test, not(target_family = "wasm")))]
 mod tests;
@@ -48,13 +51,42 @@ fn try_vec<T: Clone>(len: usize, value: T) -> Result<Vec<T>, EncodeError> {
 
 /// The pixels to code.
 #[derive(Clone, Copy)]
-struct Source<'a> {
+struct Source<'a, P: Pixel = u32> {
     width: usize,
     height: usize,
-    argb: &'a [u32],
+    pixels: Pixels<'a, P>,
     stride: usize,
     /// Whether fully transparent pixels are taken to be zero.
     clear_transparent: bool,
+}
+
+/// The colours of the levels of an alpha plane.
+static LEVEL_COLORS: ColorTable = green_colors(0);
+
+/// The colours of bytes that are the green of a pixel, whose other channels are
+/// those of `others`.
+const fn green_colors(others: u32) -> ColorTable {
+    let mut colors = [others; 256];
+    let mut green = 0;
+    while green < colors.len() {
+        colors[green] |= (green as u32) << 8;
+        green += 1;
+    }
+    colors
+}
+
+impl<'a> Source<'a, u8> {
+    /// The levels of an alpha plane as the green of pixels that are otherwise
+    /// zero.
+    fn levels(levels: &'a [u8], width: usize, height: usize) -> Source<'a, u8> {
+        Source {
+            width,
+            height,
+            pixels: Pixels::bytes(levels, &LEVEL_COLORS),
+            stride: width,
+            clear_transparent: false,
+        }
+    }
 }
 
 impl<'a> Source<'a> {
@@ -63,15 +95,18 @@ impl<'a> Source<'a> {
         Source {
             width: picture.width,
             height: picture.height,
-            argb: &picture.argb,
+            pixels: Pixels::argb(&picture.argb),
             stride: picture.argb_stride,
             clear_transparent,
         }
     }
+}
 
+impl<'a, P: Pixel> Source<'a, P> {
     /// The rows as they are in the picture.
-    fn stored_rows(self) -> impl Iterator<Item = &'a [u32]> {
-        self.argb
+    fn stored_rows(self) -> impl Iterator<Item = &'a [P]> {
+        self.pixels
+            .stored()
             .chunks(self.stride)
             .take(self.height)
             .map(move |row| &row[..self.width])
@@ -86,7 +121,8 @@ impl<'a> Source<'a> {
 
     /// A pixel of the picture as it is coded.
     #[inline]
-    fn pixel(&self, stored: u32) -> u32 {
+    fn pixel(&self, stored: P) -> u32 {
+        let stored = self.pixels.color(stored);
         if self.clear_transparent && stored >> 24 == 0 {
             0
         } else {
@@ -95,7 +131,7 @@ impl<'a> Source<'a> {
     }
 
     fn first_pixel(&self) -> u32 {
-        self.pixel(self.argb[0])
+        self.pixel(self.pixels[0])
     }
 }
 
@@ -108,7 +144,7 @@ pub(crate) fn count_colors(argb: &[u32], stride: usize, width: usize, height: us
     let source = Source {
         width,
         height,
-        argb,
+        pixels: Pixels::argb(argb),
         stride,
         clear_transparent: false,
     };
@@ -189,22 +225,33 @@ pub(crate) fn encode(
     Ok(file)
 }
 
-/// `VP8LEncodeStream`: codes the picture's ARGB samples as a VP8L stream
-/// without its header: the transforms and the entropy-coded image only.
+/// `VP8LEncodeStream` for an alpha plane: codes the levels, whose rows follow
+/// each other, as the green of pixels that are otherwise zero. The result is a
+/// VP8L stream without its header: the transforms and the entropy-coded image
+/// only.
 ///
 /// The bits are appended to `out`, which is byte-aligned on entry and on
-/// return, and is lost on error. The colour of transparent pixels is not
-/// replaced beforehand.
-pub(crate) fn encode_stream(
+/// return, and is lost on error. Levels that are owned are gone as soon as they
+/// are not needed.
+pub(crate) fn encode_levels(
     config: &Config,
-    picture: Cow<'_, Picture<'_>>,
+    levels: Cow<'_, [u8]>,
+    width: usize,
+    height: usize,
     out: &mut Vec<u8>,
 ) -> Result<(), EncodeError> {
-    check(config, &picture)?;
+    config.validate()?;
+    let dimensions = 1..=WEBP_MAX_DIMENSION;
+    if !dimensions.contains(&width) || !dimensions.contains(&height) {
+        return Err(EncodeError::BadDimension);
+    }
+    if levels.len() != width * height {
+        return Err(EncodeError::InvalidConfiguration);
+    }
     // One bit per pixel, as is expected of an alpha plane.
-    let expected = (picture.width * picture.height) >> 3;
+    let expected = (width * height) >> 3;
     let mut bw = BitWriter::append_to(std::mem::take(out), expected)?;
-    encoder::encode_stream(config, picture, false, &mut bw)?;
+    encoder::encode_levels(config, levels, width, height, &mut bw)?;
     *out = bw.finish();
     Ok(())
 }

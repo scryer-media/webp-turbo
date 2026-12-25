@@ -10,7 +10,8 @@
 // a colour space other than 0 is refused; a macroblock is reconstructed as soon
 // as its coefficients are read, instead of a row at a time; the parsing is
 // compiled twice, for `DecDsp::run_scalar`; incremental decoding goes on after
-// the last macroblock, before the reader comes to the last bytes there are.
+// the last macroblock, before the reader comes to the last bytes there are, and
+// does not try a macroblock again at every byte.
 
 //! The main loop: frame header, residuals and the walk over macroblocks.
 
@@ -18,6 +19,8 @@ use std::ops::Range;
 
 use crate::decode::format::Window;
 use crate::decode::memory::{copied, filled};
+#[cfg(test)]
+use crate::decode::work;
 use crate::dsp::dec::DecDsp;
 use crate::dsp::dec::scalar::ScalarWork;
 use crate::error::{DecodeError, Malformed, Unsupported, Vp8Error};
@@ -685,6 +688,10 @@ impl FrameDecoder {
                 coeffs: &mut self.coeffs,
                 token_br,
             });
+            #[cfg(test)]
+            if let Some((reader, ..)) = before {
+                work::add_bytes(reader.unread().len() - token_br.unread().len());
+            }
             if let Some(before) = before
                 && !token_br.is_far_from_end()
             {
@@ -747,6 +754,9 @@ pub(super) struct PartialFrame {
     /// Where the unread data of each partition starts, and the reader if there
     /// was enough for one.
     states: [(usize, Option<ReaderState>); MAX_NUM_PARTITIONS],
+    /// How much unread data the next macroblock's partition has to have before the
+    /// macroblock is tried again. 0 if it was not tried.
+    needed: usize,
 }
 
 impl PartialFrame {
@@ -760,6 +770,7 @@ impl PartialFrame {
             first_state: br.state(),
             parts,
             states,
+            needed: 0,
         })
     }
 
@@ -794,6 +805,7 @@ impl PartialFrame {
             let (start, state) = &mut self.states[part];
             let bytes = data.range(*start, end);
             let mut token_br = match *state {
+                _ if may_grow && bytes.len() < self.needed => break,
                 Some(state) => BitReader::resume(state, bytes),
                 None if may_grow && bytes.len() < 8 => break,
                 None => BitReader::new(bytes),
@@ -807,7 +819,12 @@ impl PartialFrame {
             self.first_state = br.state();
             *start += bytes.len() - token_br.unread().len();
             *state = Some(token_br.state());
+            self.needed = 0;
             if is_suspended {
+                // An eighth more for each new try, so that all of them together
+                // take a time proportional to the data of the macroblock.
+                let have = token_br.unread().len();
+                self.needed = have + (have / 8).max(1);
                 break;
             }
         }
