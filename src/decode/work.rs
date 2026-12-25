@@ -33,12 +33,15 @@ pub(crate) fn add_pixels(pixels: usize) {
 }
 
 /// What `f` does.
+#[cfg(not(target_family = "wasm"))]
 fn count(f: impl FnOnce()) -> Work {
     WORK.take();
     f();
     WORK.take()
 }
 
+// The pictures come from the encoder's test helpers, which are not built for WebAssembly.
+#[cfg(not(target_family = "wasm"))]
 mod tests {
     use super::*;
     use crate::decode::{DecodeLimits, DecodeOptions, IncrementalDecoder, Progress};
