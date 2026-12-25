@@ -20,6 +20,35 @@ env:
   NIGHTLY_TOOLCHAIN: nightly-2026-09-01
 
 jobs:
+  # Whether the change touches anything the compiled crate is made of. A change
+  # of prose only, or of nothing but the crate's version, skips the lanes that
+  # build and test the code; `.github/scripts/changed.py` has the rule. The
+  # lanes that read the prose (hygiene, fmt, docs, package) always run.
+  changes:
+    name: changes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      code: ${{ steps.changed.outputs.code }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - id: changed
+        env:
+          EVENT: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PUSH_BASE: ${{ github.event.before }}
+          HEAD: ${{ github.sha }}
+        run: |
+          case "$EVENT" in
+            pull_request) python3 .github/scripts/changed.py "$PR_BASE" "$HEAD" >> "$GITHUB_OUTPUT" ;;
+            push) python3 .github/scripts/changed.py "$PUSH_BASE" "$HEAD" >> "$GITHUB_OUTPUT" ;;
+            *) echo "code=true" >> "$GITHUB_OUTPUT" ;;
+          esac
+          cat "$GITHUB_OUTPUT"
+
   hygiene:
     name: hygiene
     runs-on: ubuntu-24.04
@@ -67,6 +96,8 @@ jobs:
 
   clippy:
     name: clippy
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -93,11 +124,16 @@ jobs:
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
       - run: cargo doc --locked --no-deps
+      # The examples in the README and the crate documentation are compiled here,
+      # so that a change of prose alone is still checked.
+      - run: cargo test --doc --locked -p webp-turbo
 
   # The tests compare against libwebp, which the `libwebp-oracle`
   # dev-dependency builds from C on every runner.
   test:
     name: test (${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -122,6 +158,8 @@ jobs:
   # run on Linux only. See docs/unsafe-validation.md.
   cpu-cap:
     name: cpu-cap (${{ matrix.cap }}, ${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -176,6 +214,8 @@ jobs:
   # reads what the compiler writes and links nothing, so one runner does all.
   kernels:
     name: kernels
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -197,6 +237,8 @@ jobs:
   # carries code of the other direction.
   linked:
     name: linked (${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -220,6 +262,8 @@ jobs:
   # instrumented.
   unsafe-address:
     name: unsafe-address (${{ matrix.target }})
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -253,6 +297,8 @@ jobs:
   # kernels. The end of the pattern keeps a module's name from counting.
   unsafe-miri:
     name: unsafe-miri
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
@@ -274,19 +320,23 @@ jobs:
   unsafe-complete:
     name: unsafe-complete
     if: always()
-    needs: [unsafe-address, unsafe-miri]
+    needs: [changes, unsafe-address, unsafe-miri]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
+      # A lane may be skipped only when the change has no code in it.
       - env:
           RESULTS: ${{ toJSON(needs) }}
-        run: python3 -c 'import json, os; assert all(j["result"] == "success" for j in json.loads(os.environ["RESULTS"]).values()), os.environ["RESULTS"]'
+          CODE: ${{ needs.changes.outputs.code }}
+        run: python3 -c 'import json, os; ok = {"success"} if os.environ["CODE"] != "false" else {"success", "skipped"}; needs = json.loads(os.environ["RESULTS"]); assert needs["changes"]["result"] == "success" and all(j["result"] in ok for j in needs.values()), os.environ["RESULTS"]'
 
   # The library compiled to WebAssembly, with its vector instructions and
   # without. The tests compare the kernels with the portable ones, and whole
   # images with checksums; there is no libwebp there.
   wasm:
     name: wasm (${{ matrix.simd }})
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -316,6 +366,8 @@ jobs:
 
   msrv:
     name: msrv
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -336,6 +388,8 @@ jobs:
   # which is not tracked.
   fuzz:
     name: fuzz (${{ matrix.target }})
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
@@ -395,10 +449,12 @@ jobs:
   ci-complete:
     name: ci-complete
     if: always()
-    needs: [hygiene, fmt, clippy, docs, test, cpu-cap, kernels, linked, unsafe-address, unsafe-miri, unsafe-complete, wasm, msrv, fuzz, package]
+    needs: [changes, hygiene, fmt, clippy, docs, test, cpu-cap, kernels, linked, unsafe-address, unsafe-miri, unsafe-complete, wasm, msrv, fuzz, package]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
+      # A lane may be skipped only when the change has no code in it.
       - env:
           RESULTS: ${{ toJSON(needs) }}
-        run: python3 -c 'import json, os; assert all(j["result"] == "success" for j in json.loads(os.environ["RESULTS"]).values()), os.environ["RESULTS"]'
+          CODE: ${{ needs.changes.outputs.code }}
+        run: python3 -c 'import json, os; ok = {"success"} if os.environ["CODE"] != "false" else {"success", "skipped"}; needs = json.loads(os.environ["RESULTS"]); assert needs["changes"]["result"] == "success" and all(j["result"] in ok for j in needs.values()), os.environ["RESULTS"]'

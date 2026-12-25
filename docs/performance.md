@@ -3,7 +3,7 @@
 Time and memory for decoding and encoding with this crate and with libwebp 1.6.0,
 on 2026-12-24. Every file that this crate wrote had the size of libwebp's.
 
-- **Source:** version 0.3.0 before its release, git tree
+- **Source:** version 0.1.0 before its release, git tree
   `f933c63a4ed7fce4ff168b842f94703d907b0b06` on the Intel machine and
   `4e10665f9c37db54304783b6ad8c2575493a5798` on the others. The Graviton4 build
   still had SVE2 kernels, removed since, which performed the same as the dot product

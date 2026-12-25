@@ -1,6 +1,6 @@
 [package]
 name = "webp-turbo"
-version = "0.3.0"
+version = "0.1.0"
 edition = "2024"
 license = "(MIT OR Apache-2.0) AND BSD-3-Clause"
 rust-version = "1.94"
@@ -12,7 +12,9 @@ readme = "README.md"
 keywords = ["webp", "image", "encoder", "decoder"]
 categories = ["multimedia::images", "multimedia::encoding", "encoding"]
 
-include = ["/src", "LICENSE-APACHE", "LICENSE-MIT", "LICENSE-BSD-3-Clause", "PATENTS", "README.md", "CHANGELOG.md", "CONTRIBUTORS.md"]
+# Every pattern starts at the root: a bare name would also take files of that name
+# in any directory, tracked or not.
+include = ["/src", "/LICENSE-APACHE", "/LICENSE-MIT", "/LICENSE-BSD-3-Clause", "/PATENTS", "/README.md", "/CHANGELOG.md", "/CONTRIBUTORS.md"]
 
 # `fuzz` is a cargo-fuzz crate with a workspace and a nightly toolchain of its
 # own.
