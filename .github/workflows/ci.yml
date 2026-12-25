@@ -20,16 +20,18 @@ env:
   NIGHTLY_TOOLCHAIN: nightly-2026-09-01
 
 jobs:
-  # Whether the change touches anything the compiled crate is made of. A change
-  # of prose only, or of nothing but the crate's version, skips the lanes that
-  # build and test the code; `.github/scripts/changed.py` has the rule. The
-  # lanes that read the prose (hygiene, fmt, docs, package) always run.
+  # Whether the change touches the code or a workflow. Any other change, to
+  # documents, to `.gitignore` or of nothing but the crate's version, skips the
+  # lanes that build the code and runs `hygiene` alone;
+  # `.github/scripts/changed.py` has the rule. A change to `README.md` runs
+  # `docs`, where its examples are compiled.
   changes:
     name: changes
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
       code: ${{ steps.changed.outputs.code }}
+      readme: ${{ steps.changed.outputs.readme }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -45,7 +47,7 @@ jobs:
           case "$EVENT" in
             pull_request) python3 .github/scripts/changed.py "$PR_BASE" "$HEAD" >> "$GITHUB_OUTPUT" ;;
             push) python3 .github/scripts/changed.py "$PUSH_BASE" "$HEAD" >> "$GITHUB_OUTPUT" ;;
-            *) echo "code=true" >> "$GITHUB_OUTPUT" ;;
+            *) printf 'code=true\nreadme=true\n' >> "$GITHUB_OUTPUT" ;;
           esac
           cat "$GITHUB_OUTPUT"
 
@@ -81,6 +83,8 @@ jobs:
 
   fmt:
     name: fmt
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -112,6 +116,8 @@ jobs:
 
   docs:
     name: docs
+    needs: changes
+    if: needs.changes.outputs.code == 'true' || needs.changes.outputs.readme == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
@@ -125,7 +131,7 @@ jobs:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
       - run: cargo doc --locked --no-deps
       # The examples in the README and the crate documentation are compiled here,
-      # so that a change of prose alone is still checked.
+      # so that a change of the README alone is still checked.
       - run: cargo test --doc --locked -p webp-turbo
 
   # The tests compare against libwebp, which the `libwebp-oracle`
@@ -435,6 +441,8 @@ jobs:
 
   package:
     name: package
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
