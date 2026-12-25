@@ -2414,13 +2414,13 @@ mod tests {
             for low_effort in [false, true] {
                 let settings = (xsize, iter_max, window_size, low_effort);
                 let mut expected = vec![0; argb.len()];
-                let links = Links::new(Pixels::argb(&argb), &mut expected).unwrap();
-                find_matches(Pixels::argb(&argb), &mut expected, settings, links);
+                let links = Links::new(Pixels::argb(argb), &mut expected).unwrap();
+                find_matches(Pixels::argb(argb), &mut expected, settings, links);
                 let mut chain = vec![0; argb.len()];
-                let links = GreenLinks::new(Pixels::argb(&argb), &mut chain, window_size)
+                let links = GreenLinks::new(Pixels::argb(argb), &mut chain, window_size)
                     .unwrap()
                     .unwrap();
-                find_matches(Pixels::argb(&argb), &mut chain, settings, links);
+                find_matches(Pixels::argb(argb), &mut chain, settings, links);
                 assert!(chain == expected, "{} pixels, {settings:?}", argb.len());
             }
         };
@@ -2459,7 +2459,7 @@ mod tests {
     fn plain_matches(argb: &[u32], xsize: usize, iter_max: usize, window_size: usize) -> Vec<u32> {
         let size = argb.len();
         let mut chain = vec![0; size];
-        let links = Links::new(Pixels::argb(&argb), &mut chain).unwrap();
+        let links = Links::new(Pixels::argb(argb), &mut chain).unwrap();
         let mut pos = size - 2;
         while pos > 0 {
             let max_len = (size - 1 - pos).min(MAX_LENGTH);

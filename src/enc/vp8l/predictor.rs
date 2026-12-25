@@ -1268,6 +1268,9 @@ pub(super) fn residual_image(
     Ok((modes, best_bits))
 }
 
+/// The predictor of each tile, and the bits of the tile size.
+type TileModes = (Vec<u32>, u32);
+
 /// The same, without low effort, for an image that has a byte for each pixel. Its
 /// colours only differ in the green channel, and their alpha is 0 or 255.
 /// Transparent pixels keep their colour.
@@ -1282,7 +1285,7 @@ pub(super) fn residual_bytes(
     max_bits: u32,
     bytes: &mut [u8],
     colors: &mut ColorTable,
-) -> Result<((Vec<u32>, u32), Option<Vec<u32>>), EncodeError> {
+) -> Result<(TileModes, Option<Vec<u32>>), EncodeError> {
     let params = Params {
         width,
         height,
