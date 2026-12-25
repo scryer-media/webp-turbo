@@ -134,10 +134,25 @@ jobs:
       - name: Run doctests
         if: github.event_name == 'push'
         run: cargo test --doc --locked --workspace --no-fail-fast
+      # The check compares with the newest version on crates.io that is not this
+      # one. The first release has none to compare with, and a rerun of it finds
+      # only itself.
+      - name: Is there an earlier version on crates.io
+        id: earlier
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          curl -s -A "$CRATE release workflow" "https://crates.io/api/v1/crates/$CRATE/versions" > "$RUNNER_TEMP/versions.json"
+          count="$(python3 -c 'import json, os, sys; print(sum(1 for v in json.load(open(sys.argv[1])).get("versions", []) if v["num"] != os.environ["VERSION"] and not v["yanked"]))' "$RUNNER_TEMP/versions.json")"
+          echo "earlier versions on crates.io: $count"
+          if [ "$count" != 0 ]; then echo "found=true" >> "$GITHUB_OUTPUT"; fi
       - uses: taiki-e/install-action@b6b84cf49ebfe0176417bdce007c624f0db37f20 # v2.86.2
+        if: steps.earlier.outputs.found == 'true'
         with:
           tool: cargo-semver-checks@0.50.0
       - name: The public API changed no more than the version says
+        if: steps.earlier.outputs.found == 'true'
         run: cargo semver-checks -p "$CRATE"
       - name: Package
         run: cargo publish -p "$CRATE" --locked --dry-run
