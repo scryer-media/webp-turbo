@@ -1411,7 +1411,11 @@ impl Movie {
             let encoder = AnimationEncoder::new(width as u32, height as u32, &options);
             let mut encoder = encoder.map_err(|e| e.to_string())?;
             for picture in &self.pictures {
-                let config = picture.config.clone().unwrap_or_default();
+                // libwebp takes a picture without settings as a lossless one.
+                let config = picture.config.clone().unwrap_or_else(|| Config {
+                    lossless: true,
+                    ..Config::default()
+                });
                 encoder
                     .add_frame(
                         picture.image.pixels(),
