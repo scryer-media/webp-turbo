@@ -502,26 +502,25 @@ cargo run --release --locked -p webp-bench -- <directory>
 
 ### WebAssembly
 
-CPU time to go once over the test images of this repository, on an Apple M-series Mac
-in Wasmtime 47.0.3, and natively for comparison:
+CPU time to go once over five test images of this repository, and the peak memory of the
+process, on an Apple M-series Mac in Wasmtime 47.0.3, and natively for comparison. The
+lossy rows use the files of `tests/images/gallery1`, the lossless rows the lossless files
+of `tests/images/gallery2`:
 
 | | CPU ms, `simd128` | CPU ms, no flag | CPU ms, native | Peak MB, `simd128` | Peak MB, native |
 | --- | --: | --: | --: | --: | --: |
-| Decode, lossy | 36 | 61 | 27 | 15 | 9 |
-| Decode, lossless | 10 | 13 | 8 | 14 | 6 |
-| Encode, lossy, method 4 | 158 | 414 | 98 | 26 | 21 |
-| Encode, lossy, method 6 | 294 | 593 | 209 | 26 | 21 |
-| Encode, lossless, method 4 | 268 | 388 | 187 | 34 | 41 |
-| Encode, lossless, method 6 | 444 | 767 | 301 | 34 | 42 |
+| Decode, lossy | 27 | 50 | 22 | 15 | 8 |
+| Decode, lossless | 6 | 10 | 5 | 14 | 8 |
+| Encode, lossy, method 4 | 145 | 455 | 91 | 26 | 22 |
+| Encode, lossy, method 6 | 298 | 660 | 208 | 26 | 21 |
+| Encode, lossless, method 4 | 308 | 434 | 213 | 34 | 45 |
+| Encode, lossless, method 6 | 527 | 854 | 349 | 34 | 43 |
 
 The machine was doing other work at the time, so the ratios are more reliable than the
-milliseconds. In Node.js 26, whose engine is V8, the portable code takes 1.4 times the CPU
-time of `simd128` to decode lossy files and 1.9 times to encode them at method 4, and about
-the same to decode lossless ones. The most used kernels have since been written for
-WebAssembly directly: the build measured above takes 1.06 to 1.27 times their CPU time for
-lossy decoding, lossy encoding and sharp YUV, and 1.01 to 1.06 times for lossless files.
-All of this is for engines on an ARM processor. libwebp compiled to WebAssembly was not
-part of the comparison.
+milliseconds. In Node.js 26, whose engine is V8, the portable code takes 1.8 times the CPU
+time of `simd128` to decode lossy files, 1.4 times to decode lossless ones and 2.8 times to
+encode lossy files at method 4. All of this is for engines on an ARM processor. libwebp
+compiled to WebAssembly was not part of the comparison.
 
 ## Where the code comes from
 
