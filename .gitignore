@@ -41,3 +41,15 @@ tests/out/
 /docs/**/*.tsv
 /docs/**/*.tar.gz
 /docs/**/*.log
+
+# What a desktop, an editor or a patch tool leaves behind.
+Thumbs.db
+desktop.ini
+*~
+.#*
+*.swp
+*.swo
+*.bak
+*.orig
+*.rej
+*.tmp
