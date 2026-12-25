@@ -491,6 +491,7 @@ same as CPU time. The figures are from 2026-12-24, before the
 release of 0.3.0. The build for Graviton4 had kernels for SVE2, since removed, which
 took as long as those for the dot product. The conversion for sharp YUV has taken
 less memory since: on an Apple M5 Max the peak is now 56 MB, and libwebp's is 150 MB.
+So has an encode with alpha: there the peak is now 95 MB, and libwebp's is 203 MB.
 [docs/performance.md](docs/performance.md) has all methods, wall time, more machines
 and the way it was measured. `tools/webp-bench` compares the two on a directory of
 WebP files of your own:

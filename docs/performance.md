@@ -11,6 +11,9 @@ on 2026-12-24. Every file that this crate wrote had the size of libwebp's.
 - **Sharp YUV:** the conversion has taken less memory since. Its peak memory on the
   Apple M5 Max is that of git tree `eb2f6888f1848ba1ccbdbf73ee8227c282cb0914`. Its rows for
   the two AWS machines are from before, as is its time on all three.
+- **Alpha:** a lossy encode with alpha has taken less memory since. Its peak memory on
+  the Apple M5 Max is that of git tree `cf54c7047da40eb8c8aa8bb87da5781b87e7ccc9`. Its rows
+  for the two AWS machines are from before, as is its time on all three.
 - **libwebp:** built from the source in `libwebp-sys`, optimised. It chooses its own
   best kernels for the CPU.
 - **Compiler:** Rust 1.97.1
@@ -77,7 +80,7 @@ macOS 27.2.1. Other programs were running.
 | Encode, lossy, method 4 | 17.0 | 37.3 | 2.19 | 55 | 59 | 1.07 |
 | Encode, lossy, method 6 | 31.2 | 71.4 | 2.29 | 56 | 60 | 1.08 |
 | Encode, lossy, method 4, sharp YUV | 26.1 | 69.4 | 2.66 | 56 | 150 | 2.69 |
-| Encode, lossy, method 4, with alpha | 47.0 | 105.9 | 2.26 | 113 | 204 | 1.80 |
+| Encode, lossy, method 4, with alpha | 47.0 | 105.9 | 2.26 | 95 | 203 | 2.14 |
 | Encode, lossless, method 0 | 43.8 | 147.3 | 3.36 | 145 | 205 | 1.41 |
 | Encode, lossless, method 4 | 116.3 | 401.7 | 3.45 | 150 | 344 | 2.29 |
 | Encode, lossless, method 6 | 148.2 | 418.7 | 2.83 | 150 | 344 | 2.30 |
@@ -99,7 +102,7 @@ plain code on this CPU, and so do the few kernels of the lossless encoder that t
 | Encode, lossy, method 4 | 59.6 | 60.8 | 1.02 | 55 | 59 | 1.07 |
 | Encode, lossy, method 6 | 60.1 | 77.1 | 1.28 | 55 | 59 | 1.08 |
 | Encode, lossy, method 4, sharp YUV | 73.4 | 107.0 | 1.46 | 56 | 144 | 2.58 |
-| Encode, lossy, method 4, with alpha | 97.5 | 141.7 | 1.45 | 111 | 203 | 1.82 |
+| Encode, lossy, method 4, with alpha | 97.5 | 141.7 | 1.45 | 93 | 203 | 2.18 |
 | Encode, lossless, method 0 | 51.7 | 178.5 | 3.46 | 145 | 205 | 1.41 |
 | Encode, lossless, method 4 | 121.6 | 333.3 | 2.74 | 149 | 342 | 2.29 |
 | Encode, lossless, method 6 | 141.9 | 399.3 | 2.81 | 150 | 344 | 2.30 |
@@ -273,7 +276,7 @@ at the default quality: mostly 1.1 to 1.3.
 ## Memory of each function
 
 What this crate allocates at the peak, in MB, for one picture at quality 75 and method
-4, with the source at git tree `75b2e1ede1f81f69e0b13fb1481e98049ee8a4ec`. The picture
+4, with the source at git tree `cf54c7047da40eb8c8aa8bb87da5781b87e7ccc9`. The picture
 is one of `tests/images/gallery1`, repeated to fill the size. Counted are allocations,
 without the program, the file and the buffers of the caller. The pixels as RGBA take
 50.6 MB at 4096x3088 and 3.7 MB at 1280x720.
@@ -292,11 +295,11 @@ without the program, the file and the buffers of the caller. The pixels as RGBA 
 | Decode lossless, `write_pixels` | 1.0 | 1.1 | 0.2 | 0.2 |
 | Decode lossless, `decode_pixel_rows` | 9.7 | 9.8 | 3.5 | 3.5 |
 | Decode lossless, `decode_pixel_rows_from` | 10.3 | 10.8 | 3.6 | 3.6 |
-| Encode lossy, `encode_rgba8` with a slice | 49.0 | 155.1 | 3.6 | 12.1 |
-| The same, `with_low_memory` | 22.5 | 155.1 | 1.7 | 12.1 |
-| The same, `with_sharp_yuv` | 49.4 | 155.1 | 3.7 | 12.1 |
-| Encode lossy, `RowEncoder` | 49.0 | 155.1 | 3.6 | 12.1 |
-| Encode lossy, `encode_planes` | 28.4 | 142.4 | 2.2 | 11.2 |
+| Encode lossy, `encode_rgba8` with a slice | 49.0 | 101.2 | 3.6 | 9.4 |
+| The same, `with_low_memory` | 22.5 | 101.2 | 1.7 | 9.4 |
+| The same, `with_sharp_yuv` | 49.4 | 101.2 | 3.7 | 9.4 |
+| Encode lossy, `RowEncoder` | 49.0 | 101.2 | 3.6 | 9.4 |
+| Encode lossy, `encode_planes` | 28.4 | 88.6 | 2.2 | 8.4 |
 | Encode lossless, `encode_rgba8` with a slice | 163.2 | 172.3 | 25.7 | 25.7 |
 | Encode lossless, `RowEncoder` | 163.2 | 172.3 | 25.7 | 25.7 |
 
