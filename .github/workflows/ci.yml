@@ -454,10 +454,50 @@ jobs:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
       - run: cargo package --locked -p webp-turbo
 
+  # The library compiled for phones and tablets. Nothing is linked or run:
+  # this finds code that does not build there.
+  android:
+    name: android
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+      - run: |
+          for target in aarch64-linux-android armv7-linux-androideabi x86_64-linux-android; do
+            cargo check --locked --lib --target "$target"
+          done
+
+  ios:
+    name: ios
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim,x86_64-apple-ios
+      - run: |
+          for target in aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios; do
+            cargo check --locked --lib --target "$target"
+          done
+
   ci-complete:
     name: ci-complete
     if: always()
-    needs: [changes, hygiene, fmt, clippy, docs, test, cpu-cap, kernels, linked, unsafe-address, unsafe-miri, unsafe-complete, wasm, msrv, fuzz, package]
+    needs: [changes, hygiene, fmt, clippy, docs, test, cpu-cap, kernels, linked, unsafe-address, unsafe-miri, unsafe-complete, wasm, msrv, fuzz, package, android, ios]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
