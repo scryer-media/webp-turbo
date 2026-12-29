@@ -10,7 +10,7 @@ mod release;
 use std::{env, process::ExitCode};
 
 const TASKS: &str = "\
-cargo xtask release     cut a release; see `cargo xtask release --help`
+cargo xtask release     check a release; see `cargo xtask release --help`
 cargo xtask kernels     check that vector kernels got their instructions
 cargo xtask linked      check that a program that only decodes has no encoder
 cargo xtask pre-commit  what .githooks/pre-commit runs";

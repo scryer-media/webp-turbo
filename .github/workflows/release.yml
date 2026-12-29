@@ -21,7 +21,7 @@ on:
         default: true
 
 concurrency:
-  group: webp-turbo-release-${{ github.ref }}
+  group: webp-turbo-release-${{ github.actor_id }}-${{ github.triggering_actor }}
   cancel-in-progress: false
 
 permissions:
@@ -176,9 +176,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
-      # A release can be rerun after a later step failed, and
-      # `cargo xtask release --publish` uploads from the releaser's machine, so
-      # an upload that is already there is not an error.
+      # A release can be rerun after a later step failed, so an upload that is
+      # already there is not an error.
       - name: Is this version already on crates.io
         id: exists
         env:
