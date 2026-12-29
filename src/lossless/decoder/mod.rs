@@ -1074,15 +1074,13 @@ fn read_huffman_codes(
         memory.reserve_with_room(&mut hdr.htree_groups, num_stored, num_stored)?;
         hdr.htree_groups.resize(num_stored, HTreeGroup::EMPTY);
     }
-    let color_cache_bits = color_cache_size.checked_ilog2().unwrap_or(0);
-    hdr.huffman_tables
-        .expect_groups(num_stored, color_cache_bits);
+    hdr.huffman_tables.expect_groups(num_stored);
     for i in 0..num_htree_groups_max {
         match &mapping {
             None => {
                 let group = read_htree_group(br, memory, &mut hdr.huffman_tables, &mut code)?;
-                let room = num_stored.min(2 * hdr.htree_groups.len());
-                memory.reserve_with_room(&mut hdr.htree_groups, 1, room)?;
+                // For all of them at once, so that none is moved.
+                memory.reserve_with_room(&mut hdr.htree_groups, 1, num_stored)?;
                 hdr.last_dist_symbol = hdr.last_dist_symbol.max(code.last_symbol());
                 hdr.htree_groups.push(group);
             }
@@ -1113,7 +1111,6 @@ fn read_htree_group(
     tables: &mut HuffmanTables,
     code: &mut CodeReader,
 ) -> Result<HTreeGroup, DecodeError> {
-    tables.reserve_group(memory)?;
     let mut group = HTreeGroup::EMPTY;
     let mut max_bits = 0;
     for (j, htree) in group.htrees.iter_mut().enumerate() {

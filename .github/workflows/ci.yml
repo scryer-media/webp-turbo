@@ -283,6 +283,9 @@ jobs:
     env:
       SANITIZER_TARGET: ${{ matrix.target }}
       RUSTFLAGS: -Zsanitizer=address
+      # The kernels as they are written: the test profile's optimisation would
+      # remove accesses before the sanitizer sees them.
+      CARGO_PROFILE_TEST_OPT_LEVEL: 0
       # A real allocator returns null for a request it cannot meet, and the tests
       # of that path need the same from the sanitizer, which would abort instead.
       ASAN_OPTIONS: detect_leaks=1:halt_on_error=1:allocator_may_return_null=1
@@ -310,6 +313,8 @@ jobs:
     env:
       WEBP_TURBO_CPU: portable
       MIRIFLAGS: -Zmiri-strict-provenance -Zmiri-env-forward=WEBP_TURBO_CPU
+      # Miri interprets the code as it is written.
+      CARGO_PROFILE_TEST_OPT_LEVEL: 0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

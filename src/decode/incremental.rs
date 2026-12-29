@@ -899,13 +899,11 @@ impl IncrementalDecoder {
 
         let image = if chunk.is_lossy {
             let upsampling = self.options.upsampling();
-            let Some(image) = LossyImage::new(bytes, len, width, height, &output, upsampling)?
-            else {
+            let image =
+                LossyImage::new(bytes, len, width, height, &output, upsampling, &mut budget)?;
+            let Some(image) = image else {
                 return Ok(Stage::Headers(chunk));
             };
-            budget.take::<LossyImage>(1)?;
-            budget.take::<u8>(memory::lossy(width, window.width as u32) as usize)?;
-            budget.take::<u8>(image.copied())?;
             let alpha = match chunk.alpha.take() {
                 Some(alpha) => {
                     let bytes = alpha.bytes(data);

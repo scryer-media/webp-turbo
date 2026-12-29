@@ -548,6 +548,116 @@ fn buffers_and_dimensions_are_checked() {
     encode(widest, &options).unwrap();
 }
 
+/// The file of small grey pictures, of `bytes` a pixel and taken to be opaque, whose
+/// rows are apart in a buffer that ends `tail` after the last pixel, against that of
+/// the same pixels without anything between them. `tail` gets the length of a row and
+/// the stride.
+fn grey_with_a_tail(
+    bytes: usize,
+    tail: impl Fn(usize, usize) -> usize,
+    encode: impl Fn(Pixels<'_>) -> Vec<u8>,
+) {
+    for (width, height, gap) in [(1, 1, 0), (2, 1, 4), (3, 1, 1), (5, 3, 3), (16, 9, 40)] {
+        let row = width as usize * bytes;
+        let stride = row + gap;
+        let data: Vec<u8> = (0..row * height as usize).map(|i| (i * 37) as u8).collect();
+        let len = data.len() + (height as usize - 1) * gap + tail(row, stride);
+        let mut apart = vec![0xA5; len];
+        for (y, row_data) in data.chunks_exact(row).enumerate() {
+            apart[y * stride..][..row].copy_from_slice(row_data);
+        }
+        let pixels = |data| match bytes {
+            1 => Pixels::luma8(data, width, height),
+            _ => Pixels::luma_alpha8(data, width, height).with_opaque(true),
+        };
+        let expected = encode(pixels(data));
+        let actual = encode(pixels(apart).with_stride(stride));
+        assert!(actual == expected, "{width}x{height}, {len} bytes");
+    }
+}
+
+/// The buffer ends with the last pixel.
+fn no_tail(_: usize, _: usize) -> usize {
+    0
+}
+
+/// The gap after the last row, and a byte.
+fn short_tail(row: usize, stride: usize) -> usize {
+    stride - row + 1
+}
+
+/// The gap after the last row, and two more rows with theirs.
+fn tail_of_rows(row: usize, stride: usize) -> usize {
+    stride - row + 2 * stride
+}
+
+fn animated(pixels: Pixels<'_>) -> Vec<u8> {
+    let (width, height) = pixels.size();
+    let mut encoder = AnimationEncoder::new(width, height, &AnimationOptions::new()).unwrap();
+    encoder.add_frame(pixels, 0, Lossless::new()).unwrap();
+    encoder.finish(Some(100)).unwrap()
+}
+
+#[test]
+fn the_last_grey_row_may_end_with_its_last_pixel() {
+    grey_with_a_tail(2, no_tail, |p| ours(p, Lossless::new()));
+    grey_with_a_tail(1, no_tail, |p| {
+        ours(p, Lossy::new(80.0).with_sharp_yuv(true))
+    });
+    grey_with_a_tail(1, no_tail, |p| {
+        ours(p, Lossy::new(30.0).with_dithering(true))
+    });
+    grey_with_a_tail(2, no_tail, animated);
+}
+
+#[test]
+fn a_short_tail_after_opaque_grey_is_not_read() {
+    grey_with_a_tail(2, short_tail, |p| ours(p, Lossless::new()));
+}
+
+#[test]
+fn rows_after_opaque_grey_are_not_read() {
+    grey_with_a_tail(2, tail_of_rows, |p| ours(p, Lossless::new()));
+}
+
+#[test]
+fn a_short_tail_after_grey_for_sharp_yuv_is_not_read() {
+    grey_with_a_tail(1, short_tail, |p| {
+        ours(p, Lossy::new(80.0).with_sharp_yuv(true))
+    });
+}
+
+#[test]
+fn rows_after_grey_for_sharp_yuv_are_not_read() {
+    grey_with_a_tail(1, tail_of_rows, |p| {
+        ours(p, Lossy::new(80.0).with_sharp_yuv(true))
+    });
+}
+
+#[test]
+fn a_short_tail_after_grey_for_dithering_is_not_read() {
+    grey_with_a_tail(1, short_tail, |p| {
+        ours(p, Lossy::new(30.0).with_dithering(true))
+    });
+}
+
+#[test]
+fn rows_after_grey_for_dithering_are_not_read() {
+    grey_with_a_tail(1, tail_of_rows, |p| {
+        ours(p, Lossy::new(30.0).with_dithering(true))
+    });
+}
+
+#[test]
+fn a_short_tail_after_a_grey_frame_is_not_read() {
+    grey_with_a_tail(2, short_tail, animated);
+}
+
+#[test]
+fn rows_after_a_grey_frame_are_not_read() {
+    grey_with_a_tail(2, tail_of_rows, animated);
+}
+
 /// Noise comes back from this crate's own decoder, with its metadata.
 #[test]
 fn noise_makes_a_round_trip() {

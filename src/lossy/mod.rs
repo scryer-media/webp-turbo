@@ -1,6 +1,6 @@
 use crate::decode::Upsampling;
 use crate::decode::format::{Output, TakeBand, Window};
-use crate::decode::memory::set_len;
+use crate::decode::memory::{self, Budget, set_len};
 use crate::error::{DecodeError, Malformed, Vp8Error};
 use crate::lossless::ChunkData;
 
@@ -139,8 +139,8 @@ impl LossyImage {
     /// Reads the headers of a frame of `len` bytes, which has to have this size,
     /// from the first of them. `None` if more are needed.
     ///
-    /// Besides a few rows, it takes the memory for the first partition. That is
-    /// less than `data` has.
+    /// Besides itself and a few rows, it takes the memory for the first partition.
+    /// That is less than `data` has. All of it comes out of `memory`.
     pub(crate) fn new(
         data: &[u8],
         len: usize,
@@ -148,6 +148,7 @@ impl LossyImage {
         height: u32,
         output: &Output,
         upsampling: Upsampling,
+        memory: &mut Budget,
     ) -> Result<Option<Self>, DecodeError> {
         let headers = match get_headers_for(data, len, width, height) {
             Err(DecodeError::Malformed(Malformed::Vp8(Vp8Error::TooShort))) if data.len() < len => {
@@ -155,8 +156,10 @@ impl LossyImage {
             }
             result => result?,
         };
+        memory.take::<Self>(1)?;
+        memory.take::<u8>(memory::lossy(width, output.window.width as u32) as usize)?;
         Ok(Some(Self {
-            frame: vp8::PartialFrame::new(headers, &output.window)?,
+            frame: vp8::PartialFrame::new(headers, &output.window, memory)?,
             writer: io::PixelWriter::new(output, upsampling)?,
         }))
     }
@@ -202,11 +205,6 @@ impl LossyImage {
     /// How many rows of the output have their colors.
     pub(crate) const fn num_rows(&self) -> usize {
         self.writer.num_final()
-    }
-
-    /// The memory that the first partition takes.
-    pub(crate) const fn copied(&self) -> usize {
-        self.frame.copied()
     }
 }
 
@@ -272,6 +270,39 @@ mod tests {
             accepted += u32::from(assert_same_as_libwebp(&file, &format!("round {round}")));
         }
         assert!(accepted > 0);
+    }
+
+    /// The first partition counts before it is copied, on top of the image and its rows.
+    #[test]
+    fn a_partial_image_takes_its_memory_from_the_budget() {
+        let data = &VALUE_OVER_RANGE[20..];
+        let (width, height) = frame_size(data).unwrap();
+        let options = DecodeOptions::new(PixelFormat::Rgb8);
+        let output = options.output(width, height, true).unwrap();
+        let unread = vp8::get_headers(data, data.len()).unwrap().br.unread();
+        assert!(!unread.is_empty());
+        let rows = memory::lossy(width, width) as usize;
+        let needed = size_of::<LossyImage>() + rows + unread.len();
+
+        let new = |data: &[u8], len, max_memory: usize| {
+            let limits = DecodeLimits::default().with_max_memory(max_memory as u64);
+            let mut budget = memory::budget(limits, 0, 0).unwrap();
+            let upsampling = Upsampling::default();
+            let image =
+                LossyImage::new(data, len, width, height, &output, upsampling, &mut budget)?;
+            Ok((image.is_some(), budget.left()))
+        };
+        assert_eq!(new(data, data.len(), needed), Ok((true, 0)));
+        assert_eq!(new(data, data.len(), needed + 1000), Ok((true, 1000)));
+        // Nothing is taken before the headers are there.
+        assert_eq!(new(&data[..30], data.len(), needed), Ok((false, needed)));
+        for max_memory in [0, rows, needed - unread.len(), needed - 1] {
+            let result = new(data, data.len(), max_memory);
+            assert!(
+                matches!(result, Err(DecodeError::TooMuchMemory { .. })),
+                "{max_memory} of {needed} bytes: {result:?}"
+            );
+        }
     }
 
     #[test]

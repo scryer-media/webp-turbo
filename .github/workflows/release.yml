@@ -1,28 +1,19 @@
 name: release
 
-# Two ways in, the same checks and the same publish (see docs/publishing.md):
-#
-# - Run from the Actions tab (workflow_dispatch) on main with the version to
-#   release. The run refuses unless that commit already passed ci.yml, then
-#   publishes the crate to crates.io through trusted publishing and creates
-#   the tag v<version> and the GitHub release. dry_run (the default) stops
-#   after the checks.
-# - Push a signed tag v<version> on main, as `cargo xtask release` does. The
-#   run tests the tag itself, then publishes the same way.
+# Run from the Actions tab on main, by the release owner only (see
+# docs/publishing.md). The version is the
+# one in Cargo.toml. The run refuses unless that commit already passed ci.yml.
+# dry_run (the default) stops after the checks. With it off, the publish job
+# waits for the approval of the crates-io environment, then publishes the crate
+# to crates.io through trusted publishing, and the last job creates the tag
+# v<version> and the GitHub release.
 #
 # crates.io's trusted publisher is registered to this file's name and the
-# crates-io environment, so both ways have to stay in this one workflow.
+# crates-io environment.
 
 on:
-  push:
-    tags:
-      - "v*"
   workflow_dispatch:
     inputs:
-      version:
-        description: "Version to release, exactly as in Cargo.toml (e.g. 0.1.0)"
-        required: true
-        type: string
       dry_run:
         description: "Run the checks only; publish nothing"
         required: true
@@ -43,11 +34,18 @@ env:
 
 jobs:
   verify:
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.repository == 'scryer-media/webp-turbo' &&
+      github.ref == 'refs/heads/main' &&
+      vars.RELEASE_OWNER_ID != '' && github.actor_id == vars.RELEASE_OWNER_ID &&
+      github.triggering_actor == github.actor
     name: verify
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
       contents: read
+      actions: read
       checks: read
     outputs:
       version: ${{ steps.version.outputs.version }}
@@ -55,39 +53,39 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install Nextest
-        uses: taiki-e/install-action@b6b84cf49ebfe0176417bdce007c624f0db37f20 # v2.86.2
-        with:
-          tool: cargo-nextest@0.9.143
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
       - name: The version being released
         id: version
-        env:
-          INPUT_VERSION: ${{ inputs.version }}
         run: |
-          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
-            version="$INPUT_VERSION"
-            if [ "$GITHUB_REF" != refs/heads/main ]; then
-              echo "::error::a release is dispatched from main, not $GITHUB_REF"
-              exit 1
-            fi
-          else
-            version="${GITHUB_REF_NAME#v}"
-          fi
+          version="$(cargo pkgid -p "$CRATE" | sed 's/.*[#@]//')"
           if ! echo "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
             echo "::error::'$version' is not a version"
             exit 1
           fi
+          echo "releasing $version"
           echo "version=$version" >> "$GITHUB_OUTPUT"
-      - name: The manifest has this version
+      # The version already on crates.io is a rerun after a later step failed,
+      # and the publish job takes it as done. One below the newest release is
+      # a manifest that was not bumped.
+      - name: Not below the newest version on crates.io
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
-          manifest="$(cargo pkgid -p "$CRATE" | sed 's/.*[#@]//')"
-          echo "manifest $manifest, releasing $VERSION"
-          test "$manifest" = "$VERSION"
+          set -euo pipefail
+          code="$(curl -s -o "$RUNNER_TEMP/crate.json" -w '%{http_code}' -A "$CRATE release workflow" "https://crates.io/api/v1/crates/$CRATE")"
+          if [ "$code" = 404 ]; then
+            echo "$CRATE is not on crates.io yet"
+            exit 0
+          fi
+          test "$code" = 200
+          newest="$(jq -r '.crate.max_version' "$RUNNER_TEMP/crate.json")"
+          echo "newest on crates.io $newest, releasing $VERSION"
+          if [ "$(printf '%s\n%s\n' "$newest" "$VERSION" | sort -V | tail -n1)" != "$VERSION" ]; then
+            echo "::error::$VERSION is below $newest, the newest version on crates.io; bump Cargo.toml"
+            exit 1
+          fi
       - name: The changelog has a dated section for this version
         env:
           VERSION: ${{ steps.version.outputs.version }}
@@ -99,7 +97,6 @@ jobs:
       # A dispatched release creates the tag itself. One already on GitHub is
       # fine only at this commit: a release that stopped after the tag.
       - name: No tag for this version at another commit
-        if: github.event_name == 'workflow_dispatch'
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
@@ -111,29 +108,27 @@ jobs:
             exit 1
           fi
           echo "tag v$VERSION: ${tagged:-not yet created}"
-      # A dispatched release does not rerun the platform matrix; it takes
-      # ci.yml's verdict on this exact commit, which covers every platform,
-      # wasm, the MSRV and the package.
+      # The release does not rerun the platform matrix; it takes the verdict of
+      # ci.yml's run for the push of this exact commit to main, which covers
+      # every platform, wasm, the MSRV and the package.
       - name: This commit already passed CI
-        if: github.event_name == 'workflow_dispatch'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/check-runs?per_page=100" \
-            --jq '.check_runs[] | "\(.name)\t\(.conclusion)"' > "$RUNNER_TEMP/checks.tsv"
-          cat "$RUNNER_TEMP/checks.tsv"
-          conclusion="$(awk -F'\t' '$1 == "ci-complete" {print $2; exit}' "$RUNNER_TEMP/checks.tsv")"
-          if [ "$conclusion" != success ]; then
-            echo "::error::ci-complete on $GITHUB_SHA is '${conclusion:-absent}', not success; wait for ci.yml or fix it"
+          api="repos/$GITHUB_REPOSITORY"
+          suite="$(gh api "$api/actions/workflows/ci.yml/runs?branch=main&event=push&head_sha=$GITHUB_SHA&per_page=1" \
+            --jq '.workflow_runs[0] | select(.conclusion == "success") | .check_suite_id')"
+          if [[ ! "$suite" =~ ^[0-9]+$ ]]; then
+            echo "::error::no successful ci run for the push of $GITHUB_SHA to main; wait for ci.yml or fix it"
             exit 1
           fi
-      - name: Test
-        if: github.event_name == 'push'
-        run: cargo nextest run --locked --workspace --no-fail-fast
-      - name: Run doctests
-        if: github.event_name == 'push'
-        run: cargo test --doc --locked --workspace --no-fail-fast
+          result="$(gh api "$api/check-suites/$suite/check-runs?check_name=ci-complete&filter=latest" \
+            --jq '[.check_runs[] | select(.app.slug == "github-actions" and .name == "ci-complete") | (.conclusion // "pending")] | join(" ")')"
+          if [[ "$result" != success ]]; then
+            echo "::error::ci-complete in check suite $suite is '${result:-absent}', not success"
+            exit 1
+          fi
       # The check compares with the newest version on crates.io that is not this
       # one. The first release has none to compare with, and a rerun of it finds
       # only itself.
@@ -161,8 +156,13 @@ jobs:
     name: publish to crates.io
     needs: verify
     if: >-
-      !cancelled() && !inputs.dry_run
-      && needs.verify.result == 'success'
+      github.event_name == 'workflow_dispatch' &&
+      github.repository == 'scryer-media/webp-turbo' &&
+      github.ref == 'refs/heads/main' &&
+      vars.RELEASE_OWNER_ID != '' && github.actor_id == vars.RELEASE_OWNER_ID &&
+      github.triggering_actor == github.actor &&
+      !cancelled() && toJSON(inputs.dry_run) == 'false' &&
+      needs.verify.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     environment: crates-io
@@ -176,10 +176,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
-      # `cargo xtask release --publish` uploads from the releaser's machine (the
-      # first release has to, trusted publishing needs the crate to exist). The
-      # tag still lands here, and a dispatched release can be rerun after a
-      # later step failed, so an upload that is already there is not an error.
+      # A release can be rerun after a later step failed, and
+      # `cargo xtask release --publish` uploads from the releaser's machine, so
+      # an upload that is already there is not an error.
       - name: Is this version already on crates.io
         id: exists
         env:
@@ -200,7 +199,14 @@ jobs:
   github-release:
     name: github release
     needs: [verify, publish]
-    if: ${{ !cancelled() && needs.publish.result == 'success' }}
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.repository == 'scryer-media/webp-turbo' &&
+      github.ref == 'refs/heads/main' &&
+      vars.RELEASE_OWNER_ID != '' && github.actor_id == vars.RELEASE_OWNER_ID &&
+      github.triggering_actor == github.actor &&
+      !cancelled() && toJSON(inputs.dry_run) == 'false' &&
+      needs.publish.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -220,9 +226,8 @@ jobs:
             awk 'NR>1 && /^## /{ n++; if (n==2) exit } n==1' CHANGELOG.md > notes.md
           fi
           cat notes.md
-      # A pushed tag already exists; a dispatched release creates v<version>
-      # at the commit it checked. A tag created with this job's token starts
-      # no workflow, so this does not run the release a second time.
+      # The release, and its tag if there is none yet, at the exact commit that
+      # was checked. A tag created with this job's token starts no workflow.
       - name: Create the release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -232,11 +237,6 @@ jobs:
             echo "release v$VERSION already exists"
             exit 0
           fi
-          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
-            target=(--target "$GITHUB_SHA")
-          else
-            target=(--verify-tag)
-          fi
-          gh release create "v$VERSION" "${target[@]}" \
+          gh release create "v$VERSION" --target "$GITHUB_SHA" \
             --title "$CRATE $VERSION" \
             --notes-file notes.md

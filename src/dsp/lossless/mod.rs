@@ -854,10 +854,10 @@ impl<const BYTES: usize> Palette<BYTES> {
         }
         assert!(transform.bits <= 3 && transform.xsize > 0);
         assert!((BYTES == 3 || BYTES == 4) && BYTES == layout.bytes());
-        // At most 256, and one for each index of the bits a pixel has.
-        let mut pixels = vec![0; BYTES * transform.data.len()];
-        convert_bgra(kernels(), layout, &transform.data, &mut pixels);
-        let (pixels, _) = pixels.as_chunks::<BYTES>();
+        // One for each index of the bits a pixel has, which are 8 at most.
+        let mut pixels = [[0; BYTES]; 256];
+        let colors = &transform.data[..transform.data.len().min(256)];
+        convert_bgra(kernels(), layout, colors, pixels.as_flattened_mut());
         let bits_per_pixel = 8 >> transform.bits;
         let bit_mask = (1usize << bits_per_pixel) - 1;
         let mut palette = Self {
@@ -875,7 +875,7 @@ impl<const BYTES: usize> Palette<BYTES> {
             {
                 let index = (packed >> (x * bits_per_pixel)) & bit_mask;
                 let argb = transform.data.get(index).copied().unwrap_or_default();
-                pixel.copy_from_slice(pixels.get(index).unwrap_or(&[0; BYTES]));
+                pixel.copy_from_slice(&pixels[index]);
                 palette.opaque[packed] &= argb >> 24 == 0xff;
             }
         }

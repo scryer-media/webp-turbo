@@ -4,12 +4,12 @@
 // libwebp, which these compare with, is not built for WebAssembly.
 #![cfg(not(target_family = "wasm"))]
 
-use libwebp_oracle::alloc::{Counting, peak};
+use libwebp_oracle::alloc::{Counting, peak, peak_moving};
 use webp_turbo::mux::{Mux, MuxFrame};
 use webp_turbo::{
     AlphaOutput, AnimationEncoder, AnimationOptions, Coding, Compression, Crop, DecodeError,
     DecodeLimits, DecodeOptions, DecodeOutput, EncodeOptions, IncrementalDecoder, Lossless,
-    LosslessError, Lossy, Malformed, PixelFormat, Pixels, ReadError, decode_from,
+    LosslessError, Lossy, Malformed, PixelFormat, Pixels, Progress, ReadError, decode_from,
     decode_pixel_rows_from, encode_rgba8, read, read_from, write_pixels_from,
 };
 
@@ -848,6 +848,204 @@ fn a_limit_covers_planes_and_what_goes_to_a_buffer() {
                     Err(error) => panic!("{error:?}"),
                 }
             }
+        }
+    }
+}
+
+/// `file`, a lossy image and nothing else, whose first partition is as long as one can be.
+/// What it has more is zeros at its end, which no macroblock needs.
+fn with_long_first_partition(file: &[u8]) -> Vec<u8> {
+    const LONGEST: u32 = (1 << 19) - 1;
+    assert_eq!(&file[12..16], b"VP8 ");
+    let len = u32::from_le_bytes(file[16..20].try_into().unwrap()) as usize;
+    let frame = &file[20..][..len];
+    let tag = u32::from_le_bytes([frame[0], frame[1], frame[2], 0]);
+    let tokens = 10 + (tag >> 5) as usize;
+
+    let mut data = ((tag & 0x1f) | (LONGEST << 5)).to_le_bytes()[..3].to_vec();
+    data.extend(&frame[3..tokens]);
+    data.resize(10 + LONGEST as usize, 0);
+    data.extend(&frame[tokens..]);
+    let len = data.len() as u32;
+    data.resize(data.len().next_multiple_of(2), 0);
+    let riff_len = (data.len() as u32 + 12).to_le_bytes();
+    [
+        &b"RIFF"[..],
+        &riff_len,
+        b"WEBPVP8 ",
+        &len.to_le_bytes(),
+        &data,
+    ]
+    .concat()
+}
+
+/// The first partition of a lossy image is copied when the file is in the caller's hands.
+/// Its length is what the file says, and counts before that.
+#[test]
+fn a_first_partition_over_the_limit_is_not_copied() {
+    const LIMIT: usize = 64 << 10;
+    let short = encoded(61, 41, false, true);
+    let long = with_long_first_partition(&short);
+    let options = DecodeOptions::new(PixelFormat::Rgb8);
+    let at_once = |file| {
+        let image = read(file, DecodeLimits::default()).unwrap();
+        image.to_pixels(&options).unwrap()
+    };
+    let expected = at_once(&short);
+    assert!(at_once(&long) == expected);
+    let decode = |file: &[u8], update: bool, limit| -> (Result<_, DecodeError>, _) {
+        peak(|| {
+            let mut decoder = IncrementalDecoder::new(limits(limit), &options);
+            let progress = if update {
+                decoder.update(file)?
+            } else {
+                decoder.push(file)?
+            };
+            assert_eq!(progress, Progress::Complete);
+            Ok(decoder.into_pixels())
+        })
+    };
+    for update in [true, false] {
+        assert!(decode(&short, update, LIMIT).0.unwrap() == expected);
+        for (name, file) in [("short", &short), ("long", &long)] {
+            // The least that is enough.
+            let (mut below, mut enough) = (0, 1 << 30);
+            while enough - below > 1 {
+                let limit = below + (enough - below) / 2;
+                match decode(file, update, limit).0 {
+                    Ok(pixels) => {
+                        assert!(pixels == expected);
+                        enough = limit;
+                    }
+                    result => {
+                        assert!(is_refused(&result), "{result:?}");
+                        below = limit;
+                    }
+                }
+            }
+            println!("{name}, update: {update}: {enough} bytes are enough");
+            assert!(decode(file, update, enough).1 <= enough);
+        }
+        let (result, memory) = decode(&long, update, LIMIT);
+        assert!(is_refused(&result), "{result:?}");
+        assert!(memory <= LIMIT, "update: {update}: {memory} bytes");
+    }
+}
+
+/// The limit also holds while the colours of a palette are prepared.
+#[test]
+fn a_limit_covers_an_image_with_a_palette() {
+    let (width, height) = (128, 128);
+    let pixels: Vec<u8> = (0..width * height)
+        .flat_map(|i: u32| {
+            let color = (i.wrapping_mul(0x9e37_79b1) >> 24) as u8;
+            [color, color.wrapping_mul(7), color ^ 0x5a, 255]
+        })
+        .collect();
+    let options = EncodeOptions::new(coding(true));
+    let file = encode_rgba8(&pixels, width, height, &options).unwrap();
+    // There is a transform, and the first is the palette.
+    assert_eq!(&file[12..16], b"VP8L");
+    assert_eq!(file[25] & 0b111, 0b111);
+
+    let image = read(&file, DecodeLimits::default()).unwrap();
+    for format in [PixelFormat::Rgb8, PixelFormat::Rgba8] {
+        let options = DecodeOptions::new(format);
+        let mut out = vec![0; image.output_size(&options).unwrap().len];
+        let expected = image.to_pixels(&options).unwrap();
+        let mut decode = |limit| {
+            peak(|| read(&file, limits(limit)).and_then(|i| i.write_pixels(&mut out, &options)))
+        };
+        let (result, most) = decode(usize::MAX);
+        result.unwrap();
+        let mut accepted = 0;
+        let mut over = 0;
+        for limit in (0..most + most / 4).step_by(64) {
+            let (result, memory) = decode(limit);
+            over = over.max(memory.saturating_sub(limit));
+            match result {
+                Ok(()) => accepted += 1,
+                result => assert!(is_refused(&result), "{result:?}"),
+            }
+        }
+        assert!(accepted > 0, "{format:?}");
+        assert_eq!(over, 0, "{format:?}: bytes over the limit, {most} are used");
+        assert!(out == expected, "{format:?}");
+    }
+}
+
+/// An image with 512 groups of Huffman codes that are numbered in order, so that
+/// they are stored one after the other as they are read.
+fn groups_in_order() -> Vec<u8> {
+    let (width, height) = (128, 64);
+    let mut w = BitWriter::default();
+    w.put(0x2f, 8)
+        .put(width - 1, 14)
+        .put(height - 1, 14)
+        .put(0, 4)
+        .put(0, 2)
+        .put(1, 1)
+        .put(0, 3);
+    w.put(0, 1);
+    w.put(0, 1).put(12 - 4, 4).put(0, 11 * 3).put(1, 3);
+    w.put(1, 1).put(3, 3).put(254, 8);
+    w.put_code(&[0, 1]);
+    w.put_code(&[0]).put_code(&[0]).put_code(&[0]);
+    for i in 0..512 {
+        w.put(i, 9);
+    }
+    for group in 0..512 {
+        w.put_code(&[group & 0xff, group >> 8 | 0x80])
+            .put_code(&[11])
+            .put_code(&[12])
+            .put_code(&[255])
+            .put_code(&[0]);
+    }
+    for i in 0..width * height {
+        w.put(i / 7, 1);
+    }
+    w.lossless_file()
+}
+
+/// An allocator may move a buffer that grows, and then the old one is there until
+/// the new one has its contents. The limit holds then as well, and no more is needed
+/// than without.
+#[test]
+fn a_limit_holds_if_buffers_that_grow_are_moved() {
+    let mut files = images("gallery2");
+    files.extend(images("regression"));
+    files.push(("lossless 640x480".into(), encoded(640, 480, true, true)));
+    files.push(("alpha 640x480".into(), encoded(640, 480, false, false)));
+    files.push(("groups, all: true".into(), many_groups(true)));
+    files.push(("groups, all: false".into(), many_groups(false)));
+    files.push(("groups in order".into(), groups_in_order()));
+    let moved = |file: &[u8], limit: usize| {
+        let image = match read(file, limits(limit)) {
+            Ok(image) => image,
+            Err(error) => return (Err(error), 0),
+        };
+        let options = DecodeOptions::new(image.native_format());
+        let mut pixels = vec![1; image.output_size(&options).unwrap().len];
+        peak_moving(|| image.write_pixels(&mut pixels, &options))
+    };
+    for (name, file) in files {
+        if read(&file, DecodeLimits::default()).unwrap().is_animated() {
+            continue;
+        }
+        if name == "groups in order" {
+            assert!(libwebp_oracle::decode_rgba(&file).is_some(), "{name}");
+        }
+        let (result, counted) = decode(&file, usize::MAX);
+        result.unwrap();
+        let (result, memory) = moved(&file, counted);
+        result.unwrap();
+        assert!(memory <= counted, "{name}: {memory} bytes, limit {counted}");
+        let mut limit = 1024;
+        while limit < counted {
+            let (result, memory) = moved(&file, limit);
+            assert!(is_refused(&result), "{name}: limit {limit} of {counted}");
+            assert!(memory <= limit, "{name}: {memory} bytes, limit {limit}");
+            limit += (limit / 16).max(64);
         }
     }
 }

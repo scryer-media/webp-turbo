@@ -1,8 +1,8 @@
 //! `cargo xtask release`: run the checks the release workflow runs, create the
-//! signed tag and push it. `.github/workflows/release.yml` publishes to
-//! crates.io and creates the GitHub release when the tag arrives. The same
-//! workflow can also be dispatched from the Actions tab, which needs no local
-//! tag at all; see `docs/publishing.md`.
+//! signed tag and push it. `.github/workflows/release.yml`, run from the
+//! Actions tab, publishes to crates.io and creates the GitHub release; it needs
+//! no local tag, and takes one that is at the commit it runs on. See
+//! `docs/publishing.md`.
 
 use std::{env, process::ExitCode};
 
@@ -25,7 +25,7 @@ cargo xtask release [--dry-run] [--publish] [--skip-tests]
   --publish     after tagging, `cargo publish` from this machine, then push
                 the tag (the first release, before trusted publishing exists)
   --skip-tests  leave out native tests and doctests; CI on the release commit
-                and the workflow's own verify job both run them";
+                runs them";
 
 struct Release {
     dry_run: bool,
@@ -227,10 +227,12 @@ impl Release {
         }
         if publish {
             println!(
-                "release: published {version} and pushed {tag}; the workflow finds it on crates.io and only creates the GitHub release"
+                "release: published {version} and pushed {tag}; run the release workflow from the Actions tab: it finds the version on crates.io and only creates the GitHub release"
             );
         } else {
-            println!("release: pushed {tag}; the release workflow publishes it");
+            println!(
+                "release: pushed {tag}; run the release workflow from the Actions tab to publish it"
+            );
         }
         Ok(())
     }

@@ -68,6 +68,12 @@ impl Budget {
         zeroed(len).ok_or(DecodeError::OutOfMemory)
     }
 
+    /// A copy of a slice.
+    pub(crate) fn copied<T: Copy>(&mut self, values: &[T]) -> Result<Vec<T>, DecodeError> {
+        self.take::<T>(values.len())?;
+        copied(values)
+    }
+
     /// Makes room for `additional` values more. As in [`Vec::reserve`], the room
     /// at least doubles, so that adding a few at a time stays cheap.
     pub(crate) fn reserve<T>(
@@ -81,6 +87,9 @@ impl Budget {
 
     /// Makes room for `additional` values more. If there is not enough, there
     /// is for `room` in all then, or for more if that is not enough either.
+    ///
+    /// A buffer that grows may be moved, and then the old one is there as well
+    /// until the new one has its contents. Both count while it grows.
     pub(crate) fn reserve_with_room<T>(
         &mut self,
         values: &mut Vec<T>,
@@ -90,10 +99,10 @@ impl Budget {
         let (len, capacity) = (values.len(), values.capacity());
         if additional > capacity - len {
             let new = len.saturating_add(additional).max(room);
-            self.take::<T>(new - capacity)?;
-            values
-                .try_reserve_exact(new - len)
-                .map_err(|_| DecodeError::OutOfMemory)?;
+            self.take::<T>(new)?;
+            let result = values.try_reserve_exact(new - len);
+            self.give_back::<T>(if result.is_ok() { capacity } else { new });
+            result.map_err(|_| DecodeError::OutOfMemory)?;
         }
         Ok(())
     }
@@ -129,7 +138,7 @@ pub(crate) fn zeros<T: Zeroable>(len: usize) -> Result<Vec<T>, DecodeError> {
     zeroed(len).ok_or(DecodeError::OutOfMemory)
 }
 
-/// A copy of a slice.
+/// A copy of a slice, which is not counted.
 pub(crate) fn copied<T: Copy>(values: &[T]) -> Result<Vec<T>, DecodeError> {
     let mut copy = Vec::new();
     copy.try_reserve_exact(values.len())

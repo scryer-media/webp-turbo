@@ -187,7 +187,9 @@ impl<'a> Pixels<'a> {
         pixels
             .try_reserve_exact(len)
             .map_err(|_| EncodeError::OutOfMemory)?;
-        for row in self.data.chunks(stride).map(|data| &data[..row]) {
+        // With a stride, the buffer may go on after the last row.
+        let rows = self.data.chunks(stride).take(self.height as usize);
+        for row in rows.map(|data| &data[..row]) {
             for pixel in row.chunks_exact(step) {
                 pixels.extend_from_slice(&[pixel[0]; 3]);
                 if has_alpha {

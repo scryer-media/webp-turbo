@@ -39,6 +39,24 @@ at the commit it was taken from, `9a82a7f` (just after v0.2.5).
 - The tests compare against libwebp 1.6.0 through `libwebp-sys`, in place of
   the `webp` crate and its libwebp 1.3.1.
 
+## 0.1.1
+
+Fixes:
+ - Encoding grey or grey and alpha pixels with a stride no longer panics, or refuses
+   the buffer, when the buffer goes on after the last row. This was so with sharp YUV,
+   with dithering, and for grey and alpha pixels that are said to be opaque, also as
+   a frame of an animation.
+ - `IncrementalDecoder` counts the first partition of a lossy image against
+   `DecodeLimits::max_memory` before it copies it. A file could have it hold up to
+   512 KiB over the limit until the image was refused.
+ - Decoding a lossless image with a palette no longer takes up to 1 KiB outside
+   `DecodeLimits::max_memory` for the colours of the palette.
+ - Decoding counts a buffer that grows at its old and its new size together against
+   `DecodeLimits::max_memory`, and the lookup tables of a lossless image are not
+   moved once they are allocated. The limit now holds with an allocator that moves a
+   block when it grows, where a lossless image could take up to about 1.6 times the
+   limit.
+
 ## 0.1.0
 
 The first release. The reference is libwebp 1.6.0: the same pixels and settings give
