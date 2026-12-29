@@ -4,7 +4,7 @@
 // libwebp, which these compare with, is not built for WebAssembly.
 #![cfg(not(target_family = "wasm"))]
 
-use libwebp_oracle::alloc::{Counting, peak};
+use libwebp_oracle::alloc::{Counting, peak, peak_moving};
 use webp_turbo::mux::{Mux, MuxFrame};
 use webp_turbo::{
     AlphaOutput, AnimationEncoder, AnimationOptions, Coding, Compression, Crop, DecodeError,
@@ -971,5 +971,81 @@ fn a_limit_covers_an_image_with_a_palette() {
         assert!(accepted > 0, "{format:?}");
         assert_eq!(over, 0, "{format:?}: bytes over the limit, {most} are used");
         assert!(out == expected, "{format:?}");
+    }
+}
+
+/// An image with 512 groups of Huffman codes that are numbered in order, so that
+/// they are stored one after the other as they are read.
+fn groups_in_order() -> Vec<u8> {
+    let (width, height) = (128, 64);
+    let mut w = BitWriter::default();
+    w.put(0x2f, 8)
+        .put(width - 1, 14)
+        .put(height - 1, 14)
+        .put(0, 4)
+        .put(0, 2)
+        .put(1, 1)
+        .put(0, 3);
+    w.put(0, 1);
+    w.put(0, 1).put(12 - 4, 4).put(0, 11 * 3).put(1, 3);
+    w.put(1, 1).put(3, 3).put(254, 8);
+    w.put_code(&[0, 1]);
+    w.put_code(&[0]).put_code(&[0]).put_code(&[0]);
+    for i in 0..512 {
+        w.put(i, 9);
+    }
+    for group in 0..512 {
+        w.put_code(&[group & 0xff, group >> 8 | 0x80])
+            .put_code(&[11])
+            .put_code(&[12])
+            .put_code(&[255])
+            .put_code(&[0]);
+    }
+    for i in 0..width * height {
+        w.put(i / 7, 1);
+    }
+    w.lossless_file()
+}
+
+/// An allocator may move a buffer that grows, and then the old one is there until
+/// the new one has its contents. The limit holds then as well, and no more is needed
+/// than without.
+#[test]
+fn a_limit_holds_if_buffers_that_grow_are_moved() {
+    let mut files = images("gallery2");
+    files.extend(images("regression"));
+    files.push(("lossless 640x480".into(), encoded(640, 480, true, true)));
+    files.push(("alpha 640x480".into(), encoded(640, 480, false, false)));
+    files.push(("groups, all: true".into(), many_groups(true)));
+    files.push(("groups, all: false".into(), many_groups(false)));
+    files.push(("groups in order".into(), groups_in_order()));
+    let moved = |file: &[u8], limit: usize| {
+        let image = match read(file, limits(limit)) {
+            Ok(image) => image,
+            Err(error) => return (Err(error), 0),
+        };
+        let options = DecodeOptions::new(image.native_format());
+        let mut pixels = vec![1; image.output_size(&options).unwrap().len];
+        peak_moving(|| image.write_pixels(&mut pixels, &options))
+    };
+    for (name, file) in files {
+        if read(&file, DecodeLimits::default()).unwrap().is_animated() {
+            continue;
+        }
+        if name == "groups in order" {
+            assert!(libwebp_oracle::decode_rgba(&file).is_some(), "{name}");
+        }
+        let (result, counted) = decode(&file, usize::MAX);
+        result.unwrap();
+        let (result, memory) = moved(&file, counted);
+        result.unwrap();
+        assert!(memory <= counted, "{name}: {memory} bytes, limit {counted}");
+        let mut limit = 1024;
+        while limit < counted {
+            let (result, memory) = moved(&file, limit);
+            assert!(is_refused(&result), "{name}: limit {limit} of {counted}");
+            assert!(memory <= limit, "{name}: {memory} bytes, limit {limit}");
+            limit += (limit / 16).max(64);
+        }
     }
 }

@@ -51,6 +51,10 @@ Fixes:
    512 KiB over the limit until the image was refused.
  - Decoding a lossless image with a palette no longer takes up to 1 KiB outside
    `DecodeLimits::max_memory` for the colours of the palette.
+ - Decoding counts a buffer that grows at its old and its new size together against
+   `DecodeLimits::max_memory`, and the lookup tables of a lossless image are allocated
+   at their final size. The limit now holds with an allocator that moves a block when
+   it grows, where a lossless image could take up to about 1.6 times the limit.
 
 ## 0.1.0
 
