@@ -32,6 +32,9 @@ the first release.
    the branch `main`, with the release owner as its required reviewer. No
    secrets are needed, the workflow gets a short-lived token from crates.io
    through OIDC.
+4. **Set the repository variable `RELEASE_OWNER_ID`** to the numeric id of the
+   release owner's GitHub account. A run started or rerun by anyone else
+   skips every job, and so does every run while the variable is not set.
 
 The release workflow needs `contents: write` to create the GitHub release,
 which it requests for that job only.

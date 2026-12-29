@@ -1,6 +1,7 @@
 name: release
 
-# Run from the Actions tab on main (see docs/publishing.md). The version is the
+# Run from the Actions tab on main, by the release owner only (see
+# docs/publishing.md). The version is the
 # one in Cargo.toml. The run refuses unless that commit already passed ci.yml.
 # dry_run (the default) stops after the checks. With it off, the publish job
 # waits for the approval of the crates-io environment, then publishes the crate
@@ -33,7 +34,12 @@ env:
 
 jobs:
   verify:
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.repository == 'scryer-media/webp-turbo' &&
+      github.ref == 'refs/heads/main' &&
+      vars.RELEASE_OWNER_ID != '' && github.actor_id == vars.RELEASE_OWNER_ID &&
+      github.triggering_actor == github.actor
     name: verify
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -150,7 +156,11 @@ jobs:
     name: publish to crates.io
     needs: verify
     if: >-
-      github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
+      github.event_name == 'workflow_dispatch' &&
+      github.repository == 'scryer-media/webp-turbo' &&
+      github.ref == 'refs/heads/main' &&
+      vars.RELEASE_OWNER_ID != '' && github.actor_id == vars.RELEASE_OWNER_ID &&
+      github.triggering_actor == github.actor &&
       !cancelled() && toJSON(inputs.dry_run) == 'false' &&
       needs.verify.result == 'success'
     runs-on: ubuntu-24.04
@@ -190,7 +200,11 @@ jobs:
     name: github release
     needs: [verify, publish]
     if: >-
-      github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
+      github.event_name == 'workflow_dispatch' &&
+      github.repository == 'scryer-media/webp-turbo' &&
+      github.ref == 'refs/heads/main' &&
+      vars.RELEASE_OWNER_ID != '' && github.actor_id == vars.RELEASE_OWNER_ID &&
+      github.triggering_actor == github.actor &&
       !cancelled() && toJSON(inputs.dry_run) == 'false' &&
       needs.publish.result == 'success'
     runs-on: ubuntu-24.04
