@@ -19,7 +19,7 @@
 //! Huffman codes, decoded through two-level lookup tables.
 
 use super::bit_reader::{BitReader, Lookahead};
-use crate::decode::memory::{Budget, filled};
+use crate::decode::memory::Budget;
 use crate::error::{DecodeError, LosslessError};
 
 /// Longest code the format allows.
@@ -235,8 +235,10 @@ pub(super) fn root_entry(root: &RootTable, br: &Lookahead<'_>) -> HuffmanCode {
 pub(super) struct HuffmanTables {
     roots: Vec<HuffmanCode>,
     /// For each code, its second-level tables one after the other. Empty if it
-    /// has none.
-    rest: Vec<Box<[HuffmanCode]>>,
+    /// has none. The entries are kept as the numbers they are, so that what the
+    /// compiler makes for this vector is not named after the decoder: a program
+    /// that only encodes may share it.
+    rest: Vec<Box<[u32]>>,
 }
 
 /// The first-level tables of a group.
@@ -276,7 +278,7 @@ impl HuffmanTables {
     fn second(&self, table: u32, index: usize) -> HuffmanCode {
         let tables = self.rest.get((table >> HUFFMAN_TABLE_BITS) as usize);
         let entry = tables.and_then(|tables| tables.get(index));
-        entry.copied().unwrap_or_default()
+        HuffmanCode(entry.copied().unwrap_or_default())
     }
 
     /// Decodes the next symbol with the table that starts at `table`.
@@ -348,8 +350,7 @@ impl HuffmanTables {
 
         // Fill in the second-level tables and lead to them from the root table.
         let size = second_level_size(*count, key);
-        memory.take::<HuffmanCode>(size)?;
-        let mut second = filled(HuffmanCode::default(), size)?.into_boxed_slice();
+        let mut second = memory.zeros::<u32>(size)?.into_boxed_slice();
         let mut count = *count;
         let mut symbols = sorted[done..].iter().copied();
         let mut low = usize::MAX;
@@ -371,7 +372,7 @@ impl HuffmanTables {
                 let entries = second.get_mut(table + (key >> ROOT_BITS)..end);
                 let entries = entries.ok_or(LosslessError::HuffmanCode)?;
                 for entry in entries.iter_mut().step_by(1 << bits) {
-                    *entry = code;
+                    *entry = code.0;
                 }
                 key = get_next_key(key, len);
                 count[len] -= 1;
@@ -796,7 +797,8 @@ mod tests {
                     *entry = HuffmanCode::new(entry.bits(), distance as u16);
                 }
             }
-            entries.extend_from_slice(&self.rest[(table >> HUFFMAN_TABLE_BITS) as usize]);
+            let rest = &self.rest[(table >> HUFFMAN_TABLE_BITS) as usize];
+            entries.extend(rest.iter().map(|&entry| HuffmanCode(entry)));
             entries
         }
     }
@@ -929,7 +931,8 @@ mod tests {
                 end += size;
             }
             assert_eq!(end, block.len(), "{lengths:?}");
-            assert!(block.iter().all(|entry| entry.bits() > 0), "{lengths:?}");
+            let has_bits = |&entry: &u32| HuffmanCode(entry).bits() > 0;
+            assert!(block.iter().all(has_bits), "{lengths:?}");
         }
     }
 
