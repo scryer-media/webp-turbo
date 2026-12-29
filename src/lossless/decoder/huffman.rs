@@ -349,7 +349,7 @@ impl HuffmanTables {
         }
 
         // Fill in the second-level tables and lead to them from the root table.
-        let size = second_level_size(*count, key);
+        let size = second_level_size(*count);
         let mut second = memory.zeros::<u32>(size)?.into_boxed_slice();
         let mut count = *count;
         let mut symbols = sorted[done..].iter().copied();
@@ -384,20 +384,31 @@ impl HuffmanTables {
     }
 }
 
-/// How many entries the second-level tables of a code have. `count` and `key` are
-/// what [`HuffmanTables::build`] fills them from, and this goes through the codes
-/// as it does.
-fn second_level_size(mut count: LengthCounts, mut key: usize) -> usize {
+/// How many entries the second-level tables of a code have, from how many codes
+/// there are of each length. The code is complete, so the codes that follow the
+/// first of a second-level table fill it exactly, in order.
+fn second_level_size(mut count: LengthCounts) -> usize {
     let mut size = 0;
-    let mut low = usize::MAX;
-    for len in ROOT_BITS + 1..=MAX_ALLOWED_CODE_LENGTH {
-        while count[len] > 0 {
-            if key % ROOT_SIZE != low {
-                low = key % ROOT_SIZE;
-                size += 1 << next_table_bit_size(&count, len, ROOT_BITS);
+    let mut len = ROOT_BITS + 1;
+    while len <= MAX_ALLOWED_CODE_LENGTH {
+        if count[len] == 0 {
+            len += 1;
+            continue;
+        }
+        let table_bits = next_table_bit_size(&count, len, ROOT_BITS);
+        size += 1 << table_bits;
+        // Take the codes that the table holds.
+        let mut left = 1usize << table_bits;
+        let mut of_len = len;
+        while left > 0 && of_len <= ROOT_BITS + table_bits {
+            let each = 1 << (ROOT_BITS + table_bits - of_len);
+            let num = (left / each).min(count[of_len] as usize);
+            count[of_len] -= num as u32;
+            left -= num * each;
+            if count[of_len] > 0 {
+                break;
             }
-            key = get_next_key(key, len);
-            count[len] -= 1;
+            of_len += 1;
         }
     }
     size
@@ -907,14 +918,8 @@ mod tests {
         let (tables, codes) = several_codes();
         for (code, table, lengths) in codes {
             let block = &tables.rest[table as usize / ROOT_SIZE];
-            let SortedCode {
-                count,
-                num_codes,
-                sorted,
-            } = &code.code;
-            let mut root = [HuffmanCode::default(); ROOT_SIZE];
-            let (key, _) = fill_root_table(&mut root, ROOT_BITS, count, &sorted[..*num_codes]);
-            assert_eq!(second_level_size(*count, key), block.len(), "{lengths:?}");
+            let size = second_level_size(code.code.count);
+            assert_eq!(size, block.len(), "{lengths:?}");
 
             // One after the other, with nothing between them or left over.
             let mut seconds: Vec<_> = tables
