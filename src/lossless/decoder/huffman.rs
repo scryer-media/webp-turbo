@@ -7,11 +7,12 @@
 // The licence is in LICENSE-BSD-3-Clause and the patent grant in PATENTS, at
 // the root of this crate.
 //
-// Changes from the original: translated to Rust; the first-level tables are in
-// one vector, with room for all of them from the start, and the second-level
-// tables of a code in a block of their own of the size they take, instead of a
-// chain of segments of the largest size that the groups can have, and a table is
-// known by the index of its first level; what is allocated is counted; a
+// Changes from the original: translated to Rust; the segments that tables
+// are in hold only first levels, and each has room for as many codes as were read
+// before it, up to those still to come, instead of the largest size that all
+// groups can have; the second-level tables of a code are in a block of their own
+// of the size they take; a table is known by its segment and where its first level
+// is in that; what is allocated is counted; a
 // code is checked from the number of codes of each length, and its table filled
 // in one pass that doubles the part done with each length; reading with a
 // `Lookahead` and `PixelTable` are new.
@@ -228,11 +229,26 @@ pub(super) fn root_entry(root: &RootTable, br: &Lookahead<'_>) -> HuffmanCode {
     root[usize::from(br.bits() as u8)]
 }
 
-/// Lookup tables. Those of the first level are one after the other. The
-/// second-level tables of each code are in a block of their own, which is
-/// allocated once their size is known, so that none is moved as more are added.
+/// Lookup tables, in segments that have room for more codes each time. A segment
+/// is allocated when the first of its codes is there, and never grows. So no table
+/// is moved, and a file that says it has many groups gets memory for at most twice
+/// as many as it had valid codes for, or for the first segment.
+///
+/// A table is known by a number: its segment in the high bits, and where its
+/// first level starts in that in the low [`OFFSET_BITS`]. The number of an entry
+/// of the first level is that and up to 255 more.
 #[derive(Clone, Debug, Default)]
 pub(super) struct HuffmanTables {
+    segments: [Segment; NUM_SEGMENTS],
+    /// How many of them are allocated.
+    num_segments: usize,
+    /// How many codes there are to be.
+    num_expected: usize,
+}
+
+#[derive(Clone, Debug, Default)]
+struct Segment {
+    /// The first-level tables, one after the other.
     roots: Vec<HuffmanCode>,
     /// For each code, its second-level tables one after the other. Empty if it
     /// has none. The entries are kept as the numbers they are, so that what the
@@ -241,47 +257,102 @@ pub(super) struct HuffmanTables {
     rest: Vec<Box<[u32]>>,
 }
 
-/// The first-level tables of a group.
-const GROUP_ROOTS: usize = HUFFMAN_CODES_PER_META_CODE << HUFFMAN_TABLE_BITS;
+const OFFSET_BITS: u32 = 28;
+const OFFSET_MASK: usize = (1 << OFFSET_BITS) - 1;
+/// As many as the bits above the offset can tell apart, so that none of their
+/// values is outside. The most groups there can be, 65536, take 14.
+const NUM_SEGMENTS: usize = 1 << (u32::BITS - OFFSET_BITS);
+/// The codes of the first segment, if there are to be as many: those of 8 groups,
+/// in about 40 KiB. That is little for any image, and enough for the segments to
+/// hold all the groups there can be.
+const FIRST_SEGMENT_CODES: usize = 8 * HUFFMAN_CODES_PER_META_CODE;
+
+/// The number of the table that starts at `offset` in a segment.
+fn table_number(segment: usize, offset: usize) -> Result<u32, LosslessError> {
+    if segment >= NUM_SEGMENTS || offset > OFFSET_MASK {
+        return Err(LosslessError::HuffmanCode);
+    }
+    Ok(((segment as u32) << OFFSET_BITS) | offset as u32)
+}
+
+/// How many codes the next segment is for, after `num_codes` of `num_expected`: as
+/// many again, but no more than there are to be.
+fn next_segment_codes(num_codes: usize, num_expected: usize) -> usize {
+    let left = num_expected.saturating_sub(num_codes);
+    // A group at least, if more are read than were expected.
+    let codes = num_codes.max(FIRST_SEGMENT_CODES).min(left);
+    codes.max(HUFFMAN_CODES_PER_META_CODE)
+}
 
 impl HuffmanTables {
     pub(super) const fn new() -> Self {
         Self {
-            roots: Vec::new(),
-            rest: Vec::new(),
+            segments: [const {
+                Segment {
+                    roots: Vec::new(),
+                    rest: Vec::new(),
+                }
+            }; NUM_SEGMENTS],
+            num_segments: 0,
+            num_expected: 0,
         }
     }
 
-    /// Makes room for the first-level tables of `num_groups` groups, which are
-    /// to be read next, so that none is moved as they are built.
-    pub(super) fn reserve_groups(
-        &mut self,
-        num_groups: usize,
-        memory: &mut Budget,
-    ) -> Result<(), DecodeError> {
-        let roots = num_groups.saturating_mul(GROUP_ROOTS);
-        memory.reserve_with_room(&mut self.roots, roots, roots)?;
-        let codes = num_groups.saturating_mul(HUFFMAN_CODES_PER_META_CODE);
-        memory.reserve_with_room(&mut self.rest, codes, codes)
+    /// Notes how many groups there are to be. Nothing is allocated for them yet.
+    pub(super) fn expect_groups(&mut self, num_groups: usize) {
+        self.num_expected = num_groups.saturating_mul(HUFFMAN_CODES_PER_META_CODE);
     }
 
-    /// An entry of the first level. The tables are complete, so an index made
-    /// from a table's start and the bits it is for is always inside.
+    /// The segment for the next code, which has room for it.
+    fn next_segment(&mut self, memory: &mut Budget) -> Result<usize, DecodeError> {
+        if let Some(last) = self.num_segments.checked_sub(1) {
+            let Segment { roots, rest } = &self.segments[last];
+            if roots.capacity() - roots.len() >= ROOT_SIZE && rest.capacity() > rest.len() {
+                return Ok(last);
+            }
+        }
+        let next = self.num_segments;
+        let num_codes = self.segments.iter().map(|s| s.rest.len()).sum();
+        let codes = next_segment_codes(num_codes, self.num_expected);
+        let size = codes.saturating_mul(ROOT_SIZE);
+        // That of the last has to fit.
+        table_number(next, size - ROOT_SIZE)?;
+        let segment = &mut self.segments[next];
+        memory.reserve_with_room(&mut segment.roots, size, size)?;
+        memory.reserve_with_room(&mut segment.rest, codes, codes)?;
+        self.num_segments += 1;
+        Ok(next)
+    }
+
+    /// The segment of the table or entry with this number.
+    #[inline(always)]
+    fn segment(&self, number: usize) -> &Segment {
+        &self.segments[(number >> OFFSET_BITS) % NUM_SEGMENTS]
+    }
+
+    /// An entry of the first level. The tables are complete, so a number made
+    /// from a table's and the bits it is for always has one.
     #[inline(always)]
     pub(super) fn get(&self, index: usize) -> HuffmanCode {
-        self.roots.get(index).copied().unwrap_or_default()
+        let roots = &self.segment(index).roots;
+        roots.get(index & OFFSET_MASK).copied().unwrap_or_default()
     }
 
-    /// An entry of the second level of the table that starts at `table`, which
-    /// is inside as well.
+    /// The second-level tables of `table`.
+    #[inline(always)]
+    fn second_level(&self, table: u32) -> Option<&[u32]> {
+        let code = (table as usize & OFFSET_MASK) >> HUFFMAN_TABLE_BITS;
+        self.segment(table as usize).rest.get(code).map(|b| &**b)
+    }
+
+    /// An entry of the second level of `table`, which is always there as well.
     #[inline(always)]
     fn second(&self, table: u32, index: usize) -> HuffmanCode {
-        let tables = self.rest.get((table >> HUFFMAN_TABLE_BITS) as usize);
-        let entry = tables.and_then(|tables| tables.get(index));
+        let entry = self.second_level(table).and_then(|t| t.get(index));
         HuffmanCode(entry.copied().unwrap_or_default())
     }
 
-    /// Decodes the next symbol with the table that starts at `table`.
+    /// Decodes the next symbol with `table`.
     ///
     /// [`BitReader::fill_bit_window`] has to be called before every second
     /// call at least.
@@ -298,14 +369,15 @@ impl HuffmanTables {
         code.value()
     }
 
-    /// The first level of the table that starts at `table`.
+    /// The first level of `table`.
     #[inline(always)]
     pub(super) fn root(&self, table: u32) -> Option<&RootTable> {
-        self.roots.get(table as usize..)?.first_chunk()
+        let roots = &self.segment(table as usize).roots;
+        roots.get(table as usize & OFFSET_MASK..)?.first_chunk()
     }
 
-    /// The rest of [`Self::read_symbol`] for the table that starts at `table`,
-    /// from the first-level entry for the next bits.
+    /// The rest of [`Self::read_symbol`] for `table`, from the first-level entry
+    /// for the next bits.
     #[inline(always)]
     pub(super) fn finish_symbol(
         &self,
@@ -323,29 +395,27 @@ impl HuffmanTables {
     }
 
     /// Adds the table for a code, with [`HUFFMAN_TABLE_BITS`] bits in the
-    /// first level: `VP8LBuildHuffmanTable`. Gives the index of its first
-    /// entry.
+    /// first level: `VP8LBuildHuffmanTable`. Gives its number.
     pub(super) fn build(
         &mut self,
         code: &CodeReader,
         memory: &mut Budget,
     ) -> Result<u32, DecodeError> {
-        let start = self.roots.len();
-        let index = u32::try_from(start).map_err(|_| LosslessError::HuffmanCode)?;
-        // There is room already, unless no groups were announced.
-        memory.reserve(&mut self.roots, ROOT_SIZE)?;
-        memory.reserve(&mut self.rest, 1)?;
-        self.roots.resize(start + ROOT_SIZE, HuffmanCode::default());
+        let segment = self.next_segment(memory)?;
+        let Segment { roots, rest } = &mut self.segments[segment];
+        let start = roots.len();
+        let number = table_number(segment, start)?;
+        roots.resize(start + ROOT_SIZE, HuffmanCode::default());
         let SortedCode {
             count,
             num_codes,
             sorted,
         } = &code.code;
         let sorted = &sorted[..*num_codes];
-        let (mut key, done) = fill_root_table(&mut self.roots[start..], ROOT_BITS, count, sorted);
+        let (mut key, done) = fill_root_table(&mut roots[start..], ROOT_BITS, count, sorted);
         if done == sorted.len() {
-            self.rest.push(Box::default());
-            return Ok(index);
+            rest.push(Box::default());
+            return Ok(number);
         }
 
         // Fill in the second-level tables and lead to them from the root table.
@@ -364,7 +434,7 @@ impl HuffmanTables {
                     let table_bits = next_table_bit_size(&count, len, ROOT_BITS);
                     end += 1 << table_bits;
                     let at = u16::try_from(table).map_err(|_| LosslessError::HuffmanCode)?;
-                    self.roots[start + low] = HuffmanCode::new((table_bits + ROOT_BITS) as u32, at);
+                    roots[start + low] = HuffmanCode::new((table_bits + ROOT_BITS) as u32, at);
                 }
                 let bits = len - ROOT_BITS;
                 let code = HuffmanCode::new(bits as u32, symbols.next().unwrap_or_default());
@@ -379,8 +449,8 @@ impl HuffmanTables {
             }
         }
         debug_assert_eq!(end, second.len());
-        self.rest.push(second);
-        Ok(index)
+        rest.push(second);
+        Ok(number)
     }
 }
 
@@ -596,9 +666,8 @@ impl PixelEntry {
 }
 
 impl PixelTable {
-    /// A table from those that start at `green`, `red` and `blue`, if it has an
-    /// answer for most bits. It can have blue only if `opaque`: alpha takes no
-    /// bits.
+    /// A table from those of `green`, `red` and `blue`, if it has an answer for most
+    /// bits. It can have blue only if `opaque`: alpha takes no bits.
     fn new(
         tables: &HuffmanTables,
         [green, red, blue]: [u32; 3],
@@ -693,7 +762,7 @@ impl PixelTable {
 /// The five codes used together in a part of the image.
 #[derive(Clone, Debug)]
 pub(super) struct HTreeGroup {
-    /// Where each code's table starts.
+    /// The number of each code's table.
     pub(super) htrees: [u32; HUFFMAN_CODES_PER_META_CODE],
     /// Whether red, blue and alpha have a single value each.
     pub(super) is_trivial_literal: bool,
@@ -796,9 +865,8 @@ mod tests {
     }
 
     impl HuffmanTables {
-        /// The table that starts at `table` with its second-level tables after
-        /// the first level, each known by its distance from the entry that leads
-        /// to it.
+        /// `table` with its second-level tables after the first level, each known
+        /// by its distance from the entry that leads to it.
         fn as_libwebp_has_it(&self, table: u32) -> Vec<HuffmanCode> {
             let mut entries = self.root(table).unwrap().to_vec();
             let size = entries.len();
@@ -808,7 +876,7 @@ mod tests {
                     *entry = HuffmanCode::new(entry.bits(), distance as u16);
                 }
             }
-            let rest = &self.rest[(table >> HUFFMAN_TABLE_BITS) as usize];
+            let rest = self.second_level(table).unwrap();
             entries.extend(rest.iter().map(|&entry| HuffmanCode(entry)));
             entries
         }
@@ -885,39 +953,116 @@ mod tests {
         }
     }
 
-    /// Codes of up to 15 bits in the same tables, and the lengths of each. All but
-    /// the first have a second level.
+    /// Codes of up to 15 bits in the same tables, some in each of three segments,
+    /// and the lengths of each. Most have a second level.
     fn several_codes() -> (HuffmanTables, Vec<(CodeReader, u32, Vec<u8>)>) {
         let memory = &mut { Budget::UNLIMITED };
         let mut rng = 0x0bad_cafe;
-        let mut all = vec![complete_lengths(40, 280, 8, &mut rng)];
-        // One code of each length, and two of the longest.
-        all.push((1..=15).chain([15]).collect());
-        for (symbols, alphabet) in [(200, 256), (280, 280), (300, 2328), (2000, 2328)] {
-            all.push(complete_lengths(symbols, alphabet, 15, &mut rng));
-        }
         let mut tables = HuffmanTables::new();
-        let codes = all.into_iter().enumerate().map(|(i, lengths)| {
-            let mut code = CodeReader::new(lengths.len(), memory).unwrap();
-            code.set_lengths(lengths.len(), |to| {
-                to.copy_from_slice(&lengths);
-                Ok::<_, ()>(())
-            })
-            .unwrap()
-            .unwrap();
-            assert_eq!(code.max_length() > HUFFMAN_TABLE_BITS, i > 0);
-            let table = tables.build(&code, memory).unwrap();
-            (code, table, lengths)
-        });
-        let codes = codes.collect();
+        tables.expect_groups(32);
+        let mut codes = Vec::new();
+        let mut others = Vec::new();
+        let mut other = CodeReader::new(256, memory).unwrap();
+        for segment in 0..3 {
+            // Up to the end of the last segment.
+            while codes.len() + others.len() < segment * FIRST_SEGMENT_CODES {
+                let symbol = others.len() as u16;
+                other.set_symbols(Some(symbol), None).unwrap();
+                others.push(tables.build(&other, memory).unwrap());
+            }
+            let mut all = vec![complete_lengths(40, 280, 8, &mut rng)];
+            // One code of each length, and two of the longest.
+            all.push((1..=15).chain([15]).collect());
+            for (symbols, alphabet) in [(200, 256), (280, 280), (300, 2328), (2000, 2328)] {
+                all.push(complete_lengths(symbols, alphabet, 15, &mut rng));
+            }
+            for (i, lengths) in all.into_iter().enumerate() {
+                let mut code = CodeReader::new(lengths.len(), memory).unwrap();
+                code.set_lengths(lengths.len(), |to| {
+                    to.copy_from_slice(&lengths);
+                    Ok::<_, ()>(())
+                })
+                .unwrap()
+                .unwrap();
+                assert_eq!(code.max_length() > HUFFMAN_TABLE_BITS, i > 0);
+                let table = tables.build(&code, memory).unwrap();
+                assert_eq!(table as usize >> OFFSET_BITS, segment);
+                codes.push((code, table, lengths));
+            }
+        }
+        for (symbol, table) in others.into_iter().enumerate() {
+            let root = tables.root(table).unwrap();
+            assert_eq!(*root, [HuffmanCode::new(0, symbol as u16); ROOT_SIZE]);
+        }
         (tables, codes)
+    }
+
+    #[test]
+    fn segments_are_in_proportion_to_the_codes_read() {
+        let mut code = CodeReader::new(256, &mut { Budget::UNLIMITED }).unwrap();
+        code.set_symbols(Some(7), None).unwrap();
+        for num_groups in [1, 3, 8, 9, 20, 1000] {
+            let mut memory = Budget::UNLIMITED;
+            let mut tables = HuffmanTables::new();
+            tables.expect_groups(num_groups);
+            assert_eq!(memory.left(), Budget::UNLIMITED.left());
+            let expected = num_groups * HUFFMAN_CODES_PER_META_CODE;
+            let mut places = Vec::new();
+            for num_codes in 1..=expected.min(500) {
+                let table = tables.build(&code, &mut memory).unwrap();
+                places.push((table, tables.root(table).unwrap().as_ptr()));
+                let used = &tables.segments[..tables.num_segments];
+                let reserved: usize = used.iter().map(|s| s.rest.capacity()).sum();
+                let roots: usize = used.iter().map(|s| s.roots.capacity()).sum();
+                assert_eq!(roots, reserved * ROOT_SIZE);
+                assert!(reserved <= expected.min(FIRST_SEGMENT_CODES.max(2 * num_codes)));
+                assert!(num_codes < expected || reserved == expected);
+                let each = ROOT_SIZE * size_of::<HuffmanCode>() + size_of::<Box<[u32]>>();
+                let counted = Budget::UNLIMITED.left() - memory.left();
+                assert_eq!(counted, reserved * each);
+            }
+            // None was moved.
+            for (table, place) in places {
+                assert_eq!(tables.root(table).unwrap().as_ptr(), place);
+            }
+        }
+    }
+
+    #[test]
+    fn numbers_fit_every_table_there_can_be_and_no_more() {
+        let expected = (1 << 16) * HUFFMAN_CODES_PER_META_CODE;
+        let (mut num_codes, mut num_segments) = (0, 0);
+        while num_codes < expected {
+            let codes = next_segment_codes(num_codes, expected);
+            assert!(table_number(num_segments, (codes - 1) * ROOT_SIZE).is_ok());
+            num_codes += codes;
+            num_segments += 1;
+        }
+        assert_eq!((num_codes, num_segments), (expected, 14));
+
+        let last = (1 << OFFSET_BITS) - ROOT_SIZE;
+        assert_eq!(table_number(15, last), Ok(u32::MAX - 255));
+        assert_eq!(table_number(16, 0), Err(LosslessError::HuffmanCode));
+        let past = table_number(0, last + ROOT_SIZE);
+        assert_eq!(past, Err(LosslessError::HuffmanCode));
+
+        // One group at a time if none is expected, until there are no numbers left.
+        let memory = &mut { Budget::UNLIMITED };
+        let mut code = CodeReader::new(256, memory).unwrap();
+        code.set_symbols(Some(7), None).unwrap();
+        let mut tables = HuffmanTables::new();
+        for _ in 0..NUM_SEGMENTS * HUFFMAN_CODES_PER_META_CODE {
+            tables.build(&code, memory).unwrap();
+        }
+        let error = tables.build(&code, memory).unwrap_err();
+        assert_eq!(error, DecodeError::from(LosslessError::HuffmanCode));
     }
 
     #[test]
     fn second_level_tables_fill_their_block() {
         let (tables, codes) = several_codes();
         for (code, table, lengths) in codes {
-            let block = &tables.rest[table as usize / ROOT_SIZE];
+            let block = tables.second_level(table).unwrap();
             let size = second_level_size(code.code.count);
             assert_eq!(size, block.len(), "{lengths:?}");
 

@@ -1074,7 +1074,7 @@ fn read_huffman_codes(
         memory.reserve_with_room(&mut hdr.htree_groups, num_stored, num_stored)?;
         hdr.htree_groups.resize(num_stored, HTreeGroup::EMPTY);
     }
-    hdr.huffman_tables.reserve_groups(num_stored, memory)?;
+    hdr.huffman_tables.expect_groups(num_stored);
     for i in 0..num_htree_groups_max {
         match &mapping {
             None => {
