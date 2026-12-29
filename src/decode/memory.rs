@@ -68,6 +68,12 @@ impl Budget {
         zeroed(len).ok_or(DecodeError::OutOfMemory)
     }
 
+    /// A copy of a slice.
+    pub(crate) fn copied<T: Copy>(&mut self, values: &[T]) -> Result<Vec<T>, DecodeError> {
+        self.take::<T>(values.len())?;
+        copied(values)
+    }
+
     /// Makes room for `additional` values more. As in [`Vec::reserve`], the room
     /// at least doubles, so that adding a few at a time stays cheap.
     pub(crate) fn reserve<T>(
@@ -129,7 +135,7 @@ pub(crate) fn zeros<T: Zeroable>(len: usize) -> Result<Vec<T>, DecodeError> {
     zeroed(len).ok_or(DecodeError::OutOfMemory)
 }
 
-/// A copy of a slice.
+/// A copy of a slice, which is not counted.
 pub(crate) fn copied<T: Copy>(values: &[T]) -> Result<Vec<T>, DecodeError> {
     let mut copy = Vec::new();
     copy.try_reserve_exact(values.len())

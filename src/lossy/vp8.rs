@@ -18,7 +18,7 @@
 use std::ops::Range;
 
 use crate::decode::format::Window;
-use crate::decode::memory::{copied, filled};
+use crate::decode::memory::{Budget, filled};
 #[cfg(test)]
 use crate::decode::work;
 use crate::dsp::dec::DecDsp;
@@ -100,7 +100,7 @@ pub(super) struct Params {
 /// Everything that precedes the macroblocks, and where to read these.
 pub(super) struct Headers<'a> {
     pub(super) params: Params,
-    br: BitReader<'a>,
+    pub(super) br: BitReader<'a>,
     parts: Partitions,
 }
 
@@ -760,23 +760,24 @@ pub(super) struct PartialFrame {
 }
 
 impl PartialFrame {
-    pub(super) fn new(headers: Headers<'_>, window: &Window) -> Result<Self, DecodeError> {
+    /// The copy of the first partition, whose length is what the frame says, comes out
+    /// of `memory`. What [`FrameDecoder::new`] allocates was counted before.
+    pub(super) fn new(
+        headers: Headers<'_>,
+        window: &Window,
+        memory: &mut Budget,
+    ) -> Result<Self, DecodeError> {
         let Headers { params, br, parts } = headers;
         let states = std::array::from_fn(|i| (parts.ranges[i].start, None));
         Ok(Self {
             decoder: FrameDecoder::new(params, window)?,
-            first: copied(br.unread())?,
+            first: memory.copied(br.unread())?,
             first_start: 0,
             first_state: br.state(),
             parts,
             states,
             needed: 0,
         })
-    }
-
-    /// The memory that is taken by a copy of data.
-    pub(super) const fn copied(&self) -> usize {
-        self.first.capacity()
     }
 
     /// The first byte of the frame that is still needed.

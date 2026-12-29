@@ -432,6 +432,42 @@ fn palettes_match_two_steps_of_libwebp() {
     }
 }
 
+/// Indices that no colour was given for are transparent black.
+#[test]
+fn a_palette_has_the_converted_colours() {
+    fn check<const BYTES: usize>(transform: &Transform, layout: PixelLayout) {
+        let colors = &transform.data;
+        let mut expected = vec![0; BYTES * 256];
+        convert_bgra(&Kernels::PORTABLE, layout, colors, &mut expected);
+        let palette = Palette::<BYTES>::new(slice::from_ref(transform), layout)
+            .expect("it is the only transform");
+        let indices: Vec<u8> = (0..=255).collect();
+        let mut out = vec![1; BYTES * 256];
+        palette.unpack(&indices, &mut out);
+        assert_eq!(out, expected, "{} colours, {layout:?}", colors.len());
+        for index in indices {
+            let color = colors.get(usize::from(index)).copied().unwrap_or(0);
+            assert_eq!(palette.is_opaque(&[index]), color >> 24 == 0xff);
+        }
+    }
+    let mut rng = Rng(7);
+    for num_colors in [256, 255, 17, 1] {
+        let transform = Transform {
+            kind: TransformType::ColorIndexing,
+            bits: 0,
+            xsize: 256,
+            ysize: 1,
+            data: rng.pixels(num_colors, 0),
+        };
+        for layout in LAYOUTS {
+            match layout.bytes() {
+                3 => check::<3>(&transform, layout),
+                _ => check::<4>(&transform, layout),
+            }
+        }
+    }
+}
+
 /// With any number of colours, the others being 0.
 #[test]
 fn colours_are_looked_up_as_by_the_portable_kernel() {
