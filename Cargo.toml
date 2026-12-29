@@ -75,3 +75,10 @@ debug = false
 
 [profile.dev.package.libwebp-sys]
 opt-level = 3
+
+# Tests are built with some optimisation. Without it the comparisons of the
+# encoder with libwebp took twenty times as long to run, which is far more than
+# the optimisation adds to the build. Overflow checks and debug assertions stay
+# on. For a build without it, set `CARGO_PROFILE_TEST_OPT_LEVEL=0`.
+[profile.test]
+opt-level = 1
