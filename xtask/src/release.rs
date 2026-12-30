@@ -1,12 +1,10 @@
-//! `cargo xtask release`: run the checks the release workflow runs, create the
-//! signed tag and push it. `.github/workflows/release.yml`, run from the
-//! Actions tab, publishes to crates.io and creates the GitHub release; it needs
-//! no local tag, and takes one that is at the commit it runs on. See
-//! `docs/publishing.md`.
+//! `cargo xtask release --dry-run`: the checks of a release that can be made on
+//! this machine. Nothing is tagged, pushed or published from here: a release is
+//! a run of `.github/workflows/release.yml` on main; see `docs/publishing.md`.
 
 use std::{env, process::ExitCode};
 
-use crate::cmd::{capture, capture_all, cargo, read, repo_root, run, succeeds};
+use crate::cmd::{capture, cargo, read, repo_root, succeeds};
 
 /// The crate this repository publishes.
 const CRATE: &str = "webp-turbo";
@@ -18,36 +16,33 @@ const README: &str = "README.md";
 const SIBLING_DEPS: &[&str] = &[];
 
 const USAGE: &str = "\
-cargo xtask release [--dry-run] [--publish] [--skip-tests]
+cargo xtask release --dry-run [--skip-tests]
 
   --dry-run     report every problem, change nothing; works on any branch and
                 on a dirty tree
-  --publish     after tagging, `cargo publish` from this machine, then push
-                the tag (the first release, before trusted publishing exists)
   --skip-tests  leave out native tests and doctests; CI on the release commit
-                runs them";
+                runs them
+
+To publish, run the release workflow on main from the Actions tab. Pushing a
+tag starts no release.";
 
 struct Release {
-    dry_run: bool,
     problems: u32,
 }
 
 impl Release {
-    /// In a dry run a problem is reported and the run goes on; otherwise it
-    /// is fatal.
-    fn problem(&mut self, message: &str) -> Result<(), ()> {
+    /// A problem is reported and the checks go on.
+    fn problem(&mut self, message: &str) {
         eprintln!("release: {message}");
         self.problems += 1;
-        if self.dry_run { Ok(()) } else { Err(()) }
     }
 }
 
 pub fn release(args: impl Iterator<Item = String>) -> ExitCode {
-    let (mut dry_run, mut publish, mut skip_tests) = (false, false, false);
+    let (mut dry_run, mut skip_tests) = (false, false);
     for arg in args {
         match arg.as_str() {
             "--dry-run" => dry_run = true,
-            "--publish" => publish = true,
             "--skip-tests" => skip_tests = true,
             "-h" | "--help" => {
                 println!("{USAGE}");
@@ -59,18 +54,19 @@ pub fn release(args: impl Iterator<Item = String>) -> ExitCode {
             }
         }
     }
-    let mut run = Release {
-        dry_run,
-        problems: 0,
-    };
-    match run.cut(publish, skip_tests) {
+    if !dry_run {
+        eprintln!("release: nothing is released from this machine\n\n{USAGE}");
+        return ExitCode::from(2);
+    }
+    let mut run = Release { problems: 0 };
+    match run.check(skip_tests) {
         Ok(()) if run.problems == 0 => ExitCode::SUCCESS,
         _ => ExitCode::FAILURE,
     }
 }
 
 impl Release {
-    fn cut(&mut self, publish: bool, skip_tests: bool) -> Result<(), ()> {
+    fn check(&mut self, skip_tests: bool) -> Result<(), ()> {
         let root = repo_root();
         env::set_current_dir(&root).expect("enter the repository root");
 
@@ -81,50 +77,28 @@ impl Release {
         let minor = version
             .rsplit_once('.')
             .map_or(version.as_str(), |(minor, _)| minor);
-        let tag = format!("v{version}");
         println!("release: {CRATE} {version}");
 
         let branch = capture("git", &["branch", "--show-current"]).unwrap_or_default();
         if branch != "main" {
-            self.problem(&format!("on '{branch}', releases are cut from main"))?;
+            self.problem(&format!("on '{branch}', releases are made from main"));
         }
         let dirty = capture("git", &["status", "--porcelain"]).unwrap_or_default();
         if !dirty.is_empty() {
-            self.problem(&format!("the tree is not clean:\n{dirty}"))?;
+            self.problem(&format!("the tree is not clean:\n{dirty}"));
         }
         if !succeeds("git", &["verify-commit", "HEAD"]) {
-            self.problem("HEAD is not a signed commit")?;
+            self.problem("HEAD is not a signed commit");
         }
-        // A release that got as far as the tag and then failed - a refused
-        // publish, a refused push - is picked up where it stopped, as long as
-        // the tag is the signed tag this run would have made.
-        let tagged = succeeds(
-            "git",
-            &["rev-parse", "-q", "--verify", &format!("refs/tags/{tag}")],
-        );
-        if tagged {
-            let at = capture("git", &["rev-parse", &format!("{tag}^{{commit}}")]);
-            let head = capture("git", &["rev-parse", "HEAD"]);
-            if at.is_none() || at != head {
-                self.problem(&format!(
-                    "tag {tag} exists and is not at HEAD; if it was never pushed, `git tag -d {tag}` and run again"
-                ))?;
-            } else if !succeeds("git", &["verify-tag", &tag]) {
-                self.problem(&format!("tag {tag} exists and is not a signed tag"))?;
-            } else {
-                println!("release: tag {tag} is already at HEAD, carrying on from it");
-            }
-        }
-
         let changelog = read(&root, CHANGELOG);
         match changelog
             .lines()
             .find(|line| is_version_heading(line, &version))
         {
-            None => self.problem(&format!("{CHANGELOG} has no '## {version}' section"))?,
+            None => self.problem(&format!("{CHANGELOG} has no '## {version}' section")),
             Some(heading) if heading.to_lowercase().contains("unreleased") => self.problem(
                 &format!("{CHANGELOG} still calls {version} unreleased: '{heading}'"),
-            )?,
+            ),
             Some(_) => {}
         }
 
@@ -140,7 +114,7 @@ impl Release {
         if !shown {
             self.problem(&format!(
                 "{README} shows neither \"{version}\" nor \"{minor}\" in its dependency lines"
-            ))?;
+            ));
         }
 
         let manifest = read(&root, "Cargo.toml");
@@ -152,7 +126,7 @@ impl Release {
             if by_path {
                 self.problem(&format!(
                     "Cargo.toml still reaches {dep} by path; drop the path once that version is on crates.io"
-                ))?;
+                ));
             }
         }
 
@@ -168,7 +142,7 @@ impl Release {
                 "--release",
                 "--no-fail-fast",
             ]) {
-                self.problem("tests failed")?;
+                self.problem("tests failed");
             }
             // Nextest runs native tests; rustdoc still runs documentation examples.
             println!("release: cargo test --doc --locked --workspace --release");
@@ -180,59 +154,23 @@ impl Release {
                 "--release",
                 "--no-fail-fast",
             ]) {
-                self.problem("doctests failed")?;
+                self.problem("doctests failed");
             }
         }
 
         println!("release: cargo publish --dry-run");
         let mut package = vec!["publish", "-p", CRATE, "--locked", "--dry-run"];
-        if self.dry_run && !dirty.is_empty() {
+        if !dirty.is_empty() {
             package.push("--allow-dirty");
         }
         if !cargo(&package) {
-            self.problem("cargo publish --dry-run failed")?;
+            self.problem("cargo publish --dry-run failed");
         }
 
-        if self.dry_run {
-            if self.problems == 0 && tagged {
-                println!("release: dry run clean; a real run would carry on from {tag}");
-            } else if self.problems == 0 {
-                println!("release: dry run clean; a real run would tag {tag}");
-            } else {
-                eprintln!("release: dry run found {} problem(s)", self.problems);
-            }
-            return Ok(());
-        }
-
-        let message = format!("{CRATE} {version}");
-        if !tagged && !run("git", &["tag", "-s", &tag, "-m", &message]) {
-            return self.problem(&format!("could not create the signed tag {tag}"));
-        }
-        if publish {
-            println!("release: cargo publish");
-            let cargo_bin = env::var("CARGO").unwrap_or_else(|_| "cargo".into());
-            let (ok, output) = capture_all(&cargo_bin, &["publish", "-p", CRATE, "--locked"])
-                .unwrap_or((false, String::from("could not run cargo")));
-            print!("{output}");
-            if !ok && output.contains("already exists") {
-                println!("release: {version} is already on crates.io, carrying on");
-            } else if !ok {
-                return self.problem(&format!(
-                    "cargo publish failed; the tag {tag} exists locally and was not pushed. Fix the cause and run this again: it carries on from the tag"
-                ));
-            }
-        }
-        if !run("git", &["push", "origin", &tag]) {
-            return self.problem(&format!("could not push {tag}"));
-        }
-        if publish {
-            println!(
-                "release: published {version} and pushed {tag}; run the release workflow from the Actions tab: it finds the version on crates.io and only creates the GitHub release"
-            );
+        if self.problems == 0 {
+            println!("release: clean; the release workflow on main publishes {version}");
         } else {
-            println!(
-                "release: pushed {tag}; run the release workflow from the Actions tab to publish it"
-            );
+            eprintln!("release: found {} problem(s)", self.problems);
         }
         Ok(())
     }
